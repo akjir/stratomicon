@@ -15,7 +15,7 @@
 }
 
 html[data-window-frame="custom"] .vault-modal-overlay.vault-modal-required {
-    top: var(--header-height);
+    top: var(--topbar-height);
 }
 
 .vault-modal-dialog {

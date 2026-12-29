@@ -113,7 +113,7 @@ export function renderFiltersAndGroupsDrawer(options) {
     if (hasActiveGraphFilters(windowState)) {
         const resetButton = documentObject.createElement("button");
         resetButton.type = "button";
-        resetButton.className = "btn btn-sm app-graph-reset-btn";
+        resetButton.className = "btn app-graph-reset-btn";
         resetButton.textContent = "Reset filters";
         resetButton.addEventListener("click", () => mounted.latestOptions.onResetFilters());
         mounted.resetHost.replaceChildren(resetButton);
@@ -478,7 +478,7 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
 
     const addButton = documentObject.createElement("button");
     addButton.type = "submit";
-    addButton.className = "btn btn-sm";
+    addButton.className = "btn";
     addButton.textContent = "Add group";
 
     builderForm.append(criterionSelect, valueInput, colorSelect, addButton);

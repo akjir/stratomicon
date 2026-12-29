@@ -163,7 +163,7 @@ export async function activate(context) {
 
         const badgeButton = documentObject.createElement("button");
         badgeButton.type = "button";
-        badgeButton.className = "btn btn-subtle btn-xs";
+        badgeButton.className = "btn btn-xs";
         badgeButton.textContent = "Toggle header badge";
 
         let badgeActive = false;

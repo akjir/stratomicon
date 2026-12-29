@@ -380,8 +380,8 @@ export function createLogViewerController(options) {
         }
         filters.caseSensitiveButton.setAttribute("aria-pressed", String(viewerState.caseSensitive));
         filters.caseSensitiveButton.className = viewerState.caseSensitive
-            ? "btn btn-subtle btn-xs log-case-toggle log-case-toggle-active"
-            : "btn btn-subtle btn-xs log-case-toggle";
+            ? "btn btn-xs log-case-toggle log-case-toggle-active"
+            : "btn btn-xs log-case-toggle";
         renderFilterPills(
             options.documentObject,
             filters,
@@ -1459,7 +1459,7 @@ function renderDetailFields(documentObject, detail, parsed, onCopyFieldValue, on
 
         const filterButton = documentObject.createElement("button");
         filterButton.type = "button";
-        filterButton.className = "btn btn-subtle btn-xs log-detail-field-filter";
+        filterButton.className = "btn btn-xs log-detail-field-filter";
         filterButton.title = `Filter logs by ${key}=${value}`;
         filterButton.textContent = "Filter";
         filterButton.addEventListener("click", () => onFilterField(key, value));

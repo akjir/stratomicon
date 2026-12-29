@@ -3,7 +3,7 @@
 
 /**
  * Safe-DOM `Settings -> Gallery` view controller persisting device-local `app-gallery`
- * grid density and default import folder preferences in `config.nom`.
+ * grid size and default import folder preferences in `config.nom`.
  */
 
 import {
@@ -13,8 +13,8 @@ import {
 } from "./gallery_model.js";
 
 /** @type {ReadonlyArray<readonly [string, string]>} */
-const DENSITY_OPTIONS = Object.freeze([
-    ["compact", "Compact"],
+const GRID_SIZE_OPTIONS = Object.freeze([
+    ["small", "Small"],
     ["medium", "Medium"],
     ["large", "Large"],
 ]);
@@ -31,7 +31,7 @@ const DENSITY_OPTIONS = Object.freeze([
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
 export function createGallerySettingsController(options) {
-    /** @type {{ densitySelect: HTMLSelectElement, importFolderInput: HTMLInputElement, openButton: HTMLButtonElement } | null} */
+    /** @type {{ gridSizeSelect: HTMLSelectElement, importFolderInput: HTMLInputElement, openButton: HTMLButtonElement } | null} */
     let activeElements = null;
 
     const syncTarget = (targetElements) => {
@@ -39,7 +39,7 @@ export function createGallerySettingsController(options) {
             return;
         }
         const preferences = normalizeGalleryPreferences(options.getPreferences());
-        targetElements.densitySelect.value = preferences.galleryDensity;
+        targetElements.gridSizeSelect.value = preferences.galleryGridSize;
         if (targetElements.importFolderInput.value !== preferences.importFolder) {
             targetElements.importFolderInput.value = preferences.importFolder;
         }
@@ -56,11 +56,11 @@ export function createGallerySettingsController(options) {
         const root = documentObject.createElement("div");
         root.className = "app-gallery-settings-root";
 
-        const densityRow = buildSelectRow(documentObject, {
+        const gridSizeRow = buildSelectRow(documentObject, {
             description: "Thumbnail card size used in the Gallery grid.",
-            id: "settings-gallery-density",
-            options: DENSITY_OPTIONS,
-            title: "Gallery grid density",
+            id: "settings-gallery-grid-size",
+            options: GRID_SIZE_OPTIONS,
+            title: "Gallery grid size",
         });
         const importRow = buildTextRow(documentObject, {
             description:
@@ -71,21 +71,21 @@ export function createGallerySettingsController(options) {
         });
         const actionRow = buildFooterRow(documentObject);
 
-        root.append(densityRow.row, importRow.row, actionRow.row);
+        root.append(gridSizeRow.row, importRow.row, actionRow.row);
         container.replaceChildren(root);
 
         const mountedElements = {
-            densitySelect: densityRow.select,
+            gridSizeSelect: gridSizeRow.select,
             importFolderInput: importRow.input,
             openButton: actionRow.openButton,
         };
         activeElements = mountedElements;
 
-        registerListener(disposers, mountedElements.densitySelect, "change", () => {
+        registerListener(disposers, mountedElements.gridSizeSelect, "change", () => {
             void options.onUpdatePreference(
-                "gallery_density",
-                mountedElements.densitySelect.value,
-                "Updated gallery grid density."
+                "gallery_grid_size",
+                mountedElements.gridSizeSelect.value,
+                "Updated gallery grid size."
             );
         });
         registerListener(disposers, mountedElements.importFolderInput, "change", () => {
@@ -137,7 +137,7 @@ function buildFooterRow(documentObject) {
     );
     const openButton = documentObject.createElement("button");
     openButton.type = "button";
-    openButton.className = "btn btn-sm";
+    openButton.className = "btn btn-xs";
     openButton.textContent = "Open Gallery";
     row.appendChild(openButton);
     return { openButton, row };
@@ -176,19 +176,19 @@ function buildSettingsRowShell(documentObject, title, description) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
-    const copy = documentObject.createElement("div");
-    copy.className = "settings-row-copy";
+    const info = documentObject.createElement("div");
+    info.className = "settings-row-info";
 
     const heading = documentObject.createElement("div");
-    heading.className = "settings-row-title";
+    heading.className = "settings-label";
     heading.textContent = title;
 
     const note = documentObject.createElement("p");
-    note.className = "settings-row-desc";
+    note.className = "muted-note";
     note.textContent = description;
 
-    copy.append(heading, note);
-    row.appendChild(copy);
+    info.append(heading, note);
+    row.appendChild(info);
     return row;
 }
 

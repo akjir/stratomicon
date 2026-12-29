@@ -48,7 +48,7 @@ export function buildHistoryDrawerDom(documentObject, container, createIcon, idP
     headerEnd.appendChild(countNode);
 
     const refreshButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-xs",
+        className: "icon-btn icon-btn-sm",
         icon: "refresh",
         id: `${idPrefix}history-refresh-button`,
         label: "Refresh version history",
@@ -332,8 +332,8 @@ async function openHistorySnapshotDialog(runtime, controllers, pane, entry) {
 
     const modeGroup = documentObject.createElement("div");
     modeGroup.className = "inline-group";
-    const diffBtn = buildTextButton(documentObject, "Diff vs current", "btn btn-subtle btn-xs");
-    const sourceBtn = buildTextButton(documentObject, "Snapshot source", "btn btn-subtle btn-xs");
+    const diffBtn = buildTextButton(documentObject, "Diff vs current", "btn btn-xs");
+    const sourceBtn = buildTextButton(documentObject, "Snapshot source", "btn btn-xs");
     diffBtn.setAttribute("aria-pressed", "true");
     sourceBtn.setAttribute("aria-pressed", "false");
     modeGroup.append(diffBtn, sourceBtn);
@@ -388,9 +388,9 @@ async function openHistorySnapshotDialog(runtime, controllers, pane, entry) {
     const restoreButton = buildTextButton(
         documentObject,
         "Restore this version",
-        "btn btn-primary btn-sm"
+        "btn btn-primary"
     );
-    const closeButton = buildTextButton(documentObject, "Close", "btn btn-subtle btn-sm");
+    const closeButton = buildTextButton(documentObject, "Close", "btn");
     footer.append(restoreButton, closeButton);
     body.appendChild(footer);
 

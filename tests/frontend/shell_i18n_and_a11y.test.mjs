@@ -349,26 +349,15 @@ test("Settings modal traps Tab/Shift+Tab, restores focus, supports ARIA tablist 
     }
 });
 
-test("Settings Appearance supports system theme, optional uiDensity and reducedMotion selects, and omits errors when absent", () => {
+test("Settings Appearance supports system theme and optional reducedMotion select without errors when absent", () => {
     const doc = createMockDocumentFromIndexHtml();
     const elements = queryShellElements(doc);
 
-    // Add system option + optional density & reduced-motion selects to fixture.
+    // Add system option + optional reduced-motion select to fixture.
     const systemOption = doc.createElement("option");
     systemOption.value = "system";
     systemOption.textContent = "System";
     elements.settingsThemeSelect.appendChild(systemOption);
-
-    const densitySelect = doc.createElement("select");
-    densitySelect.id = "settings-ui-density-select";
-    for (const value of ["comfortable", "compact"]) {
-        const opt = doc.createElement("option");
-        opt.value = value;
-        opt.textContent = value;
-        densitySelect.appendChild(opt);
-    }
-    elements.settingsPaneAppearance.appendChild(densitySelect);
-    elements.settingsUiDensitySelect = densitySelect;
 
     const motionSelect = doc.createElement("select");
     motionSelect.id = "settings-reduced-motion-select";
@@ -382,7 +371,6 @@ test("Settings Appearance supports system theme, optional uiDensity and reducedM
     elements.settingsReducedMotionSelect = motionSelect;
 
     const themeEvents = [];
-    const densityEvents = [];
     const motionEvents = [];
 
     const controller = createShellSettingsController({
@@ -398,9 +386,6 @@ test("Settings Appearance supports system theme, optional uiDensity and reducedM
         },
         onThemeChange(theme) {
             themeEvents.push(theme);
-        },
-        onUiDensityChange(density) {
-            densityEvents.push(density);
         },
         async onWindowFrameChange() {},
     });
@@ -420,14 +405,6 @@ test("Settings Appearance supports system theme, optional uiDensity and reducedM
         elements.settingsThemeSelect.value = "dark";
         elements.settingsThemeSelect.dispatchEvent({ type: "change" });
         assert.deepEqual(themeEvents, ["system", "light", "dark"]);
-
-        controller.setUiDensity("compact");
-        assert.equal(densitySelect.value, "compact");
-        controller.setUiDensity("unknown");
-        assert.equal(densitySelect.value, "comfortable");
-        densitySelect.value = "compact";
-        densitySelect.dispatchEvent({ type: "change" });
-        assert.deepEqual(densityEvents, ["compact"]);
 
         controller.setReducedMotion("reduce");
         assert.equal(motionSelect.value, "reduce");
@@ -456,7 +433,6 @@ test("Settings Appearance supports system theme, optional uiDensity and reducedM
         async onWindowFrameChange() {},
     });
     bareController.setTheme("system");
-    bareController.setUiDensity("compact");
     bareController.setReducedMotion("reduce");
     bareController.dispose();
 });
@@ -605,7 +581,7 @@ test("Plugins overview renders Reload plugins button, invokes reload workflow wi
     assert.ok(reloadBtn, "Plugins overview must render Reload plugins button");
     assert.equal(reloadBtn.textContent, "Reload plugins");
     assert.equal(reloadBtn.classList.contains("btn"), true);
-    assert.equal(reloadBtn.classList.contains("btn-subtle"), true);
+    assert.equal(reloadBtn.classList.contains("btn-subtle"), false);
     assert.equal(reloadBtn.classList.contains("btn-xs"), true);
     reloadBtn.click();
     assert.equal(reloadClicks, 1);

@@ -583,14 +583,6 @@ pub(super) fn validate_core_option_value(
             ConfigValue::StringList(items) if validate_ribbon_order_list(items) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
-        ("app", "ui_density") => match value {
-            ConfigValue::String(density)
-                if matches!(density.as_str(), "comfortable" | "compact") =>
-            {
-                Ok(())
-            }
-            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
-        },
         ("app", "window_frame") => match value {
             ConfigValue::String(mode) if matches!(mode.as_str(), "custom" | "native") => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
@@ -964,37 +956,8 @@ mod tests {
     }
 
     #[test]
-    fn app_ui_density_and_reduced_motion_validate_enum_values_and_reject_invalid_values() {
+    fn app_reduced_motion_validates_enum_values_and_rejects_invalid_values() {
         let app_scope = ConfigScope::module("app").expect("app scope");
-
-        for valid_density in ["comfortable", "compact"] {
-            assert!(
-                validate_option_entry(
-                    &app_scope,
-                    "ui_density",
-                    &ConfigValue::String(valid_density.to_owned()),
-                )
-                .is_ok(),
-                "app.ui_density must accept {valid_density}"
-            );
-        }
-        for invalid_density in ["dense", "COMFORTABLE", "cozy", ""] {
-            assert!(
-                matches!(
-                    validate_option_entry(
-                        &app_scope,
-                        "ui_density",
-                        &ConfigValue::String(invalid_density.to_owned()),
-                    ),
-                    Err(CoreError::ConfigInvalidValue { .. })
-                ),
-                "app.ui_density must reject invalid string {invalid_density:?}"
-            );
-        }
-        assert!(matches!(
-            validate_option_entry(&app_scope, "ui_density", &ConfigValue::Bool(false)),
-            Err(CoreError::ConfigInvalidValue { .. })
-        ));
 
         for valid_motion in ["system", "reduce", "no-preference"] {
             assert!(
@@ -1027,12 +990,11 @@ mod tests {
     }
 
     #[test]
-    fn app_ui_density_and_reduced_motion_are_enforced_as_device_only() {
+    fn app_device_preferences_are_enforced_as_device_only() {
         for key in [
             "context_menu_mode",
             "radial_marking_mode",
             "radial_menu_trigger",
-            "ui_density",
             "reduced_motion",
             "ribbon_order",
             "window_hover_focus",

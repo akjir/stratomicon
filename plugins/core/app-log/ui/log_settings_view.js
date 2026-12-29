@@ -307,14 +307,14 @@ function buildFooterSettingsRow(documentObject) {
     actions.className = "log-settings-footer-actions";
 
     const revealLogsButton = documentObject.createElement("button");
-    revealLogsButton.className = "btn btn-subtle btn-xs";
+    revealLogsButton.className = "btn btn-xs";
     revealLogsButton.id = "settings-reveal-logs-button";
     revealLogsButton.type = "button";
     revealLogsButton.hidden = true;
     revealLogsButton.textContent = "Open folder";
 
     const openLogsButton = documentObject.createElement("button");
-    openLogsButton.className = "btn btn-subtle btn-xs";
+    openLogsButton.className = "btn btn-xs";
     openLogsButton.id = "settings-open-logs-button";
     openLogsButton.type = "button";
     openLogsButton.hidden = true;

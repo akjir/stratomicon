@@ -378,7 +378,7 @@ function renderEmptyOverlay(documentObject, emptyOverlayElement, config) {
     if (config.actionLabel && typeof config.onAction === "function") {
         const actionButton = documentObject.createElement("button");
         actionButton.type = "button";
-        actionButton.className = "btn btn-sm";
+        actionButton.className = "btn";
         actionButton.textContent = config.actionLabel;
         actionButton.addEventListener("click", config.onAction);
         children.push(actionButton);

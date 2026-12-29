@@ -56,7 +56,7 @@ function buildPropertiesBlockEditor(documentObject, block, nom) {
     footerRow.className = "inline-group";
     const addButton = documentObject.createElement("button");
     addButton.type = "button";
-    addButton.className = "btn btn-xs btn-subtle";
+    addButton.className = "btn btn-xs";
     addButton.textContent = "Add property";
     preventMouseDownFocusLoss(addButton);
     addButton.addEventListener("click", () => {
@@ -172,7 +172,7 @@ function buildPropertiesBlockResting(documentObject, block, nom) {
  */
 function buildPropertyEditorRow(documentObject, block, entryField, entryIndex, nom, tracker) {
     const entryContainer = documentObject.createElement("div");
-    entryContainer.className = "field-stack-compact";
+    entryContainer.className = "field-stack-sm";
     const row = documentObject.createElement("div");
     row.className = "field-row";
 

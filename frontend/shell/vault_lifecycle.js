@@ -35,7 +35,6 @@ const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
  *   language: { pending: boolean, writeGeneration: number },
  *   reducedMotion: { pending: boolean, writeGeneration: number },
  *   theme: { pending: boolean, writeGeneration: number },
- *   uiDensity: { pending: boolean, writeGeneration: number },
  * }} ConfigWriteStateSnapshot
  */
 

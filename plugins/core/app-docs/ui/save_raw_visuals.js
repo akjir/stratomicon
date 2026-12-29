@@ -574,7 +574,7 @@ function syncRawToolbarControls(viewport, pane, editorConfig, dirty, rawLocked) 
         viewport.rawSaveButton.className =
             !readOnly && dirty
                 ? "btn btn-primary btn-xs raw-save-btn"
-                : "btn btn-subtle btn-xs raw-save-btn";
+                : "btn btn-xs raw-save-btn";
     }
     if (viewport.rawFormatButton) {
         viewport.rawFormatButton.disabled = readOnly;

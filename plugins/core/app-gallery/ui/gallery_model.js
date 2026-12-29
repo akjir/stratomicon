@@ -14,7 +14,7 @@ export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images::image";
 
 export const MAX_VAULT_BINARY_BYTES = 32 * 1024 * 1024;
 
-export const GALLERY_DENSITIES = Object.freeze(["compact", "medium", "large"]);
+export const GALLERY_GRID_SIZES = Object.freeze(["small", "medium", "large"]);
 export const IMAGE_SORT_MODES = Object.freeze([
     "name_asc",
     "name_desc",
@@ -59,7 +59,7 @@ export const EXTENSION_BY_IMAGE_MIME = Object.freeze({
 });
 
 export const DEFAULT_GALLERY_PREFERENCES = Object.freeze({
-    galleryDensity: "medium",
+    galleryGridSize: "medium",
     importFolder: "assets/images",
 });
 
@@ -79,7 +79,7 @@ const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
 
 /**
  * @typedef {{
- *   galleryDensity: "compact" | "medium" | "large",
+ *   galleryGridSize: "small" | "medium" | "large",
  *   importFolder: string,
  * }} GalleryPreferences
  */
@@ -541,19 +541,19 @@ export function normalizeGalleryPreferences(rawSection) {
     const source = /** @type {Record<string, unknown>} */ (
         rawSection && typeof rawSection === "object" ? rawSection : {}
     );
-    const rawDensity = source.gallery_density ?? source.galleryDensity;
+    const rawGridSize = source.gallery_grid_size ?? source.galleryGridSize;
     const rawImportFolder = source.import_folder ?? source.importFolder;
 
-    const galleryDensity = GALLERY_DENSITIES.includes(/** @type {any} */ (rawDensity))
-        ? /** @type {GalleryPreferences["galleryDensity"]} */ (rawDensity)
-        : DEFAULT_GALLERY_PREFERENCES.galleryDensity;
+    const galleryGridSize = GALLERY_GRID_SIZES.includes(/** @type {any} */ (rawGridSize))
+        ? /** @type {GalleryPreferences["galleryGridSize"]} */ (rawGridSize)
+        : DEFAULT_GALLERY_PREFERENCES.galleryGridSize;
     const importFolder = normalizeImportFolder(
         rawImportFolder,
         DEFAULT_GALLERY_PREFERENCES.importFolder
     );
 
     return {
-        galleryDensity,
+        galleryGridSize,
         importFolder,
     };
 }

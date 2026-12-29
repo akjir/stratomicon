@@ -111,10 +111,6 @@ impl ConfigDocument {
             ConfigValue::StringList(Vec::new()),
         );
         app.insert(
-            "ui_density".to_owned(),
-            ConfigValue::String("comfortable".to_owned()),
-        );
-        app.insert(
             "window_frame".to_owned(),
             ConfigValue::String("custom".to_owned()),
         );
@@ -1094,10 +1090,6 @@ mod tests {
             Some(&[][..])
         );
         assert_eq!(
-            document.get_module_str("app", "ui_density"),
-            Some("comfortable")
-        );
-        assert_eq!(
             document.get_module_str("app", "window_frame"),
             Some("custom")
         );
@@ -1232,7 +1224,6 @@ mod tests {
                 "reduced_motion",
                 "restore_workspace_state",
                 "ribbon_order",
-                "ui_density",
                 "window_frame",
                 "window_header_mode",
                 "window_hover_focus",
@@ -1261,10 +1252,6 @@ mod tests {
         assert_eq!(
             app_section.get("ribbon_order"),
             Some(&ConfigValue::StringList(Vec::new()))
-        );
-        assert_eq!(
-            app_section.get("ui_density"),
-            Some(&ConfigValue::String("comfortable".to_owned()))
         );
         assert_eq!(
             app_section.get("window_frame"),

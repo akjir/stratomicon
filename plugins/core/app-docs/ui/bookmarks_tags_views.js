@@ -85,7 +85,7 @@ export function buildBookmarksPaneDom(documentObject, container, createIcon, idP
     const cancelGroupButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("cancel-bookmark-group-button")
     );
@@ -142,7 +142,7 @@ export function buildTagsPaneDom(documentObject, container, idPrefix = "") {
     const sortButton = buildTextButton(
         documentObject,
         "Name",
-        "btn btn-subtle btn-xs tags-sort-btn",
+        "btn btn-xs tags-sort-btn",
         "button",
         elementId("tags-sort-button")
     );
@@ -297,7 +297,7 @@ export function mountBookmarkEditDialog(dialogBody, model, callbacks) {
     const cancelButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button"
     );
     actionsRow.appendChild(cancelButton);
@@ -393,7 +393,7 @@ export function mountDeleteBookmarkGroupDialog(dialogBody, model, callbacks) {
     const cancelButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button"
     );
     actionsRow.append(keepButton, deleteAllButton, cancelButton);
@@ -604,7 +604,7 @@ function buildTagNodeElement(documentObject, node, viewState, forceExpanded) {
 
     const searchButton = documentObject.createElement("button");
     searchButton.type = "button";
-    searchButton.className = "icon-btn icon-btn-xs tag-search-trigger";
+    searchButton.className = "icon-btn icon-btn-sm tag-search-trigger";
     searchButton.setAttribute("data-tag-search-path", node.path);
     searchButton.setAttribute("aria-label", `Filter Search by #${node.path}`);
     searchButton.title = `Filter Search by #${node.path}`;

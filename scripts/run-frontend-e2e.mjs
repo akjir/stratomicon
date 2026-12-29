@@ -14,7 +14,7 @@
  *    `MessageChannel` `plugin-bridge/1` handshake, mirrored drawer, and zero reload.
  * 4b. Real zero-code declarative `task-tracker` view mount and live rendering.
  * 4c. Real multi-module + dynamic `import()` external `.nom` block handler (`multi-block-e2e`).
- * 5. Command Palette (`Alt+Shift+P`), density/motion, live i18n (`en` -> `de` -> `en`), inert
+ * 5. Command Palette (`Alt+Shift+P`), theme/motion, live i18n (`en` -> `de` -> `en`), inert
  *    Settings/Vault focus trapping, and Android hardware Back stack (`window.__stratomiconHandleBack`).
  * 6. Real `360x800` mobile layout (`data-breakpoint="mobile"`, bottom ribbon with reachable
  *    Vault/Settings controls, auto-max, scrollable Settings, zero-overflow modals).
@@ -811,8 +811,8 @@ async function main() {
         assert.equal(drawerCheck.drawerMode, "docked", `expected docked drawerMode at wide tile, got ${drawerCheck.drawerMode}`);
         assert.equal(
             drawerCheck.leftTabModeDefault,
-            "compact",
-            `left drawer with four tabs (Files, Bookmarks, Tags, Search) at default width must render in compact icon mode, got ${drawerCheck.leftTabModeDefault}`
+            "icon-only",
+            `left drawer with four tabs (Files, Bookmarks, Tags, Search) at default width must render in icon-only mode, got ${drawerCheck.leftTabModeDefault}`
         );
         assert.equal(
             drawerCheck.allLeftTabsInsideDefault,
@@ -821,8 +821,8 @@ async function main() {
         );
         assert.equal(
             drawerCheck.rightTabModeDefault,
-            "compact",
-            `right drawer with four tabs at default 236px width must render in compact icon mode, got ${drawerCheck.rightTabModeDefault}`
+            "icon-only",
+            `right drawer with four tabs at default 236px width must render in icon-only mode, got ${drawerCheck.rightTabModeDefault}`
         );
         assert.equal(
             drawerCheck.allRightTabsInsideDefault,
@@ -969,7 +969,7 @@ async function main() {
             logLine("[e2e] 4d. Real stratomicon-mermaid .nomp (mermaid@12.4.1 SVG + theme-safe edit + Escape cancel + save + unload) verified.");
         }
 
-        // 5. Command Palette, Theme/Density/Motion, Live i18n, Settings/Vault modals, and Android Back stack.
+        // 5. Command Palette, Theme/Motion, Live i18n, Settings/Vault modals, and Android Back stack.
         const uiFlowCheck = await cdp.evaluate(`(() => {
             // Open Command Palette via Alt+Shift+P and execute shell:open-settings.
             document.dispatchEvent(new KeyboardEvent("keydown", {
@@ -982,17 +982,15 @@ async function main() {
             const backClosedPalette = window.__stratomiconHandleBack?.() === true;
             const paletteClosedAfterBack = Boolean(document.querySelector(".tile-fast-switcher-backdrop")?.hidden);
 
-            // Open Settings, switch density to compact, motion to reduce.
+            // Open Settings, verify removed density select is absent, switch motion to reduce.
             document.getElementById("ribbon-settings-button")?.click();
             const settingsOpen = !document.getElementById("settings-modal").hidden;
             const inertWhileSettingsOpen = document.getElementById("app-shell").inert === true;
-            const densitySelect = document.getElementById("settings-ui-density-select");
-            densitySelect.value = "compact";
-            densitySelect.dispatchEvent(new Event("change", { bubbles: true }));
+            const densitySelectPresent = document.getElementById("settings-ui-density-select") !== null;
             const motionSelect = document.getElementById("settings-reduced-motion-select");
             motionSelect.value = "reduce";
             motionSelect.dispatchEvent(new Event("change", { bubbles: true }));
-            const densityAttr = document.documentElement.dataset.density;
+            const densityAttr = document.documentElement.dataset.density ?? null;
             const motionAttr = document.documentElement.dataset.motion;
             const backClosedSettings = window.__stratomiconHandleBack?.() === true;
 
@@ -1015,6 +1013,7 @@ async function main() {
                 backClosedVault,
                 commandRows,
                 densityAttr,
+                densitySelectPresent,
                 inertWhileSettingsOpen,
                 langAfterDe,
                 motionAttr,
@@ -1030,13 +1029,14 @@ async function main() {
         assert.equal(uiFlowCheck.paletteClosedAfterBack, true);
         assert.equal(uiFlowCheck.settingsOpen, true);
         assert.equal(uiFlowCheck.inertWhileSettingsOpen, true, "app-shell must be inert behind Settings");
-        assert.equal(uiFlowCheck.densityAttr, "compact", "UI density must apply data-density=compact");
+        assert.equal(uiFlowCheck.densitySelectPresent, false, "Settings must omit removed Interface density select");
+        assert.equal(uiFlowCheck.densityAttr, null, "documentElement must not set data-density");
         assert.equal(uiFlowCheck.motionAttr, "reduce", "Reduced motion must apply data-motion=reduce");
         assert.equal(uiFlowCheck.backClosedSettings, true, "Android Back must dismiss Settings");
         assert.equal(uiFlowCheck.langAfterDe, "de", "Language selector must switch document lang to de");
         assert.equal(uiFlowCheck.settingsNavDe, "Erscheinungsbild", "German i18n must translate shell UI live");
         assert.equal(uiFlowCheck.backClosedVault, true, "Android Back must dismiss Vault Manager");
-        logLine("[e2e] 5. Command Palette, density/motion, live i18n (de), inert modals, and Android Back verified.");
+        logLine("[e2e] 5. Command Palette, motion, live i18n (de), inert modals, and Android Back verified.");
 
         // 6. Real 360x800 mobile viewport verification (zero horizontal overflow on Shell + ribbon controls + Settings + Vault).
         await cdp.send("Emulation.setDeviceMetricsOverride", {
@@ -1883,7 +1883,7 @@ async function runGalleryGridScalingCheck(cdp) {
         scroll.className = 'app-gallery-scroll';
         const grid = document.createElement('div');
         grid.className = 'app-gallery-grid';
-        grid.setAttribute('data-density', 'medium');
+        grid.setAttribute('data-grid-size', 'medium');
         const fragment = document.createDocumentFragment();
         for (let index = 0; index < 48; index += 1) {
             const card = document.createElement('div');

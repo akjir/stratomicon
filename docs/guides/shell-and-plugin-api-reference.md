@@ -368,7 +368,7 @@ A desktop `Files` plugin browsing both vault folders and OS directories via `con
 3. **Bind virtualized grid or list cards with `context.thumbnails.bindImage`:**
 
 ```js
-function mountFileTileThumbnail(context, cardImageElement, entry, densityBucket) {
+function mountFileTileThumbnail(context, cardImageElement, entry, sizeBucket) {
     const target =
         entry.scope === "vault"
             ? { kind: "vault", relativePath: entry.relativePath }
@@ -378,7 +378,7 @@ function mountFileTileThumbnail(context, cardImageElement, entry, densityBucket)
         cacheBustToken: entry.modifiedAtMs ?? null,
         lazy: true,
         preserveAnimation: true,
-        size: densityBucket, // "sm" (list), "md" (grid), "lg" (large grid), "xl" (quick preview)
+        size: sizeBucket, // "sm" (list), "md" (grid), "lg" (large grid), "xl" (quick preview)
         target,
         onLoaded({ animated, providerId }) {
             cardImageElement.hidden = false;
@@ -432,7 +432,7 @@ Core plugins subscribe directly to the host event bus. External plugins receive 
 
 | Event Name | Payload Shape | Core | External |
 | :--- | :--- | :---: | :---: |
-| `theme:changed` | Core: `{ theme }`; External: `{ theme, tokens, density, motion }` (28-token snapshot plus synced `data-density` and `data-motion`) | Yes | Yes |
+| `theme:changed` | Core: `{ theme }`; External: `{ theme, tokens, motion }` (28-token snapshot plus synced `data-motion`) | Yes | Yes |
 | `session-state:changed` | `{ enabled: boolean }` | Yes | Yes |
 | `vault:opened` | `VaultSnapshot` (`{ entities, files, folders, stats, vaultPath }`) | Yes (awaited) | No (receives sanitized `core:vault:opened`) |
 | `index:rebuilt` | `{ stats: IndexStats }` | Yes (awaited) | No (receives sanitized `core:index:rebuilt`) |

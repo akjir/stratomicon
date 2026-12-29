@@ -594,7 +594,7 @@ function buildInlineEditorFooter(documentObject, blockDirective, callbacks) {
 
     const cancelButton = documentObject.createElement("button");
     cancelButton.type = "button";
-    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.className = "btn btn-xs";
     cancelButton.textContent = "Cancel";
     cancelButton.title = "Cancel (Esc)";
     preventMouseDownFocusLoss(cancelButton);

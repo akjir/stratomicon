@@ -109,7 +109,7 @@ export function buildQuickSwitcherDom(documentObject) {
     const quickSwitcherClose = buildTextButton(
         documentObject,
         "Esc",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         "quick-switcher-close"
     );
@@ -168,7 +168,7 @@ export function buildRightListPaneDom(documentObject, container, spec, idPrefix 
         toggleButton = buildTextButton(
             documentObject,
             spec.toggleButton.label,
-            spec.toggleButton.className ?? "btn btn-subtle btn-xs",
+            spec.toggleButton.className ?? "btn btn-xs",
             "button",
             `${idPrefix}${spec.toggleButton.id}`
         );
@@ -298,7 +298,7 @@ export function syncSearchDirectiveFilters(
     }
 
     for (const [directive, label] of entries) {
-        const button = buildTextButton(documentObject, label, "btn btn-subtle btn-xs", "button");
+        const button = buildTextButton(documentObject, label, "btn btn-xs", "button");
         button.setAttribute("data-filter-directive", directive);
         button.setAttribute("aria-pressed", String(directive === activeDirective));
         button.addEventListener("click", () => {
@@ -355,7 +355,7 @@ function buildCreateDocDrawer(documentObject, elementId) {
     const cancelCreateButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("cancel-create-button")
     );
@@ -410,7 +410,7 @@ function buildCreateFolderDrawer(documentObject, elementId) {
     const cancelFolderButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("cancel-folder-button")
     );

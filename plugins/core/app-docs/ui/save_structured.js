@@ -425,21 +425,21 @@ function promptUnsavedRawDialog(runtime, controllers, pane) {
         const saveButton = buildTextButton(
             documentObject,
             "Save",
-            "btn btn-primary btn-sm",
+            "btn btn-primary",
             "button",
             "raw-unsaved-save-button"
         );
         const discardButton = buildTextButton(
             documentObject,
             "Discard",
-            "btn btn-danger btn-sm",
+            "btn btn-danger",
             "button",
             "raw-unsaved-discard-button"
         );
         const cancelButton = buildTextButton(
             documentObject,
             "Cancel",
-            "btn btn-subtle btn-sm",
+            "btn",
             "button",
             "raw-unsaved-cancel-button"
         );

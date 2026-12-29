@@ -462,7 +462,7 @@ export function renderRawTextFileView(container, openedFile, callbacks) {
 
     const openExternalButton = documentObject.createElement("button");
     openExternalButton.type = "button";
-    openExternalButton.className = "btn btn-subtle btn-xs";
+    openExternalButton.className = "btn btn-xs";
     openExternalButton.textContent = "Open externally";
     openExternalButton.addEventListener("click", () => {
         if (typeof callbacks?.onOpenExternally === "function") {

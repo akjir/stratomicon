@@ -105,7 +105,7 @@ body.tile-is-resizing-column {
 
 /* Region B: Top Bar */
 .tile-topbar {
-    height: var(--header-height);
+    height: var(--topbar-height);
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -622,7 +622,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     display: none;
 }
 
-/* Narrow Phone Bottom Ribbon Adaptation (Decision 5A) */
+/* Narrow Phone Bottom Ribbon Adaptation */
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-main-frame {
     flex-direction: column;
 }

@@ -519,7 +519,7 @@ function buildCheckboxToggle(documentObject, id, labelText) {
  */
 function buildLabeledField(documentObject, id, labelText, placeholder, initialValue) {
     const wrapper = documentObject.createElement("div");
-    wrapper.className = "field-stack-compact";
+    wrapper.className = "field-stack-sm";
     const label = documentObject.createElement("label");
     label.className = "settings-label";
     label.setAttribute("for", id);

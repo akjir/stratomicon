@@ -50,7 +50,7 @@ export function createPdfInspectorController(options) {
 
     const refreshButton = documentObject.createElement("button");
     refreshButton.type = "button";
-    refreshButton.className = "btn btn-subtle btn-xs";
+    refreshButton.className = "btn btn-xs";
     refreshButton.setAttribute("data-action", "refresh-inspection");
     refreshButton.textContent = "Refresh";
     const handleRefresh = () => {
@@ -62,7 +62,7 @@ export function createPdfInspectorController(options) {
 
     const copyButton = documentObject.createElement("button");
     copyButton.type = "button";
-    copyButton.className = "btn btn-subtle btn-xs";
+    copyButton.className = "btn btn-xs";
     copyButton.setAttribute("data-action", "copy-inspection");
     copyButton.textContent = "Copy summary";
     const handleCopy = () => {

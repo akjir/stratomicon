@@ -375,7 +375,7 @@ function buildQuickTemplateChipButton(documentObject, summary, disabled, onClick
     const label = summary.titlePlain || summary.id;
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-subtle btn-xs stub-template-pick-btn";
+    button.className = "btn btn-xs stub-template-pick-btn";
     button.dataset.templateId = summary.id;
     button.disabled = disabled;
 

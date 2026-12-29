@@ -505,7 +505,7 @@ function buildListQuickAddRow(documentObject, block, items, nom) {
     for (const spec of QUICK_ADD_KINDS) {
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = "btn btn-xs btn-subtle";
+        button.className = "btn btn-xs";
         button.textContent = spec.label;
         button.dataset.listAddKind = spec.kind;
         button.setAttribute("aria-label", spec.ariaLabel);

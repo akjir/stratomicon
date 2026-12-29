@@ -120,7 +120,6 @@ export function createShellHost(options) {
 
     const state = createInitialShellState(documentObject);
     if (documentObject.documentElement?.dataset) {
-        documentObject.documentElement.dataset.density = state.uiDensity;
         documentObject.documentElement.dataset.motion = state.reducedMotion;
     }
     const { emit, emitAsync, on } = createShellEventBus(state, (eventName, error) =>
@@ -478,7 +477,6 @@ export function createShellHost(options) {
             return snapshot;
         },
         onThemeChange: actions.persistThemeOption,
-        onUiDensityChange: (nextDensity) => actions.setUiDensity(nextDensity, { persist: true }),
         onWindowFrameChange: windowChrome.handleWindowFrameChange,
         onWindowHeaderModeChange: (nextMode) =>
             actions.setWindowHeaderMode(nextMode, { persist: true }),
@@ -617,7 +615,6 @@ export function createShellHost(options) {
         hasPendingReducedMotionWrite: actions.hasPendingReducedMotionWrite,
         hasPendingRibbonOrderWrite: actions.hasPendingRibbonOrderWrite,
         hasPendingThemeWrite: actions.hasPendingThemeWrite,
-        hasPendingUiDensityWrite: actions.hasPendingUiDensityWrite,
         hasPendingWindowHoverFocusWrite: actions.hasPendingWindowHoverFocusWrite,
         notify,
         pluginManager,
@@ -631,7 +628,6 @@ export function createShellHost(options) {
         setReducedMotion: actions.setReducedMotion,
         setRibbonOrder: actions.setRibbonOrder,
         setTheme: actions.setTheme,
-        setUiDensity: actions.setUiDensity,
         setWindowHeaderMode: actions.setWindowHeaderMode,
         setWindowHoverFocus: actions.setWindowHoverFocus,
         settingsController,

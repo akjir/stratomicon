@@ -4609,8 +4609,8 @@ test("drawer tab bar adapts between full and compact icon modes, supports roving
         assert.equal(leftTabs.dataset.tabMode, "full", "two short tabs must render with full labels at 228px");
         assert.equal(
             rightTabs.dataset.tabMode,
-            "compact",
-            "four tabs exceeding 236px default width must switch to compact icon mode without clipping"
+            "icon-only",
+            "four tabs exceeding 236px default width must switch to icon-only mode without clipping"
         );
 
         // Each tab must expose icon first, span.tile-drawer-tab-label second, aria-label, title, and roving tabindex.
@@ -4633,8 +4633,8 @@ test("drawer tab bar adapts between full and compact icon modes, supports roving
         shell.setDrawerWidthLive("right", 220);
         assert.equal(
             rightTabs.dataset.tabMode,
-            "compact",
-            "shrinking right drawer back below full-label width must restore compact icon mode"
+            "icon-only",
+            "shrinking right drawer back below full-label width must restore icon-only mode"
         );
 
         // Roving keyboard navigation: ArrowRight, End, Home, ArrowLeft wrap across tabs without rebuilding DOM nodes.

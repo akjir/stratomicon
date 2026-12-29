@@ -160,7 +160,7 @@ export function renderPluginsOverview(container, plugins, options) {
 
     const reloadButton = documentObject.createElement("button");
     reloadButton.type = "button";
-    reloadButton.className = "btn btn-subtle btn-xs";
+    reloadButton.className = "btn btn-xs";
     reloadButton.setAttribute("data-action", "reload-plugins");
     reloadButton.setAttribute("aria-label", "Reload plugins");
     reloadButton.textContent = "Reload plugins";

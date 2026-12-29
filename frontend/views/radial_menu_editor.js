@@ -370,7 +370,7 @@ export function createRadialMenuEditorController(options) {
         const toolbarActions = documentObject.createElement("div");
         toolbarActions.className = "radial-editor-toolbar-actions";
 
-        const previewBtn = createActionButton(documentObject, "Preview live menu", "btn btn-subtle btn-xs", () =>
+        const previewBtn = createActionButton(documentObject, "Preview live menu", "btn btn-xs", () =>
             handlePreview()
         );
         previewBtn.dataset.testid = "radial-editor-preview-btn";
@@ -389,7 +389,7 @@ export function createRadialMenuEditorController(options) {
         const resetBtn = createActionButton(
             documentObject,
             "Reset to default",
-            "btn btn-subtle btn-xs",
+            "btn btn-xs",
             () => {
                 void handleReset();
             }
@@ -465,7 +465,7 @@ export function createRadialMenuEditorController(options) {
         addBar.className = "radial-editor-add-bar";
         const atRingLimit = items.length >= MAX_CUSTOM_MENU_RING_ITEMS;
 
-        const addActionBtn = createActionButton(documentObject, "Add action", "btn btn-subtle btn-xs", () =>
+        const addActionBtn = createActionButton(documentObject, "Add action", "btn btn-xs", () =>
             addNodeToActiveRing("action")
         );
         addActionBtn.dataset.testid = "radial-editor-add-action";
@@ -474,7 +474,7 @@ export function createRadialMenuEditorController(options) {
         const addSubmenuBtn = createActionButton(
             documentObject,
             "Add submenu",
-            "btn btn-subtle btn-xs",
+            "btn btn-xs",
             () => addNodeToActiveRing("submenu")
         );
         addSubmenuBtn.dataset.testid = "radial-editor-add-submenu";
@@ -483,7 +483,7 @@ export function createRadialMenuEditorController(options) {
         const addContextBtn = createActionButton(
             documentObject,
             "Add context slot",
-            "btn btn-subtle btn-xs",
+            "btn btn-xs",
             () => addNodeToActiveRing("context_slot")
         );
         addContextBtn.dataset.testid = "radial-editor-add-context";
@@ -724,7 +724,7 @@ function buildSliceInspector(
         const openSubBtn = createActionButton(
             documentObject,
             `Edit items (${selectedNode.children?.length ?? 0})`,
-            "btn btn-subtle btn-xs",
+            "btn btn-xs",
             () => callbacks.onEnterSubmenu(selectedNode.id)
         );
         openSubBtn.dataset.testid = "radial-editor-open-submenu";
@@ -879,12 +879,12 @@ function buildSliceInspector(
     footer.className = "radial-editor-inspector-footer";
     const selectedIndex = items.findIndex((entry) => entry.id === selectedNode.id);
 
-    const earlierBtn = createActionButton(documentObject, "Move earlier", "btn btn-subtle btn-xs", () =>
+    const earlierBtn = createActionButton(documentObject, "Move earlier", "btn btn-xs", () =>
         callbacks.onReorderSelected(-1)
     );
     earlierBtn.disabled = selectedIndex <= 0;
 
-    const laterBtn = createActionButton(documentObject, "Move later", "btn btn-subtle btn-xs", () =>
+    const laterBtn = createActionButton(documentObject, "Move later", "btn btn-xs", () =>
         callbacks.onReorderSelected(1)
     );
     laterBtn.disabled = selectedIndex < 0 || selectedIndex >= items.length - 1;

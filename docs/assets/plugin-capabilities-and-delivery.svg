@@ -253,7 +253,7 @@
     <text x="12" y="200" class="mono-green">selection (11 range/marquee ops)</text>
     <text x="12" y="216" class="mono-green">shortcuts (Shadow-DOM-safe manager)</text>
     <text x="12" y="232" class="mono-green">pointerDrag (ghost, auto-scroll, copy)</text>
-    <text x="12" y="245" class="label-muted">CSS + dark/light/density/motion synced</text>
+    <text x="12" y="245" class="label-muted">CSS + dark/light/motion synced</text>
   </g>
 
   <!-- Domain 4: .nom & File Handlers -->
@@ -358,7 +358,7 @@
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">Lifecycle &amp; Surface Events:</text>
     <text x="12" y="75" class="mono">context.signal / windowContext.signal</text>
-    <text x="12" y="90" class="mono">theme:changed (tokens, density, motion)</text>
+    <text x="12" y="90" class="mono">theme:changed (tokens, motion)</text>
     <text x="12" y="105" class="mono">resize / vault:epoch / session-state:*</text>
     <text x="12" y="120" class="mono">shell:command-run / slot:activate|action</text>
     <text x="12" y="139" class="label-md">Permission-Filtered core:* Events:</text>

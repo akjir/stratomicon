@@ -63,7 +63,6 @@ const SANDBOX_LAYOUT_STYLES = Object.freeze([
     "}",
     ".btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }",
     ".btn-primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }",
-    ".btn-subtle { background: transparent; border-color: var(--border); color: var(--text); }",
     ".btn-xs { padding: 3px 8px; font-size: 11.5px; }",
 ]);
 const SHA256_INITIAL_HASH = Object.freeze([

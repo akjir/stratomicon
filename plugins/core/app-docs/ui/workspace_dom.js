@@ -161,7 +161,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
     const modeToggleButton = buildTextButton(
         documentObject,
         "Edit",
-        "btn btn-subtle btn-xs mode-toggle-btn",
+        "btn btn-xs mode-toggle-btn",
         "button",
         elementId("mode-toggle-button")
     );
@@ -172,7 +172,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
     const modeRawButton = buildTextButton(
         documentObject,
         "Raw",
-        "btn btn-subtle btn-xs mode-raw-toggle",
+        "btn btn-xs mode-raw-toggle",
         "button",
         elementId("mode-raw-button")
     );
@@ -206,7 +206,7 @@ function buildViewportHeaderEnd(documentObject, createIcon, elementId) {
     const cancelDeleteButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("cancel-delete-button")
     );

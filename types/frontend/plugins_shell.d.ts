@@ -2394,7 +2394,6 @@ interface ShellHostState {
     themePreference: "dark" | "light" | "system";
     topBarItems: ShellTopBarItemEntry[];
     transport: StratomiconTransport | null;
-    uiDensity: "comfortable" | "compact";
     vaultSnapshot: VaultSnapshot | null;
     vaultTransitionGeneration: number;
     windowActiveEntities: Map<string, Readonly<ShellActiveEntityInfo>>;
@@ -2451,7 +2450,6 @@ interface ShellSettingsController {
         maxSourceFileMb?: number;
     }) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
-    setUiDensity?: (density: string) => void;
     setVaultExcludedPaths?: (
         patterns: string[],
         hasActiveVault?: boolean,

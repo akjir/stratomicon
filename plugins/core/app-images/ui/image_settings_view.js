@@ -132,7 +132,7 @@ export function createImagesSettingsController(options) {
 function buildCheckboxRow(documentObject, descriptor) {
     const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
     const control = documentObject.createElement("label");
-    control.className = "settings-checkbox-label";
+    control.className = "settings-checkbox-toggle";
     control.setAttribute("for", descriptor.checkboxId);
 
     const checkbox = documentObject.createElement("input");
@@ -180,19 +180,19 @@ function buildSettingsRowShell(documentObject, title, description) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
-    const copy = documentObject.createElement("div");
-    copy.className = "settings-row-copy";
+    const info = documentObject.createElement("div");
+    info.className = "settings-row-info";
 
     const heading = documentObject.createElement("div");
-    heading.className = "settings-row-title";
+    heading.className = "settings-label";
     heading.textContent = title;
 
     const note = documentObject.createElement("p");
-    note.className = "settings-row-desc";
+    note.className = "muted-note";
     note.textContent = description;
 
-    copy.append(heading, note);
-    row.appendChild(copy);
+    info.append(heading, note);
+    row.appendChild(info);
     return row;
 }
 

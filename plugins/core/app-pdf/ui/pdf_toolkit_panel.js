@@ -271,7 +271,7 @@ export function createPdfToolkitController(options) {
             if (typeof options.onRevealFile === "function") {
                 const revealButton = documentObject.createElement("button");
                 revealButton.type = "button";
-                revealButton.className = "btn btn-subtle btn-xs";
+                revealButton.className = "btn btn-xs";
                 revealButton.setAttribute("data-action", "reveal-created-pdf");
                 revealButton.textContent = "Reveal";
                 bindListener(revealButton, "click", () => {
@@ -283,7 +283,7 @@ export function createPdfToolkitController(options) {
             if (typeof options.onOpenExternally === "function") {
                 const externalButton = documentObject.createElement("button");
                 externalButton.type = "button";
-                externalButton.className = "btn btn-subtle btn-xs";
+                externalButton.className = "btn btn-xs";
                 externalButton.setAttribute("data-action", "external-created-pdf");
                 externalButton.textContent = "External";
                 bindListener(externalButton, "click", () => {
@@ -428,7 +428,7 @@ export function createPdfToolkitController(options) {
         for (const preset of presets) {
             const btn = documentObject.createElement("button");
             btn.type = "button";
-            btn.className = "btn btn-subtle btn-xs";
+            btn.className = "btn btn-xs";
             btn.disabled = busy;
             btn.textContent = preset.label;
             bindListener(btn, "click", () => {
@@ -538,7 +538,7 @@ export function createPdfToolkitController(options) {
 
         const removeButton = documentObject.createElement("button");
         removeButton.type = "button";
-        removeButton.className = "btn btn-subtle btn-xs";
+        removeButton.className = "btn btn-xs";
         removeButton.setAttribute("data-action", "remove-pages");
         removeButton.disabled = busy;
         removeButton.textContent = "Remove selected pages";
@@ -604,7 +604,7 @@ export function createPdfToolkitController(options) {
             const btn = documentObject.createElement("button");
             btn.type = "button";
             btn.className =
-                splitMode === modeSpec.id ? "btn btn-primary btn-xs" : "btn btn-subtle btn-xs";
+                splitMode === modeSpec.id ? "btn btn-primary btn-xs" : "btn btn-xs";
             btn.setAttribute("data-split-mode", modeSpec.id);
             btn.disabled = busy;
             btn.textContent = modeSpec.label;
@@ -764,7 +764,7 @@ export function createPdfToolkitController(options) {
         for (const action of bulkActions) {
             const btn = documentObject.createElement("button");
             btn.type = "button";
-            btn.className = "btn btn-subtle btn-xs";
+            btn.className = "btn btn-xs";
             btn.disabled = busy;
             btn.textContent = action.label;
             bindListener(btn, "click", action.run);
@@ -929,7 +929,7 @@ export function createPdfToolkitController(options) {
 
         const stripButton = documentObject.createElement("button");
         stripButton.type = "button";
-        stripButton.className = "btn btn-subtle btn-xs";
+        stripButton.className = "btn btn-xs";
         stripButton.setAttribute("data-action", "strip-metadata-pdf");
         stripButton.disabled = busy;
         stripButton.textContent = "Save copy without metadata";
@@ -1208,7 +1208,7 @@ function buildNotice(documentObject, message, isDanger = false) {
 function buildTinyButton(documentObject, label, disabled) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-subtle btn-xs";
+    button.className = "btn btn-xs";
     button.textContent = label;
     button.disabled = disabled;
     return button;

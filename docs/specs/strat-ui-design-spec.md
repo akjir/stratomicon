@@ -1,6 +1,6 @@
 # Stratomicon UI Design Language Specification
 
-**Version:** 0.10.0
+**Version:** 0.11.0
 **Status:** Active (companion visual design specification to [UI Framework](strat-ui-framework-spec.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
@@ -225,7 +225,7 @@ Layout spacing follows a **`4px` base spatial grid** (`4`, `8`, `12`, `16`, `20`
 
 | Region / Structural Surface | Token or Normative Metric | Layout Constraints |
 | :--- | :--- | :--- |
-| **Top Bar (Region B)** | `--header-height: 38px` (`44px` on mobile `< 640px`) | Full width; workspace strip `1..5 -> 9`, Active Window Fast Switcher pill, layout/header toggles, right status pills, and desktop OS window controls. |
+| **Top Bar (Region B)** | `--topbar-height: 38px` (`44px` on mobile `< 640px`) | Full width; workspace strip `1..5 -> 9`, Active Window Fast Switcher pill, layout/header toggles, right status pills, and desktop OS window controls. |
 | **Ribbon (Region A)** | `--ribbon-width: 44px` (`54px` bottom bar at `< 640px`) | Fixed far-left vertical rail on `>= 640px` hosting `32px x 32px` launcher targets with open-window count badges; shifts to bottom horizontal navigation bar below `640px`. |
 | **Tiling Stage (Region C)** | `--tile-gap: 6px` (`8px` on wide `>= 1600px`), `--tile-padding: 6px` | Flat-projected BSP leaves (`min-width >= 280px`, `min-height >= 180px` default) separated by `6px` split resize gutters (ratio clamped `[0.15, 0.85]`). |
 | **Window Header (Per-Window)** | `height: 31px` (`40px` `touch-bar` on coarse-pointer/mobile) | Always visible on desktop (`pinned` default), hover-reveal via `14px` top hover sensor (`auto` mode), or always-visible `40px` bar on touch devices; compacts via `@container tile-window-frame` at `<= 459px` and `<= 319px`. |

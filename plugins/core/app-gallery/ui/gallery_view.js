@@ -17,7 +17,7 @@ import {
 } from "./gallery_actions.js";
 import { renderDetailsDrawer, renderFoldersAndFiltersDrawer } from "./gallery_drawers.js";
 import {
-    GALLERY_DENSITIES,
+    GALLERY_GRID_SIZES,
     IMAGE_SORT_MODES,
     buildNomImageBlockSnippet,
     collectVaultImageFiles,
@@ -51,13 +51,13 @@ const SORT_LABELS = Object.freeze([
  *   activeFolder: string | null,
  *   activeFormat: string | null,
  *   container: HTMLElement,
- *   density: "compact" | "medium" | "large",
- *   densitySelectElement: HTMLSelectElement | null,
  *   detailsDrawerContainer: HTMLElement | null,
  *   disposers: Array<() => void>,
  *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
  *   gridElement: HTMLElement | null,
+ *   gridSize: "small" | "medium" | "large",
+ *   gridSizeSelectElement: HTMLSelectElement | null,
  *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   intersectingLoaders: Set<ReturnType<typeof createManagedGalleryLoader>>,
  *   isTileHidden: boolean,
@@ -68,7 +68,7 @@ const SORT_LABELS = Object.freeze([
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
  *   thumbnailLoaders: Array<ReturnType<typeof createManagedGalleryLoader>>,
  *   thumbnailObserver: IntersectionObserver | null,
- *   userOverrodeDensity: boolean,
+ *   userOverrodeGridSize: boolean,
  *   windowId: string,
  *   windowShell: WindowShellApi,
  * }} GalleryWindowRuntime
@@ -150,8 +150,8 @@ export function createGalleryWorkspaceController(options) {
             pane.thumbnailObserver = null;
         }
         pane.activeCardElement = null;
-        pane.densitySelectElement = null;
         pane.gridElement = null;
+        pane.gridSizeSelectElement = null;
         pane.scrollElement = null;
         pane.intersectingLoaders.clear();
         for (const loader of pane.thumbnailLoaders) {
@@ -399,30 +399,30 @@ export function createGalleryWorkspaceController(options) {
             pane.fileInput.click();
         });
 
-        const densitySelect = documentObject.createElement("select");
-        densitySelect.className = "select-input app-gallery-bar-select";
-        densitySelect.setAttribute("aria-label", "Thumbnail density");
-        for (const density of GALLERY_DENSITIES) {
+        const gridSizeSelect = documentObject.createElement("select");
+        gridSizeSelect.className = "select-input app-gallery-bar-select";
+        gridSizeSelect.setAttribute("aria-label", "Thumbnail size");
+        for (const gridSize of GALLERY_GRID_SIZES) {
             const optionElement = documentObject.createElement("option");
-            optionElement.value = density;
-            optionElement.textContent = density.charAt(0).toUpperCase() + density.slice(1);
-            densitySelect.appendChild(optionElement);
+            optionElement.value = gridSize;
+            optionElement.textContent = gridSize.charAt(0).toUpperCase() + gridSize.slice(1);
+            gridSizeSelect.appendChild(optionElement);
         }
-        densitySelect.value = pane.density;
-        pane.densitySelectElement = densitySelect;
-        densitySelect.addEventListener("change", () => {
-            const previousBucket = resolveThumbnailBucketForDensity(pane.density);
-            const restoreDensityFocus = documentObject.activeElement === densitySelect;
-            pane.userOverrodeDensity = true;
-            pane.density = /** @type {GalleryWindowRuntime["density"]} */ (densitySelect.value);
-            const nextBucket = resolveThumbnailBucketForDensity(pane.density);
+        gridSizeSelect.value = pane.gridSize;
+        pane.gridSizeSelectElement = gridSizeSelect;
+        gridSizeSelect.addEventListener("change", () => {
+            const previousBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
+            const restoreGridSizeFocus = documentObject.activeElement === gridSizeSelect;
+            pane.userOverrodeGridSize = true;
+            pane.gridSize = /** @type {GalleryWindowRuntime["gridSize"]} */ (gridSizeSelect.value);
+            const nextBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
             if (previousBucket !== nextBucket && pane.gridElement !== null) {
                 renderGallerySurface(pane, getFilteredImages(pane), {
                     preserveScrollTop: true,
-                    restoreDensityFocus,
+                    restoreGridSizeFocus,
                 });
             } else {
-                pane.gridElement?.setAttribute("data-density", pane.density);
+                pane.gridElement?.setAttribute("data-grid-size", pane.gridSize);
             }
             onStateChanged();
         });
@@ -456,7 +456,7 @@ export function createGalleryWorkspaceController(options) {
         countLabel.className = "app-gallery-meta app-gallery-bar-count";
         countLabel.textContent = `${filteredImages.length} of ${allImages.length}`;
 
-        bar.append(importButton, pane.fileInput, densitySelect, sortSelect, refreshButton, countLabel);
+        bar.append(importButton, pane.fileInput, gridSizeSelect, sortSelect, refreshButton, countLabel);
         layout.appendChild(bar);
 
         /** @type {HTMLDivElement | null} */
@@ -480,7 +480,7 @@ export function createGalleryWorkspaceController(options) {
         } else {
             const grid = documentObject.createElement("div");
             grid.className = "app-gallery-grid";
-            grid.setAttribute("data-density", pane.density);
+            grid.setAttribute("data-grid-size", pane.gridSize);
             pane.gridElement = grid;
 
             const scrollContainer = documentObject.createElement("div");
@@ -516,7 +516,7 @@ export function createGalleryWorkspaceController(options) {
 
             const fragment = documentObject.createDocumentFragment();
             let eagerLoadedCount = 0;
-            const thumbnailSize = resolveThumbnailBucketForDensity(pane.density);
+            const thumbnailSize = resolveThumbnailBucketForGridSize(pane.gridSize);
             for (const entry of filteredImages) {
                 const isSelected = pane.selectedPath === entry.relativePath;
                 const built = buildGalleryCardElement({
@@ -647,8 +647,8 @@ export function createGalleryWorkspaceController(options) {
         if (mountedScrollContainer !== null && savedScrollTop > 0) {
             mountedScrollContainer.scrollTop = savedScrollTop;
         }
-        if (renderOptions.restoreDensityFocus && typeof densitySelect.focus === "function") {
-            densitySelect.focus({ preventScroll: true });
+        if (renderOptions.restoreGridSizeFocus && typeof gridSizeSelect.focus === "function") {
+            gridSizeSelect.focus({ preventScroll: true });
         }
     };
 
@@ -667,9 +667,9 @@ export function createGalleryWorkspaceController(options) {
         const preferences = getPreferences();
         pane.activeFolder = typeof saved?.activeFolder === "string" ? saved.activeFolder : null;
         pane.activeFormat = typeof saved?.activeFormat === "string" ? saved.activeFormat : null;
-        pane.density = GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density))
-            ? /** @type {GalleryWindowRuntime["density"]} */ (saved.density)
-            : preferences.galleryDensity;
+        pane.gridSize = GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize))
+            ? /** @type {GalleryWindowRuntime["gridSize"]} */ (saved.gridSize)
+            : preferences.galleryGridSize;
         pane.searchQuery = typeof saved?.searchQuery === "string" ? saved.searchQuery : "";
         pane.selectedPath =
             typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
@@ -713,15 +713,15 @@ export function createGalleryWorkspaceController(options) {
             activeFolder: typeof saved?.activeFolder === "string" ? saved.activeFolder : null,
             activeFormat: typeof saved?.activeFormat === "string" ? saved.activeFormat : null,
             container,
-            density: GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density))
-                ? /** @type {GalleryWindowRuntime["density"]} */ (saved.density)
-                : preferences.galleryDensity,
-            densitySelectElement: null,
             detailsDrawerContainer: null,
             disposers: [],
             fileInput,
             foldersDrawerContainer: null,
             gridElement: null,
+            gridSize: GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize))
+                ? /** @type {GalleryWindowRuntime["gridSize"]} */ (saved.gridSize)
+                : preferences.galleryGridSize,
+            gridSizeSelectElement: null,
             hiddenTileTrimTimerId: null,
             intersectingLoaders: new Set(),
             isTileHidden: false,
@@ -737,7 +737,7 @@ export function createGalleryWorkspaceController(options) {
                 : "name_asc",
             thumbnailLoaders: [],
             thumbnailObserver: null,
-            userOverrodeDensity: GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density)),
+            userOverrodeGridSize: GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize)),
             windowId,
             windowShell,
         };
@@ -969,18 +969,18 @@ export function createGalleryWorkspaceController(options) {
     return {
         applyPreferences(nextPreferences) {
             for (const pane of openWindows.values()) {
-                if (!pane.userOverrodeDensity) {
-                    const previousBucket = resolveThumbnailBucketForDensity(pane.density);
-                    pane.density = nextPreferences.galleryDensity;
-                    const nextBucket = resolveThumbnailBucketForDensity(pane.density);
+                if (!pane.userOverrodeGridSize) {
+                    const previousBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
+                    pane.gridSize = nextPreferences.galleryGridSize;
+                    const nextBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
                     if (previousBucket !== nextBucket && pane.gridElement !== null) {
                         renderGallerySurface(pane, getFilteredImages(pane), {
                             preserveScrollTop: true,
                         });
                     } else {
-                        pane.gridElement?.setAttribute("data-density", pane.density);
-                        if (pane.densitySelectElement !== null) {
-                            pane.densitySelectElement.value = pane.density;
+                        pane.gridElement?.setAttribute("data-grid-size", pane.gridSize);
+                        if (pane.gridSizeSelectElement !== null) {
+                            pane.gridSizeSelectElement.value = pane.gridSize;
                         }
                     }
                 }
@@ -1176,13 +1176,13 @@ export function createGalleryWorkspaceController(options) {
         refreshVaultImages,
         resetState() {
             savedWindowStates.clear();
-            const defaultDensity = getPreferences().galleryDensity;
+            const defaultGridSize = getPreferences().galleryGridSize;
             for (const pane of openWindows.values()) {
                 clearPaneSearchTimer(pane);
                 pane.activeFolder = null;
                 pane.activeFormat = null;
-                pane.density = defaultDensity;
-                pane.userOverrodeDensity = false;
+                pane.gridSize = defaultGridSize;
+                pane.userOverrodeGridSize = false;
                 pane.searchQuery = "";
                 pane.sortMode = "name_asc";
                 pane.selectedPath = null;
@@ -1262,12 +1262,12 @@ function findAncestorCard(target, grid) {
 }
 
 /**
- * Maps gallery card density to the corresponding central thumbnail size bucket.
- * @param {GalleryWindowRuntime["density"]} density Selected card density.
+ * Maps gallery card grid size to the corresponding central thumbnail size bucket.
+ * @param {GalleryWindowRuntime["gridSize"]} gridSize Selected card grid size.
  * @returns {"lg" | "md"}
  */
-function resolveThumbnailBucketForDensity(density) {
-    return density === "large" ? "lg" : "md";
+function resolveThumbnailBucketForGridSize(gridSize) {
+    return gridSize === "large" ? "lg" : "md";
 }
 
 /**
@@ -1297,7 +1297,7 @@ function serializePaneState(pane) {
     return {
         activeFolder: pane.activeFolder,
         activeFormat: pane.activeFormat,
-        density: pane.density,
+        gridSize: pane.gridSize,
         searchQuery: pane.searchQuery,
         selectedPath: pane.selectedPath,
         sortMode: pane.sortMode,

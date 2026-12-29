@@ -341,7 +341,7 @@ function buildPickerHeader(documentObject, insertPosition, onChangePosition, onC
 
     const cancelButton = documentObject.createElement("button");
     cancelButton.type = "button";
-    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.className = "btn btn-xs";
     cancelButton.textContent = "Cancel";
     cancelButton.title = "Cancel (Esc)";
     cancelButton.setAttribute("data-insert-picker-cancel", "true");

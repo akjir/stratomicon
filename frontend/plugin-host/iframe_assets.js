@@ -26,13 +26,13 @@ const PLUGIN_REWRITTEN_MODULE_CACHE = new WeakMap();
 const THEME_PAYLOAD_CACHE = new WeakMap();
 
 /**
- * Reads and caches the active theme polarity, density, reduced-motion preference, and Tier 2 CSS
+ * Reads and caches the active theme polarity, reduced-motion preference, and Tier 2 CSS
  * custom properties for cross-realm sync.
  * @param {Document | null | undefined} documentObject Host document.
  * @param {Record<string, any>} globalObject Host window/global object.
  * @param {string | null} [explicitTheme] Optional explicit theme polarity override.
  * @param {unknown} [eventToken] Optional event identity token for cache busting.
- * @returns {Readonly<{ density: "comfortable" | "compact", motion: "no-preference" | "reduce" | "system", theme: "dark" | "light", tokens: Readonly<Record<string, string>> }>}
+ * @returns {Readonly<{ motion: "no-preference" | "reduce" | "system", theme: "dark" | "light", tokens: Readonly<Record<string, string>> }>}
  */
 export function buildThemePayload(
     documentObject,
@@ -45,16 +45,12 @@ export function buildThemePayload(
             ? explicitTheme
             : getActiveTheme(documentObject);
     const rootElement = documentObject?.documentElement ?? null;
-    const rawDensity =
-        rootElement?.dataset?.density ?? rootElement?.getAttribute?.("data-density") ?? null;
-    /** @type {"comfortable" | "compact"} */
-    const resolvedDensity = rawDensity === "compact" ? "compact" : "comfortable";
     const rawMotion =
         rootElement?.dataset?.motion ?? rootElement?.getAttribute?.("data-motion") ?? null;
     /** @type {"no-preference" | "reduce" | "system"} */
     const resolvedMotion =
         rawMotion === "reduce" || rawMotion === "no-preference" ? rawMotion : "system";
-    const cacheKey = `${resolvedTheme}\0${resolvedDensity}\0${resolvedMotion}`;
+    const cacheKey = `${resolvedTheme}\0${resolvedMotion}`;
     const getComputedStyleRef =
         typeof globalObject?.getComputedStyle === "function" ? globalObject.getComputedStyle : null;
     if (documentObject && typeof documentObject === "object") {
@@ -85,7 +81,6 @@ export function buildThemePayload(
         }
     }
     const payload = Object.freeze({
-        density: resolvedDensity,
         motion: resolvedMotion,
         theme: resolvedTheme,
         tokens: Object.freeze(cssVarMap),

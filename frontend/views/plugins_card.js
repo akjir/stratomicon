@@ -223,7 +223,7 @@ function buildExternalWasmActionRow(documentObject, plugin, cardOptions) {
     const isPending = !isApproved;
     const wasmButton = documentObject.createElement("button");
     wasmButton.type = "button";
-    wasmButton.className = isPending ? "btn btn-primary btn-xs" : "btn btn-subtle btn-xs";
+    wasmButton.className = isPending ? "btn btn-primary btn-xs" : "btn btn-xs";
     wasmButton.setAttribute("data-action", isPending ? "approve-wasm" : "revoke-wasm");
     wasmButton.textContent = isPending ? "Approve WASM" : "Revoke WASM";
     wasmButton.addEventListener("click", (event) => {
@@ -312,7 +312,7 @@ function buildHostPermissionsSection(
     actionRow.className = "plugin-detail-actions";
     const actionButton = documentObject.createElement("button");
     actionButton.type = "button";
-    actionButton.className = allApproved ? "btn btn-subtle btn-xs" : "btn btn-primary btn-xs";
+    actionButton.className = allApproved ? "btn btn-xs" : "btn btn-primary btn-xs";
     actionButton.setAttribute(
         "data-action",
         allApproved ? "revoke-host-permissions" : "approve-host-permissions"

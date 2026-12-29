@@ -293,13 +293,13 @@ test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
     assert.equal(decodeBase64ToBytes("AA=A", {}), null);
     assert.equal(decodeBase64ToBytes("A", {}), null);
 
-    // Viewer preference normalizer ignores legacy pre-split gallery_density/import_folder keys.
+    // Viewer preference normalizer ignores unrelated config keys.
     assert.deepEqual(
         normalizeImagePreferences({
             default_backdrop: "checkerboard",
             default_fit_mode: "width",
-            gallery_density: "large",
-            import_folder: "legacy/folder",
+            gallery_grid_size: "large",
+            import_folder: "assets/images",
             pixelated_rendering: true,
         }),
         {
@@ -479,7 +479,7 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
             "app-images:viewer must not register findWindowForVaultFile so every image open spawns a new window"
         );
 
-        // Settings -> Images exposes only viewer preferences (no gallery density or import folder).
+        // Settings -> Images exposes only viewer preferences (no gallery grid size or import folder).
         const settingsSpec = harness.getRegisteredSettings();
         assert.equal(settingsSpec.id, APP_IMAGES_SETTINGS_SECTION_ID);
         const settingsContainer = harness.doc.createElement("div");
@@ -487,8 +487,8 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
         assert.ok(settingsContainer.querySelector("#settings-images-default-fit"));
         assert.ok(settingsContainer.querySelector("#settings-images-default-backdrop"));
         assert.ok(settingsContainer.querySelector("#settings-images-pixelated"));
-        assert.equal(settingsContainer.querySelector("#settings-images-gallery-density"), null);
-        assert.equal(settingsContainer.querySelector("#settings-images-import-folder"), null);
+        assert.equal(settingsContainer.querySelector("#settings-images-gallery-grid-size") === null, true);
+        assert.equal(settingsContainer.querySelector("#settings-images-import-folder") === null, true);
         const backdropSelect = settingsContainer.querySelector("#settings-images-default-backdrop");
         backdropSelect.value = "checkerboard";
         backdropSelect.dispatchEvent({ type: "change" });

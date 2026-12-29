@@ -192,7 +192,7 @@ test("regression: config writes serialize per setting and prevent config round-t
     const pendingResolvers = [];
     state.transport = /** @type {any} */ ({
         async getConfig() {
-            return { modules: { app: { ui_density: "comfortable" }, global: { theme: "dark" } } };
+            return { modules: { app: { reduced_motion: "system" }, global: { theme: "dark" } } };
         },
         kind: "http",
         setConfigOption(scope, key, value) {
@@ -224,9 +224,9 @@ test("regression: config writes serialize per setting and prevent config round-t
     assert.equal(startedWrites[0].value, "light");
 
     // Different setting key proceeds independently without waiting on theme.
-    appearance.setUiDensity("compact", { persist: true });
+    appearance.setReducedMotion("reduce", { persist: true });
     assert.equal(startedWrites.length, 2);
-    assert.equal(startedWrites[1].key, "ui_density");
+    assert.equal(startedWrites[1].key, "reduced_motion");
 
     pendingResolvers.shift()?.();
     await flushMicrotasks();
@@ -275,7 +275,6 @@ test("regression: config writes serialize per setting and prevent config round-t
         hasPendingLanguageWrite: appearance.hasPendingLanguageWrite,
         hasPendingReducedMotionWrite: appearance.hasPendingReducedMotionWrite,
         hasPendingThemeWrite: appearance.hasPendingThemeWrite,
-        hasPendingUiDensityWrite: appearance.hasPendingUiDensityWrite,
         notify: () => {},
         pluginManager: {
             async reconcileUiPlugins() {},
@@ -285,7 +284,6 @@ test("regression: config writes serialize per setting and prevent config round-t
         setLanguage: appearance.setLanguage,
         setReducedMotion: appearance.setReducedMotion,
         setTheme: appearance.setTheme,
-        setUiDensity: appearance.setUiDensity,
         setWindowHeaderMode: appearance.setWindowHeaderMode,
         settingsController: /** @type {any} */ ({
             async refreshFileHandlers() {},
@@ -321,7 +319,7 @@ test("regression: config writes serialize per setting and prevent config round-t
 
     resolveStaleGetConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { reduced_motion: "reduce" },
             global: { theme: "dark" },
         },
     });
@@ -335,19 +333,19 @@ test("regression: config writes serialize per setting and prevent config round-t
     // Same TOCTOU guard must hold during hydrateOpenVaultSnapshot and handleCoreResync.
     const hydratePromise = eventController.hydrateOpenVaultSnapshot("/tmp/v1", null);
     await flushMicrotasks();
-    appearance.setUiDensity("comfortable", { persist: true });
+    appearance.setWindowHeaderMode("auto", { persist: true });
     await appearance.flushPendingShellConfigWrites();
     resolveStaleGetConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { window_header_mode: "pinned" },
             global: { theme: "light" },
         },
     });
     await hydratePromise;
     assert.equal(
-        state.uiDensity,
-        "comfortable",
-        "stale hydrateOpenVaultSnapshot config must not revert mid-fetch uiDensity change"
+        state.windowHeaderMode,
+        "auto",
+        "stale hydrateOpenVaultSnapshot config must not revert mid-fetch windowHeaderMode change"
     );
 
     state.activeVaultEpoch = 1;
@@ -358,18 +356,18 @@ test("regression: config writes serialize per setting and prevent config round-t
         vaultEpoch: 1,
     });
     await flushMicrotasks();
-    appearance.setReducedMotion("reduce", { persist: true });
+    appearance.setReducedMotion("no-preference", { persist: true });
     await appearance.flushPendingShellConfigWrites();
     resolveStaleGetConfig?.({
         modules: {
-            app: { reduced_motion: "system", ui_density: "comfortable" },
+            app: { reduced_motion: "system", window_header_mode: "auto" },
             global: { theme: "light" },
         },
     });
     await resyncPromise;
     assert.equal(
         state.reducedMotion,
-        "reduce",
+        "no-preference",
         "stale handleCoreResync config must not revert mid-fetch reducedMotion change"
     );
 });
@@ -1046,7 +1044,6 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
         hasPendingLanguageWrite: appearance.hasPendingLanguageWrite,
         hasPendingReducedMotionWrite: appearance.hasPendingReducedMotionWrite,
         hasPendingThemeWrite: appearance.hasPendingThemeWrite,
-        hasPendingUiDensityWrite: appearance.hasPendingUiDensityWrite,
         notify: () => {},
         pluginManager: {
             async reconcileUiPlugins() {},
@@ -1056,7 +1053,6 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
         setLanguage: appearance.setLanguage,
         setReducedMotion: appearance.setReducedMotion,
         setTheme: appearance.setTheme,
-        setUiDensity: appearance.setUiDensity,
         setWindowHeaderMode: appearance.setWindowHeaderMode,
         settingsController: settingsStub,
         state,
@@ -1098,7 +1094,7 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
 
     resolveVaultConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { reduced_motion: "reduce" },
             global: { theme: "dark" },
         },
     });
@@ -1110,8 +1106,8 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
         "stale activateVaultSnapshot getConfig must not overwrite user theme change committed mid-activation"
     );
     assert.equal(
-        state.uiDensity,
-        "compact",
+        state.reducedMotion,
+        "reduce",
         "non-conflicting settings from activateVaultSnapshot getConfig must still apply"
     );
 
@@ -1202,7 +1198,7 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
 
     resolveHostActivateConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { reduced_motion: "reduce" },
             global: { theme: "dark" },
         },
     });
@@ -1213,7 +1209,8 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
         "light",
         "createShellHost must wire captureConfigWriteState into createShellVaultLifecycle"
     );
-    assert.equal(hostDocument.documentElement.dataset.density, "compact");
+    assert.equal(hostDocument.documentElement.dataset.motion, "reduce");
+    assert.equal(hostDocument.documentElement.dataset.density, undefined);
     host.dispose();
 });
 
@@ -1273,7 +1270,6 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
         hasPendingLanguageWrite: appearance.hasPendingLanguageWrite,
         hasPendingReducedMotionWrite: appearance.hasPendingReducedMotionWrite,
         hasPendingThemeWrite: appearance.hasPendingThemeWrite,
-        hasPendingUiDensityWrite: appearance.hasPendingUiDensityWrite,
         notify: () => {},
         pluginManager: {
             async reconcileUiPlugins() {},
@@ -1283,7 +1279,6 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
         setLanguage: appearance.setLanguage,
         setReducedMotion: appearance.setReducedMotion,
         setTheme: appearance.setTheme,
-        setUiDensity: appearance.setUiDensity,
         setWindowHeaderMode: appearance.setWindowHeaderMode,
         settingsController: /** @type {any} */ ({
             async refreshFileHandlers() {},
@@ -1322,18 +1317,18 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
 
     resolveNewerConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { reduced_motion: "reduce" },
             global: { theme: "light" },
         },
     });
     await newerConfigPromise;
     assert.equal(state.themePreference, "light");
-    assert.equal(state.uiDensity, "compact");
+    assert.equal(state.reducedMotion, "reduce");
 
     // Stale getConfig #1 now resolves with older config and must be ignored.
     resolveStaleHydrateConfig?.({
         modules: {
-            app: { ui_density: "comfortable" },
+            app: { reduced_motion: "system" },
             global: { theme: "dark" },
         },
     });
@@ -1344,9 +1339,9 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
         "stale hydrateOpenVaultSnapshot getConfig must not overwrite newer config_changed theme"
     );
     assert.equal(
-        state.uiDensity,
-        "compact",
-        "stale hydrateOpenVaultSnapshot getConfig must not overwrite newer config_changed uiDensity"
+        state.reducedMotion,
+        "reduce",
+        "stale hydrateOpenVaultSnapshot getConfig must not overwrite newer config_changed reducedMotion"
     );
 
     // 2. handleCoreResync starts getConfig #3; newer config_changed starts & finishes getConfig #4 first.
@@ -1466,7 +1461,6 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
         hasPendingLanguageWrite: appearance.hasPendingLanguageWrite,
         hasPendingReducedMotionWrite: appearance.hasPendingReducedMotionWrite,
         hasPendingThemeWrite: appearance.hasPendingThemeWrite,
-        hasPendingUiDensityWrite: appearance.hasPendingUiDensityWrite,
         notify: () => {},
         pluginManager: {
             async reconcileUiPlugins() {},
@@ -1476,7 +1470,6 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
         setLanguage: appearance.setLanguage,
         setReducedMotion: appearance.setReducedMotion,
         setTheme: appearance.setTheme,
-        setUiDensity: appearance.setUiDensity,
         setWindowHeaderMode: appearance.setWindowHeaderMode,
         settingsController: settingsStub,
         state,
@@ -1532,18 +1525,18 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
 
     resolveNewerConfig?.({
         modules: {
-            app: { ui_density: "compact" },
+            app: { reduced_motion: "reduce" },
             global: { theme: "light" },
         },
     });
     await newerConfigPromise;
     assert.equal(state.themePreference, "light");
-    assert.equal(state.uiDensity, "compact");
+    assert.equal(state.reducedMotion, "reduce");
 
     // Stale activateVaultSnapshot getConfig #1 now resolves with older settings and must be ignored.
     resolveStaleActivateConfig?.({
         modules: {
-            app: { ui_density: "comfortable" },
+            app: { reduced_motion: "system" },
             global: { theme: "dark" },
         },
     });
@@ -1555,9 +1548,9 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
         "stale activateVaultSnapshot getConfig must not overwrite newer config_changed theme"
     );
     assert.equal(
-        state.uiDensity,
-        "compact",
-        "stale activateVaultSnapshot getConfig must not overwrite newer config_changed uiDensity"
+        state.reducedMotion,
+        "reduce",
+        "stale activateVaultSnapshot getConfig must not overwrite newer config_changed reducedMotion"
     );
 });
 
@@ -2525,7 +2518,6 @@ test("regression: concurrent config_changed events for different scopes preserve
         setLanguage: appearance.setLanguage,
         setReducedMotion: appearance.setReducedMotion,
         setTheme: appearance.setTheme,
-        setUiDensity: appearance.setUiDensity,
         setWindowHeaderMode: appearance.setWindowHeaderMode,
         settingsController: /** @type {any} */ ({
             async refreshFileHandlers() {

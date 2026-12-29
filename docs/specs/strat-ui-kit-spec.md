@@ -1,6 +1,6 @@
 # Stratomicon UI Kit Specification
 
-**Version:** 0.10.0
+**Version:** 0.11.0
 **Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
@@ -35,7 +35,7 @@ For copy-paste walkthroughs and plugin extension recipes, see [`docs/guides/ui-k
 ### 1.1 Design Principles
 
 1. **Zero Boilerplate, Zero Lock-In:** Every builder returns standard DOM elements (`HTMLElement` / `SVGElement` or thin handles exposing `root`) styled with `.skit-*` base classes so plugins render Stratomicon-native interfaces immediately while remaining free to append custom classes, children, behaviors, or bespoke Web Components.
-2. **Look-and-Feel Preservation:** Every `.skit-*` selector consumes `STRAT-UI` Tier 2 CSS custom properties exclusively so Dark, Light, and System polarity switches, compact density, and reduced-motion preferences apply automatically without per-plugin theme plumbing.
+2. **Look-and-Feel Preservation:** Every `.skit-*` selector consumes `STRAT-UI` Tier 2 CSS custom properties exclusively so Dark, Light, and System polarity switches and reduced-motion preferences apply automatically without per-plugin theme plumbing.
 3. **Domain-Agnostic Primitives:** No module in `frontend/stratomicon-ui/` may encode file-manager, document-editor, or concrete `.nom` entity assumptions. Plugin-specific state lives in caller-supplied hooks and opaque payloads.
 4. **Fail-Closed Security and Deterministic Teardown:** HTML string sinks, inline event attributes, unsafe URL attributes, inline `style` attributes, prototype keys, and mutable global state are forbidden. Stateful controllers support `AbortSignal` or `dispose()` cleanup.
 5. **Single Host-Loaded Package:** Plugins never bundle or vendor copies of `stratomicon-ui`. The App Shell links `frontend/stratomicon-ui/stratomicon-ui.css` directly after the ordered Theme Host stylesheets (`frontend/styles/*.css`) and injects one deeply frozen `STRATOMICON_UI` object into every plugin context.

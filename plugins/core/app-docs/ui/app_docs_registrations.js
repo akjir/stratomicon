@@ -1093,7 +1093,7 @@ function registerWindowDrawers(runtime, controllers, pane, idPrefix) {
             listId: "block-outline-list",
             toggleButton: {
                 ariaLabel: "Show headings only",
-                className: "btn btn-subtle btn-xs outline-headings-toggle",
+                className: "btn btn-xs outline-headings-toggle",
                 id: "outline-headings-toggle",
                 label: "Headings",
                 title: "Show headings only (table of contents)",

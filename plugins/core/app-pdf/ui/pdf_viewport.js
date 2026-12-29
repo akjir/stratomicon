@@ -286,7 +286,7 @@ export function createPdfViewportController(options) {
             if (hasRevealSupport) {
                 const revealBtn = documentObject.createElement("button");
                 revealBtn.type = "button";
-                revealBtn.className = "btn btn-subtle btn-xs";
+                revealBtn.className = "btn btn-xs";
                 revealBtn.textContent = "Reveal in explorer";
                 revealBtn.addEventListener("click", () => handleRevealFile());
                 actions.appendChild(revealBtn);
@@ -295,7 +295,7 @@ export function createPdfViewportController(options) {
             if (typeof options.onToggleDrawer === "function" || useInlinePanels) {
                 const toolsBtn = documentObject.createElement("button");
                 toolsBtn.type = "button";
-                toolsBtn.className = "btn btn-subtle btn-xs";
+                toolsBtn.className = "btn btn-xs";
                 toolsBtn.setAttribute("data-action", "fallback-open-tools");
                 toolsBtn.textContent = "Open PDF tools";
                 toolsBtn.addEventListener("click", () => toggleSideView("tools"));
@@ -355,12 +355,12 @@ export function createPdfViewportController(options) {
         }
         dom.inspectorButton.className =
             activeInlinePanel === "inspector"
-                ? "btn btn-subtle btn-xs is-active"
-                : "btn btn-subtle btn-xs";
+                ? "btn btn-xs is-active"
+                : "btn btn-xs";
         dom.toolsButton.className =
             activeInlinePanel === "tools"
-                ? "btn btn-subtle btn-xs is-active"
-                : "btn btn-subtle btn-xs";
+                ? "btn btn-xs is-active"
+                : "btn btn-xs";
 
         if (activeInlinePanel === null) {
             inlineInspector?.dispose();
@@ -741,7 +741,7 @@ function buildViewportDom(documentObject, flags) {
 
     const prevButton = documentObject.createElement("button");
     prevButton.type = "button";
-    prevButton.className = "btn btn-subtle btn-xs";
+    prevButton.className = "btn btn-xs";
     prevButton.setAttribute("data-action", "prev-pdf");
     prevButton.textContent = "Previous";
 
@@ -750,7 +750,7 @@ function buildViewportDom(documentObject, flags) {
 
     const nextButton = documentObject.createElement("button");
     nextButton.type = "button";
-    nextButton.className = "btn btn-subtle btn-xs";
+    nextButton.className = "btn btn-xs";
     nextButton.setAttribute("data-action", "next-pdf");
     nextButton.textContent = "Next";
 
@@ -766,34 +766,34 @@ function buildViewportDom(documentObject, flags) {
 
     const reloadButton = documentObject.createElement("button");
     reloadButton.type = "button";
-    reloadButton.className = "btn btn-subtle btn-xs";
+    reloadButton.className = "btn btn-xs";
     reloadButton.setAttribute("data-action", "reload-pdf");
     reloadButton.textContent = "Reload";
 
     const inspectorButton = documentObject.createElement("button");
     inspectorButton.type = "button";
-    inspectorButton.className = "btn btn-subtle btn-xs";
+    inspectorButton.className = "btn btn-xs";
     inspectorButton.setAttribute("data-action", "toggle-inspector");
     inspectorButton.textContent = "Inspector";
     inspectorButton.hidden = !flags.hasDrawerToggles;
 
     const toolsButton = documentObject.createElement("button");
     toolsButton.type = "button";
-    toolsButton.className = "btn btn-subtle btn-xs";
+    toolsButton.className = "btn btn-xs";
     toolsButton.setAttribute("data-action", "toggle-tools");
     toolsButton.textContent = "Tools";
     toolsButton.hidden = !flags.hasDrawerToggles;
 
     const openWindowButton = documentObject.createElement("button");
     openWindowButton.type = "button";
-    openWindowButton.className = "btn btn-subtle btn-xs";
+    openWindowButton.className = "btn btn-xs";
     openWindowButton.setAttribute("data-action", "open-in-window");
     openWindowButton.textContent = "Open in window";
     openWindowButton.hidden = !flags.hasOpenInWindow;
 
     const revealButton = documentObject.createElement("button");
     revealButton.type = "button";
-    revealButton.className = "btn btn-subtle btn-xs";
+    revealButton.className = "btn btn-xs";
     revealButton.setAttribute("data-action", "reveal-pdf");
     revealButton.textContent = "Reveal";
     revealButton.hidden = !flags.hasRevealSupport;

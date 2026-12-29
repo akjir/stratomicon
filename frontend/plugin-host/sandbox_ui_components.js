@@ -74,7 +74,7 @@ export function createSandboxComponents(domHelpers) {
         primary: "skit-btn-primary",
         solid: "skit-btn-solid",
     });
-    const CARD_PADDINGS = Object.freeze({ md: "", none: "skit-card-flush", sm: "skit-card-compact" });
+    const CARD_PADDINGS = Object.freeze({ md: "", none: "skit-card-flush", sm: "skit-card-sm" });
     const PROGRESS_TONES = Object.freeze({
         accent: "",
         danger: "skit-progress-danger",

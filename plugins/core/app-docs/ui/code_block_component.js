@@ -106,7 +106,7 @@ function applyControlValidationState(control, errorCaption, validation) {
  */
 function buildBodyFieldGroup(documentObject, block, nom) {
     const group = documentObject.createElement("div");
-    group.className = "field-stack-compact";
+    group.className = "field-stack-sm";
     const errorCaption = buildFieldErrorCaption(documentObject, "body");
 
     const bodyTextarea = documentObject.createElement("textarea");
@@ -339,7 +339,7 @@ function buildFieldErrorCaption(documentObject, fieldName) {
  */
 function buildLanguageFieldGroup(documentObject, block, nom) {
     const group = documentObject.createElement("div");
-    group.className = "field-stack-compact";
+    group.className = "field-stack-sm";
     const errorCaption = buildFieldErrorCaption(documentObject, "language");
 
     const languageInput = documentObject.createElement("input");

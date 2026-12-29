@@ -191,8 +191,6 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             types: Object.freeze([]),
         }),
         activeCssVars: Object.freeze({}),
-        /** @type {"comfortable" | "compact"} */
-        activeDensity: "comfortable",
         activeHeightPx: 480,
         /** @type {"no-preference" | "reduce" | "system"} */
         activeMotion: "system",
@@ -290,10 +288,6 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         const rootElement = documentObject?.documentElement;
         if (!snapshot || typeof snapshot !== "object" || !rootElement) {
             return;
-        }
-        if (typeof snapshot.density === "string" && snapshot.density.length > 0) {
-            runtime.activeDensity = snapshot.density === "compact" ? "compact" : "comfortable";
-            applyRootDataset(rootElement, "density", "data-density", runtime.activeDensity);
         }
         if (typeof snapshot.motion === "string" && snapshot.motion.length > 0) {
             runtime.activeMotion =
@@ -767,7 +761,6 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "theme:changed": (payload) => {
             applyThemeSnapshot(payload);
             emitLocalEvent("theme:changed", {
-                density: runtime.activeDensity,
                 motion: runtime.activeMotion,
                 theme: runtime.activeTheme,
                 tokens: runtime.activeTokens,

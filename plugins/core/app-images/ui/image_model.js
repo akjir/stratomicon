@@ -397,7 +397,7 @@ export function nextBackdropMode(current) {
 
 /**
  * Normalizes a persisted snake_case or in-memory camelCase `app-images` preference object.
- * Tolerates legacy `gallery_density` / `import_folder` keys from pre-split `config.nom` files.
+ * Ignores unrecognized keys in persisted config sections.
  * @param {Record<string, unknown> | Partial<ImagePreferences> | null | undefined} rawSection Raw or camelCase preferences.
  * @returns {ImagePreferences}
  */

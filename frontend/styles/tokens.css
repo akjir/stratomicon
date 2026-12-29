@@ -24,7 +24,7 @@
     --select-chevron: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='16'%20height='16'%20viewBox='0%200%2016%2016'%20fill='none'%20stroke='%2393a1b5'%20stroke-width='1.8'%20stroke-linecap='round'%20stroke-linejoin='round'%3E%3Cpolyline%20points='4%206%208%2010%2012%206'/%3E%3C/svg%3E");
     --workspace-bg: var(--bg);
     --chrome-bg: var(--surface);
-    --header-height: 38px;
+    --topbar-height: 38px;
     --ribbon-width: 44px;
     --radius: 8px;
     --radius-sm: 6px;
@@ -73,16 +73,6 @@ body {
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.5;
-}
-
-html[data-density="compact"] {
-    --header-height: 34px;
-    --ribbon-width: 40px;
-    font-size: 13px;
-}
-
-html[data-density="compact"] body {
-    font-size: 13px;
 }
 
 [hidden] {

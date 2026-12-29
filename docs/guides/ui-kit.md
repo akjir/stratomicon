@@ -8,7 +8,7 @@ For normative rules, see [`docs/specs/strat-ui-kit-spec.md`](../specs/strat-ui-k
 
 ![Inside a Tile Window: mini-shell anatomy, STRAT-UI tokens, context.ui, and z-index tiers](../assets/window-mini-shell-and-ui-kit.svg)
 
-Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css` (which automatically honors Dark/Light/System polarity, compact density, and reduced-motion `html[data-motion="reduce"]` across both Core and External iframes):
+Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css` (which automatically honors Dark/Light/System polarity and reduced-motion `html[data-motion="reduce"]` across both Core and External iframes):
 
 | Namespace | Available In | Use When You Need |
 | :--- | :--- | :--- |

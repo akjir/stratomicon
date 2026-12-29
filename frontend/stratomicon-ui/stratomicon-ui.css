@@ -540,7 +540,7 @@
     transition: border-color 140ms ease, background-color 140ms ease;
 }
 
-.skit-card-compact {
+.skit-card-sm {
     padding: 8px 12px;
 }
 

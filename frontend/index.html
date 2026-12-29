@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="dark" data-density="comfortable" data-motion="system">
+<html lang="en" data-theme="dark" data-motion="system">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -29,7 +29,7 @@
     >
         <div class="startup-error-dialog">
             <h2 class="startup-error-title" id="startup-error-title" data-i18n="startup.recoveryTitle">Unable to connect to Stratomicon core</h2>
-            <p class="muted-note startup-error-desc" data-i18n="startup.recoveryDesc">The local runtime did not respond during startup. Retry connecting or check server availability.</p>
+            <p class="muted-note" data-i18n="startup.recoveryDesc">The local runtime did not respond during startup. Retry connecting or check server availability.</p>
             <p class="startup-error-message" id="startup-error-message"></p>
             <div class="startup-error-actions">
                 <button
@@ -39,7 +39,7 @@
                     data-i18n="startup.retryAction"
                 >Retry connection</button>
                 <button
-                    class="btn btn-subtle"
+                    class="btn"
                     id="startup-error-copy-btn"
                     type="button"
                 >Copy error details</button>
@@ -398,7 +398,7 @@
             <section class="settings-content">
                 <header class="settings-header">
                     <h2 class="settings-title" id="settings-active-title">Appearance</h2>
-                    <button class="btn btn-subtle btn-xs" id="settings-close-button" type="button" data-i18n="settings.close">Close</button>
+                    <button class="btn btn-xs" id="settings-close-button" type="button" data-i18n="settings.close">Close</button>
                 </header>
 
                 <div class="settings-body">
@@ -412,17 +412,6 @@
                                 <option value="dark" data-i18n="settings.appearance.themeDark">Dark</option>
                                 <option value="light" data-i18n="settings.appearance.themeLight">Light</option>
                                 <option value="system" data-i18n="settings.appearance.themeSystem">System</option>
-                            </select>
-                        </div>
-
-                        <div class="settings-row" id="settings-ui-density-row">
-                            <div class="settings-row-info">
-                                <label class="settings-label" for="settings-ui-density-select" data-i18n="settings.appearance.uiDensity">Interface density</label>
-                                <p class="muted-note" data-i18n="settings.appearance.uiDensityDesc">Adjust spacing across shell chrome, lists, and controls.</p>
-                            </div>
-                            <select id="settings-ui-density-select" class="select-input settings-select" aria-label="Interface density" data-i18n-aria-label="settings.appearance.uiDensity">
-                                <option value="comfortable" data-i18n="settings.appearance.densityComfortable">Comfortable</option>
-                                <option value="compact" data-i18n="settings.appearance.densityCompact">Compact</option>
                             </select>
                         </div>
 
@@ -495,7 +484,7 @@
                                 <p class="muted-note" data-i18n="settings.appearance.resetWorkspaceStateDesc">Delete saved workspaces, tiled layouts, and plugin UI state for the active vault without changing vault files.</p>
                             </div>
                             <button
-                                class="btn btn-subtle btn-xs"
+                                class="btn btn-xs"
                                 id="settings-reset-workspace-state-button"
                                 type="button"
                                 data-i18n="settings.appearance.resetWorkspaceStateAction"
@@ -508,7 +497,7 @@
                                 <p class="muted-note" data-i18n="settings.appearance.rebuildIndexDesc">Rebuild the disposable local SQLite cache from all .nom files in the active vault.</p>
                             </div>
                             <button
-                                class="btn btn-subtle btn-xs"
+                                class="btn btn-xs"
                                 id="settings-rebuild-index-button"
                                 type="button"
                                 data-i18n="settings.appearance.rebuildIndexAction"
@@ -588,7 +577,7 @@
                                         aria-label="Server bind address"
                                         data-i18n-aria-label="settings.server.bindAddressAria"
                                     >
-                                    <button class="btn btn-subtle btn-xs" type="submit" data-i18n="settings.server.saveBind">Save bind</button>
+                                    <button class="btn btn-xs" type="submit" data-i18n="settings.server.saveBind">Save bind</button>
                                 </form>
                             </div>
                             <div class="server-controls-row" id="server-remote-vault-switch-row" hidden>
@@ -641,7 +630,7 @@
             </div>
             <footer class="confirm-modal-actions">
                 <button
-                    class="btn btn-subtle"
+                    class="btn"
                     id="external-plugins-warning-cancel"
                     type="button"
                     data-action="cancel-allow-external"

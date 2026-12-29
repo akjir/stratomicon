@@ -353,11 +353,7 @@ fn is_bare_enum_core_field(scope: &ConfigScope, key: &str) -> bool {
         (module.as_str(), key),
         (
             "app",
-            "context_menu_mode"
-                | "reduced_motion"
-                | "ui_density"
-                | "window_frame"
-                | "window_header_mode"
+            "context_menu_mode" | "reduced_motion" | "window_frame" | "window_header_mode"
         ) | ("global", "theme")
             | ("logging", "level")
             | ("sync", "webdav_sync_mode")
@@ -377,17 +373,6 @@ mod tests {
     fn app_and_global_enum_fields_serialize_as_bare_words_and_roundtrip() {
         let app_scope = ConfigScope::module("app").expect("app scope");
         let global_scope = ConfigScope::module("global").expect("global scope");
-
-        let density_field = option_to_field(
-            &app_scope,
-            "ui_density",
-            &ConfigValue::String("compact".to_owned()),
-        )
-        .expect("ui_density field");
-        assert_eq!(
-            density_field.arguments,
-            vec![ArgumentToken::BareWord("compact".to_owned())]
-        );
 
         let motion_field = option_to_field(
             &app_scope,
@@ -429,10 +414,7 @@ mod tests {
             entity: EntityNode {
                 blocks: vec![
                     BlockNode {
-                        children: vec![
-                            BlockMember::Field(motion_field),
-                            BlockMember::Field(density_field),
-                        ],
+                        children: vec![BlockMember::Field(motion_field)],
                         directive: "app".to_owned(),
                         id: "3xN9rT".to_owned(),
                         modified: Some(timestamp),
@@ -474,8 +456,6 @@ mod tests {
         let rendered = serialize_nom_base(&file_node).expect("canonical serialization");
         assert!(rendered.contains("reduced_motion no-preference\n"));
         assert!(!rendered.contains("reduced_motion \"no-preference\""));
-        assert!(rendered.contains("ui_density compact\n"));
-        assert!(!rendered.contains("ui_density \"compact\""));
         assert!(rendered.contains("theme system\n"));
         assert!(!rendered.contains("theme \"system\""));
         assert!(rendered.contains("language \"en\"\n"));

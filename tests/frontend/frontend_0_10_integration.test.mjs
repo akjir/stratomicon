@@ -4,7 +4,7 @@
 /**
  * End-to-end integration tests for Frontend `0.10.0` Wave 3 flows mounted against the real
  * Tile App Shell (`mountApp`): startup recovery overlay, unified Command Palette & Core/External
- * `shell.registerCommand`, system theme + density/motion sandbox propagation, live i18n switching,
+ * `shell.registerCommand`, system theme + motion sandbox propagation, live i18n switching,
  * workspace pill context menu/presets/mobile cycle/SSE connection pill, Android hardware Back
  * priority stack, declarative view persisted filter/sort state, and plugin runtime error recovery.
  */
@@ -654,7 +654,7 @@ test("unified Command Palette runs built-in shell:* commands and manages Core an
     }
 });
 
-test("system theme tracks prefers-color-scheme live while UI density and reduced motion persist and propagate into sandboxed iframes", async () => {
+test("system theme tracks prefers-color-scheme live while reduced motion persists and propagates into sandboxed iframes without interface density", async () => {
     const receivedSandboxThemeEvents = [];
     const externalThemePlugin = createExternalWindowPluginDescriptor("ext-theme", "External Theme", "panel");
     const harness = await createIntegrationHarness({
@@ -699,13 +699,18 @@ test("system theme tracks prefers-color-scheme live while UI density and reduced
 
         assert.equal(sandboxBridge.frames.length, 1, "external plugin iframe must be mounted");
         const sandboxDocumentRoot = sandboxBridge.frames[0].frameDocument.documentElement;
-        assert.equal(sandboxDocumentRoot.dataset.density, "comfortable");
+        assert.equal(documentObject.documentElement.dataset.density, undefined);
+        assert.equal(sandboxDocumentRoot.dataset.density, undefined);
         assert.equal(sandboxDocumentRoot.dataset.motion, "system");
 
         // Open Settings -> Appearance.
         documentObject.getElementById("ribbon-settings-button").click();
         const themeSelect = documentObject.getElementById("settings-theme-select");
-        const densitySelect = documentObject.getElementById("settings-ui-density-select");
+        assert.equal(
+            documentObject.getElementById("settings-ui-density-select") === null,
+            true,
+            "Settings Appearance must not expose removed Interface density select"
+        );
         const motionSelect = documentObject.getElementById("settings-reduced-motion-select");
 
         // 1. Select "system" theme -> resolves light via mocked matchMedia("(prefers-color-scheme: light)").
@@ -740,27 +745,7 @@ test("system theme tracks prefers-color-scheme live while UI density and reduced
         assert.equal(documentObject.documentElement.dataset.theme, "light");
         assert.equal(sandboxDocumentRoot.dataset.theme, "light");
 
-        // 2. Switch UI density to "compact" -> updates dataset, persists app.ui_density, propagates to iframe.
-        densitySelect.value = "compact";
-        densitySelect.dispatchEvent({ type: "change" });
-        await settleSandboxMessages(25);
-        await flushMicrotasks();
-
-        assert.equal(documentObject.documentElement.dataset.density, "compact");
-        assert.equal(sandboxDocumentRoot.dataset.density, "compact");
-        assert.equal(receivedSandboxThemeEvents.at(-1)?.density, "compact");
-        assert.ok(
-            transport.configWrites.some(
-                (entry) =>
-                    entry.scope.kind === "module" &&
-                    entry.scope.name === "app" &&
-                    entry.key === "ui_density" &&
-                    entry.value === "compact"
-            ),
-            "changing density must persist app.ui_density = compact"
-        );
-
-        // 3. Switch reduced motion to "reduce" -> updates dataset, persists app.reduced_motion, propagates to iframe.
+        // 2. Switch reduced motion to "reduce" -> updates dataset, persists app.reduced_motion, propagates to iframe.
         motionSelect.value = "reduce";
         motionSelect.dispatchEvent({ type: "change" });
         await settleSandboxMessages(25);
@@ -769,6 +754,11 @@ test("system theme tracks prefers-color-scheme live while UI density and reduced
         assert.equal(documentObject.documentElement.dataset.motion, "reduce");
         assert.equal(sandboxDocumentRoot.dataset.motion, "reduce");
         assert.equal(receivedSandboxThemeEvents.at(-1)?.motion, "reduce");
+        assert.equal(
+            Object.hasOwn(receivedSandboxThemeEvents.at(-1) ?? {}, "density"),
+            false,
+            "theme:changed payload must not carry removed density property"
+        );
         assert.ok(
             transport.configWrites.some(
                 (entry) =>

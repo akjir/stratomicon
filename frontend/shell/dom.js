@@ -111,7 +111,6 @@ export function createInitialShellState(documentObject) {
         themePreference: initialTheme,
         topBarItems: [],
         transport: null,
-        uiDensity: "comfortable",
         vaultSnapshot: null,
         vaultTransitionGeneration: 0,
         windowActiveEntities: new Map(),
@@ -124,7 +123,7 @@ export function createInitialShellState(documentObject) {
 }
 
 /**
- * Creates the Shell appearance, reduced-motion, UI density, i18n language, window-header-mode,
+ * Creates the Shell appearance, reduced-motion, i18n language, window-header-mode,
  * ribbon icon order, and tracked `config.nom` persistence controller.
  * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, reconcileShellView?: (() => void) | null, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
  */
@@ -162,8 +161,6 @@ export function createShellAppearanceController(context) {
     const pendingRibbonOrderWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingThemeWrites = new Set();
-    /** @type {Set<Promise<unknown>>} */
-    const pendingUiDensityWrites = new Set();
     /** @type {Set<Promise<unknown>>} */
     const pendingWindowHoverFocusWrites = new Set();
     /** @type {Map<string, number>} */
@@ -224,7 +221,6 @@ export function createShellAppearanceController(context) {
         reducedMotion: readSettingWriteState("module:app:reduced_motion", pendingReducedMotionWrites),
         ribbonOrder: readSettingWriteState("module:app:ribbon_order", pendingRibbonOrderWrites),
         theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
-        uiDensity: readSettingWriteState("module:app:ui_density", pendingUiDensityWrites),
         windowHoverFocus: readSettingWriteState(
             "module:app:window_hover_focus",
             pendingWindowHoverFocusWrites
@@ -233,7 +229,6 @@ export function createShellAppearanceController(context) {
 
     const emitThemeChanged = () => {
         emit("theme:changed", {
-            density: state.uiDensity,
             motion: state.reducedMotion,
             preference: state.themePreference,
             theme: state.theme,
@@ -295,26 +290,6 @@ export function createShellAppearanceController(context) {
 
     const toggleTheme = () => {
         persistThemeOption(state.theme === "light" ? "dark" : "light");
-    };
-
-    const setUiDensity = (density, densityOptions = {}) => {
-        const normalized = density === "compact" ? "compact" : "comfortable";
-        state.uiDensity = normalized;
-        if (documentObject.documentElement?.dataset) {
-            documentObject.documentElement.dataset.density = normalized;
-        }
-        getSettingsController()?.setUiDensity?.(normalized);
-        if (densityOptions.persist !== false) {
-            persistConfig(
-                { kind: "module", name: "app" },
-                "ui_density",
-                normalized,
-                "shell.ui_density_config_write_failed",
-                { uiDensity: normalized },
-                pendingUiDensityWrites
-            );
-        }
-        emitThemeChanged();
     };
 
     const setReducedMotion = (mode, motionOptions = {}) => {
@@ -512,7 +487,6 @@ export function createShellAppearanceController(context) {
         hasPendingReducedMotionWrite: () => pendingReducedMotionWrites.size > 0,
         hasPendingRibbonOrderWrite: () => pendingRibbonOrderWrites.size > 0,
         hasPendingThemeWrite: () => pendingThemeWrites.size > 0,
-        hasPendingUiDensityWrite: () => pendingUiDensityWrites.size > 0,
         hasPendingWindowHoverFocusWrite: () => pendingWindowHoverFocusWrites.size > 0,
         persistThemeOption,
         pruneRibbonOrderForDisabledPlugins,
@@ -523,7 +497,6 @@ export function createShellAppearanceController(context) {
         setReducedMotion,
         setRibbonOrder,
         setTheme,
-        setUiDensity,
         setWindowHeaderMode,
         setWindowHoverFocus,
         toggleHeaderVisibility,
@@ -868,7 +841,6 @@ export function queryShellElements(documentObject) {
         settingsRadialMenuTriggerSelect: documentObject.getElementById(
             "settings-radial-menu-trigger-select"
         ),
-        settingsUiDensitySelect: documentObject.getElementById("settings-ui-density-select"),
         settingsWindowFrameRow: documentObject.getElementById("settings-window-frame-row"),
         settingsWindowFrameSelect: documentObject.getElementById("settings-window-frame-select"),
         settingsWindowHeaderModeSelect: documentObject.getElementById(

@@ -34,8 +34,6 @@ const DE_MESSAGES = new Map([
         "settings.appearance.colorThemeDesc",
         "Zwischen dunklem, hellem oder System-Farbschema wechseln.",
     ],
-    ["settings.appearance.densityComfortable", "Komfortabel"],
-    ["settings.appearance.densityCompact", "Kompakt"],
     ["settings.appearance.enabled", "Aktiviert"],
     ["settings.appearance.motionNoPreference", "Vollständig"],
     ["settings.appearance.motionReduce", "Reduzieren"],
@@ -65,11 +63,6 @@ const DE_MESSAGES = new Map([
     ["settings.appearance.themeDark", "Dunkel"],
     ["settings.appearance.themeLight", "Hell"],
     ["settings.appearance.themeSystem", "System"],
-    ["settings.appearance.uiDensity", "Oberflächendichte"],
-    [
-        "settings.appearance.uiDensityDesc",
-        "Abstände in der Oberfläche, Listen und Steuerelementen anpassen.",
-    ],
     ["settings.appearance.windowFrame", "Desktop-Fensterrahmen"],
     ["settings.appearance.windowFrameCustom", "Eigene Titelleiste"],
     [
@@ -255,8 +248,6 @@ const EN_MESSAGES = new Map([
     ["settings.appearance.behavior", "Behavior"],
     ["settings.appearance.colorTheme", "Color theme"],
     ["settings.appearance.colorThemeDesc", "Switch between dark, light, and system shell themes."],
-    ["settings.appearance.densityComfortable", "Comfortable"],
-    ["settings.appearance.densityCompact", "Compact"],
     ["settings.appearance.enabled", "Enabled"],
     ["settings.appearance.motionNoPreference", "Full motion"],
     ["settings.appearance.motionReduce", "Reduce"],
@@ -283,11 +274,6 @@ const EN_MESSAGES = new Map([
     ["settings.appearance.themeDark", "Dark"],
     ["settings.appearance.themeLight", "Light"],
     ["settings.appearance.themeSystem", "System"],
-    ["settings.appearance.uiDensity", "Interface density"],
-    [
-        "settings.appearance.uiDensityDesc",
-        "Adjust spacing across shell chrome, lists, and controls.",
-    ],
     ["settings.appearance.windowFrame", "Desktop window frame"],
     ["settings.appearance.windowFrameCustom", "Custom titlebar"],
     [

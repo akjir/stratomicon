@@ -85,7 +85,7 @@ function createFakeGalleryShellHarness(initialFiles) {
 
     const vaultFiles = [...initialFiles];
     const configStore = {
-        gallery_density: "medium",
+        gallery_grid_size: "medium",
         import_folder: "assets/images",
     };
     const eventHandlers = new Map();
@@ -500,14 +500,14 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
 
         const settingsContainer = harness.doc.createElement("div");
         const unmountSettings = settingsSpec.mount(settingsContainer);
-        const densitySelect = settingsContainer.querySelector("#settings-gallery-density");
-        densitySelect.value = "large";
-        densitySelect.dispatchEvent({ type: "change" });
+        const gridSizeSelect = settingsContainer.querySelector("#settings-gallery-grid-size");
+        gridSizeSelect.value = "large";
+        gridSizeSelect.dispatchEvent({ type: "change" });
         const folderInput = settingsContainer.querySelector("#settings-gallery-import-folder");
         folderInput.value = "media/inbox";
         folderInput.dispatchEvent({ type: "change" });
         await flushMicrotasks();
-        assert.equal(harness.configStore.gallery_density, "large");
+        assert.equal(harness.configStore.gallery_grid_size, "large");
         assert.equal(harness.configStore.import_folder, "media/inbox");
         unmountSettings();
 
@@ -780,7 +780,7 @@ test("handleExternalOsDrop strips Windows verbatim/UNC prefixes and routes in-va
             },
             getAllVaultPaths: () => new Set(vaultPaths),
             getPreferences: () => ({
-                galleryDensity: "medium",
+                galleryGridSize: "medium",
                 importFolder: "assets/images",
             }),
             isDisposed: () => false,
@@ -930,7 +930,7 @@ test("gallery_view trims hidden workspace tiles after grace delay and restores t
     const controller = createGalleryWorkspaceController({
         context: harness.context,
         documentObject: harness.doc,
-        getPreferences: () => ({ galleryDensity: "medium", importFolder: "assets/images" }),
+        getPreferences: () => ({ galleryGridSize: "medium", importFolder: "assets/images" }),
         globalObject: harness.context.globalObject,
         hiddenTileTrimDelayMs: 20,
         onStateChanged() {},
@@ -973,7 +973,7 @@ test("gallery_view trims hidden workspace tiles after grace delay and restores t
     );
 });
 
-test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes IntersectionObserver to scroll viewport, upgrades density buckets preserving scrollTop, and restores only intersecting cards", async (t) => {
+test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes IntersectionObserver to scroll viewport, upgrades grid-size buckets preserving scrollTop, and restores only intersecting cards", async (t) => {
     /** @type {Array<{ callback: (entries: Array<any>) => void, options: any, targets: Array<any> }>} */
     const observerInstances = [];
     class RecordingIntersectionObserver {
@@ -1008,7 +1008,7 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
     const controller = createGalleryWorkspaceController({
         context: harness.context,
         documentObject: harness.doc,
-        getPreferences: () => ({ galleryDensity: "medium", importFolder: "assets/images" }),
+        getPreferences: () => ({ galleryGridSize: "medium", importFolder: "assets/images" }),
         globalObject: harness.context.globalObject,
         hiddenTileTrimDelayMs: 20,
         onStateChanged() {},
@@ -1084,43 +1084,43 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
     );
     assert.equal(requestedThumbnails.length, 1);
 
-    // Applying preferences across same-bucket densities (medium -> compact) keeps toolbar select in sync.
-    controller.applyPreferences({ galleryDensity: "compact", importFolder: "assets/images" });
-    const syncedDensitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
+    // Applying preferences across same-bucket sizes (medium -> small) keeps toolbar select in sync.
+    controller.applyPreferences({ galleryGridSize: "small", importFolder: "assets/images" });
+    const syncedGridSizeSelect = container.querySelector('select[aria-label="Thumbnail size"]');
     assert.equal(
-        syncedDensitySelect?.value,
-        "compact",
-        "applyPreferences must sync toolbar density select even within the same thumbnail bucket"
+        syncedGridSizeSelect?.value,
+        "small",
+        "applyPreferences must sync toolbar grid-size select even within the same thumbnail bucket"
     );
     assert.equal(
-        container.querySelector(".app-gallery-grid")?.getAttribute("data-density"),
-        "compact"
+        container.querySelector(".app-gallery-grid")?.getAttribute("data-grid-size"),
+        "small"
     );
 
-    // Switch density compact -> large while density select holds focus: preserves scrollTop, focus, and upgrades bucket to "lg".
+    // Switch grid size small -> large while select holds focus: preserves scrollTop, focus, and upgrades bucket to "lg".
     scrollContainer.scrollTop = 180;
-    const densitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
-    assert.ok(densitySelect !== null, "density select must exist");
-    harness.doc.activeElement = densitySelect;
-    densitySelect.value = "large";
-    densitySelect.dispatchEvent({ type: "change" });
+    const gridSizeSelect = container.querySelector('select[aria-label="Thumbnail size"]');
+    assert.ok(gridSizeSelect !== null, "grid size select must exist");
+    harness.doc.activeElement = gridSizeSelect;
+    gridSizeSelect.value = "large";
+    gridSizeSelect.dispatchEvent({ type: "change" });
     await flushMicrotasks();
 
     const updatedScroll = container.querySelector(".app-gallery-scroll");
     const updatedGrid = container.querySelector(".app-gallery-grid");
-    const replacementDensitySelect = container.querySelector(
-        'select[aria-label="Thumbnail density"]'
+    const replacementGridSizeSelect = container.querySelector(
+        'select[aria-label="Thumbnail size"]'
     );
     assert.ok(updatedScroll !== null && updatedGrid !== null);
-    assert.equal(updatedGrid.getAttribute("data-density"), "large");
+    assert.equal(updatedGrid.getAttribute("data-grid-size"), "large");
     assert.equal(
         updatedScroll.scrollTop,
         180,
-        "switching density across thumbnail bucket boundary must preserve scrollTop"
+        "switching grid size across thumbnail bucket boundary must preserve scrollTop"
     );
     assert.ok(
-        harness.doc.activeElement === replacementDensitySelect,
-        "switching density across bucket boundary while focused must preserve keyboard focus on density select"
+        harness.doc.activeElement === replacementGridSizeSelect,
+        "switching grid size across bucket boundary while focused must preserve keyboard focus on grid-size select"
     );
     const largeObserver = observerInstances.at(-1);
     assert.ok(largeObserver !== undefined);
@@ -1130,25 +1130,25 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
     assert.equal(
         requestedThumbnails[0]?.size,
         "lg",
-        "large density must request lg (512px) thumbnails"
+        "large grid size must request lg (512px) thumbnails"
     );
 
-    // Switch density large -> compact: updates data-density and downgrades bucket back to "md".
-    const updatedDensitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
-    updatedDensitySelect.value = "compact";
-    updatedDensitySelect.dispatchEvent({ type: "change" });
+    // Switch grid size large -> small: updates data-grid-size and downgrades bucket back to "md".
+    const updatedGridSizeSelect = container.querySelector('select[aria-label="Thumbnail size"]');
+    updatedGridSizeSelect.value = "small";
+    updatedGridSizeSelect.dispatchEvent({ type: "change" });
     await flushMicrotasks();
-    const compactObserver = observerInstances.at(-1);
+    const smallObserver = observerInstances.at(-1);
     requestedThumbnails.length = 0;
-    compactObserver.callback([{ isIntersecting: true, target: compactObserver.targets[0] }]);
+    smallObserver.callback([{ isIntersecting: true, target: smallObserver.targets[0] }]);
     await flushMicrotasks();
     assert.equal(
-        container.querySelector(".app-gallery-grid")?.getAttribute("data-density"),
-        "compact"
+        container.querySelector(".app-gallery-grid")?.getAttribute("data-grid-size"),
+        "small"
     );
     assert.equal(
         requestedThumbnails[0]?.size,
         "md",
-        "compact density must request md (256px) thumbnails"
+        "small grid size must request md (256px) thumbnails"
     );
 });

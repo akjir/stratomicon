@@ -446,7 +446,7 @@ function mountApplyTemplateModalBody(params) {
     const submitButton = buildTextButton(
         documentObject,
         "Apply template",
-        "btn btn-primary btn-sm",
+        "btn btn-primary",
         "submit",
         "apply-template-submit"
     );
@@ -558,7 +558,7 @@ function mountApplyTemplateModalBody(params) {
     for (const option of APPLY_MODES) {
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = "btn btn-subtle btn-xs";
+        button.className = "btn btn-xs";
         button.dataset.applyMode = option.value;
         button.textContent = option.label;
         button.setAttribute("aria-pressed", String(option.value === selectedMode));
@@ -601,7 +601,7 @@ function mountApplyTemplateModalBody(params) {
     const cancelButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-sm",
+        "btn",
         "button",
         "apply-template-cancel"
     );
@@ -723,7 +723,7 @@ function mountNewFromTemplateModalBody(params) {
     const submitButton = buildTextButton(
         documentObject,
         "Create",
-        "btn btn-primary btn-sm",
+        "btn btn-primary",
         "submit",
         "template-create-submit"
     );
@@ -844,7 +844,7 @@ function mountNewFromTemplateModalBody(params) {
     const cancelButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-sm",
+        "btn",
         "button",
         "template-create-cancel"
     );
@@ -1075,14 +1075,14 @@ function mountSaveAsTemplateModalBody(params) {
     const submitButton = buildTextButton(
         documentObject,
         "Save as template",
-        "btn btn-primary btn-sm",
+        "btn btn-primary",
         "submit",
         "save-template-submit"
     );
     const cancelButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-sm",
+        "btn",
         "button",
         "save-template-cancel"
     );

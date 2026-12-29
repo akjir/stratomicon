@@ -68,7 +68,7 @@ export function buildUnlinkedMentionsSectionDom(documentObject, createIcon, idPr
     countNode.textContent = "0";
 
     const refreshButton = buildIconButton(documentObject, createIcon, {
-        className: "icon-btn icon-btn-xs",
+        className: "icon-btn icon-btn-sm",
         icon: "refresh",
         id: elementId("unlinked-mentions-refresh"),
         label: "Refresh unlinked mentions",
@@ -260,7 +260,7 @@ function buildMentionGroupCard(documentObject, sourceEntityId, groupItems, isLin
         const linkAllButton = buildTextButton(
             documentObject,
             "Link all",
-            "btn btn-subtle btn-xs unlinked-mention-link-btn"
+            "btn btn-xs unlinked-mention-link-btn"
         );
         linkAllButton.dataset.action = "link-all";
         linkAllButton.dataset.entityId = sourceEntityId;
@@ -344,7 +344,7 @@ function buildMentionOccurrenceRow(
     const linkButton = buildTextButton(
         documentObject,
         "Link",
-        "btn btn-subtle btn-xs unlinked-mention-link-btn"
+        "btn btn-xs unlinked-mention-link-btn"
     );
     linkButton.dataset.action = "link-one";
     linkButton.dataset.mentionKey = occurrence.key;

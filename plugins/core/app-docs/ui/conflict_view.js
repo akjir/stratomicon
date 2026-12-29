@@ -526,13 +526,12 @@ function createSafeButton(documentObject, ui, spec) {
     }
     const button = documentObject.createElement("button");
     button.type = "button";
-    const variantClass =
+    button.className =
         spec.variant === "primary"
-            ? "btn-primary"
+            ? "btn btn-primary btn-xs"
             : spec.variant === "danger"
-              ? "btn-danger"
-              : "btn-subtle";
-    button.className = `btn ${variantClass} btn-xs`;
+              ? "btn btn-danger btn-xs"
+              : "btn btn-xs";
     button.textContent = spec.label;
     button.addEventListener("click", spec.onClick);
     return button;

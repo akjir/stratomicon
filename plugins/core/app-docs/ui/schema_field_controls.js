@@ -51,7 +51,7 @@ export function appendAddFieldControls(documentObject, parent, fields, ownerRule
         }
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = "btn btn-xs btn-subtle";
+        button.className = "btn btn-xs";
         button.textContent = `+ ${formatDirectiveLabel(rule.name)}`;
         preventMouseDownFocusLoss(button);
         button.addEventListener("click", () => {
@@ -71,7 +71,7 @@ export function appendAddFieldControls(documentObject, parent, fields, ownerRule
     if (canAddWildcard) {
         const customButton = documentObject.createElement("button");
         customButton.type = "button";
-        customButton.className = "btn btn-xs btn-subtle";
+        customButton.className = "btn btn-xs";
         customButton.textContent = "Add field";
         preventMouseDownFocusLoss(customButton);
         customButton.addEventListener("click", () => {
@@ -140,7 +140,7 @@ export function appendEditableFieldArgs(documentObject, argsWrap, field, fieldRu
     if (restArg !== null && field.arguments.length < maxTotalArgs) {
         const addValueButton = documentObject.createElement("button");
         addValueButton.type = "button";
-        addValueButton.className = "btn btn-xs btn-subtle";
+        addValueButton.className = "btn btn-xs";
         addValueButton.textContent = "+ Value";
         preventMouseDownFocusLoss(addValueButton);
         addValueButton.addEventListener("click", () => {

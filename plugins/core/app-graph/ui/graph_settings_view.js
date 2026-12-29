@@ -245,7 +245,7 @@ function buildFooterRow(documentObject) {
     );
     const openButton = documentObject.createElement("button");
     openButton.type = "button";
-    openButton.className = "btn btn-sm";
+    openButton.className = "btn btn-xs";
     openButton.textContent = "Open Graph";
     row.appendChild(openButton);
     return { openButton, row };
@@ -284,19 +284,19 @@ function buildSettingsRowShell(documentObject, title, description) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
-    const copy = documentObject.createElement("div");
-    copy.className = "settings-row-copy";
+    const info = documentObject.createElement("div");
+    info.className = "settings-row-info";
 
     const heading = documentObject.createElement("div");
-    heading.className = "settings-row-title";
+    heading.className = "settings-label";
     heading.textContent = title;
 
     const note = documentObject.createElement("p");
-    note.className = "settings-row-desc";
+    note.className = "muted-note";
     note.textContent = description;
 
-    copy.append(heading, note);
-    row.appendChild(copy);
+    info.append(heading, note);
+    row.appendChild(info);
     return row;
 }
 

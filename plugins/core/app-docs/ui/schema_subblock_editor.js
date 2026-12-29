@@ -71,7 +71,7 @@ export function appendBlockEditorAddBar(
     for (const subRule of allowedSubBlocks) {
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = "btn btn-xs btn-subtle";
+        button.className = "btn btn-xs";
         button.textContent = `+ ${formatDirectiveLabel(subRule.directive)}`;
         preventMouseDownFocusLoss(button);
         button.addEventListener("click", () => {

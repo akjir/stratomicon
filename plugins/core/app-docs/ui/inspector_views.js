@@ -126,7 +126,7 @@ export function createFormattingToolbar(documentObject, onFormat) {
     for (const action of TOOLBAR_ACTIONS) {
         const button = documentObject.createElement("button");
         button.type = "button";
-        button.className = "btn btn-xs btn-subtle";
+        button.className = "btn btn-xs";
         button.textContent = action.label;
         button.title = action.title;
         button.addEventListener("mousedown", (event) => {
@@ -657,7 +657,7 @@ function buildSearchPaginationFooter(documentObject, fallbackLoadedCount, pagina
         const remaining = Math.max(0, totalCount - loadedCount);
         const loadMoreButton = documentObject.createElement("button");
         loadMoreButton.type = "button";
-        loadMoreButton.className = "btn btn-subtle btn-xs search-load-more-btn";
+        loadMoreButton.className = "btn btn-xs search-load-more-btn";
         loadMoreButton.setAttribute("data-search-load-more", "true");
         loadMoreButton.disabled = Boolean(pagination.loadingMore);
         loadMoreButton.textContent = pagination.loadingMore

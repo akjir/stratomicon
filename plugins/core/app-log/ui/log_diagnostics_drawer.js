@@ -39,7 +39,7 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
         title: "Logger runtime",
     });
     const revealFolderButton = documentObject.createElement("button");
-    revealFolderButton.className = "btn btn-subtle btn-xs";
+    revealFolderButton.className = "btn btn-xs";
     revealFolderButton.id = "log-diag-reveal-folder-button";
     revealFolderButton.type = "button";
     revealFolderButton.textContent = "Open folder";
@@ -54,13 +54,13 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
         title: "SQLite index health",
     });
     const indexRefreshButton = documentObject.createElement("button");
-    indexRefreshButton.className = "btn btn-subtle btn-xs";
+    indexRefreshButton.className = "btn btn-xs";
     indexRefreshButton.id = "log-diag-index-refresh-button";
     indexRefreshButton.type = "button";
     indexRefreshButton.textContent = "Refresh";
 
     const indexRebuildButton = documentObject.createElement("button");
-    indexRebuildButton.className = "btn btn-subtle btn-xs";
+    indexRebuildButton.className = "btn btn-xs";
     indexRebuildButton.id = "log-diag-index-rebuild-button";
     indexRebuildButton.type = "button";
     indexRebuildButton.textContent = "Rebuild index";
@@ -70,13 +70,13 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
         title: "Core lock telemetry",
     });
     const lockRefreshButton = documentObject.createElement("button");
-    lockRefreshButton.className = "btn btn-subtle btn-xs";
+    lockRefreshButton.className = "btn btn-xs";
     lockRefreshButton.id = "log-diag-lock-refresh-button";
     lockRefreshButton.type = "button";
     lockRefreshButton.textContent = "Refresh";
 
     const lockResetButton = documentObject.createElement("button");
-    lockResetButton.className = "btn btn-subtle btn-xs";
+    lockResetButton.className = "btn btn-xs";
     lockResetButton.id = "log-diag-lock-reset-button";
     lockResetButton.type = "button";
     lockResetButton.textContent = "Reset";

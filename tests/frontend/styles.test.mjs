@@ -30,7 +30,7 @@ const STRATOMICON_UI_CSS_URL = new URL(
 const TILE_SHELL_CSS_URL = new URL("../../frontend/styles/tile_shell.css", import.meta.url);
 const TOKENS_CSS_URL = new URL("../../frontend/styles/tokens.css", import.meta.url);
 const VIEWS_CSS_URL = new URL("../../frontend/styles/views.css", import.meta.url);
-const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--header-height", "--ribbon-width"]);
+const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--topbar-height", "--ribbon-width"]);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -2110,7 +2110,7 @@ test("Pass 3 style regressions: bottom ribbon overflow padding, safe-centered va
     );
 });
 
-test("drawer tab bars never silently clip overflow and define adaptive compact icon mode, focus ring, and reduced-motion rules", () => {
+test("drawer tab bars never silently clip overflow and define adaptive icon-only mode, focus ring, and reduced-motion rules", () => {
     const windowShellStyles = readFileSync(
         new URL("../../frontend/styles/window_shell.css", import.meta.url),
         "utf8"
@@ -2133,18 +2133,23 @@ test("drawer tab bars never silently clip overflow and define adaptive compact i
         false,
         ".tile-drawer-tabs must not silently clip tabs into an overflow-x scroll strip"
     );
-    const compactTabsBody = extractRuleBody(
+    const iconOnlyTabsBody = extractRuleBody(
         windowShellStyles,
-        /(?:^|\n)\.tile-drawer-tabs\[data-tab-mode="compact"\]\s*\{([^}]*)\}/,
-        '.tile-drawer-tabs[data-tab-mode="compact"]'
+        /(?:^|\n)\.tile-drawer-tabs\[data-tab-mode="icon-only"\]\s*\{([^}]*)\}/,
+        '.tile-drawer-tabs[data-tab-mode="icon-only"]'
     );
     assert.ok(
-        compactTabsBody.includes("display: grid;") && compactTabsBody.includes("grid-template-columns:"),
-        "compact drawer tab mode must use an auto-fitting icon grid so all views remain visible"
+        iconOnlyTabsBody.includes("display: grid;") && iconOnlyTabsBody.includes("grid-template-columns:"),
+        "icon-only drawer tab mode must use an auto-fitting icon grid so all views remain visible"
     );
     assert.ok(
-        windowShellStyles.includes('.tile-drawer-tabs[data-tab-mode="compact"] .tile-drawer-tab-label'),
-        "compact drawer tab mode must hide inline labels while preserving aria-label and tooltip"
+        windowShellStyles.includes('.tile-drawer-tabs[data-tab-mode="icon-only"] .tile-drawer-tab-label'),
+        "icon-only drawer tab mode must hide inline labels while preserving aria-label and tooltip"
+    );
+    assert.equal(
+        windowShellStyles.includes('data-tab-mode="compact"'),
+        false,
+        "window_shell.css must retire data-tab-mode=compact in favor of data-tab-mode=icon-only"
     );
     assert.ok(
         windowShellStyles.includes(".tile-drawer-tab:focus-visible"),
@@ -2418,5 +2423,110 @@ test("Ribbon top-left Fast Switcher trigger, anchored switcher backdrop, and und
         shellStyles.includes('.tile-switcher-backdrop[data-placement="anchored"]') &&
             shellStyles.includes('.tile-switcher-backdrop[data-placement="anchored"] .tile-switcher-dialog'),
         "overlays.css must support anchored Fast Switcher positioning beside the Ribbon trigger"
+    );
+});
+
+test("interface density removal and CSS naming unification leave zero legacy density, ghost button, or undefined token artifacts", () => {
+    const indexHtml = readFileSync(INDEX_HTML_URL, "utf8");
+    const shellStyles = readShellStylesheet();
+    const tokensStyles = readFileSync(TOKENS_CSS_URL, "utf8");
+    const primitivesStyles = readFileSync(PRIMITIVES_CSS_URL, "utf8");
+    const viewsStyles = readFileSync(VIEWS_CSS_URL, "utf8");
+    const uiKitStyles = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+    const appGalleryStyles = readFileSync(APP_GALLERY_CSS_URL, "utf8");
+    const mockExternalStyles = readFileSync(
+        new URL("../../plugins/examples/mock-external/ui/mock-external.css", import.meta.url),
+        "utf8"
+    );
+    const sandboxHtml = buildSandboxFrameDocument().html;
+
+    // 1. Shell interface density is removed completely without fallback rules or markup.
+    assert.equal(indexHtml.includes("data-density"), false, "index.html must omit data-density");
+    assert.equal(
+        indexHtml.includes("settings-ui-density"),
+        false,
+        "index.html must omit Interface density settings row and select"
+    );
+    assert.equal(
+        tokensStyles.includes("data-density"),
+        false,
+        "tokens.css must omit html[data-density] overrides"
+    );
+    assert.equal(
+        sandboxHtml.includes("data-density"),
+        false,
+        "sandbox iframe document must omit data-density"
+    );
+
+    // 2. Shell layout token and size modifiers use unified canonical names.
+    assert.ok(
+        tokensStyles.includes("--topbar-height: 38px;"),
+        "tokens.css must define --topbar-height for the outer Top Bar"
+    );
+    assert.equal(
+        shellStyles.includes("--header-height"),
+        false,
+        "shell CSS must unify --header-height to --topbar-height"
+    );
+    assert.ok(
+        primitivesStyles.includes(".field-stack-sm {"),
+        "primitives.css must define unified .field-stack-sm"
+    );
+    assert.equal(
+        primitivesStyles.includes(".field-stack-compact"),
+        false,
+        "primitives.css must retire .field-stack-compact"
+    );
+    assert.ok(
+        uiKitStyles.includes(".skit-card-sm {"),
+        "stratomicon-ui.css must define unified .skit-card-sm"
+    );
+    assert.equal(
+        uiKitStyles.includes(".skit-card-compact"),
+        false,
+        "stratomicon-ui.css must retire .skit-card-compact"
+    );
+
+    // 3. Broken tokens, ghost button classes, and orphan markup classes are removed.
+    assert.equal(
+        viewsStyles.includes("var(--ok)"),
+        false,
+        "views.css must replace undefined var(--ok) with var(--success)"
+    );
+    assert.ok(
+        viewsStyles.includes(".radial-editor-status.is-success {\n    color: var(--success);"),
+        "views.css .radial-editor-status.is-success must bind var(--success)"
+    );
+    assert.equal(
+        mockExternalStyles.includes("--surface-2"),
+        false,
+        "mock-external.css must replace non-canonical --surface-2 with var(--surface-alt)"
+    );
+    assert.equal(
+        indexHtml.includes("btn-subtle"),
+        false,
+        "index.html must remove ghost btn-subtle class"
+    );
+    assert.equal(
+        sandboxHtml.includes(".btn-subtle"),
+        false,
+        "sandbox base styles must remove ghost .btn-subtle rule"
+    );
+    assert.equal(
+        indexHtml.includes("startup-error-desc"),
+        false,
+        "index.html must remove orphan startup-error-desc class"
+    );
+
+    // 4. Gallery grid sizing uses data-grid-size=small|large without data-density.
+    assert.equal(
+        appGalleryStyles.includes("data-density"),
+        false,
+        "app-gallery.css must replace data-density with data-grid-size"
+    );
+    assert.ok(
+        appGalleryStyles.includes('.app-gallery-grid[data-grid-size="small"]') &&
+            appGalleryStyles.includes('.app-gallery-grid[data-grid-size="large"]'),
+        "app-gallery.css must style small and large data-grid-size variants"
     );
 });

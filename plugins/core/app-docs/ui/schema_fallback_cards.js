@@ -69,7 +69,7 @@ export function buildUnsupportedNotice(documentObject, kind, directive, inactive
     if (typeof nomContext.onOpenPluginSettings === "function") {
         const settingsButton = documentObject.createElement("button");
         settingsButton.type = "button";
-        settingsButton.className = "btn btn-xs btn-subtle schema-unsupported-action";
+        settingsButton.className = "btn btn-xs schema-unsupported-action";
         settingsButton.textContent = "Open plugin settings";
         settingsButton.addEventListener("mousedown", (event) => {
             event.preventDefault();

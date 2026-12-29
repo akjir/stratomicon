@@ -196,7 +196,7 @@ function appendDetailPair(documentObject, list, label, value) {
 function buildActionButton(documentObject, label, onClick) {
     const button = documentObject.createElement("button");
     button.type = "button";
-    button.className = "btn btn-sm";
+    button.className = "btn";
     button.textContent = label;
     button.addEventListener("click", onClick);
     return button;

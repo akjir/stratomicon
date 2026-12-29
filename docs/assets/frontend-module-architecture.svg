@@ -186,7 +186,7 @@
   <text x="752" y="388" class="label-muted">• overlays.js (Tier 4 + Back)</text>
   <text x="752" y="407" class="label-muted">• chrome_bindings.js + dom.js</text>
   <text x="752" y="426" class="label-muted">• startup recovery + live i18n</text>
-  <text x="752" y="445" class="label-muted">• system theme/density/motion</text>
+  <text x="752" y="445" class="label-muted">• system theme/motion</text>
   <text x="752" y="464" class="label-muted">• file/link, clipboard, transfer</text>
 
   <rect x="752" y="490" width="202" height="56" rx="5" class="sub-card" />
@@ -294,7 +294,7 @@
   <rect x="430" y="694" width="150" height="24" rx="4" class="css-pill-kit" />
   <text x="505" y="710" text-anchor="middle" class="mono-green">8. stratomicon-ui.css</text>
 
-  <text x="58" y="738" class="label-muted">• tokens.css owns Dark/Light/System tokens, density &amp; motion; kit uses .skit-*.</text>
+  <text x="58" y="738" class="label-muted">• tokens.css owns Dark/Light/System tokens &amp; motion; kit uses .skit-*.</text>
   <text x="58" y="755" class="label-muted">• Z-index tiers: Local (1..15) &lt; Stage (20..40) &lt; Kit (1200) &lt; Modals &lt; Top (1350).</text>
   <text x="58" y="771" class="mono-muted">• Container queries drive per-tile header and drawer adaptation.</text>
 

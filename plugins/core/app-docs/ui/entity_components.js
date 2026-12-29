@@ -243,7 +243,7 @@ function buildInlineAliasesEditor(documentObject, nom) {
 
     const cancelButton = documentObject.createElement("button");
     cancelButton.type = "button";
-    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.className = "btn btn-xs";
     cancelButton.textContent = "Cancel";
     preventMouseDownFocusLoss(cancelButton);
     cancelButton.addEventListener("click", () => {
@@ -366,7 +366,7 @@ function buildInlineTagsEditor(documentObject, nom) {
 
     const cancelButton = documentObject.createElement("button");
     cancelButton.type = "button";
-    cancelButton.className = "btn btn-xs btn-subtle";
+    cancelButton.className = "btn btn-xs";
     cancelButton.textContent = "Cancel";
     preventMouseDownFocusLoss(cancelButton);
     cancelButton.addEventListener("click", () => {

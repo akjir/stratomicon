@@ -350,7 +350,7 @@ export function createWindowDrawers(options) {
     };
 
     /**
-     * Synchronizes drawer tab bar layout mode (`"full"` vs `"compact"`) against available width.
+     * Synchronizes drawer tab bar layout mode (`"full"` vs `"icon-only"`) against available width.
      * @param {WindowDrawerSide} side Drawer side.
      * @param {number | null} [explicitInnerWidthPx] Optional live inner width avoiding layout reads during drag.
      */
@@ -362,11 +362,6 @@ export function createWindowDrawers(options) {
         const drawerDom = drawersBySide[side];
         if (list.length <= 1 || drawerDom.root.hidden) {
             return;
-        }
-        const density = documentObject.documentElement?.dataset?.density ?? "";
-        if (density !== drawerDom.lastObservedDensity) {
-            drawerDom.lastObservedDensity = density;
-            drawerDom.measuredFullWidthPx = null;
         }
         const liveClientWidth = Number(drawerDom.tabs.clientWidth) || 0;
         const availableWidthPx =
@@ -385,7 +380,7 @@ export function createWindowDrawers(options) {
         }
         const requiredFullWidthPx = drawerDom.measuredFullWidthPx ?? estimateFullTabsWidthPx(list);
         const nextTabMode =
-            availableWidthPx > 0 && requiredFullWidthPx > availableWidthPx ? "compact" : "full";
+            availableWidthPx > 0 && requiredFullWidthPx > availableWidthPx ? "icon-only" : "full";
         if (nextTabMode !== drawerDom.lastTabMode) {
             drawerDom.lastTabMode = nextTabMode;
             drawerDom.tabs.dataset.tabMode = nextTabMode;
@@ -968,7 +963,6 @@ function buildDrawerDom(documentObject, side) {
     root.append(tabs, body);
     return {
         body,
-        lastObservedDensity: "",
         lastTabMode: "",
         lastTabSignature: "",
         lastTabStructureSignature: "",

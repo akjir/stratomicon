@@ -836,9 +836,7 @@
     width: 100%;
 }
 
-/* ==========================================================================
-   Declarative .nom Views (Table, List, Board)
-   ========================================================================== */
+/* Declarative .nom Views (Table, List, Board) */
 
 .dview-root {
     display: flex;
@@ -1141,9 +1139,7 @@
     gap: 6px;
 }
 
-/* ==========================================================================
-   Radial Context Menu Configurator (Settings -> Context menu)
-   ========================================================================== */
+/* Radial Context Menu Configurator (Settings -> Context menu) */
 
 .radial-editor {
     display: flex;
@@ -1363,7 +1359,7 @@
 }
 
 .radial-editor-status.is-success {
-    color: var(--ok);
+    color: var(--success);
 }
 
 .radial-editor-status.is-error {

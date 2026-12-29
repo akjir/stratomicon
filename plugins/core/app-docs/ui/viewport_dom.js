@@ -40,14 +40,14 @@ export function buildExternalChangeBanner(documentObject, elementId) {
     const externalChangeReloadButton = buildTextButton(
         documentObject,
         "Reload from disk",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("external-change-reload-button")
     );
     const externalChangeKeepButton = buildTextButton(
         documentObject,
         "Keep local edits",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("external-change-keep-button")
     );
@@ -99,7 +99,7 @@ export function buildMoveFileForm(documentObject, elementId) {
     const cancelMoveButton = buildTextButton(
         documentObject,
         "Cancel",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("cancel-move-button")
     );
@@ -165,7 +165,7 @@ export function buildViewportDisplayPane(documentObject, elementId) {
     const emptyDocApplyTemplateButton = buildTextButton(
         documentObject,
         "Apply template...",
-        "btn btn-subtle btn-xs stub-template-more-btn",
+        "btn btn-xs stub-template-more-btn",
         "button",
         elementId("empty-doc-apply-template-button")
     );
@@ -278,7 +278,7 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
     const rawSaveButton = buildTextButton(
         documentObject,
         "Save",
-        "btn btn-subtle btn-xs raw-save-btn",
+        "btn btn-xs raw-save-btn",
         "button",
         elementId("raw-save-button")
     );
@@ -288,7 +288,7 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
     const rawFormatButton = buildTextButton(
         documentObject,
         "Format",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("raw-format-button")
     );
@@ -297,7 +297,7 @@ export function buildViewportRawPane(documentObject, elementId, idPrefix) {
     const rawRevertButton = buildTextButton(
         documentObject,
         "Revert",
-        "btn btn-subtle btn-xs",
+        "btn btn-xs",
         "button",
         elementId("raw-revert-button")
     );
@@ -454,7 +454,7 @@ export function syncAddBlockBar(documentObject, viewport, blockRules, onAddBlock
         const button = buildTextButton(
             documentObject,
             label,
-            "btn btn-subtle btn-xs",
+            "btn btn-xs",
             "button"
         );
         button.setAttribute("data-display-add-block", rule.directive);

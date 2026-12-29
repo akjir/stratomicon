@@ -580,7 +580,7 @@
     flex-shrink: 0;
 }
 
-/* Radial Pie Context Menu (Kando-Style) */
+/* Radial Context Menu */
 .radial-menu-overlay {
     position: fixed;
     inset: 0;

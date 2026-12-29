@@ -27,8 +27,8 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, getAvailableActions?: () => ReadonlyArray<Readonly<ShellActionSnapshot>>, getCustomContextMenus?: () => ContextMenusConfig | null, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onPreviewRadialMenu?: ((items: Array<ContextMenuItem>) => void) | null, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
- * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, getAvailableActions?: () => ReadonlyArray<Readonly<ShellActionSnapshot>>, getCustomContextMenus?: () => ContextMenusConfig | null, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onPreviewRadialMenu?: ((items: Array<ContextMenuItem>) => void) | null, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null, onThemeChange: (theme: string) => void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
+ * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void }}
  */
 export function createShellSettingsController(options) {
     const {
@@ -57,7 +57,6 @@ export function createShellSettingsController(options) {
         onRestoreWorkspaceStateChange,
         onSaveContextMenus = null,
         onThemeChange,
-        onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
         onWindowHoverFocusChange,
@@ -326,7 +325,6 @@ export function createShellSettingsController(options) {
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
-        onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
         onWindowHoverFocusChange,
@@ -504,11 +502,6 @@ export function createShellSettingsController(options) {
         setTransport(transport) {
             state.transport = state.disposed ? null : transport;
         },
-        setUiDensity(density) {
-            if (!state.disposed && elements.settingsUiDensitySelect) {
-                elements.settingsUiDensitySelect.value = normalizeUiDensityOption(density);
-            }
-        },
         setWindowHeaderMode(mode) {
             if (!state.disposed && elements.settingsWindowHeaderModeSelect) {
                 elements.settingsWindowHeaderModeSelect.value =
@@ -626,7 +619,6 @@ function bindSettingsModalListeners(context) {
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
         onThemeChange,
-        onUiDensityChange,
         onWindowFrameChange,
         onWindowHeaderModeChange,
         onWindowHoverFocusChange,
@@ -656,9 +648,6 @@ function bindSettingsModalListeners(context) {
     bindListener(elements.settingsTabPlugins, "click", () => setActiveSettingsTab("plugins"));
     bindListener(elements.settingsThemeSelect, "change", () => {
         onThemeChange(normalizeThemeOption(elements.settingsThemeSelect?.value));
-    });
-    bindListener(elements.settingsUiDensitySelect, "change", () => {
-        void onUiDensityChange?.(normalizeUiDensityOption(elements.settingsUiDensitySelect?.value));
     });
     bindListener(elements.settingsReducedMotionSelect, "change", () => {
         void onReducedMotionChange?.(
@@ -782,10 +771,6 @@ function normalizeReducedMotionOption(mode) {
 
 function normalizeThemeOption(theme) {
     return theme === "light" || theme === "system" ? theme : "dark";
-}
-
-function normalizeUiDensityOption(density) {
-    return density === "compact" ? "compact" : "comfortable";
 }
 
 /**

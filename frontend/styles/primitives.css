@@ -65,7 +65,7 @@
     gap: 10px;
 }
 
-.field-stack-compact {
+.field-stack-sm {
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -252,7 +252,7 @@ code {
     border-radius: 4px;
 }
 
-/* Obsidian-style Toggle Switch */
+/* Toggle Switch */
 .toggle-switch {
     position: relative;
     display: inline-flex;

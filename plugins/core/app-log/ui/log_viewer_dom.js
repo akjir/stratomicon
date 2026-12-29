@@ -174,7 +174,7 @@ export function buildLogFilterDrawerDom(documentObject) {
     searchLabel.textContent = "Filter text";
 
     const caseSensitiveButton = documentObject.createElement("button");
-    caseSensitiveButton.className = "btn btn-subtle btn-xs log-case-toggle";
+    caseSensitiveButton.className = "btn btn-xs log-case-toggle";
     caseSensitiveButton.id = "log-viewer-case-sensitive-button";
     caseSensitiveButton.type = "button";
     caseSensitiveButton.setAttribute("aria-pressed", "false");
@@ -210,7 +210,7 @@ export function buildLogFilterDrawerDom(documentObject) {
     const resetRow = documentObject.createElement("div");
     resetRow.className = "log-filter-reset-row";
     const resetFiltersButton = documentObject.createElement("button");
-    resetFiltersButton.className = "btn btn-subtle btn-xs";
+    resetFiltersButton.className = "btn btn-xs";
     resetFiltersButton.id = "log-viewer-reset-filters-button";
     resetFiltersButton.type = "button";
     resetFiltersButton.textContent = "Reset filters";
@@ -268,28 +268,28 @@ export function buildLogDetailDrawerDom(documentObject) {
     const filterSourceButton = documentObject.createElement("button");
     filterSourceButton.type = "button";
     filterSourceButton.id = "log-detail-filter-source-button";
-    filterSourceButton.className = "btn btn-subtle btn-xs";
+    filterSourceButton.className = "btn btn-xs";
     filterSourceButton.textContent = "Filter source";
     filterSourceButton.disabled = true;
 
     const filterEventButton = documentObject.createElement("button");
     filterEventButton.type = "button";
     filterEventButton.id = "log-detail-filter-event-button";
-    filterEventButton.className = "btn btn-subtle btn-xs";
+    filterEventButton.className = "btn btn-xs";
     filterEventButton.textContent = "Filter event";
     filterEventButton.disabled = true;
 
     const copyButton = documentObject.createElement("button");
     copyButton.type = "button";
     copyButton.id = "log-detail-copy-line-button";
-    copyButton.className = "btn btn-subtle btn-xs";
+    copyButton.className = "btn btn-xs";
     copyButton.textContent = "Copy line";
     copyButton.disabled = true;
 
     const copyJsonButton = documentObject.createElement("button");
     copyJsonButton.type = "button";
     copyJsonButton.id = "log-detail-copy-json-button";
-    copyJsonButton.className = "btn btn-subtle btn-xs";
+    copyJsonButton.className = "btn btn-xs";
     copyJsonButton.textContent = "Copy JSON";
     copyJsonButton.disabled = true;
 
@@ -349,13 +349,13 @@ export function buildPillFilterSection(documentObject, sectionConfiguration) {
     quickActions.className = "log-pill-quick-actions";
 
     const allButton = documentObject.createElement("button");
-    allButton.className = "btn btn-subtle btn-xs";
+    allButton.className = "btn btn-xs";
     allButton.id = sectionConfiguration.allButtonId;
     allButton.type = "button";
     allButton.textContent = "All";
 
     const noneButton = documentObject.createElement("button");
-    noneButton.className = "btn btn-subtle btn-xs";
+    noneButton.className = "btn btn-xs";
     noneButton.id = sectionConfiguration.noneButtonId;
     noneButton.type = "button";
     noneButton.textContent = "None";
@@ -483,14 +483,14 @@ function buildLogViewerToolbar(documentObject, shell) {
     fileSelect.appendChild(liveOption);
 
     const prevErrorButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         icon: "chevron-up",
         id: "log-viewer-prev-error-button",
         label: "Prev error",
         title: "Jump to previous error or crash",
     });
     const nextErrorButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         icon: "chevron-down",
         id: "log-viewer-next-error-button",
         label: "Next error",
@@ -509,36 +509,36 @@ function buildLogViewerToolbar(documentObject, shell) {
     actions.className = "log-viewer-actions";
 
     const markerButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         id: "log-viewer-marker-button",
         label: "Marker",
         title: "Insert a diagnostic marker into the live log stream (M)",
     });
     const refreshButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         icon: "refresh",
         id: "log-viewer-refresh-button",
         label: "Refresh",
     });
     const copyFilteredButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         id: "log-viewer-copy-filtered-button",
         label: "Copy filtered",
     });
     const copyAllButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         id: "log-viewer-copy-all-button",
         label: "Copy all",
     });
     const exportButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         icon: "download",
         id: "log-viewer-export-button",
         label: "Export",
         title: "Export logs or a sanitized diagnostic report",
     });
     const revealFolderButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         icon: "folder-open",
         id: "log-viewer-reveal-folder-button",
         label: "Open folder",
@@ -547,7 +547,7 @@ function buildLogViewerToolbar(documentObject, shell) {
     revealFolderButton.hidden = true;
 
     const scrollBottomButton = createToolbarButton(documentObject, shell, {
-        className: "btn btn-subtle btn-xs",
+        className: "btn btn-xs",
         id: "log-viewer-scroll-bottom-button",
         label: "Scroll to bottom",
     });

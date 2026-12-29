@@ -34,7 +34,7 @@ const BANNER_TONE_CLASSES = Object.freeze({
 const CARD_PADDING_CLASSES = Object.freeze({
     md: "",
     none: "skit-card-flush",
-    sm: "skit-card-compact",
+    sm: "skit-card-sm",
 });
 const DEFAULT_PROGRESS_MAX = 100;
 const PROGRESS_TONE_CLASSES = Object.freeze({
