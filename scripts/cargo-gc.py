@@ -30,11 +30,20 @@ WORKSPACE_DEP_FILE_RE = re.compile(
     r"-([0-9a-f]{16})(\..+)?$"
 )
 PROFILE_NAMES = frozenset({"debug", "release", "dist"})
+CARGO_TARGET_MARKERS = ("CACHEDIR.TAG", ".rustc_info.json")
 
 
-def is_cargo_target_locked(target_dir: pathlib.Path) -> bool:
-    """Returns True when `.cargo-lock` inside `target_dir` is held by an active Cargo process."""
-    lock_path = target_dir / ".cargo-lock"
+def has_cargo_target_marker(target_dir: pathlib.Path) -> bool:
+    """Returns True when `target_dir` contains a regular non-symlink Cargo marker file."""
+    for marker_name in CARGO_TARGET_MARKERS:
+        marker_path = target_dir / marker_name
+        if marker_path.is_file() and not marker_path.is_symlink():
+            return True
+    return False
+
+
+def _is_lock_file_held(lock_path: pathlib.Path) -> bool:
+    """Returns True when a single non-symlink `.cargo-lock` file is held by another process."""
     if not lock_path.is_file() or lock_path.is_symlink():
         return False
     if os.name == "posix":
@@ -68,6 +77,17 @@ def is_cargo_target_locked(target_dir: pathlib.Path) -> bool:
         except OSError:
             return False
     return False
+
+
+def is_cargo_target_locked(
+    target_dir: pathlib.Path,
+    profile_dirs: list[pathlib.Path] | None = None,
+) -> bool:
+    """Returns True when any root or per-profile `.cargo-lock` inside `target_dir` is held."""
+    candidates = [target_dir / ".cargo-lock"]
+    for profile_dir in profile_dirs or ():
+        candidates.append(profile_dir / ".cargo-lock")
+    return any(_is_lock_file_held(candidate) for candidate in candidates)
 
 
 def compute_entry_mtime_fast(path: pathlib.Path) -> float:
@@ -299,15 +319,16 @@ def run_gc(
         if not raw_dir.is_dir():
             continue
         target_dir = raw_dir.resolve()
-        if not (target_dir / "CACHEDIR.TAG").is_file() or (target_dir / "CACHEDIR.TAG").is_symlink():
+        if not has_cargo_target_marker(target_dir):
             skipped_unmarked.append(str(target_dir))
             continue
-        if is_cargo_target_locked(target_dir):
+        profile_dirs = discover_profile_dirs(target_dir)
+        if is_cargo_target_locked(target_dir, profile_dirs):
             skipped_locked.append(str(target_dir))
             continue
 
         scanned_dirs.append(str(target_dir))
-        for profile_dir in discover_profile_dirs(target_dir):
+        for profile_dir in profile_dirs:
             stale_entries = collect_profile_stale_entries(
                 profile_dir=profile_dir,
                 keep_incremental=keep_incremental,

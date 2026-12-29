@@ -198,6 +198,62 @@ class CargoGcTests(unittest.TestCase):
         self.assertEqual(data["removed_entries"], 0)
         self.assertEqual(len(list(inc_dir.iterdir())), 3)
 
+    def test_accepts_preexisting_cargo_target_with_rustc_info_marker(self) -> None:
+        rustc_target = pathlib.Path(self._temp_dir.name).resolve() / "precreated-target"
+        inc_dir = rustc_target / "debug" / "incremental"
+        inc_dir.mkdir(parents=True)
+        (rustc_target / ".rustc_info.json").write_text('{"rustc_fingerprint":1}\n', encoding="utf-8", newline="\n")
+        for idx, hours in enumerate((48.0, 24.0, 0.1)):
+            entry = inc_dir / f"stratomicon_core-deadbeef0{idx}"
+            entry.mkdir()
+            payload = entry / "s-cache.bin"
+            payload.write_bytes(b"a" * 2048)
+            set_mtime_hours_ago(payload, hours)
+            set_mtime_hours_ago(entry, hours)
+
+        proc = subprocess.run(
+            [sys.executable, str(CARGO_GC_SCRIPT), "--target-dir", str(rustc_target), "--min-age-hours", "1", "--json"],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["skipped_unmarked"], [])
+        self.assertEqual(data["removed_entries"], 2)
+        self.assertEqual(len(list(inc_dir.iterdir())), 1)
+
+    @unittest.skipIf(os.name != "posix", "POSIX flock test")
+    def test_skips_target_dir_when_profile_cargo_lock_is_held(self) -> None:
+        import fcntl
+
+        debug_dir = self.target_dir / "debug"
+        inc_dir = debug_dir / "incremental"
+        inc_dir.mkdir(parents=True)
+        for idx in range(3):
+            entry = inc_dir / f"stratomicon_core-cafe000{idx}"
+            entry.mkdir()
+            payload = entry / "s-cache.bin"
+            payload.write_bytes(b"b" * 1024)
+            set_mtime_hours_ago(payload, 48.0)
+            set_mtime_hours_ago(entry, 48.0)
+
+        lock_file = debug_dir / ".cargo-lock"
+        lock_file.write_bytes(b"")
+        with lock_file.open("rb+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                rc, out, err = self._run_gc("--min-age-hours", "0")
+                self.assertEqual(rc, 0, err)
+                assert isinstance(out, dict)
+                self.assertEqual(out["removed_entries"], 0)
+                self.assertEqual(len(out["skipped_locked"]), 1)
+                self.assertEqual(len(list(inc_dir.iterdir())), 3)
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
 
 if __name__ == "__main__":
     unittest.main()
