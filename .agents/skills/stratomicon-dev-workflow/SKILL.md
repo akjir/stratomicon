@@ -6,7 +6,7 @@ description: Develops, builds, and tests Stratomicon crates, vanilla frontend, a
 # Stratomicon Development Workflow
 
 Enforce `AGENTS.md`, **`rust-standards`** (`.agents/skills/rust-standards/SKILL.md`) for `.rs`, and **`javascript-standards`** (`.agents/skills/javascript-standards/SKILL.md`) for `.js`/`.mjs`.
-Load on demand: [references/build-and-ipc-invariants.md](references/build-and-ipc-invariants.md) when editing Cargo profiles, dependencies, `build.rs`, `ci.yml`, `commands/*.rs`, `platform_os.rs`, `server/src/state.rs`, or `frontendDist`/type layouts.
+Load on demand: [references/build-and-ipc-invariants.md](references/build-and-ipc-invariants.md) when editing Cargo profiles, dependencies, `build.rs`, `ci.yml`, `scripts/*.py`, `scripts/*.sh`, `commands/*.rs`, `platform_os.rs`, `server/src/state.rs`, or `frontendDist`/type layouts.
 Load on demand: [references/clipboard-and-host-permissions.md](references/clipboard-and-host-permissions.md) when editing clipboard brokers/models, host permissions, sandbox `surfaceContext` bridging, or plugin context menus.
 
 ## 1. Orientation & Scripts
