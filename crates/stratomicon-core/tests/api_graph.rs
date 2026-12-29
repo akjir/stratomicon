@@ -407,3 +407,137 @@ fn link_graph_validates_errors_bounds_and_vault_state() {
 
     let _ = fs::remove_dir_all(vault_dir);
 }
+
+#[test]
+fn link_graph_preserves_exact_counts_across_chunk_boundaries_and_modes() {
+    let vault_dir = unique_temp_vault("graph-chunk-parity");
+    fs::create_dir_all(vault_dir.join("spokes")).expect("create spokes dir");
+
+    // Hub links to 215 spokes (exceeds GRAPH_SQL_CHUNK_SIZE = 200), includes one self-link and one broken link.
+    let mut hub_body = String::from("Self [[4hUbChNk00:b1]] and broken [[9bRkChNk00]]");
+    for index in 0..215_u32 {
+        let spoke_id = format!("4sPk{index:06}");
+        hub_body.push_str(" [[");
+        hub_body.push_str(&spoke_id);
+        hub_body.push_str("]]");
+
+        // Every 5th spoke links back to the hub twice (testing mutual weight + incoming count aggregation).
+        let spoke_links = if index % 5 == 0 {
+            format!("Back [[4hUbChNk00]] and [[4hUbChNk00|again]] self [[{spoke_id}:b1]]")
+        } else {
+            format!("Leaf self [[{spoke_id}:b1]]")
+        };
+        let spoke_nom = format!(
+            "NOM 1.0.0\n\ndocument {spoke_id} 2026-12-27T10:00:00Z {{\n    doc_spec 0.1.0\n    text b1 2026-12-27T10:00:00Z {{\n        body \"{spoke_links}\"\n    }}\n}}\n"
+        );
+        fs::write(
+            vault_dir.join(format!("spokes/Spoke{index:03}.nom")),
+            spoke_nom,
+        )
+        .expect("write spoke");
+    }
+
+    let hub_nom = format!(
+        "NOM 1.0.0\n\ndocument 4hUbChNk00 2026-12-27T10:00:00Z {{\n    doc_spec 0.1.0\n    text b1 2026-12-27T10:00:00Z {{\n        body \"{hub_body}\"\n    }}\n}}\n"
+    );
+    fs::write(vault_dir.join("Hub.nom"), hub_nom).expect("write hub");
+
+    // Add 2 orphans (one with a broken link).
+    fs::write(
+        vault_dir.join("OrphanA.nom"),
+        "NOM 1.0.0\n\ndocument 4oRpChNk01 2026-12-27T10:00:00Z {\n    doc_spec 0.1.0\n    text b1 2026-12-27T10:00:00Z {\n        body \"Broken [[9bRkChNk01]]\"\n    }\n}\n",
+    )
+    .expect("write orphan A");
+    fs::write(
+        vault_dir.join("OrphanB.nom"),
+        "NOM 1.0.0\n\ndocument 4oRpChNk02 2026-12-27T10:00:00Z {\n    doc_spec 0.1.0\n}\n",
+    )
+    .expect("write orphan B");
+
+    let mut core = core_with_app_plugins();
+    core.open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open chunk parity vault");
+
+    // 215 spokes + 1 hub + 2 orphans = 218 entities.
+    // Distinct resolved inter-doc edges: 215 (hub -> spoke) + 43 (every 5th spoke -> hub) = 258.
+    let global_full = core
+        .get_link_graph(&LinkGraphRequest {
+            include_orphans: Some(true),
+            ..LinkGraphRequest::default()
+        })
+        .expect("global full graph");
+    assert_eq!(global_full.total_entity_count, 218);
+    assert_eq!(global_full.nodes.len(), 218);
+    assert_eq!(global_full.total_edge_count, 258);
+    assert_eq!(global_full.edges.len(), 258);
+    assert_eq!(global_full.unresolved_link_count, 2);
+    assert!(!global_full.truncated);
+
+    // Local 1-hop around hub spans 216 nodes (crosses GRAPH_SQL_CHUNK_SIZE = 200).
+    let local_hub = core
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4hUbChNk00".to_owned()),
+            max_hops: Some(1),
+            ..LinkGraphRequest::default()
+        })
+        .expect("local hub graph");
+    assert_eq!(local_hub.nodes.len(), 216);
+    assert_eq!(local_hub.total_entity_count, 218);
+    assert_eq!(local_hub.total_edge_count, 258);
+    assert_eq!(local_hub.unresolved_link_count, 2);
+    assert!(!local_hub.truncated);
+
+    let local_by_id: HashMap<&str, _> = local_hub
+        .nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let hub_local = local_by_id["4hUbChNk00"];
+    assert_eq!(hub_local.outgoing_link_count, 215);
+    assert_eq!(hub_local.incoming_link_count, 43 * 2);
+
+    // Verify a spoke beyond index 200 (in the second SQL chunk) has exact counts.
+    let spoke_205 = local_by_id["4sPk000205"];
+    assert_eq!(spoke_205.incoming_link_count, 1);
+    assert_eq!(spoke_205.outgoing_link_count, 2);
+    let spoke_206 = local_by_id["4sPk000206"];
+    assert_eq!(spoke_206.incoming_link_count, 1);
+    assert_eq!(spoke_206.outgoing_link_count, 0);
+
+    // Truncated global query and no-orphan global query still report exact full-vault totals.
+    let global_capped = core
+        .get_link_graph(&LinkGraphRequest {
+            include_orphans: Some(true),
+            max_nodes: Some(50),
+            ..LinkGraphRequest::default()
+        })
+        .expect("capped global graph");
+    assert_eq!(global_capped.nodes.len(), 50);
+    assert!(global_capped.truncated);
+    assert_eq!(global_capped.total_entity_count, 218);
+    assert_eq!(global_capped.total_edge_count, 258);
+    assert_eq!(global_capped.unresolved_link_count, 2);
+
+    let global_no_orphans = core
+        .get_link_graph(&LinkGraphRequest {
+            include_orphans: Some(false),
+            ..LinkGraphRequest::default()
+        })
+        .expect("global no orphans graph");
+    assert_eq!(global_no_orphans.nodes.len(), 216);
+    assert_eq!(global_no_orphans.total_edge_count, 258);
+    assert_eq!(global_no_orphans.unresolved_link_count, 2);
+
+    // Parallel read handle returns identical local graph snapshot.
+    let parallel_local = core
+        .read_handle()
+        .get_link_graph(&LinkGraphRequest {
+            center_entity_id: Some("4hUbChNk00".to_owned()),
+            max_hops: Some(1),
+            ..LinkGraphRequest::default()
+        })
+        .expect("parallel local hub graph");
+    assert_eq!(parallel_local, local_hub);
+
+    let _ = fs::remove_dir_all(vault_dir);
+}

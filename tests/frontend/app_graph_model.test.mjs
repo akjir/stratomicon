@@ -20,6 +20,7 @@ import {
     fitCameraToBounds,
     hitTestNode,
     screenToWorld,
+    setLayoutNodePosition,
     settleLayoutSynchronously,
     syncLayoutWithViewModel,
     trimLayoutScratchBuffers,
@@ -759,4 +760,169 @@ test("graph_layout prevents blob collapse at 1200 nodes, separates coincident no
         }
     }
     assert.equal(hubOverlaps, 0, "Cluster hubs must remain clearly separated instead of collapsing into a blob");
+});
+
+test("buildGraphViewModel updates visible degree, orphan status, and hubs when link-type filters hide edges", () => {
+    const rawGraph = makeSampleGraph();
+    const baseState = createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES);
+
+    // Default (both link types enabled): Stub has 1 incoming field_ref link -> not orphan.
+    const allLinks = buildGraphViewModel(rawGraph, baseState);
+    assert.equal(allLinks.nodeById.get("4sTuB00003")?.degree, 1);
+    assert.equal(allLinks.nodeById.get("4sTuB00003")?.isOrphan, false);
+    assert.equal(allLinks.nodeById.get("4aLpHa0001")?.outgoingLinkCount, 2);
+
+    // Disable field_ref links: Stub loses its only link -> visible degree 0, isOrphan true.
+    const inlineOnly = buildGraphViewModel(rawGraph, {
+        ...baseState,
+        showFieldRefLinks: false,
+    });
+    assert.equal(inlineOnly.edges.length, 1);
+    assert.equal(inlineOnly.nodeById.get("4sTuB00003")?.incomingLinkCount, 0);
+    assert.equal(inlineOnly.nodeById.get("4sTuB00003")?.degree, 0);
+    assert.equal(inlineOnly.nodeById.get("4sTuB00003")?.isOrphan, true);
+    assert.equal(inlineOnly.nodeById.get("4aLpHa0001")?.outgoingLinkCount, 2);
+    assert.equal(inlineOnly.topHubs.some((hub) => hub.id === "4sTuB00003"), false);
+
+    // Disabling field_ref links AND hiding orphans hides Stub because it has 0 visible links.
+    const inlineNoOrphans = buildGraphViewModel(rawGraph, {
+        ...baseState,
+        showFieldRefLinks: false,
+        showOrphans: false,
+    });
+    assert.deepEqual(
+        inlineNoOrphans.nodes.map((node) => node.id),
+        ["4aLpHa0001", "4bEtA00002"]
+    );
+
+    // Disable inline links: Beta loses its only link; Alpha <-> Stub keeps the single field_ref link.
+    const fieldRefOnly = buildGraphViewModel(rawGraph, {
+        ...baseState,
+        showInlineLinks: false,
+    });
+    assert.equal(fieldRefOnly.edges.length, 1);
+    assert.equal(fieldRefOnly.nodeById.get("4bEtA00002")?.degree, 0);
+    assert.equal(fieldRefOnly.nodeById.get("4bEtA00002")?.isOrphan, true);
+    assert.equal(fieldRefOnly.nodeById.get("4aLpHa0001")?.outgoingLinkCount, 1);
+    assert.equal(fieldRefOnly.nodeById.get("4sTuB00003")?.incomingLinkCount, 1);
+    assert.equal(fieldRefOnly.nodeById.get("4sTuB00003")?.isOrphan, false);
+});
+
+test("syncLayoutWithViewModel annotates bidirectional edges and spatial hitTestNode matches brute-force across zooms", () => {
+    const rawGraph = {
+        centerEntityId: null,
+        edges: [
+            {
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetId: "4bEtA00002",
+                weight: 3,
+            },
+            {
+                hasFieldRef: true,
+                hasInline: false,
+                sourceId: "4bEtA00002",
+                targetId: "4aLpHa0001",
+                weight: 1,
+            },
+            {
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetId: "4cHaRl0003",
+                weight: 2,
+            },
+        ],
+        indexStatus: "current",
+        maxHops: null,
+        nodes: Array.from({ length: 220 }, (_, index) => {
+            const id =
+                index === 0
+                    ? "4aLpHa0001"
+                    : index === 1
+                      ? "4bEtA00002"
+                      : index === 2
+                        ? "4cHaRl0003"
+                        : `4nOd${String(index).padStart(6, "0")}`;
+            return {
+                blockCount: 2,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id,
+                incomingLinkCount: index < 3 ? 1 : 0,
+                outgoingLinkCount: index === 0 ? 2 : index === 1 ? 1 : 0,
+                relativePath: `notes/n-${index}.nom`,
+                titlePlain: `Note ${index}`,
+            };
+        }),
+        totalEdgeCount: 3,
+        totalEntityCount: 220,
+        truncated: false,
+        unresolvedLinkCount: 0,
+    };
+
+    const viewModel = buildGraphViewModel(rawGraph, createDefaultWindowState(DEFAULT_GRAPH_PREFERENCES));
+    const layout = createLayoutState("global");
+    syncLayoutWithViewModel(layout, viewModel.nodes, viewModel.edges, "global", {
+        preservePositions: false,
+    });
+    settleLayoutSynchronously(layout, 40);
+
+    // layout.edges must preserve integer indices, link flags, and bidirectional detection.
+    assert.equal(layout.edges.length, 3);
+    const alphaIdx = layout.nodeIndexById.get("4aLpHa0001");
+    const betaIdx = layout.nodeIndexById.get("4bEtA00002");
+    const charlieIdx = layout.nodeIndexById.get("4cHaRl0003");
+    const alphaToBeta = layout.edges.find(
+        (edge) => edge.sourceIndex === alphaIdx && edge.targetIndex === betaIdx
+    );
+    const betaToAlpha = layout.edges.find(
+        (edge) => edge.sourceIndex === betaIdx && edge.targetIndex === alphaIdx
+    );
+    const alphaToCharlie = layout.edges.find(
+        (edge) => edge.sourceIndex === alphaIdx && edge.targetIndex === charlieIdx
+    );
+    assert.equal(alphaToBeta?.isBidirectional, true);
+    assert.equal(alphaToBeta?.hasInline, true);
+    assert.equal(alphaToBeta?.hasFieldRef, false);
+    assert.equal(betaToAlpha?.isBidirectional, true);
+    assert.equal(betaToAlpha?.hasFieldRef, true);
+    assert.equal(alphaToCharlie?.isBidirectional, false);
+
+    // Spatial hitTestNode must match direct node screen projection across zoom levels and after dragging.
+    const viewport = { height: 600, width: 900 };
+    for (const zoom of [0.12, 0.65, 1.0, 2.5]) {
+        const camera = { x: 0, y: 0, zoom };
+        for (const sampleIndex of [0, 1, 2, 75, 150, 219]) {
+            const target = layout.nodes[sampleIndex];
+            const projected = worldToScreen(camera, viewport, target.x, target.y);
+            const hit = hitTestNode(layout, camera, viewport, projected.x, projected.y, target.id);
+            assert.equal(
+                hit?.id,
+                target.id,
+                `Spatial hitTestNode must find node ${target.id} at zoom ${zoom}`
+            );
+        }
+    }
+
+    // Mutating a node's coordinates via setLayoutNodePosition (drag) must invalidate the spatial hit grid.
+    const movedNode = layout.nodes[10];
+    setLayoutNodePosition(layout, 10, 4200, -3100);
+    const dragCamera = { x: 4200, y: -3100, zoom: 1.2 };
+    const movedHit = hitTestNode(layout, dragCamera, viewport, viewport.width * 0.5, viewport.height * 0.5);
+    assert.equal(movedHit?.id, movedNode.id, "hitTestNode must reflect dragged node coordinates");
+
+    // Non-finite pointer coordinates must fail closed with null.
+    assert.equal(
+        hitTestNode(layout, dragCamera, viewport, Number.NaN, 100) === null,
+        true,
+        "hitTestNode must return null for NaN screenX"
+    );
+    assert.equal(
+        hitTestNode(layout, dragCamera, viewport, 100, Number.POSITIVE_INFINITY) === null,
+        true,
+        "hitTestNode must return null for non-finite screenY"
+    );
 });

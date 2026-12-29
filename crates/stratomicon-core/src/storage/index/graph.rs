@@ -5,6 +5,7 @@
 //! `SQLite` v6 index (`entities`, `entity_fields`, and `links`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -148,23 +149,15 @@ pub(super) fn query_link_graph(
     let snapshot = ReadSnapshotGuard::begin(connection)?;
 
     let total_entity_count = query_count(connection, "SELECT COUNT(*) FROM entities")?;
-    let total_edge_count = query_count(
-        connection,
-        "SELECT COUNT(*) FROM (
-             SELECT DISTINCT l.source_entity_id, l.target_entity_id
-             FROM links l
-             INNER JOIN entities dst ON dst.id = l.target_entity_id
-             WHERE l.source_entity_id != l.target_entity_id
-         )",
-    )?;
     let unresolved_link_count = query_count(
         connection,
         "SELECT COUNT(*) FROM links l
-         LEFT JOIN entities dst ON dst.id = l.target_entity_id
-         WHERE dst.id IS NULL",
+         WHERE NOT EXISTS (
+             SELECT 1 FROM entities dst WHERE dst.id = l.target_entity_id
+         )",
     )?;
 
-    let (mut nodes, mut truncated) = match validated.center_entity_id.as_deref() {
+    let (mut nodes, nodes_truncated) = match validated.center_entity_id.as_deref() {
         Some(center_id) => {
             let max_hops = validated.max_hops.unwrap_or(DEFAULT_GRAPH_LOCAL_HOPS);
             load_local_graph_nodes(connection, center_id, max_hops, validated.max_nodes)?
@@ -175,8 +168,26 @@ pub(super) fn query_link_graph(
     };
 
     attach_fields_to_graph_nodes(connection, &mut nodes, validated.select_fields.as_deref())?;
-    let (edges, edges_truncated) = load_graph_edges(connection, &nodes)?;
-    truncated |= edges_truncated;
+    let (edges, edges_truncated, loaded_edge_count) = load_graph_edges(connection, &nodes)?;
+    let truncated = nodes_truncated || edges_truncated;
+
+    // In non-truncated global queries, every entity with at least one resolved link is present
+    // in `nodes` (regardless of `include_orphans`), so `loaded_edge_count` already equals the
+    // exact vault-wide distinct resolved edge count without a second full-table `links` scan.
+    let total_edge_count = if validated.center_entity_id.is_none() && !nodes_truncated {
+        loaded_edge_count
+    } else {
+        query_count(
+            connection,
+            "SELECT COUNT(*) FROM (
+                 SELECT 1
+                 FROM links l
+                 INNER JOIN entities dst ON dst.id = l.target_entity_id
+                 WHERE l.source_entity_id != l.target_entity_id
+                 GROUP BY l.source_entity_id, l.target_entity_id
+             )",
+        )?
+    };
 
     snapshot.finish()?;
 
@@ -343,30 +354,43 @@ fn fetch_frontier_neighbors(
     Ok(())
 }
 
-/// Fetches metadata and full-vault resolved link counts for a bounded chunk of entity IDs.
+/// Fetches metadata and full-vault resolved link counts for a bounded chunk of entity IDs
+/// using batched `GROUP BY` CTEs with reused numbered bind parameters.
 fn fetch_local_nodes_chunk(
     connection: &Connection,
     id_chunk: &[String],
     distances: &HashMap<String, usize>,
     output: &mut Vec<LinkGraphNode>,
 ) -> Result<(), CoreError> {
-    let placeholders = build_placeholder_list(id_chunk.len());
+    let numbered_placeholders = build_numbered_placeholder_list(id_chunk.len());
     let sql = format!(
-        "SELECT
+        "WITH in_counts AS (
+             SELECT li.target_entity_id AS entity_id, COUNT(*) AS cnt
+             FROM links li
+             WHERE li.target_entity_id IN ({numbered_placeholders})
+               AND li.source_entity_id != li.target_entity_id
+             GROUP BY li.target_entity_id
+         ),
+         out_counts AS (
+             SELECT lo.source_entity_id AS entity_id, COUNT(*) AS cnt
+             FROM links lo
+             INNER JOIN entities dst ON dst.id = lo.target_entity_id
+             WHERE lo.source_entity_id IN ({numbered_placeholders})
+               AND lo.target_entity_id != lo.source_entity_id
+             GROUP BY lo.source_entity_id
+         )
+         SELECT
              e.id,
              e.relative_path,
              e.directive,
              e.title_plain,
              e.block_count,
-             (SELECT COUNT(*) FROM links li
-              WHERE li.target_entity_id = e.id
-                AND li.source_entity_id != e.id) AS incoming_link_count,
-             (SELECT COUNT(*) FROM links lo
-              INNER JOIN entities dst ON dst.id = lo.target_entity_id
-              WHERE lo.source_entity_id = e.id
-                AND lo.target_entity_id != e.id) AS outgoing_link_count
+             COALESCE(ic.cnt, 0) AS incoming_link_count,
+             COALESCE(oc.cnt, 0) AS outgoing_link_count
          FROM entities e
-         WHERE e.id IN ({placeholders})"
+         LEFT JOIN in_counts ic ON ic.entity_id = e.id
+         LEFT JOIN out_counts oc ON oc.entity_id = e.id
+         WHERE e.id IN ({numbered_placeholders})"
     );
     let parameters: Vec<SqlValue> = id_chunk
         .iter()
@@ -447,12 +471,14 @@ fn load_global_graph_nodes(
 }
 
 /// Loads all deduplicated resolved directed edges strictly connecting entities in `nodes`.
+///
+/// Returns `(edges, truncated, total_loaded_before_truncation)`.
 fn load_graph_edges(
     connection: &Connection,
     nodes: &[LinkGraphNode],
-) -> Result<(Vec<LinkGraphEdge>, bool), CoreError> {
+) -> Result<(Vec<LinkGraphEdge>, bool, usize), CoreError> {
     if nodes.len() < 2 {
-        return Ok((Vec::new(), false));
+        return Ok((Vec::new(), false, 0));
     }
     let selected_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
     let mut edges = Vec::new();
@@ -492,11 +518,12 @@ fn load_graph_edges(
             .then_with(|| left.source_id.cmp(&right.source_id))
             .then_with(|| left.target_id.cmp(&right.target_id))
     });
-    let truncated = edges.len() > MAX_GRAPH_EDGES;
+    let total_loaded = edges.len();
+    let truncated = total_loaded > MAX_GRAPH_EDGES;
     if truncated {
         edges.truncate(MAX_GRAPH_EDGES);
     }
-    Ok((edges, truncated))
+    Ok((edges, truncated, total_loaded))
 }
 
 /// Runs a bounded undirected BFS from `center_id` up to `max_hops` over `links` indexes.
@@ -573,6 +600,18 @@ fn load_local_graph_nodes(
     });
 
     Ok((nodes, truncated))
+}
+
+/// Builds a comma-separated numbered placeholder list (`?1,?2,...`) of length `count`.
+fn build_numbered_placeholder_list(count: usize) -> String {
+    let mut output = String::with_capacity(count.saturating_mul(4));
+    for index in 1..=count {
+        if index > 1 {
+            output.push(',');
+        }
+        let _ = write!(output, "?{index}");
+    }
+    output
 }
 
 /// Builds a comma-separated placeholder list (`?,?,...`) of length `count`.

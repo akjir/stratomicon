@@ -1,0 +1,389 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+/**
+ * Toolbar, `WindowShell` header, degraded-index banner, and empty-state overlay builders and
+ * synchronizers for the optional Core `app-graph` Tile Window.
+ */
+
+import { MAX_LOCAL_HOPS, MIN_LOCAL_HOPS, hasActiveGraphFilters } from "./graph_state.js";
+
+/** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
+/** @typedef {import("./graph_state.js").GraphWindowState} GraphWindowState */
+
+/**
+ * @typedef {{
+ *   centerPillElement: HTMLSpanElement,
+ *   fitButtonElement: HTMLButtonElement,
+ *   followButtonElement: HTMLButtonElement,
+ *   globalButtonElement: HTMLButtonElement,
+ *   hopsSelectElement: HTMLSelectElement,
+ *   localButtonElement: HTMLButtonElement,
+ *   localControlsElement: HTMLDivElement,
+ *   pauseButtonElement: HTMLButtonElement,
+ *   refreshButtonElement: HTMLButtonElement,
+ *   statusElement: HTMLDivElement,
+ *   toolbarElement: HTMLDivElement,
+ *   zoomInButtonElement: HTMLButtonElement,
+ *   zoomOutButtonElement: HTMLButtonElement,
+ * }} GraphToolbarElements
+ */
+
+/**
+ * Builds the top toolbar DOM controls for one `app-graph:graph` window.
+ * @param {Document} documentObject DOM factory.
+ * @returns {GraphToolbarElements}
+ */
+export function buildToolbarElements(documentObject) {
+    const toolbarElement = documentObject.createElement("div");
+    toolbarElement.className = "app-graph-toolbar";
+
+    const modeGroup = documentObject.createElement("div");
+    modeGroup.className = "app-graph-segmented";
+    modeGroup.setAttribute("role", "group");
+    modeGroup.setAttribute("aria-label", "Graph mode");
+
+    const globalButtonElement = documentObject.createElement("button");
+    globalButtonElement.type = "button";
+    globalButtonElement.className = "app-graph-mode-btn";
+    globalButtonElement.textContent = "Global";
+
+    const localButtonElement = documentObject.createElement("button");
+    localButtonElement.type = "button";
+    localButtonElement.className = "app-graph-mode-btn";
+    localButtonElement.textContent = "Local";
+
+    modeGroup.append(globalButtonElement, localButtonElement);
+
+    const localControlsElement = documentObject.createElement("div");
+    localControlsElement.className = "app-graph-local-controls";
+
+    const hopsSelectElement = documentObject.createElement("select");
+    hopsSelectElement.className = "select-input app-graph-hops-select";
+    hopsSelectElement.setAttribute("aria-label", "Local hop depth");
+    for (let hops = MIN_LOCAL_HOPS; hops <= MAX_LOCAL_HOPS; hops += 1) {
+        const option = documentObject.createElement("option");
+        option.value = String(hops);
+        option.textContent = hops === 1 ? "1 hop" : `${hops} hops`;
+        hopsSelectElement.appendChild(option);
+    }
+
+    const followButtonElement = documentObject.createElement("button");
+    followButtonElement.type = "button";
+    followButtonElement.className = "btn btn-xs";
+    followButtonElement.textContent = "Following focused";
+
+    const centerPillElement = documentObject.createElement("span");
+    centerPillElement.className = "app-graph-center-pill";
+    centerPillElement.hidden = true;
+
+    localControlsElement.append(hopsSelectElement, followButtonElement, centerPillElement);
+
+    const actionsGroup = documentObject.createElement("div");
+    actionsGroup.className = "app-graph-toolbar-actions";
+
+    const fitButtonElement = createToolbarButton(documentObject, "Fit", "Fit graph to window");
+    const zoomInButtonElement = createToolbarButton(documentObject, "+", "Zoom in");
+    const zoomOutButtonElement = createToolbarButton(documentObject, "-", "Zoom out");
+    const pauseButtonElement = createToolbarButton(
+        documentObject,
+        "Pause",
+        "Pause or resume layout physics"
+    );
+    const refreshButtonElement = createToolbarButton(
+        documentObject,
+        "Refresh",
+        "Reload graph from index"
+    );
+
+    actionsGroup.append(
+        fitButtonElement,
+        zoomInButtonElement,
+        zoomOutButtonElement,
+        pauseButtonElement,
+        refreshButtonElement
+    );
+
+    const statusElement = documentObject.createElement("div");
+    statusElement.className = "app-graph-toolbar-status";
+
+    toolbarElement.append(modeGroup, localControlsElement, actionsGroup, statusElement);
+
+    return {
+        centerPillElement,
+        fitButtonElement,
+        followButtonElement,
+        globalButtonElement,
+        hopsSelectElement,
+        localButtonElement,
+        localControlsElement,
+        pauseButtonElement,
+        refreshButtonElement,
+        statusElement,
+        toolbarElement,
+        zoomInButtonElement,
+        zoomOutButtonElement,
+    };
+}
+
+/**
+ * Synchronizes the degraded-index recovery banner for one Graph pane.
+ * @param {{
+ *   bannerElement: HTMLDivElement,
+ *   degradedMessage: string | null,
+ *   documentObject: Document,
+ *   onRebuildIndex: () => void,
+ * }} options Banner sync inputs.
+ */
+export function syncDegradedBanner(options) {
+    const { bannerElement, degradedMessage, documentObject, onRebuildIndex } = options;
+    if (degradedMessage === null) {
+        bannerElement.hidden = true;
+        bannerElement.replaceChildren();
+        return;
+    }
+    const messageSpan = documentObject.createElement("span");
+    messageSpan.textContent = degradedMessage;
+
+    const rebuildButton = documentObject.createElement("button");
+    rebuildButton.type = "button";
+    rebuildButton.className = "btn btn-xs";
+    rebuildButton.textContent = "Rebuild index";
+    rebuildButton.addEventListener("click", onRebuildIndex);
+
+    bannerElement.replaceChildren(messageSpan, rebuildButton);
+    bannerElement.hidden = false;
+}
+
+/**
+ * Synchronizes the empty/error overlay covering the canvas stage when no nodes can be rendered.
+ * @param {{
+ *   centerEntityId: string | null,
+ *   documentObject: Document,
+ *   emptyOverlayElement: HTMLDivElement,
+ *   hasVault: boolean,
+ *   loadErrorMessage: string | null,
+ *   onResetFilters: () => void,
+ *   onRetryOrSwitchGlobal: () => void,
+ *   onSwitchToGlobal: () => void,
+ *   state: GraphWindowState,
+ *   viewModel: GraphViewModel,
+ * }} options Overlay sync inputs.
+ */
+export function syncEmptyOverlay(options) {
+    const {
+        centerEntityId,
+        documentObject,
+        emptyOverlayElement,
+        hasVault,
+        loadErrorMessage,
+        onResetFilters,
+        onRetryOrSwitchGlobal,
+        onSwitchToGlobal,
+        state,
+        viewModel,
+    } = options;
+
+    if (!hasVault) {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+            actionLabel: null,
+            copy: "Open a vault to explore document links and neighborhoods.",
+            onAction: null,
+            title: "No vault open",
+        });
+        return;
+    }
+
+    if (loadErrorMessage !== null) {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+            actionLabel: state.mode === "local" ? "Switch to global graph" : "Retry",
+            copy: loadErrorMessage,
+            onAction: onRetryOrSwitchGlobal,
+            title: "Graph unavailable",
+        });
+        return;
+    }
+
+    if (state.mode === "local" && centerEntityId === null) {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+            actionLabel: "Switch to global graph",
+            copy: "Focus a document in another window to inspect its local N-hop link neighborhood.",
+            onAction: onSwitchToGlobal,
+            title: "No focused document",
+        });
+        return;
+    }
+
+    if (viewModel.facets.totalNodeCount === 0) {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+            actionLabel: null,
+            copy: "Create or index .nom documents in this vault to populate the graph.",
+            onAction: null,
+            title: "No indexed documents",
+        });
+        return;
+    }
+
+    if (viewModel.nodes.length === 0) {
+        renderEmptyOverlay(documentObject, emptyOverlayElement, {
+            actionLabel: hasActiveGraphFilters(state) ? "Reset filters" : null,
+            copy: "No documents match the current search, facet, or group visibility filters.",
+            onAction: onResetFilters,
+            title: "No matching documents",
+        });
+        return;
+    }
+
+    emptyOverlayElement.hidden = true;
+    emptyOverlayElement.replaceChildren();
+}
+
+/**
+ * Synchronizes toolbar controls and tabular node/edge counts without duplicating the header
+ * `Truncated` badge.
+ * @param {{
+ *   activeEntity: Readonly<ShellActiveEntityInfo> | null,
+ *   centerEntityId: string | null,
+ *   documentObject: Document,
+ *   paused: boolean,
+ *   state: GraphWindowState,
+ *   toolbar: GraphToolbarElements,
+ *   viewModel: GraphViewModel,
+ * }} options Toolbar sync inputs.
+ */
+export function syncToolbarState(options) {
+    const { activeEntity, centerEntityId, documentObject, paused, state, toolbar, viewModel } =
+        options;
+    const isLocal = state.mode === "local";
+    toolbar.globalButtonElement.classList.toggle("is-active", !isLocal);
+    toolbar.globalButtonElement.setAttribute("aria-pressed", String(!isLocal));
+    toolbar.localButtonElement.classList.toggle("is-active", isLocal);
+    toolbar.localButtonElement.setAttribute("aria-pressed", String(isLocal));
+
+    toolbar.localControlsElement.hidden = !isLocal;
+    toolbar.hopsSelectElement.value = String(state.localHops);
+    toolbar.followButtonElement.textContent = state.followFocused
+        ? "Following focused"
+        : "Pinned center";
+    toolbar.followButtonElement.setAttribute("aria-pressed", String(state.followFocused));
+
+    const centerNode =
+        centerEntityId !== null ? viewModel.snapshotNodeById.get(centerEntityId) ?? null : null;
+    if (centerNode) {
+        toolbar.centerPillElement.hidden = false;
+        toolbar.centerPillElement.textContent = centerNode.displayLabel;
+        toolbar.centerPillElement.title = centerNode.relativePath;
+    } else if (centerEntityId !== null && activeEntity?.entityId === centerEntityId) {
+        toolbar.centerPillElement.hidden = false;
+        toolbar.centerPillElement.textContent = activeEntity.title ?? centerEntityId;
+        toolbar.centerPillElement.title = activeEntity.relativePath ?? centerEntityId;
+    } else {
+        toolbar.centerPillElement.hidden = true;
+        toolbar.centerPillElement.textContent = "";
+    }
+
+    toolbar.pauseButtonElement.textContent = paused ? "Resume" : "Pause";
+    toolbar.pauseButtonElement.setAttribute("aria-pressed", String(paused));
+
+    const visibleNodes = viewModel.nodes.length;
+    const totalNodes = viewModel.facets.totalNodeCount;
+    const visibleEdges = viewModel.edges.length;
+    const summarySpan = documentObject.createElement("span");
+    summarySpan.textContent =
+        visibleNodes === totalNodes
+            ? `${visibleNodes} nodes · ${visibleEdges} edges`
+            : `${visibleNodes}/${totalNodes} nodes · ${visibleEdges} edges`;
+    summarySpan.title = viewModel.facets.truncated
+        ? `Showing ${visibleNodes} of ${totalNodes} indexed documents (capped)`
+        : "";
+    toolbar.statusElement.replaceChildren(summarySpan);
+}
+
+/**
+ * Synchronizes the `WindowShell` title, subtitle, and authoritative header badge.
+ * @param {{
+ *   activeEntity: Readonly<ShellActiveEntityInfo> | null,
+ *   centerEntityId: string | null,
+ *   state: GraphWindowState,
+ *   viewModel: GraphViewModel,
+ *   windowShell: WindowShellApi,
+ * }} options Header sync inputs.
+ */
+export function syncWindowHeaderState(options) {
+    const { activeEntity, centerEntityId, state, viewModel, windowShell } = options;
+    if (state.mode === "local") {
+        const centerNode =
+            centerEntityId !== null ? viewModel.snapshotNodeById.get(centerEntityId) ?? null : null;
+        const centerTitle =
+            centerNode?.displayLabel ??
+            (centerEntityId !== null && activeEntity?.entityId === centerEntityId
+                ? activeEntity.title ?? centerEntityId
+                : centerEntityId);
+        const hopSuffix = state.localHops === 1 ? "1 hop" : `${state.localHops} hops`;
+        windowShell.setTitle("Local graph");
+        windowShell.setSubtitle(
+            centerTitle ? `${centerTitle} · ${hopSuffix}` : "No active document"
+        );
+        if (viewModel.facets.truncated) {
+            windowShell.setHeaderBadge("Truncated", "warn");
+        } else {
+            windowShell.setHeaderBadge(state.followFocused ? "Following" : "Pinned", "info");
+        }
+        return;
+    }
+
+    windowShell.setTitle("Graph");
+    windowShell.setSubtitle("Global");
+    if (viewModel.facets.truncated) {
+        windowShell.setHeaderBadge("Truncated", "warn");
+    } else {
+        windowShell.setHeaderBadge(null);
+    }
+}
+
+/**
+ * Creates a compact toolbar button element with accessible title.
+ * @param {Document} documentObject DOM factory.
+ * @param {string} label Visible label.
+ * @param {string} ariaLabel Accessible label.
+ * @returns {HTMLButtonElement}
+ */
+function createToolbarButton(documentObject, label, ariaLabel) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "btn btn-xs";
+    button.textContent = label;
+    button.title = ariaLabel;
+    button.setAttribute("aria-label", ariaLabel);
+    return button;
+}
+
+/**
+ * Populates the stage empty-state overlay with safe text nodes and an optional action button.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLDivElement} emptyOverlayElement Overlay container.
+ * @param {{ actionLabel: string | null, copy: string, onAction: (() => void) | null, title: string }} config Overlay content.
+ */
+function renderEmptyOverlay(documentObject, emptyOverlayElement, config) {
+    const titleElement = documentObject.createElement("div");
+    titleElement.className = "app-graph-empty-title";
+    titleElement.textContent = config.title;
+
+    const copyElement = documentObject.createElement("p");
+    copyElement.className = "app-graph-empty-copy";
+    copyElement.textContent = config.copy;
+
+    /** @type {Array<HTMLElement>} */
+    const children = [titleElement, copyElement];
+    if (config.actionLabel && typeof config.onAction === "function") {
+        const actionButton = documentObject.createElement("button");
+        actionButton.type = "button";
+        actionButton.className = "btn btn-sm";
+        actionButton.textContent = config.actionLabel;
+        actionButton.addEventListener("click", config.onAction);
+        children.push(actionButton);
+    }
+
+    emptyOverlayElement.replaceChildren(...children);
+    emptyOverlayElement.hidden = false;
+}

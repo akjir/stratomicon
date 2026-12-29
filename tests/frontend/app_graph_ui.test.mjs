@@ -140,6 +140,9 @@ function createRecordingCanvas2dContext() {
             moveTo(...args) {
                 calls.push(["moveTo", ...args]);
             },
+            quadraticCurveTo(...args) {
+                calls.push(["quadraticCurveTo", ...args]);
+            },
             restore() {
                 calls.push(["restore"]);
             },
@@ -153,7 +156,7 @@ function createRecordingCanvas2dContext() {
                 calls.push(["setTransform", ...args]);
             },
             stroke() {
-                calls.push(["stroke"]);
+                calls.push(["stroke", this.lineWidth, this.strokeStyle]);
             },
             strokeStyle: "",
             textAlign: "left",
@@ -1119,4 +1122,288 @@ test("Shell host active-entity tracking stays pinned when focus moves to non-ent
     focusedWindowId = "graph-1";
     actions.pruneClosedWindowActiveEntities();
     assert.equal(actions.getActiveEntity()?.entityId, "4aLpHa0001");
+});
+
+test("app-graph hides tooltip on wheel zoom, preserves custom group builder input, avoids duplicate Truncated badge, draws curved bidirectional/weighted edges, and trims after 15s hidden", async (t) => {
+    const scheduledTimers = new Map();
+    let nextTimerId = 1;
+
+    const bidirectionalGraph = {
+        centerEntityId: null,
+        edges: [
+            {
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetId: "4bEtA00002",
+                weight: 6,
+            },
+            {
+                hasFieldRef: true,
+                hasInline: false,
+                sourceId: "4bEtA00002",
+                targetId: "4aLpHa0001",
+                weight: 1,
+            },
+            {
+                hasFieldRef: false,
+                hasInline: true,
+                sourceId: "4aLpHa0001",
+                targetId: "4sTuB00003",
+                weight: 1,
+            },
+        ],
+        indexStatus: "current",
+        maxHops: null,
+        nodes: [
+            {
+                blockCount: 3,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id: "4aLpHa0001",
+                incomingLinkCount: 1,
+                outgoingLinkCount: 7,
+                relativePath: "alpha.nom",
+                titlePlain: "Alpha",
+            },
+            {
+                blockCount: 2,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id: "4bEtA00002",
+                incomingLinkCount: 6,
+                outgoingLinkCount: 1,
+                relativePath: "beta.nom",
+                titlePlain: "Beta",
+            },
+            {
+                blockCount: 0,
+                directive: "document",
+                fields: [],
+                hopDistance: null,
+                id: "4sTuB00003",
+                incomingLinkCount: 1,
+                outgoingLinkCount: 0,
+                relativePath: "stub.nom",
+                titlePlain: "Stub",
+            },
+        ],
+        totalEdgeCount: 3,
+        totalEntityCount: 500,
+        truncated: true,
+        unresolvedLinkCount: 0,
+    };
+
+    const harness = createFakeGraphHarness({
+        graphResponder: async () => bidirectionalGraph,
+    });
+    harness.context.globalObject.setTimeout = (callback, delayMs) => {
+        const id = nextTimerId;
+        nextTimerId += 1;
+        scheduledTimers.set(id, { callback, delayMs });
+        return id;
+    };
+    harness.context.globalObject.clearTimeout = (id) => {
+        scheduledTimers.delete(id);
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-v05-1");
+    await flushMicrotasks();
+
+    // 1. Truncated badge appears in window header only, not duplicated inside toolbar status.
+    assert.equal(mounted.headerState.badge?.text, "Truncated");
+    const statusBar = findAllDescendants(
+        mounted.container,
+        (element) => element.className === "app-graph-toolbar-status"
+    )[0];
+    assert.ok(statusBar);
+    const duplicateStatusBadges = findAllDescendants(
+        statusBar,
+        (element) => String(element.className).includes("app-graph-badge")
+    );
+    assert.equal(
+        duplicateStatusBadges.length,
+        0,
+        "Truncated badge must live only in the window header, not duplicated in the toolbar status"
+    );
+
+    // 2. Bidirectional edges emit quadraticCurveTo while unidirectional edges emit lineTo,
+    // and weight-6 edges stroke with a wider lineWidth than weight-1 edges.
+    const calls = harness.recording2d.calls;
+    const curveCalls = calls.filter((entry) => entry[0] === "quadraticCurveTo");
+    const lineCalls = calls.filter((entry) => entry[0] === "lineTo");
+    assert.ok(
+        curveCalls.length >= 2,
+        `Mutual bidirectional edges must draw curved arcs (saw ${curveCalls.length} quadraticCurveTo calls)`
+    );
+    assert.ok(lineCalls.length >= 1, "Unidirectional edge must still draw straight lineTo segments");
+    const strokeWidths = calls
+        .filter((entry) => entry[0] === "stroke" && typeof entry[1] === "number")
+        .map((entry) => entry[1]);
+    const uniqueEdgeWidths = new Set(strokeWidths.filter((width) => width > 0 && width < 4));
+    assert.ok(
+        uniqueEdgeWidths.size >= 2,
+        "Weighted edges (weight 6 vs weight 1) must draw in distinct stroke width tiers"
+    );
+
+    // 3. Wheel zoom must hide active hover tooltip immediately.
+    const canvas = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "CANVAS"
+    )[0];
+    const tooltip = findAllDescendants(
+        mounted.container,
+        (element) => element.className === "app-graph-tooltip"
+    )[0];
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    const hubButton = findAllDescendants(
+        inspectorRoot,
+        (element) => element.className === "app-graph-neighbor-btn"
+    )[0];
+    assert.ok(canvas && tooltip && hubButton);
+    hubButton.dispatchEvent({ type: "click" });
+    // Centering places the selected node at the default viewport center (320, 180).
+    canvas.dispatchEvent({
+        clientX: 320,
+        clientY: 180,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(tooltip.hidden, false, "Hovering centered node must show tooltip");
+    canvas.dispatchEvent({
+        clientX: 320,
+        clientY: 180,
+        deltaMode: 0,
+        deltaY: -120,
+        preventDefault() {},
+        type: "wheel",
+    });
+    assert.equal(tooltip.hidden, true, "Wheel zoom must hide active hover tooltip immediately");
+
+    // 4. Typing in Search must preserve Custom Group builder DOM and draft input value.
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const builderInputBefore = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Group match value"
+    )[0];
+    const searchInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
+    )[0];
+    assert.ok(builderInputBefore && searchInput);
+    builderInputBefore.value = "project/alpha";
+    searchInput.value = "Alpha";
+    searchInput.dispatchEvent({ type: "input" });
+    const builderInputAfter = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Group match value"
+    )[0];
+    assert.ok(
+        builderInputAfter === builderInputBefore,
+        "Search input update must preserve Custom Group builder input element identity"
+    );
+    assert.equal(
+        builderInputAfter.value,
+        "project/alpha",
+        "Search input update must not wipe unsaved Custom Group builder text"
+    );
+
+    // Submitting an invalid tag rule must preserve the draft input so the user can edit it.
+    const builderForm = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-group-builder"
+    )[0];
+    const criterionSelect = findAllDescendants(
+        builderForm,
+        (element) => element.getAttribute?.("aria-label") === "Group criterion"
+    )[0];
+    assert.ok(builderForm && criterionSelect);
+    criterionSelect.value = "tag";
+    criterionSelect.dispatchEvent({ type: "change" });
+    builderInputAfter.value = "###";
+    builderForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+    assert.equal(
+        builderInputAfter.value,
+        "###",
+        "Rejected custom group submission must preserve draft input instead of clearing it"
+    );
+
+    // Wheel zooming at an off-node cursor point must clear stale hover state on the canvas.
+    canvas.dispatchEvent({
+        clientX: 320,
+        clientY: 180,
+        pointerId: 1,
+        pointerType: "mouse",
+        type: "pointermove",
+    });
+    assert.equal(canvas.classList.contains("is-hovering-node"), true);
+    canvas.dispatchEvent({
+        clientX: 8,
+        clientY: 8,
+        deltaMode: 0,
+        deltaY: 120,
+        preventDefault() {},
+        type: "wheel",
+    });
+    assert.equal(
+        canvas.classList.contains("is-hovering-node"),
+        false,
+        "Wheel zoom at empty canvas coordinates must clear stale hover class"
+    );
+
+    // 5. Hiding tile schedules 15s grace memory trim releasing canvas backing store, and restores cleanly.
+    assert.equal(canvas.width, 640);
+    assert.equal(canvas.height, 360);
+    scheduledTimers.clear();
+    mounted.container.dispatchEvent({
+        detail: { visible: false },
+        type: "stratomicon:tile-visibility",
+    });
+    const trimTimerEntry = [...scheduledTimers.entries()].find(
+        ([, entry]) => entry.delayMs === 15000
+    );
+    assert.ok(trimTimerEntry, "Hiding tile must schedule a 15s hidden-tile memory trim timer");
+
+    // Re-showing before 15s cancels the trim timer without blanking the canvas.
+    mounted.container.dispatchEvent({
+        detail: { visible: true },
+        type: "stratomicon:tile-visibility",
+    });
+    assert.equal(
+        scheduledTimers.has(trimTimerEntry[0]),
+        false,
+        "Re-showing tile before 15s must cancel pending trim timer"
+    );
+    assert.equal(canvas.width, 640);
+
+    // Hiding again and letting the 15s timer fire trims canvas backing store to 0x0.
+    mounted.container.dispatchEvent({
+        detail: { visible: false },
+        type: "stratomicon:tile-visibility",
+    });
+    const secondTrimEntry = [...scheduledTimers.entries()].find(
+        ([, entry]) => entry.delayMs === 15000
+    );
+    assert.ok(secondTrimEntry);
+    scheduledTimers.delete(secondTrimEntry[0]);
+    secondTrimEntry[1].callback();
+    assert.equal(canvas.width, 0, "15s hidden-tile trim must release canvas backing width");
+    assert.equal(canvas.height, 0, "15s hidden-tile trim must release canvas backing height");
+
+    // Becoming visible restores canvas backing dimensions cleanly.
+    mounted.container.dispatchEvent({
+        detail: { visible: true },
+        type: "stratomicon:tile-visibility",
+    });
+    assert.equal(canvas.width, 640, "Restoring trimmed tile must reallocate canvas width");
+    assert.equal(canvas.height, 360, "Restoring trimmed tile must reallocate canvas height");
 });

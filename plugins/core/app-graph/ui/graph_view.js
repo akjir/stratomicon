@@ -4,63 +4,66 @@
 /**
  * Multi-window `app-graph:graph` Tile Window controller coordinating global vault graphs,
  * local N-hop neighborhood graphs synced to the focused document (`shell:active-entity-changed`),
- * Left/Right `WindowShell` drawers, interactive Canvas 2D rendering, context menus,
- * Undo Close / workspace state persistence, and debounced reactive `CoreEvent` updates.
+ * Left/Right `WindowShell` drawers, interactive Canvas 2D rendering, context menus, `15s`
+ * hidden-tile memory trimming, Undo Close / workspace state persistence, and debounced
+ * reactive `CoreEvent` updates.
  */
 
 import { createGraphCanvasController } from "./graph_canvas.js";
-import { renderFiltersAndGroupsDrawer, renderInspectorDrawer } from "./graph_drawers.js";
+import { renderFiltersAndGroupsDrawer } from "./graph_drawer_filters.js";
+import { renderInspectorDrawer } from "./graph_drawer_inspector.js";
 import {
     APP_GRAPH_WINDOW_TYPE_ID,
     MAX_COLOR_GROUPS,
-    MAX_LOCAL_HOPS,
-    MIN_LOCAL_HOPS,
     buildGraphViewModel,
     clampLocalHops,
     createColorGroupRule,
     createDefaultWindowState,
-    hasActiveGraphFilters,
     normalizeWindowState,
     resetGraphFilters,
     serializeWindowState,
 } from "./graph_model.js";
 import { GRAPH_COLOR_SLOTS, readGraphThemePalette } from "./graph_theme.js";
+import {
+    buildToolbarElements,
+    syncDegradedBanner,
+    syncEmptyOverlay,
+    syncToolbarState,
+    syncWindowHeaderState,
+} from "./graph_toolbar.js";
 
 /** @typedef {import("./graph_model.js").GraphPreferences} GraphPreferences */
 /** @typedef {import("./graph_model.js").GraphViewModel} GraphViewModel */
 /** @typedef {import("./graph_model.js").GraphViewNode} GraphViewNode */
 /** @typedef {import("./graph_model.js").GraphWindowState} GraphWindowState */
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
+/** @typedef {import("./graph_toolbar.js").GraphToolbarElements} GraphToolbarElements */
 
 const EVENT_REFRESH_DEBOUNCE_MS = 140;
 const GRAPH_SELECT_FIELDS = Object.freeze(["tags"]);
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 
 /**
  * @typedef {{
  *   activeCenterEntityId: string | null,
  *   bannerElement: HTMLDivElement,
  *   canvasController: ReturnType<typeof createGraphCanvasController>,
- *   centerPillElement: HTMLSpanElement,
  *   container: HTMLElement,
  *   degradedMessage: string | null,
  *   disposePane: () => void,
  *   disposers: Array<() => void>,
  *   emptyOverlayElement: HTMLDivElement,
  *   filtersDrawerContainer: HTMLElement | null,
- *   followButtonElement: HTMLButtonElement,
- *   globalButtonElement: HTMLButtonElement,
- *   hopsSelectElement: HTMLSelectElement,
+ *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   inspectorDrawerContainer: HTMLElement | null,
+ *   isTileHidden: boolean,
  *   loadErrorMessage: string | null,
  *   loadGeneration: number,
- *   localButtonElement: HTMLButtonElement,
- *   localControlsElement: HTMLDivElement,
- *   pauseButtonElement: HTMLButtonElement,
  *   rawGraph: LinkGraph | null,
  *   rootElement: HTMLDivElement,
  *   stageElement: HTMLDivElement,
  *   state: GraphWindowState,
- *   statusElement: HTMLDivElement,
+ *   toolbar: GraphToolbarElements,
  *   viewModel: GraphViewModel,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -95,10 +98,35 @@ export function createGraphWorkspaceController(options) {
     /** @type {ReturnType<typeof setTimeout> | null} */
     let refreshTimerId = null;
 
+    const scheduleTimeout = (callback, delayMs) => {
+        if (typeof globalObject?.setTimeout === "function") {
+            return globalObject.setTimeout(callback, delayMs);
+        }
+        return setTimeout(callback, delayMs);
+    };
+
+    const cancelTimeout = (timerId) => {
+        if (timerId === null) {
+            return;
+        }
+        if (typeof globalObject?.clearTimeout === "function") {
+            globalObject.clearTimeout(timerId);
+            return;
+        }
+        clearTimeout(timerId);
+    };
+
     const clearRefreshTimer = () => {
         if (refreshTimerId !== null) {
-            clearTimeout(refreshTimerId);
+            cancelTimeout(refreshTimerId);
             refreshTimerId = null;
+        }
+    };
+
+    const clearPaneHiddenTrimTimer = (pane) => {
+        if (pane.hiddenTileTrimTimerId !== null) {
+            cancelTimeout(pane.hiddenTileTrimTimerId);
+            pane.hiddenTileTrimTimerId = null;
         }
     };
 
@@ -123,8 +151,7 @@ export function createGraphWorkspaceController(options) {
         if (!node || typeof node.id !== "string" || node.id.length === 0) {
             return;
         }
-        const snippet = `[[${node.id}]]`;
-        void shell.copyText(snippet).then((copied) => {
+        void shell.copyText(`[[${node.id}]]`).then((copied) => {
             if (!disposed && copied) {
                 shell.notify("Copied document interlink.", "info");
             }
@@ -239,215 +266,63 @@ export function createGraphWorkspaceController(options) {
         shell.showContextMenu(clientX, clientY, items);
     };
 
-    const syncWindowHeader = (pane) => {
-        const windowShell = pane.windowShell;
-        if (pane.state.mode === "local") {
-            const centerId = resolveEffectiveCenterId(pane);
-            const centerNode =
-                centerId !== null ? pane.viewModel.snapshotNodeById.get(centerId) ?? null : null;
-            const centerTitle =
-                centerNode?.displayLabel ??
-                (centerId !== null && activeEntity?.entityId === centerId
-                    ? activeEntity.title ?? centerId
-                    : centerId);
-            const hopSuffix =
-                pane.state.localHops === 1 ? "1 hop" : `${pane.state.localHops} hops`;
-            windowShell.setTitle("Local graph");
-            windowShell.setSubtitle(
-                centerTitle ? `${centerTitle} · ${hopSuffix}` : "No active document"
-            );
-            if (pane.viewModel.facets.truncated) {
-                windowShell.setHeaderBadge("Truncated", "warn");
-            } else {
-                windowShell.setHeaderBadge(
-                    pane.state.followFocused ? "Following" : "Pinned",
-                    "info"
-                );
-            }
-            return;
-        }
-
-        windowShell.setTitle("Graph");
-        windowShell.setSubtitle("Global");
-        if (pane.viewModel.facets.truncated) {
-            windowShell.setHeaderBadge("Truncated", "warn");
-        } else {
-            windowShell.setHeaderBadge(null);
-        }
-    };
-
-    const syncToolbar = (pane) => {
-        const isLocal = pane.state.mode === "local";
-        pane.globalButtonElement.classList.toggle("is-active", !isLocal);
-        pane.globalButtonElement.setAttribute("aria-pressed", String(!isLocal));
-        pane.localButtonElement.classList.toggle("is-active", isLocal);
-        pane.localButtonElement.setAttribute("aria-pressed", String(isLocal));
-
-        pane.localControlsElement.hidden = !isLocal;
-        pane.hopsSelectElement.value = String(pane.state.localHops);
-        pane.followButtonElement.textContent = pane.state.followFocused
-            ? "Following focused"
-            : "Pinned center";
-        pane.followButtonElement.setAttribute("aria-pressed", String(pane.state.followFocused));
-
-        const centerId = resolveEffectiveCenterId(pane);
-        const centerNode =
-            centerId !== null ? pane.viewModel.snapshotNodeById.get(centerId) ?? null : null;
-        if (centerNode) {
-            pane.centerPillElement.hidden = false;
-            pane.centerPillElement.textContent = centerNode.displayLabel;
-            pane.centerPillElement.title = centerNode.relativePath;
-        } else if (centerId !== null && activeEntity?.entityId === centerId) {
-            pane.centerPillElement.hidden = false;
-            pane.centerPillElement.textContent = activeEntity.title ?? centerId;
-            pane.centerPillElement.title = activeEntity.relativePath ?? centerId;
-        } else {
-            pane.centerPillElement.hidden = true;
-            pane.centerPillElement.textContent = "";
-        }
-
-        const paused = pane.canvasController.isPaused();
-        pane.pauseButtonElement.textContent = paused ? "Resume" : "Pause";
-        pane.pauseButtonElement.setAttribute("aria-pressed", String(paused));
-
-        const visibleNodes = pane.viewModel.nodes.length;
-        const totalNodes = pane.viewModel.facets.totalNodeCount;
-        const visibleEdges = pane.viewModel.edges.length;
-        const summarySpan = documentObject.createElement("span");
-        summarySpan.textContent =
-            visibleNodes === totalNodes
-                ? `${visibleNodes} nodes · ${visibleEdges} edges`
-                : `${visibleNodes}/${totalNodes} nodes · ${visibleEdges} edges`;
-
-        /** @type {Array<HTMLElement>} */
-        const statusChildren = [summarySpan];
-        if (pane.viewModel.facets.truncated) {
-            const truncatedBadge = documentObject.createElement("span");
-            truncatedBadge.className = "app-graph-badge is-warn";
-            truncatedBadge.textContent = "Truncated";
-            statusChildren.push(truncatedBadge);
-        }
-        pane.statusElement.replaceChildren(...statusChildren);
-    };
-
-    const syncBanner = (pane) => {
-        if (pane.degradedMessage === null) {
-            pane.bannerElement.hidden = true;
-            pane.bannerElement.replaceChildren();
-            return;
-        }
-        const messageSpan = documentObject.createElement("span");
-        messageSpan.textContent = pane.degradedMessage;
-
-        const rebuildButton = documentObject.createElement("button");
-        rebuildButton.type = "button";
-        rebuildButton.className = "btn btn-xs";
-        rebuildButton.textContent = "Rebuild index";
-        rebuildButton.addEventListener("click", () => {
-            void shell.rebuildIndex().then(() => {
-                if (!disposed && openWindows.has(pane.windowId)) {
-                    void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
-                }
-            });
+    const syncPaneChrome = (pane) => {
+        const centerEntityId = resolveEffectiveCenterId(pane);
+        syncWindowHeaderState({
+            activeEntity,
+            centerEntityId,
+            state: pane.state,
+            viewModel: pane.viewModel,
+            windowShell: pane.windowShell,
         });
-
-        pane.bannerElement.replaceChildren(messageSpan, rebuildButton);
-        pane.bannerElement.hidden = false;
-    };
-
-    const syncEmptyOverlay = (pane) => {
-        const hasVault = shell.getVaultSnapshot() !== null;
-        if (!hasVault) {
-            renderEmptyOverlay(pane, {
-                actionLabel: null,
-                copy: "Open a vault to explore document links and neighborhoods.",
-                onAction: null,
-                title: "No vault open",
-            });
-            return;
-        }
-
-        if (pane.loadErrorMessage !== null) {
-            renderEmptyOverlay(pane, {
-                actionLabel: pane.state.mode === "local" ? "Switch to global graph" : "Retry",
-                copy: pane.loadErrorMessage,
-                onAction: () => {
-                    if (pane.state.mode === "local") {
-                        pane.state.mode = "global";
-                        pane.loadErrorMessage = null;
-                        onStateChanged();
+        syncToolbarState({
+            activeEntity,
+            centerEntityId,
+            documentObject,
+            paused: pane.canvasController.isPaused(),
+            state: pane.state,
+            toolbar: pane.toolbar,
+            viewModel: pane.viewModel,
+        });
+        syncDegradedBanner({
+            bannerElement: pane.bannerElement,
+            degradedMessage: pane.degradedMessage,
+            documentObject,
+            onRebuildIndex: () => {
+                void shell.rebuildIndex().then(() => {
+                    if (!disposed && openWindows.has(pane.windowId)) {
+                        void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
                     }
-                    void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
-                },
-                title: "Graph unavailable",
-            });
-            return;
-        }
-
-        if (pane.state.mode === "local" && resolveEffectiveCenterId(pane) === null) {
-            renderEmptyOverlay(pane, {
-                actionLabel: "Switch to global graph",
-                copy: "Focus a document in another window to inspect its local N-hop link neighborhood.",
-                onAction: () => {
+                });
+            },
+        });
+        syncEmptyOverlay({
+            centerEntityId,
+            documentObject,
+            emptyOverlayElement: pane.emptyOverlayElement,
+            hasVault: shell.getVaultSnapshot() !== null,
+            loadErrorMessage: pane.loadErrorMessage,
+            onResetFilters: () => {
+                pane.state = resetGraphFilters(pane.state);
+                onStateChanged();
+                recomputeAndRenderPane(pane, { autoFit: true, preservePositions: true });
+            },
+            onRetryOrSwitchGlobal: () => {
+                if (pane.state.mode === "local") {
                     pane.state.mode = "global";
+                    pane.loadErrorMessage = null;
                     onStateChanged();
-                    void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
-                },
-                title: "No focused document",
-            });
-            return;
-        }
-
-        if (pane.viewModel.facets.totalNodeCount === 0) {
-            renderEmptyOverlay(pane, {
-                actionLabel: null,
-                copy: "Create or index .nom documents in this vault to populate the graph.",
-                onAction: null,
-                title: "No indexed documents",
-            });
-            return;
-        }
-
-        if (pane.viewModel.nodes.length === 0) {
-            renderEmptyOverlay(pane, {
-                actionLabel: hasActiveGraphFilters(pane.state) ? "Reset filters" : null,
-                copy: "No documents match the current search, facet, or group visibility filters.",
-                onAction: () => {
-                    pane.state = resetGraphFilters(pane.state);
-                    onStateChanged();
-                    recomputeAndRenderPane(pane, { autoFit: true, preservePositions: true });
-                },
-                title: "No matching documents",
-            });
-            return;
-        }
-
-        pane.emptyOverlayElement.hidden = true;
-        pane.emptyOverlayElement.replaceChildren();
-    };
-
-    const renderEmptyOverlay = (pane, config) => {
-        const titleElement = documentObject.createElement("div");
-        titleElement.className = "app-graph-empty-title";
-        titleElement.textContent = config.title;
-
-        const copyElement = documentObject.createElement("p");
-        copyElement.className = "app-graph-empty-copy";
-        copyElement.textContent = config.copy;
-
-        /** @type {Array<HTMLElement>} */
-        const children = [titleElement, copyElement];
-        if (config.actionLabel && typeof config.onAction === "function") {
-            const actionButton = documentObject.createElement("button");
-            actionButton.type = "button";
-            actionButton.className = "btn btn-sm";
-            actionButton.textContent = config.actionLabel;
-            actionButton.addEventListener("click", config.onAction);
-            children.push(actionButton);
-        }
-
-        pane.emptyOverlayElement.replaceChildren(...children);
-        pane.emptyOverlayElement.hidden = false;
+                }
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+            },
+            onSwitchToGlobal: () => {
+                pane.state.mode = "global";
+                onStateChanged();
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+            },
+            state: pane.state,
+            viewModel: pane.viewModel,
+        });
     };
 
     const syncFiltersDrawer = (pane) => {
@@ -610,10 +485,7 @@ export function createGraphWorkspaceController(options) {
             showLabels: pane.state.showLabels,
         });
 
-        syncWindowHeader(pane);
-        syncToolbar(pane);
-        syncBanner(pane);
-        syncEmptyOverlay(pane);
+        syncPaneChrome(pane);
         syncFiltersDrawer(pane);
         syncInspectorDrawer(pane);
     };
@@ -723,12 +595,76 @@ export function createGraphWorkspaceController(options) {
 
     const scheduleRefreshAll = () => {
         clearRefreshTimer();
-        refreshTimerId = setTimeout(() => {
+        refreshTimerId = scheduleTimeout(() => {
             refreshTimerId = null;
             if (!disposed) {
                 refreshAllOpenWindows({ autoFit: false, preservePositions: true });
             }
         }, EVENT_REFRESH_DEBOUNCE_MS);
+    };
+
+    const bindToolbarEvents = (pane) => {
+        const { disposers: paneDisposers, toolbar } = pane;
+        registerDomListener(paneDisposers, toolbar.globalButtonElement, "click", () => {
+            if (pane.state.mode === "global") {
+                return;
+            }
+            pane.state.mode = "global";
+            onStateChanged();
+            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+        });
+        registerDomListener(paneDisposers, toolbar.localButtonElement, "click", () => {
+            if (pane.state.mode === "local") {
+                return;
+            }
+            pane.state.mode = "local";
+            if (!pane.state.followFocused && pane.state.pinnedCenterEntityId === null) {
+                pane.state.pinnedCenterEntityId =
+                    pane.state.selectedNodeId ?? activeEntity?.entityId ?? null;
+            }
+            onStateChanged();
+            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+        });
+        registerDomListener(paneDisposers, toolbar.hopsSelectElement, "change", () => {
+            const nextHops = clampLocalHops(toolbar.hopsSelectElement.value, pane.state.localHops);
+            if (nextHops === pane.state.localHops) {
+                return;
+            }
+            pane.state.localHops = nextHops;
+            onStateChanged();
+            if (pane.state.mode === "local") {
+                void refreshPaneGraph(pane, { autoFit: true, preservePositions: true });
+            }
+        });
+        registerDomListener(paneDisposers, toolbar.followButtonElement, "click", () => {
+            pane.state.followFocused = !pane.state.followFocused;
+            if (pane.state.followFocused) {
+                pane.state.pinnedCenterEntityId = null;
+            } else {
+                pane.state.pinnedCenterEntityId =
+                    pane.activeCenterEntityId ??
+                    activeEntity?.entityId ??
+                    pane.state.selectedNodeId;
+            }
+            onStateChanged();
+            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
+        });
+        registerDomListener(paneDisposers, toolbar.fitButtonElement, "click", () => {
+            pane.canvasController.fitView();
+        });
+        registerDomListener(paneDisposers, toolbar.zoomInButtonElement, "click", () => {
+            pane.canvasController.zoomIn();
+        });
+        registerDomListener(paneDisposers, toolbar.zoomOutButtonElement, "click", () => {
+            pane.canvasController.zoomOut();
+        });
+        registerDomListener(paneDisposers, toolbar.pauseButtonElement, "click", () => {
+            pane.canvasController.setPaused(!pane.canvasController.isPaused());
+            syncPaneChrome(pane);
+        });
+        registerDomListener(paneDisposers, toolbar.refreshButtonElement, "click", () => {
+            void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
+        });
     };
 
     const mount = (windowContext) => {
@@ -782,7 +718,7 @@ export function createGraphWorkspaceController(options) {
             onOpenNode: openNodeDocument,
             onPhysicsStateChanged: () => {
                 if (pane) {
-                    syncToolbar(pane);
+                    syncPaneChrome(pane);
                 }
             },
             onSelectNode: (nodeId) => {
@@ -801,6 +737,7 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             paneDisposed = true;
+            clearPaneHiddenTrimTimer(pane);
             if (openWindows.get(windowId) === pane) {
                 openWindows.delete(windowId);
             }
@@ -818,98 +755,29 @@ export function createGraphWorkspaceController(options) {
             activeCenterEntityId: null,
             bannerElement,
             canvasController,
-            centerPillElement: toolbar.centerPillElement,
             container,
             degradedMessage: null,
             disposePane,
             disposers: paneDisposers,
             emptyOverlayElement,
             filtersDrawerContainer: null,
-            followButtonElement: toolbar.followButtonElement,
-            globalButtonElement: toolbar.globalButtonElement,
-            hopsSelectElement: toolbar.hopsSelectElement,
+            hiddenTileTrimTimerId: null,
             inspectorDrawerContainer: null,
+            isTileHidden: false,
             loadErrorMessage: null,
             loadGeneration: 0,
-            localButtonElement: toolbar.localButtonElement,
-            localControlsElement: toolbar.localControlsElement,
-            pauseButtonElement: toolbar.pauseButtonElement,
             rawGraph: null,
             rootElement,
             stageElement,
             state: initialState,
-            statusElement: toolbar.statusElement,
+            toolbar,
             viewModel: buildGraphViewModel(null, initialState),
             windowId,
             windowShell,
         };
 
         openWindows.set(windowId, pane);
-
-        registerDomListener(paneDisposers, toolbar.globalButtonElement, "click", () => {
-            if (pane.state.mode === "global") {
-                return;
-            }
-            pane.state.mode = "global";
-            onStateChanged();
-            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
-        });
-
-        registerDomListener(paneDisposers, toolbar.localButtonElement, "click", () => {
-            if (pane.state.mode === "local") {
-                return;
-            }
-            pane.state.mode = "local";
-            if (!pane.state.followFocused && pane.state.pinnedCenterEntityId === null) {
-                pane.state.pinnedCenterEntityId =
-                    pane.state.selectedNodeId ?? activeEntity?.entityId ?? null;
-            }
-            onStateChanged();
-            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
-        });
-
-        registerDomListener(paneDisposers, toolbar.hopsSelectElement, "change", () => {
-            const nextHops = clampLocalHops(toolbar.hopsSelectElement.value, pane.state.localHops);
-            if (nextHops === pane.state.localHops) {
-                return;
-            }
-            pane.state.localHops = nextHops;
-            onStateChanged();
-            if (pane.state.mode === "local") {
-                void refreshPaneGraph(pane, { autoFit: true, preservePositions: true });
-            }
-        });
-
-        registerDomListener(paneDisposers, toolbar.followButtonElement, "click", () => {
-            pane.state.followFocused = !pane.state.followFocused;
-            if (pane.state.followFocused) {
-                pane.state.pinnedCenterEntityId = null;
-            } else {
-                pane.state.pinnedCenterEntityId =
-                    pane.activeCenterEntityId ??
-                    activeEntity?.entityId ??
-                    pane.state.selectedNodeId;
-            }
-            onStateChanged();
-            void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
-        });
-
-        registerDomListener(paneDisposers, toolbar.fitButtonElement, "click", () => {
-            pane.canvasController.fitView();
-        });
-        registerDomListener(paneDisposers, toolbar.zoomInButtonElement, "click", () => {
-            pane.canvasController.zoomIn();
-        });
-        registerDomListener(paneDisposers, toolbar.zoomOutButtonElement, "click", () => {
-            pane.canvasController.zoomOut();
-        });
-        registerDomListener(paneDisposers, toolbar.pauseButtonElement, "click", () => {
-            pane.canvasController.setPaused(!pane.canvasController.isPaused());
-            syncToolbar(pane);
-        });
-        registerDomListener(paneDisposers, toolbar.refreshButtonElement, "click", () => {
-            void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
-        });
+        bindToolbarEvents(pane);
 
         if (typeof windowShell.onCaptureCloseState === "function") {
             paneDisposers.push(
@@ -957,9 +825,21 @@ export function createGraphWorkspaceController(options) {
         }
 
         registerDomListener(paneDisposers, container, "stratomicon:tile-visibility", (event) => {
-            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible;
-            if (typeof visible === "boolean") {
-                pane.canvasController.setVisible(visible);
+            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
+                ?.visible;
+            if (typeof visible !== "boolean") {
+                return;
+            }
+            pane.isTileHidden = !visible;
+            clearPaneHiddenTrimTimer(pane);
+            pane.canvasController.setVisible(visible);
+            if (!visible) {
+                pane.hiddenTileTrimTimerId = scheduleTimeout(() => {
+                    pane.hiddenTileTrimTimerId = null;
+                    if (!disposed && pane.isTileHidden && openWindows.get(pane.windowId) === pane) {
+                        pane.canvasController.trimMemory({ releaseBackingStore: true });
+                    }
+                }, HIDDEN_TILE_TRIM_DELAY_MS);
             }
         });
 
@@ -968,9 +848,7 @@ export function createGraphWorkspaceController(options) {
             paneDisposers.push(() => signal.removeEventListener("abort", disposePane));
         }
 
-        syncWindowHeader(pane);
-        syncToolbar(pane);
-        syncEmptyOverlay(pane);
+        syncPaneChrome(pane);
         void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
 
         return disposePane;
@@ -1090,123 +968,10 @@ export function createGraphWorkspaceController(options) {
 }
 
 /**
- * Builds the top toolbar DOM controls for one `app-graph:graph` window.
- * @param {Document} documentObject DOM factory.
- */
-function buildToolbarElements(documentObject) {
-    const toolbarElement = documentObject.createElement("div");
-    toolbarElement.className = "app-graph-toolbar";
-
-    const modeGroup = documentObject.createElement("div");
-    modeGroup.className = "app-graph-segmented";
-    modeGroup.setAttribute("role", "group");
-    modeGroup.setAttribute("aria-label", "Graph mode");
-
-    const globalButtonElement = documentObject.createElement("button");
-    globalButtonElement.type = "button";
-    globalButtonElement.className = "app-graph-mode-btn";
-    globalButtonElement.textContent = "Global";
-
-    const localButtonElement = documentObject.createElement("button");
-    localButtonElement.type = "button";
-    localButtonElement.className = "app-graph-mode-btn";
-    localButtonElement.textContent = "Local";
-
-    modeGroup.append(globalButtonElement, localButtonElement);
-
-    const localControlsElement = documentObject.createElement("div");
-    localControlsElement.className = "app-graph-local-controls";
-
-    const hopsSelectElement = documentObject.createElement("select");
-    hopsSelectElement.className = "select-input app-graph-hops-select";
-    hopsSelectElement.setAttribute("aria-label", "Local hop depth");
-    for (let hops = MIN_LOCAL_HOPS; hops <= MAX_LOCAL_HOPS; hops += 1) {
-        const option = documentObject.createElement("option");
-        option.value = String(hops);
-        option.textContent = hops === 1 ? "1 hop" : `${hops} hops`;
-        hopsSelectElement.appendChild(option);
-    }
-
-    const followButtonElement = documentObject.createElement("button");
-    followButtonElement.type = "button";
-    followButtonElement.className = "btn btn-xs";
-    followButtonElement.textContent = "Following focused";
-
-    const centerPillElement = documentObject.createElement("span");
-    centerPillElement.className = "app-graph-center-pill";
-    centerPillElement.hidden = true;
-
-    localControlsElement.append(hopsSelectElement, followButtonElement, centerPillElement);
-
-    const actionsGroup = documentObject.createElement("div");
-    actionsGroup.className = "app-graph-toolbar-actions";
-
-    const fitButtonElement = createToolbarButton(documentObject, "Fit", "Fit graph to window");
-    const zoomInButtonElement = createToolbarButton(documentObject, "+", "Zoom in");
-    const zoomOutButtonElement = createToolbarButton(documentObject, "-", "Zoom out");
-    const pauseButtonElement = createToolbarButton(
-        documentObject,
-        "Pause",
-        "Pause or resume layout physics"
-    );
-    const refreshButtonElement = createToolbarButton(
-        documentObject,
-        "Refresh",
-        "Reload graph from index"
-    );
-
-    actionsGroup.append(
-        fitButtonElement,
-        zoomInButtonElement,
-        zoomOutButtonElement,
-        pauseButtonElement,
-        refreshButtonElement
-    );
-
-    const statusElement = documentObject.createElement("div");
-    statusElement.className = "app-graph-toolbar-status";
-
-    toolbarElement.append(modeGroup, localControlsElement, actionsGroup, statusElement);
-
-    return {
-        centerPillElement,
-        fitButtonElement,
-        followButtonElement,
-        globalButtonElement,
-        hopsSelectElement,
-        localButtonElement,
-        localControlsElement,
-        pauseButtonElement,
-        refreshButtonElement,
-        statusElement,
-        toolbarElement,
-        zoomInButtonElement,
-        zoomOutButtonElement,
-    };
-}
-
-/**
- * Creates a compact toolbar button element with accessible title.
- * @param {Document} documentObject DOM factory.
- * @param {string} label Visible label.
- * @param {string} ariaLabel Accessible label.
- * @returns {HTMLButtonElement}
- */
-function createToolbarButton(documentObject, label, ariaLabel) {
-    const button = documentObject.createElement("button");
-    button.type = "button";
-    button.className = "btn btn-xs";
-    button.textContent = label;
-    button.title = ariaLabel;
-    button.setAttribute("aria-label", ariaLabel);
-    return button;
-}
-
-/**
  * Registers a DOM event listener and records its disposer.
  * @param {Array<() => void>} disposers Disposer array.
  * @param {EventTarget} target Event target.
- * @param {string} eventType Event name.
+ * @param {string} eventType Event type name.
  * @param {(event: Event) => void} listener Event callback.
  */
 function registerDomListener(disposers, target, eventType, listener) {
