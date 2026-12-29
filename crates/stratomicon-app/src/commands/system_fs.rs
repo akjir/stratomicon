@@ -29,13 +29,19 @@ pub(crate) async fn plugin_resolve_system_file_open(
     plugin_id: String,
     path: String,
     mime_type: Option<String>,
+    siblings: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     run_system_fs_state(
         state.inner(),
         "Handled plugin_resolve_system_file_open IPC request.",
         move |app_state| {
-            app_state.plugin_resolve_system_file_open(&plugin_id, &path, mime_type.as_deref())
+            app_state.plugin_resolve_system_file_open(
+                &plugin_id,
+                &path,
+                mime_type.as_deref(),
+                siblings.as_deref(),
+            )
         },
     )
     .await
@@ -65,6 +71,21 @@ pub(crate) async fn revoke_system_file_grant(
         state.inner(),
         "Handled revoke_system_file_grant IPC request.",
         move |app_state| app_state.revoke_system_file_grant(&token),
+    )
+    .await
+}
+
+/// Handles the `step_system_file_grant_sibling` IPC command stepping `-1`/`1` within a grant's folder.
+#[tauri::command]
+pub(crate) async fn step_system_file_grant_sibling(
+    token: String,
+    offset: i32,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled step_system_file_grant_sibling IPC request.",
+        move |app_state| app_state.step_system_file_grant_sibling(&token, offset),
     )
     .await
 }

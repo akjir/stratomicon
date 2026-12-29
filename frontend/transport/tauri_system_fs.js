@@ -46,11 +46,12 @@ export function createTauriSystemFsMethods(invoke) {
             });
             return normalizeFilePreview(payload, "tauri");
         },
-        async pluginResolveSystemFileOpen(pluginId, path, mimeType = null) {
+        async pluginResolveSystemFileOpen(pluginId, path, mimeType = null, siblings = null) {
             const payload = await invoke("plugin_resolve_system_file_open", {
                 mimeType,
                 path,
                 pluginId,
+                siblings: Array.isArray(siblings) ? siblings : null,
             });
             return normalizeResolvedSystemFileOpen(payload, "tauri");
         },
@@ -221,6 +222,10 @@ export function createTauriSystemFsMethods(invoke) {
         async revokeSystemFileGrant(token) {
             const payload = await invoke("revoke_system_file_grant", { token });
             return Boolean(payload);
+        },
+        async stepSystemFileGrantSibling(token, offset) {
+            const payload = await invoke("step_system_file_grant_sibling", { offset, token });
+            return normalizeResolvedSystemFileOpen(payload, "tauri");
         },
     };
 }

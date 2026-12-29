@@ -2093,7 +2093,12 @@ fn protocol_system_file_route_serves_grants_with_no_store_svg_sandbox_csp_and_st
         .expect("approve system_fs:read");
 
     let token = match state
-        .plugin_resolve_system_file_open("files-host", svg_path.to_str().expect("utf8 svg"), None)
+        .plugin_resolve_system_file_open(
+            "files-host",
+            svg_path.to_str().expect("utf8 svg"),
+            None,
+            None,
+        )
         .expect("resolve svg")
     {
         ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),

@@ -3451,3 +3451,184 @@ test("shell.openSystemFile routes out-of-vault PDFs into the real app-pdf:viewer
     await flushMicrotasks();
     assert.deepEqual(revokedTokens, [grantTokenPdf]);
 });
+
+test("createShellFileRouter exposes sibling metadata and epoch-guarded navigateSibling on ShellSystemFileDescriptor", async () => {
+    const tokenOne = "A".repeat(44);
+    const tokenTwo = "B".repeat(44);
+    const tokenMismatch = "C".repeat(44);
+    const tokenStale = "D".repeat(44);
+    const resolveCalls = [];
+    const stepCalls = [];
+    const revokedTokens = [];
+    const deliveredPayloads = [];
+    const state = {
+        activeVaultEpoch: 3,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [
+                "app-images",
+                {
+                    active: true,
+                    enabled: true,
+                    fileHandlers: [{ extensions: [".png"], mode: "view", windowSlot: "viewer" }],
+                    id: "app-images",
+                    origin: "core",
+                    status: "active",
+                },
+            ],
+        ]),
+        transport: {
+            kind: "tauri",
+            async pluginResolveSystemFileOpen(pluginId, path, mimeType, siblings) {
+                resolveCalls.push({ mimeType, path, pluginId, siblings });
+                return {
+                    displayPath: path,
+                    fileName: "a.png",
+                    grantToken: tokenOne,
+                    kind: "plugin_handled",
+                    mimeType: "image/png",
+                    pluginId: "app-images",
+                    siblingCount: 2,
+                    siblingIndex: 0,
+                    sizeBytes: 512,
+                    windowSlot: "viewer",
+                };
+            },
+            resolveSystemFileUrl(token) {
+                return `stratomicon-plugin://localhost/system-file/${token}`;
+            },
+            async revokeSystemFileGrant(token) {
+                revokedTokens.push(token);
+                return true;
+            },
+            async stepSystemFileGrantSibling(token, offset) {
+                stepCalls.push({ offset, token });
+                if (token === tokenOne && offset === 1) {
+                    return {
+                        displayPath: "/home/stefan/Pictures/b.png",
+                        fileName: "b.png",
+                        grantToken: tokenTwo,
+                        kind: "plugin_handled",
+                        mimeType: "image/png",
+                        pluginId: "app-images",
+                        siblingCount: 2,
+                        siblingIndex: 1,
+                        sizeBytes: 1024,
+                        windowSlot: "viewer",
+                    };
+                }
+                if (token === tokenTwo && offset === 1) {
+                    return { kind: "unhandled" };
+                }
+                if (token === tokenTwo && offset === -1) {
+                    return {
+                        displayPath: "/home/stefan/Pictures/evil.pdf",
+                        fileName: "evil.pdf",
+                        grantToken: tokenMismatch,
+                        kind: "plugin_handled",
+                        mimeType: "application/pdf",
+                        pluginId: "app-pdf",
+                        siblingCount: 2,
+                        siblingIndex: 0,
+                        sizeBytes: 2048,
+                        windowSlot: "viewer",
+                    };
+                }
+                state.activeVaultEpoch = 4;
+                return {
+                    displayPath: "/home/stefan/Pictures/stale.png",
+                    fileName: "stale.png",
+                    grantToken: tokenStale,
+                    kind: "plugin_handled",
+                    mimeType: "image/png",
+                    pluginId: "app-images",
+                    siblingCount: 2,
+                    siblingIndex: 0,
+                    sizeBytes: 256,
+                    windowSlot: "viewer",
+                };
+            },
+        },
+    };
+
+    const targetType = {
+        onOpenSystemFile(payload) {
+            deliveredPayloads.push(payload);
+        },
+        pluginId: "app-images",
+        typeId: "app-images:viewer",
+    };
+
+    const router = createShellFileRouter({
+        emit() {},
+        notify() {},
+        openEntity() {
+            return false;
+        },
+        spawnWindowByType() {
+            return { windowId: "win-img-1" };
+        },
+        state,
+        workspaceStore: {
+            findVaultFileHostWindowType: () => null,
+            getWindowType: (typeId) => (typeId === "app-images:viewer" ? targetType : null),
+        },
+    });
+
+    const callerPlugin = {
+        active: true,
+        approvedHostPermissions: ["system_fs:read"],
+        enabled: true,
+        id: "stratomicon-files",
+        origin: "external",
+        permissions: ["system_fs:read"],
+        status: "active",
+    };
+
+    const ok = await router.openSystemFile(callerPlugin, "/home/stefan/Pictures/a.png", {
+        siblings: ["/home/stefan/Pictures/a.png", "/home/stefan/Pictures/b.png"],
+    });
+    assert.equal(ok, true);
+    assert.deepEqual(resolveCalls, [
+        {
+            mimeType: null,
+            path: "/home/stefan/Pictures/a.png",
+            pluginId: "stratomicon-files",
+            siblings: ["/home/stefan/Pictures/a.png", "/home/stefan/Pictures/b.png"],
+        },
+    ]);
+    assert.equal(deliveredPayloads.length, 1);
+
+    const firstDescriptor = deliveredPayloads[0].systemFile;
+    assert.equal(firstDescriptor.siblingIndex, 0);
+    assert.equal(firstDescriptor.siblingCount, 2);
+    assert.equal(typeof firstDescriptor.navigateSibling, "function");
+
+    // Stepping +1 returns a fresh frozen descriptor for b.png.
+    const secondDescriptor = await firstDescriptor.navigateSibling(1);
+    assert.ok(secondDescriptor !== null, "stepping forward must return next system descriptor");
+    assert.equal(secondDescriptor.grantToken, tokenTwo);
+    assert.equal(secondDescriptor.fileName, "b.png");
+    assert.equal(secondDescriptor.siblingIndex, 1);
+    assert.equal(secondDescriptor.siblingCount, 2);
+    assert.equal(secondDescriptor.fileUrl, `stratomicon-plugin://localhost/system-file/${tokenTwo}`);
+
+    // Boundary Unhandled returns null cleanly.
+    const pastEnd = await secondDescriptor.navigateSibling(1);
+    assert.equal(pastEnd, null);
+
+    // Target plugin/slot mismatch revokes the returned grant immediately and returns null.
+    const mismatched = await secondDescriptor.navigateSibling(-1);
+    assert.equal(mismatched, null);
+    assert.deepEqual(revokedTokens, [tokenMismatch]);
+
+    // Vault epoch drift during async step revokes the newly minted token and returns null.
+    const staleResult = await firstDescriptor.navigateSibling(-1);
+    assert.equal(staleResult, null);
+    assert.deepEqual(revokedTokens, [tokenMismatch, tokenStale]);
+
+    // Further steps on a stale epoch do not even invoke transport.
+    const stepCountBefore = stepCalls.length;
+    assert.equal(await firstDescriptor.navigateSibling(1), null);
+    assert.equal(stepCalls.length, stepCountBefore);
+});

@@ -4227,7 +4227,7 @@
       "id": "plugin_resolve_system_file_open",
       "mutating": false,
       "occPolicy": "none",
-      "requestType": "{ pluginId: string, path: string, mimeType?: string | null }",
+      "requestType": "{ pluginId: string, path: string, mimeType?: string | null, siblings?: string[] | null }",
       "responseType": "ResolvedSystemFileOpenDto",
       "securityBoundary": "desktop_host_only",
       "transports": {
@@ -7233,6 +7233,51 @@
         },
         "tauri": {
           "command": "start_server",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "stepSystemFileGrantSibling",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "step_system_file_grant_sibling",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ token: string, offset: number }",
+      "responseType": "ResolvedSystemFileOpenDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "step_system_file_grant_sibling",
           "enabled": true
         }
       }

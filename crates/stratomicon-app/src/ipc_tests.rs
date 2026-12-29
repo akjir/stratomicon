@@ -1932,7 +1932,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
 
     // Unapproved system_fs:read must fail closed before reading any file.
     let unapproved_err = state
-        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect_err("unapproved system_fs:read must be rejected");
     assert_eq!(unapproved_err.code(), "host_permission_approval_required");
 
@@ -1948,7 +1948,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         "/tmp/bad\u{202E}.webp",
     ] {
         let err = state
-            .plugin_resolve_system_file_open("files-host", bad_path, None)
+            .plugin_resolve_system_file_open("files-host", bad_path, None, None)
             .expect_err("unsafe path must be rejected");
         assert_eq!(err.code(), "system_fs_invalid_path");
     }
@@ -1958,6 +1958,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .plugin_resolve_system_file_open(
             "files-host",
             vault_webp.to_str().expect("utf8 vault webp"),
+            None,
             None,
         )
         .expect("in-vault webp resolves");
@@ -1975,6 +1976,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .plugin_resolve_system_file_open(
             "files-host",
             missing_in_vault.to_str().expect("utf8 missing vault path"),
+            None,
             None,
         )
         .expect_err("missing in-vault file must fail");
@@ -1996,6 +1998,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
                 "files-host",
                 hidden_or_excluded.to_str().expect("utf8 hidden path"),
                 None,
+                None,
             )
             .expect("internal/excluded must return Unhandled without oracle");
         assert_eq!(outcome, ResolvedSystemFileOpenDto::Unhandled);
@@ -2011,6 +2014,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
                 "files-host",
                 vault_symlink.to_str().expect("utf8 symlink"),
                 None,
+                None,
             )
             .expect_err("in-vault symlink must fail");
         assert_eq!(symlink_err.code(), "system_fs_invalid_path");
@@ -2022,6 +2026,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
                 "files-host",
                 outside_symlink.to_str().expect("utf8 outside symlink"),
                 None,
+                None,
             )
             .expect_err("out-of-vault symlink must fail");
         assert_eq!(outside_symlink_err.code(), "system_fs_invalid_path");
@@ -2029,7 +2034,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
 
     // Default Settings -> File handling routes .webp to app-images:viewer with a single-file grant.
     let resolved = state
-        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect("out-of-vault webp resolves to app-images");
     let grant_token = match resolved {
         ResolvedSystemFileOpenDto::PluginHandled {
@@ -2038,6 +2043,8 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
             grant_token,
             mime_type,
             plugin_id,
+            sibling_count,
+            sibling_index,
             size_bytes,
             window_slot,
         } => {
@@ -2045,6 +2052,8 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
             assert_eq!(file_name, "photo.webp");
             assert_eq!(mime_type, "image/webp");
             assert_eq!(plugin_id, "app-images");
+            assert_eq!(sibling_count, 1);
+            assert_eq!(sibling_index, 0);
             assert_eq!(window_slot, "viewer");
             assert_eq!(size_bytes, u64::try_from(webp_bytes.len()).expect("len"));
             Some(grant_token)
@@ -2085,7 +2094,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         fs::write(&swap_path, webp_bytes).expect("write initial swap webp");
         let swap_str = swap_path.to_str().expect("utf8 swap path");
         let swap_token = match state
-            .plugin_resolve_system_file_open("files-host", swap_str, None)
+            .plugin_resolve_system_file_open("files-host", swap_str, None, None)
             .expect("mint grant for swap webp")
         {
             ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
@@ -2115,7 +2124,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .expect("set .webp external");
     assert_eq!(
         state
-            .plugin_resolve_system_file_open("files-host", outside_str, None)
+            .plugin_resolve_system_file_open("files-host", outside_str, None, None)
             .expect("external override resolves"),
         ResolvedSystemFileOpenDto::ExternalOpen {
             absolute_path: outside_str.to_owned(),
@@ -2132,7 +2141,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .expect("set .webp none");
     assert_eq!(
         state
-            .plugin_resolve_system_file_open("files-host", outside_str, None)
+            .plugin_resolve_system_file_open("files-host", outside_str, None, None)
             .expect("none override resolves"),
         ResolvedSystemFileOpenDto::Unhandled
     );
@@ -2143,7 +2152,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .set_file_handler(".webp", "auto")
         .expect("restore .webp auto");
     let token_for_perm_revoke = match state
-        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect("mint grant 1")
     {
         ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
@@ -2162,7 +2171,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
         .expect("re-approve system_fs:read");
     let token_for_target_disable = match state
-        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect("mint grant 2")
     {
         ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
@@ -2181,7 +2190,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .set_plugin_enabled("app-images", true)
         .expect("re-enable app-images");
     let token_for_vault_close = match state
-        .plugin_resolve_system_file_open("files-host", outside_str, None)
+        .plugin_resolve_system_file_open("files-host", outside_str, None, None)
         .expect("mint grant 3")
     {
         ResolvedSystemFileOpenDto::PluginHandled { grant_token, .. } => Some(grant_token),
@@ -2192,6 +2201,226 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
     assert_eq!(state.system_fs_runtime().active_grant_count(), 0);
     assert!(state
         .read_system_file_grant_base64(&token_for_vault_close)
+        .is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn system_file_grant_supports_same_folder_and_explicit_sibling_navigation_with_security_guards() {
+    let root = unique_temp_vault("sys-file-siblings");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("pictures");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create external plugin dir");
+    fs::create_dir_all(&external_dir).expect("create pictures dir");
+    fs::create_dir_all(external_dir.join("nested.png")).expect("create dir named like image");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7fIlEsSb01 2026-12-29T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let webp_bytes =
+        b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00";
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+    let first_img = external_dir.join("01-alpha.png");
+    let second_img = external_dir.join("02-Beta.webp");
+    let third_img = external_dir.join("03-gamma.png");
+    let hidden_img = external_dir.join(".hidden.png");
+    let text_note = external_dir.join("notes.txt");
+    let svg_img = external_dir.join("04-vector.svg");
+    fs::write(&first_img, png_bytes).expect("write first image");
+    fs::write(&second_img, webp_bytes).expect("write second image");
+    fs::write(&third_img, png_bytes).expect("write third image");
+    fs::write(&hidden_img, png_bytes).expect("write hidden image");
+    fs::write(&text_note, b"not an image").expect("write text note");
+    fs::write(
+        &svg_img,
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>",
+    )
+    .expect("write svg image");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(&first_img, external_dir.join("02-link.png")).expect("create image symlink");
+    }
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    let _ = state
+        .core()
+        .configure_core_plugins_dir_verified(
+            &core_plugins_dir,
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+        .expect("approve system_fs:read");
+
+    // Override .svg to external so it is excluded from app-images:viewer sibling discovery.
+    let _ = state
+        .core()
+        .set_file_handler(".svg", "external")
+        .expect("set .svg external");
+
+    // 1. Opening middle image automatically discovers sorted regular non-hidden matching siblings.
+    let second_str = second_img.to_str().expect("utf8 second");
+    let opened_second = state
+        .plugin_resolve_system_file_open("files-host", second_str, None, None)
+        .expect("open middle image");
+    let token_second = match opened_second {
+        ResolvedSystemFileOpenDto::PluginHandled {
+            file_name,
+            grant_token,
+            sibling_count,
+            sibling_index,
+            ..
+        } => {
+            assert_eq!(file_name, "02-Beta.webp");
+            assert_eq!(
+                sibling_count, 3,
+                "hidden, symlink, dir, txt, and external .svg excluded"
+            );
+            assert_eq!(sibling_index, 1);
+            Some(grant_token)
+        }
+        _ => None,
+    }
+    .expect("expected PluginHandled for second image");
+
+    // 2. Invalid offsets (0, 2, -2) fail closed.
+    for bad_offset in [0, 2, -2] {
+        let err = state
+            .step_system_file_grant_sibling(&token_second, bad_offset)
+            .expect_err("invalid sibling offset must fail");
+        assert_eq!(err.code(), "system_fs_invalid_path");
+    }
+
+    // 3. Stepping backward reaches first image and stops cleanly at start boundary.
+    let stepped_first = state
+        .step_system_file_grant_sibling(&token_second, -1)
+        .expect("step to previous image");
+    let token_first = match stepped_first {
+        ResolvedSystemFileOpenDto::PluginHandled {
+            file_name,
+            grant_token,
+            sibling_count,
+            sibling_index,
+            ..
+        } => {
+            assert_eq!(file_name, "01-alpha.png");
+            assert_eq!(sibling_count, 3);
+            assert_eq!(sibling_index, 0);
+            Some(grant_token)
+        }
+        _ => None,
+    }
+    .expect("expected PluginHandled for first image");
+    assert_eq!(
+        state
+            .step_system_file_grant_sibling(&token_first, -1)
+            .expect("boundary step before first must return Unhandled"),
+        ResolvedSystemFileOpenDto::Unhandled
+    );
+
+    // 4. Deleting the middle image externally lets Next from first skip straight to third.
+    fs::remove_file(&second_img).expect("remove middle image");
+    let stepped_third = state
+        .step_system_file_grant_sibling(&token_first, 1)
+        .expect("step forward after middle deleted");
+    let token_third = match stepped_third {
+        ResolvedSystemFileOpenDto::PluginHandled {
+            file_name,
+            grant_token,
+            sibling_count,
+            sibling_index,
+            ..
+        } => {
+            assert_eq!(file_name, "03-gamma.png");
+            assert_eq!(sibling_count, 2);
+            assert_eq!(sibling_index, 1);
+            Some(grant_token)
+        }
+        _ => None,
+    }
+    .expect("expected PluginHandled for third image");
+    assert_eq!(
+        state
+            .step_system_file_grant_sibling(&token_third, 1)
+            .expect("boundary step past last must return Unhandled"),
+        ResolvedSystemFileOpenDto::Unhandled
+    );
+
+    // 5. Explicit caller sibling order overrides alphabetical folder order cleanly.
+    let explicit_order = vec![
+        third_img.to_str().expect("utf8 third").to_owned(),
+        first_img.to_str().expect("utf8 first").to_owned(),
+    ];
+    let opened_explicit = state
+        .plugin_resolve_system_file_open(
+            "files-host",
+            third_img.to_str().expect("utf8 third"),
+            None,
+            Some(&explicit_order),
+        )
+        .expect("open with explicit sibling list");
+    let token_explicit = match opened_explicit {
+        ResolvedSystemFileOpenDto::PluginHandled {
+            file_name,
+            grant_token,
+            sibling_count,
+            sibling_index,
+            ..
+        } => {
+            assert_eq!(file_name, "03-gamma.png");
+            assert_eq!(sibling_count, 2);
+            assert_eq!(sibling_index, 0);
+            Some(grant_token)
+        }
+        _ => None,
+    }
+    .expect("expected PluginHandled with explicit siblings");
+    let stepped_explicit_next = state
+        .step_system_file_grant_sibling(&token_explicit, 1)
+        .expect("step forward in explicit order");
+    assert!(matches!(
+        stepped_explicit_next,
+        ResolvedSystemFileOpenDto::PluginHandled {
+            ref file_name,
+            sibling_count: 2,
+            sibling_index: 1,
+            ..
+        } if file_name == "01-alpha.png"
+    ));
+
+    // 6. Revoking system_fs:read rejects further sibling steps immediately.
+    let _ = state
+        .set_plugin_host_permissions("files-host", &[])
+        .expect("revoke system_fs:read");
+    assert!(state
+        .step_system_file_grant_sibling(&token_explicit, 1)
         .is_err());
 
     let _ = fs::remove_dir_all(&root);

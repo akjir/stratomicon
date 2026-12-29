@@ -9,7 +9,9 @@
 //! filesystem access to viewer plugins lacking `system_fs:read`.
 
 #[cfg(not(target_os = "android"))]
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+#[cfg(not(target_os = "android"))]
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_os = "android"))]
 use std::fs::{self, File, Metadata};
 #[cfg(not(target_os = "android"))]
@@ -29,7 +31,7 @@ use stratomicon_core::{
     MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 #[cfg(not(target_os = "android"))]
-use stratomicon_library::{encode_base64, generate_base62_id};
+use stratomicon_library::{encode_base64, generate_base62_id, split_file_name_stem_extension};
 use stratomicon_protocol::ConditionalBinaryResponse;
 
 use crate::dto::PluginDescriptorDto;
@@ -37,11 +39,18 @@ use crate::error::IpcError;
 
 use super::dto::SystemFileBinaryDto;
 #[cfg(not(target_os = "android"))]
-use super::shared::{open_verified_regular_file, validate_system_path, MapSystemFsIo};
+use super::shared::{
+    is_hidden_entry_name, open_verified_directory, open_verified_regular_file,
+    paths_refer_to_same_entry, validate_system_path, MapSystemFsIo, MAX_DIR_ENTRIES,
+};
 
 /// Leading sniff sample size matching `stratomicon-core` file classification (`8 KiB`).
 #[cfg(not(target_os = "android"))]
 const CLASSIFICATION_SAMPLE_BYTES: usize = 8 * 1024;
+
+/// Maximum consecutive skipped sibling candidates during a single `step_system_file_grant_sibling`.
+#[cfg(not(target_os = "android"))]
+pub(crate) const MAX_SIBLING_STEP_PROBES: usize = 64;
 
 /// Maximum live out-of-vault single-file capability grants retained concurrently (LRU eviction).
 #[cfg(not(target_os = "android"))]
@@ -89,6 +98,8 @@ pub(crate) struct SystemFileGrant {
     /// Pinned Unix device ID.
     #[cfg(unix)]
     pub(crate) device: u64,
+    /// Optional caller-supplied ordered sibling list (validated, deduplicated, bounded).
+    pub(crate) explicit_siblings: Option<Vec<PathBuf>>,
     /// Base filename segment.
     pub(crate) file_name: String,
     /// Pinned Unix inode ID.
@@ -98,6 +109,26 @@ pub(crate) struct SystemFileGrant {
     pub(crate) target_plugin_id: String,
     /// Active `vault_epoch` at grant creation time.
     pub(crate) vault_epoch: u64,
+    /// Declared `region window` slot identifier for the target viewer plugin.
+    pub(crate) window_slot: String,
+}
+
+/// Ordered candidate list prepared for a single sibling-step navigation operation.
+#[cfg(not(target_os = "android"))]
+pub(crate) struct SystemSiblingStepPlan {
+    /// Ordered `(original_index, path)` targets walking strictly in the requested direction.
+    pub(crate) candidates: Vec<(usize, PathBuf)>,
+    /// True when the list comes from caller-supplied `explicit_siblings` rather than folder scan.
+    pub(crate) is_explicit: bool,
+    /// Total sibling count prior to probing candidates.
+    pub(crate) total_count: usize,
+}
+
+/// Single sorted sibling entry discovered inside a verified non-symlink parent directory.
+#[cfg(not(target_os = "android"))]
+struct SameFolderSiblingEntry {
+    file_name: String,
+    path: PathBuf,
 }
 
 /// Bounded in-memory registry of single-file read-only system-file capability tokens.
@@ -291,6 +322,169 @@ impl SystemFileGrantRegistry {
 pub(crate) fn is_valid_grant_token(token: &str) -> bool {
     token.len() == SYSTEM_FILE_GRANT_TOKEN_LEN
         && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Validates, deduplicates, and bounds optional caller-supplied sibling paths, returning `None`
+/// when empty or when the currently opened file is not present in the normalized list.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(crate) fn normalize_explicit_siblings(
+    raw_siblings: Option<&[String]>,
+    validated_current_path: &Path,
+    current_canonical_path: &Path,
+    allowed_extensions: &BTreeSet<String>,
+) -> Option<Vec<PathBuf>> {
+    let raw_list = raw_siblings?;
+    if raw_list.is_empty() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(raw_list.len().min(MAX_DIR_ENTRIES));
+    let mut includes_current = false;
+    for raw_entry in raw_list.iter().take(MAX_DIR_ENTRIES) {
+        let Ok(validated) = validate_system_path(raw_entry) else {
+            continue;
+        };
+        let Some(file_name) = validated
+            .file_name()
+            .and_then(|segment| segment.to_str())
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let is_current = !includes_current
+            && (validated == validated_current_path
+                || validated == current_canonical_path
+                || (validated.file_name() == current_canonical_path.file_name()
+                    && paths_refer_to_same_entry(&validated, current_canonical_path)));
+        if !is_current && !matches_allowed_extension(file_name, allowed_extensions) {
+            continue;
+        }
+        if seen.insert(validated.clone()) {
+            if is_current {
+                includes_current = true;
+            }
+            ordered.push(validated);
+        }
+    }
+    if includes_current && !ordered.is_empty() {
+        Some(ordered)
+    } else {
+        None
+    }
+}
+
+/// Computes `(sibling_index, sibling_count)` for an opened out-of-vault file using optional
+/// `explicit_siblings` or bounded same-folder regular-file discovery.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(crate) fn resolve_open_sibling_position(
+    validated_current_path: &Path,
+    current_canonical_path: &Path,
+    current_file_name: &str,
+    explicit_siblings: Option<&[PathBuf]>,
+    allowed_extensions: &BTreeSet<String>,
+) -> (usize, usize) {
+    if let Some(explicit) = explicit_siblings {
+        if let Some(index) =
+            find_explicit_sibling_index(explicit, validated_current_path, current_canonical_path)
+        {
+            return (index, explicit.len());
+        }
+    }
+    let siblings = scan_same_folder_siblings(
+        current_canonical_path,
+        Some(current_file_name),
+        allowed_extensions,
+    );
+    let index = siblings
+        .iter()
+        .position(|entry| entry.path == current_canonical_path)
+        .unwrap_or(0);
+    (index, siblings.len().max(1))
+}
+
+/// Builds an ordered step plan walking strictly in `offset` (`-1` or `1`) direction from `grant`.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub(crate) fn build_sibling_step_plan(
+    grant: &SystemFileGrant,
+    allowed_extensions: &BTreeSet<String>,
+    offset: i32,
+) -> SystemSiblingStepPlan {
+    if let Some(explicit) = grant.explicit_siblings.as_deref() {
+        let Some(current_index) =
+            find_explicit_sibling_index(explicit, &grant.canonical_path, &grant.canonical_path)
+        else {
+            return SystemSiblingStepPlan {
+                candidates: Vec::new(),
+                is_explicit: true,
+                total_count: explicit.len(),
+            };
+        };
+        let candidates = if offset < 0 {
+            (0..current_index)
+                .rev()
+                .map(|index| (index, explicit[index].clone()))
+                .collect()
+        } else {
+            ((current_index.saturating_add(1))..explicit.len())
+                .map(|index| (index, explicit[index].clone()))
+                .collect()
+        };
+        return SystemSiblingStepPlan {
+            candidates,
+            is_explicit: true,
+            total_count: explicit.len(),
+        };
+    }
+
+    let siblings = scan_same_folder_siblings(&grant.canonical_path, None, allowed_extensions);
+    let total_count = siblings.len();
+    if total_count == 0 {
+        return SystemSiblingStepPlan {
+            candidates: Vec::new(),
+            is_explicit: false,
+            total_count: 0,
+        };
+    }
+
+    let candidates = if let Some(current_index) = siblings
+        .iter()
+        .position(|entry| entry.path == grant.canonical_path)
+    {
+        if offset < 0 {
+            (0..current_index)
+                .rev()
+                .map(|index| (index, siblings[index].path.clone()))
+                .collect()
+        } else {
+            ((current_index.saturating_add(1))..total_count)
+                .map(|index| (index, siblings[index].path.clone()))
+                .collect()
+        }
+    } else {
+        // Current file vanished on disk; step cleanly from its sorted position.
+        let insert_index = siblings
+            .binary_search_by(|entry| compare_sibling_names(&entry.file_name, &grant.file_name))
+            .unwrap_or_else(|index| index);
+        if offset < 0 {
+            (0..insert_index)
+                .rev()
+                .map(|index| (index, siblings[index].path.clone()))
+                .collect()
+        } else {
+            (insert_index..total_count)
+                .map(|index| (index, siblings[index].path.clone()))
+                .collect()
+        }
+    };
+
+    SystemSiblingStepPlan {
+        candidates,
+        is_explicit: false,
+        total_count,
+    }
 }
 
 /// Validates an absolute desktop path and reads a bounded classification sniff sample off-lock,
@@ -516,6 +710,151 @@ pub(crate) fn android_unavailable_conditional() -> Result<ConditionalBinaryRespo
     Err(IpcError::SystemFsUnavailable)
 }
 
+/// Compares two filenames ASCII case-insensitively with an exact byte tie-breaker.
+#[cfg(not(target_os = "android"))]
+fn compare_sibling_names(left: &str, right: &str) -> Ordering {
+    for (left_byte, right_byte) in left.bytes().zip(right.bytes()) {
+        let ordering = left_byte
+            .to_ascii_lowercase()
+            .cmp(&right_byte.to_ascii_lowercase());
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+/// Finds the current file index inside a caller-supplied explicit sibling list.
+#[cfg(not(target_os = "android"))]
+fn find_explicit_sibling_index(
+    explicit: &[PathBuf],
+    validated_current_path: &Path,
+    current_canonical_path: &Path,
+) -> Option<usize> {
+    let target_name = current_canonical_path.file_name();
+    explicit.iter().position(|candidate| {
+        candidate == validated_current_path
+            || candidate == current_canonical_path
+            || (candidate.file_name() == target_name
+                && paths_refer_to_same_entry(candidate, current_canonical_path))
+    })
+}
+
+/// Returns true when `path` carries the Windows hidden attribute (always false on Unix).
+#[cfg(windows)]
+fn is_windows_hidden_sibling(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| (metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN) != 0)
+}
+
+/// Returns false on non-Windows platforms.
+#[cfg(all(not(windows), not(target_os = "android")))]
+const fn is_windows_hidden_sibling(_path: &Path) -> bool {
+    false
+}
+
+/// Returns true when `file_name` ends with an extension present in `allowed_extensions` (zero alloc).
+#[cfg(not(target_os = "android"))]
+fn matches_allowed_extension(file_name: &str, allowed_extensions: &BTreeSet<String>) -> bool {
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if extension.is_empty() {
+        return false;
+    }
+    allowed_extensions
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(extension))
+}
+
+/// Scans immediate regular non-symlink children in `current_canonical_path`'s verified parent
+/// directory, filtering to non-hidden files matching `allowed_extensions` and sorting deterministically.
+#[cfg(not(target_os = "android"))]
+fn scan_same_folder_siblings(
+    current_canonical_path: &Path,
+    ensure_current_file_name: Option<&str>,
+    allowed_extensions: &BTreeSet<String>,
+) -> Vec<SameFolderSiblingEntry> {
+    let mut entries = Vec::new();
+    let Some(parent_dir) = current_canonical_path.parent() else {
+        if let Some(current_name) = ensure_current_file_name {
+            entries.push(SameFolderSiblingEntry {
+                file_name: current_name.to_owned(),
+                path: current_canonical_path.to_path_buf(),
+            });
+        }
+        return entries;
+    };
+    let Ok(verified_dir) = open_verified_directory(parent_dir) else {
+        if let Some(current_name) = ensure_current_file_name {
+            entries.push(SameFolderSiblingEntry {
+                file_name: current_name.to_owned(),
+                path: current_canonical_path.to_path_buf(),
+            });
+        }
+        return entries;
+    };
+    let Ok(read_dir) = verified_dir.read_dir() else {
+        if let Some(current_name) = ensure_current_file_name {
+            entries.push(SameFolderSiblingEntry {
+                file_name: current_name.to_owned(),
+                path: current_canonical_path.to_path_buf(),
+            });
+        }
+        return entries;
+    };
+
+    let mut inspected_entries = 0_usize;
+    let mut saw_current = false;
+    for item_result in read_dir {
+        if inspected_entries >= MAX_DIR_ENTRIES || entries.len() >= MAX_DIR_ENTRIES {
+            break;
+        }
+        inspected_entries = inspected_entries.saturating_add(1);
+        let Ok(item) = item_result else {
+            continue;
+        };
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let raw_name = item.file_name();
+        let Some(name_str) = raw_name.to_str().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let child_path = verified_dir.child_logical_path(&raw_name);
+        let is_current = child_path == current_canonical_path;
+        if is_current {
+            saw_current = true;
+        } else if is_hidden_entry_name(&raw_name)
+            || !matches_allowed_extension(name_str, allowed_extensions)
+            || is_windows_hidden_sibling(&child_path)
+        {
+            continue;
+        }
+        entries.push(SameFolderSiblingEntry {
+            file_name: name_str.to_owned(),
+            path: child_path,
+        });
+    }
+
+    if !saw_current {
+        if let Some(current_name) = ensure_current_file_name {
+            entries.push(SameFolderSiblingEntry {
+                file_name: current_name.to_owned(),
+                path: current_canonical_path.to_path_buf(),
+            });
+        }
+    }
+
+    entries
+        .sort_unstable_by(|left, right| compare_sibling_names(&left.file_name, &right.file_name));
+    entries
+}
+
 /// Formats a weak RFC 9110 `ETag` validator (`W/"<len>-<mtime_ns>"`) from opened file metadata.
 #[cfg(not(target_os = "android"))]
 fn format_weak_etag(metadata: &Metadata) -> String {
@@ -576,11 +915,13 @@ mod tests {
             content_type: "image/webp",
             #[cfg(unix)]
             device: 1,
+            explicit_siblings: None,
             file_name: "photo.webp".to_owned(),
             #[cfg(unix)]
             inode: 2,
             target_plugin_id: target.to_owned(),
             vault_epoch: 7,
+            window_slot: "viewer".to_owned(),
         }
     }
 

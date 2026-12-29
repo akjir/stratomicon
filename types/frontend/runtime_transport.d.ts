@@ -487,7 +487,8 @@ interface StratomiconTransport {
     pluginResolveSystemFileOpen?: (
         pluginId: string,
         path: string,
-        mimeType?: string | null
+        mimeType?: string | null,
+        siblings?: string[] | null
     ) => Promise<ResolvedSystemFileOpen>;
     pluginResolveSystemThumbnailToken?: (
         pluginId: string,
@@ -622,6 +623,10 @@ interface StratomiconTransport {
     revealFileInExplorer: (relativePath: string) => Promise<null>;
     revealVaultInExplorer: (vaultId: string) => Promise<null>;
     revokeSystemFileGrant?: (token: string) => Promise<boolean>;
+    stepSystemFileGrantSibling?: (
+        token: string,
+        offset: -1 | 1
+    ) => Promise<ResolvedSystemFileOpen>;
     saveEntity: (
         file: NomFile,
         expectedRevision: string,
@@ -860,7 +865,8 @@ interface ScopedPluginTransport {
     pluginResolveSystemFileOpen?: (
         pluginId: string,
         path: string,
-        mimeType?: string | null
+        mimeType?: string | null,
+        siblings?: string[] | null
     ) => Promise<ResolvedSystemFileOpen>;
     pluginResolveSystemThumbnailToken?: (
         pluginId: string,

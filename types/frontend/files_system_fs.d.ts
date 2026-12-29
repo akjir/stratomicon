@@ -837,6 +837,8 @@ type ResolvedSystemFileOpen =
           kind: "plugin_handled";
           mimeType: string;
           pluginId: string;
+          siblingCount?: number;
+          siblingIndex?: number;
           sizeBytes: number;
           windowSlot: string;
       }

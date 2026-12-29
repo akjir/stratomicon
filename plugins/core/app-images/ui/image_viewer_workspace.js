@@ -29,6 +29,7 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   relativePath: string | null,
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
+ *   systemNavigationGeneration: number,
  *   viewportController: ReturnType<typeof createImageViewportController> | null,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -188,6 +189,86 @@ export function createImageViewerWorkspaceController(options) {
         pane.container.replaceChildren(root);
     };
 
+    const navigateSystemSibling = async (pane, offset) => {
+        const activeSystemFile = pane.systemFile;
+        if (
+            disposed ||
+            !openWindows.has(pane.windowId) ||
+            activeSystemFile === null ||
+            typeof activeSystemFile.navigateSibling !== "function"
+        ) {
+            return;
+        }
+        pane.systemNavigationGeneration += 1;
+        const requestGeneration = pane.systemNavigationGeneration;
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        try {
+            const nextSystemFile = await activeSystemFile.navigateSibling(offset);
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                pane.systemNavigationGeneration !== requestGeneration ||
+                pane.systemFile?.grantToken !== activeSystemFile.grantToken ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                if (nextSystemFile && typeof nextSystemFile.revoke === "function") {
+                    void Promise.resolve(nextSystemFile.revoke()).catch(() => {});
+                }
+                return;
+            }
+            if (nextSystemFile === null || !isValidSystemFileDescriptor(nextSystemFile)) {
+                pane.viewportController?.handleSystemSiblingBoundary(offset);
+                return;
+            }
+            revokePaneSystemFile(pane, nextSystemFile.grantToken);
+            pane.systemFile = nextSystemFile;
+            pane.relativePath = null;
+            pane.fileName =
+                nextSystemFile.fileName || extractFileName(nextSystemFile.displayPath);
+            pane.sizeBytes = nextSystemFile.sizeBytes;
+            pane.explicitSiblingPaths = null;
+            syncWindowView(pane);
+        } catch (error) {
+            if (
+                !disposed &&
+                openWindows.has(pane.windowId) &&
+                pane.systemNavigationGeneration === requestGeneration
+            ) {
+                void context.log?.warn?.("images.system_sibling_nav_failed", {
+                    code: String(error?.code ?? "unknown"),
+                });
+            }
+        }
+    };
+
+    const createViewportForPane = (pane, initialFile, initialSiblings) => {
+        const host = documentObject.createElement("div");
+        host.className = "app-images-viewer-root";
+        pane.container.replaceChildren(host);
+        pane.viewportController = createImageViewportController({
+            container: host,
+            documentObject,
+            file: initialFile,
+            globalObject,
+            isInteractionBlocked: () =>
+                Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
+            loaderScope: "workspace",
+            onNavigateSibling: (nextRelativePath) => {
+                const matched =
+                    allImages.find((entry) => entry.relativePath === nextRelativePath) ?? null;
+                pane.relativePath = nextRelativePath;
+                pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
+                pane.sizeBytes = matched?.sizeBytes ?? 0;
+                syncWindowView(pane);
+                onStateChanged();
+            },
+            onNavigateSystemSibling: (offset) => navigateSystemSibling(pane, offset),
+            preferences: getPreferences(),
+            siblings: initialSiblings,
+            transport,
+        });
+    };
+
     const syncWindowView = (pane, syncOptions = {}) => {
         if (disposed || !openWindows.has(pane.windowId)) {
             return;
@@ -196,6 +277,7 @@ export function createImageViewerWorkspaceController(options) {
 
         if (pane.systemFile !== null) {
             const systemEntry = {
+                canNavigateSiblings: typeof pane.systemFile.navigateSibling === "function",
                 displayPath: pane.systemFile.displayPath,
                 fileName: pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
                 fileUrl: pane.systemFile.fileUrl,
@@ -203,6 +285,8 @@ export function createImageViewerWorkspaceController(options) {
                 mimeType: pane.systemFile.mimeType,
                 readBase64: pane.systemFile.readBase64,
                 relativePath: pane.systemFile.displayPath,
+                siblingCount: pane.systemFile.siblingCount,
+                siblingIndex: pane.systemFile.siblingIndex,
                 sizeBytes: pane.systemFile.sizeBytes,
                 sourceKind: /** @type {"system"} */ ("system"),
             };
@@ -214,21 +298,7 @@ export function createImageViewerWorkspaceController(options) {
                 }
                 return;
             }
-            const host = documentObject.createElement("div");
-            host.className = "app-images-viewer-root";
-            pane.container.replaceChildren(host);
-            pane.viewportController = createImageViewportController({
-                container: host,
-                documentObject,
-                file: systemEntry,
-                globalObject,
-                isInteractionBlocked: () =>
-                    Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
-                loaderScope: "workspace",
-                preferences: getPreferences(),
-                siblings: [],
-                transport,
-            });
+            createViewportForPane(pane, systemEntry, []);
             return;
         }
 
@@ -268,31 +338,7 @@ export function createImageViewerWorkspaceController(options) {
             return;
         }
 
-        const host = documentObject.createElement("div");
-        host.className = "app-images-viewer-root";
-        pane.container.replaceChildren(host);
-
-        pane.viewportController = createImageViewportController({
-            container: host,
-            documentObject,
-            file: activeEntry,
-            globalObject,
-            isInteractionBlocked: () =>
-                Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
-            loaderScope: "workspace",
-            onNavigateSibling: (nextRelativePath) => {
-                const matched =
-                    allImages.find((entry) => entry.relativePath === nextRelativePath) ?? null;
-                pane.relativePath = nextRelativePath;
-                pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
-                pane.sizeBytes = matched?.sizeBytes ?? 0;
-                syncWindowView(pane);
-                onStateChanged();
-            },
-            preferences: getPreferences(),
-            siblings,
-            transport,
-        });
+        createViewportForPane(pane, activeEntry, siblings);
     };
 
     const refreshVaultImages = async () => {
@@ -346,6 +392,7 @@ export function createImageViewerWorkspaceController(options) {
     };
 
     const cleanupPane = (pane) => {
+        pane.systemNavigationGeneration += 1;
         clearPaneHiddenTrimTimer(pane);
         disposeViewport(pane);
         revokePaneSystemFile(pane);
@@ -415,6 +462,7 @@ export function createImageViewerWorkspaceController(options) {
             relativePath: seededPath,
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
+            systemNavigationGeneration: 0,
             viewportController: null,
             windowId,
             windowShell,
@@ -478,6 +526,7 @@ export function createImageViewerWorkspaceController(options) {
                     savedWindowStates.set(windowId, record);
                     const mountedPane = openWindows.get(windowId);
                     if (mountedPane) {
+                        mountedPane.systemNavigationGeneration += 1;
                         revokePaneSystemFile(mountedPane);
                         mountedPane.relativePath =
                             typeof record.relativePath === "string" &&
@@ -524,6 +573,7 @@ export function createImageViewerWorkspaceController(options) {
             hasLoadedVaultImages = false;
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                pane.systemNavigationGeneration += 1;
                 revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
@@ -624,6 +674,7 @@ export function createImageViewerWorkspaceController(options) {
             if (!pane || nextSystemFile === null) {
                 return;
             }
+            pane.systemNavigationGeneration += 1;
             revokePaneSystemFile(pane, nextSystemFile.grantToken);
             pane.systemFile = nextSystemFile;
             pane.relativePath = null;
@@ -641,6 +692,7 @@ export function createImageViewerWorkspaceController(options) {
             if (!pane || normalized.length === 0) {
                 return;
             }
+            pane.systemNavigationGeneration += 1;
             revokePaneSystemFile(pane);
             const openedFile =
                 payload?.opened && typeof payload.opened === "object"
@@ -678,6 +730,7 @@ export function createImageViewerWorkspaceController(options) {
         resetState() {
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
+                pane.systemNavigationGeneration += 1;
                 revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";

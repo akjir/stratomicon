@@ -32,6 +32,10 @@ pub enum ResolvedSystemFileOpenDto {
         mime_type: String,
         /// Stable identifier of the winning active viewer plugin.
         plugin_id: String,
+        /// Total number of matching sibling files available for navigation (`>= 1`).
+        sibling_count: usize,
+        /// Zero-based index of this file within the ordered sibling list (`0` when sole file).
+        sibling_index: usize,
         /// Exact file byte length observed when minting the grant.
         size_bytes: u64,
         /// Declared `region window` slot identifier for the viewer plugin.

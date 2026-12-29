@@ -304,6 +304,7 @@ export function createShellFileRouter(context) {
             typeof openOptions?.mimeType === "string" && openOptions.mimeType.trim().length > 0
                 ? openOptions.mimeType.trim()
                 : null;
+        const requestedSiblings = normalizeSiblingPaths(openOptions?.siblings);
         const revokeGrantBestEffort = (grantToken) => {
             if (
                 typeof grantToken === "string" &&
@@ -320,7 +321,8 @@ export function createShellFileRouter(context) {
             resolved = await activeTransport.pluginResolveSystemFileOpen(
                 callerId,
                 normalizedPath,
-                mimeType
+                mimeType,
+                requestedSiblings
             );
         } catch (error) {
             if (!state.disposed && state.activeVaultEpoch === initialEpoch) {
@@ -395,53 +397,12 @@ export function createShellFileRouter(context) {
             return false;
         }
 
-        const fileUrl =
-            typeof activeTransport.resolveSystemFileUrl === "function"
-                ? activeTransport.resolveSystemFileUrl(resolved.grantToken)
-                : null;
-        let grantRevoked = false;
-        const revoke = () => {
-            if (grantRevoked) {
-                return Promise.resolve(false);
-            }
-            grantRevoked = true;
-            if (typeof activeTransport.revokeSystemFileGrant !== "function") {
-                return Promise.resolve(false);
-            }
-            return activeTransport.revokeSystemFileGrant(resolved.grantToken).catch(() => false);
-        };
-        const readBase64 = () => {
-            if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
-                return Promise.reject(
-                    new TransportError(
-                        "system_fs_not_found",
-                        "System file grant is no longer active.",
-                        activeTransport.kind ?? "shell"
-                    )
-                );
-            }
-            if (typeof activeTransport.readSystemFileGrantBase64 !== "function") {
-                return Promise.reject(
-                    new TransportError(
-                        "transport_unavailable",
-                        "System file grant reader is unavailable.",
-                        activeTransport.kind ?? "shell"
-                    )
-                );
-            }
-            return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
-        };
-
-        /** @type {Readonly<ShellSystemFileDescriptor>} */
-        const systemFile = Object.freeze({
-            displayPath: resolved.displayPath,
-            fileName: resolved.fileName,
-            fileUrl,
-            grantToken: resolved.grantToken,
-            mimeType: resolved.mimeType,
-            readBase64,
-            revoke,
-            sizeBytes: resolved.sizeBytes,
+        const systemFile = buildSystemFileDescriptor({
+            activeTransport,
+            initialEpoch,
+            resolved,
+            revokeGrantBestEffort,
+            state,
         });
 
         const openInNewWindow = Boolean(openOptions?.newWindow);
@@ -451,7 +412,7 @@ export function createShellFileRouter(context) {
             targetWindowId: openOptions?.targetWindowId,
         });
         if (!targetRecord) {
-            void revoke();
+            void systemFile.revoke();
             return false;
         }
 
@@ -500,6 +461,127 @@ export function resolveOrSpawnHostWindow(workspaceStore, hostType, openOptions, 
         spawnOptions.launchParams = openOptions.launchParams;
     }
     return spawnWindowByType(hostType.typeId, spawnOptions);
+}
+
+/**
+ * Wraps a classified out-of-vault `plugin_handled` resolution in a frozen, epoch-guarded
+ * `ShellSystemFileDescriptor` supporting bounded read, idempotent revocation, and host-brokered
+ * same-folder sibling stepping without exposing host filesystem access to viewer plugins.
+ * @param {{
+ *   activeTransport: StratomiconTransport,
+ *   initialEpoch: number,
+ *   resolved: Extract<ResolvedSystemFileOpen, { kind: "plugin_handled" }>,
+ *   revokeGrantBestEffort: (grantToken: string) => void,
+ *   state: ShellHostState,
+ * }} options Descriptor wrapper dependencies.
+ * @returns {Readonly<ShellSystemFileDescriptor>}
+ */
+function buildSystemFileDescriptor(options) {
+    const { activeTransport, initialEpoch, resolved, revokeGrantBestEffort, state } = options;
+    const fileUrl =
+        typeof activeTransport.resolveSystemFileUrl === "function"
+            ? activeTransport.resolveSystemFileUrl(resolved.grantToken)
+            : null;
+    const siblingCount =
+        Number.isInteger(resolved.siblingCount) && /** @type {number} */ (resolved.siblingCount) >= 1
+            ? /** @type {number} */ (resolved.siblingCount)
+            : 1;
+    const siblingIndex =
+        Number.isInteger(resolved.siblingIndex) &&
+        /** @type {number} */ (resolved.siblingIndex) >= 0 &&
+        /** @type {number} */ (resolved.siblingIndex) < siblingCount
+            ? /** @type {number} */ (resolved.siblingIndex)
+            : 0;
+
+    let grantRevoked = false;
+    const revoke = () => {
+        if (grantRevoked) {
+            return Promise.resolve(false);
+        }
+        grantRevoked = true;
+        if (typeof activeTransport.revokeSystemFileGrant !== "function") {
+            return Promise.resolve(false);
+        }
+        return activeTransport.revokeSystemFileGrant(resolved.grantToken).catch(() => false);
+    };
+    const readBase64 = () => {
+        if (grantRevoked || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+            return Promise.reject(
+                new TransportError(
+                    "system_fs_not_found",
+                    "System file grant is no longer active.",
+                    activeTransport.kind ?? "shell"
+                )
+            );
+        }
+        if (typeof activeTransport.readSystemFileGrantBase64 !== "function") {
+            return Promise.reject(
+                new TransportError(
+                    "transport_unavailable",
+                    "System file grant reader is unavailable.",
+                    activeTransport.kind ?? "shell"
+                )
+            );
+        }
+        return activeTransport.readSystemFileGrantBase64(resolved.grantToken);
+    };
+    const stepSystemFileGrantSibling =
+        typeof activeTransport.stepSystemFileGrantSibling === "function"
+            ? activeTransport.stepSystemFileGrantSibling.bind(activeTransport)
+            : null;
+    const navigateSibling =
+        stepSystemFileGrantSibling !== null
+            ? async (offset) => {
+                  if (
+                      (offset !== -1 && offset !== 1) ||
+                      grantRevoked ||
+                      state.disposed ||
+                      state.activeVaultEpoch !== initialEpoch
+                  ) {
+                      return null;
+                  }
+                  const nextResolved = await stepSystemFileGrantSibling(
+                      resolved.grantToken,
+                      offset
+                  );
+                  if (
+                      !nextResolved ||
+                      nextResolved.kind !== "plugin_handled"
+                  ) {
+                      return null;
+                  }
+                  if (
+                      state.disposed ||
+                      state.activeVaultEpoch !== initialEpoch ||
+                      nextResolved.pluginId !== resolved.pluginId ||
+                      nextResolved.windowSlot !== resolved.windowSlot
+                  ) {
+                      revokeGrantBestEffort(nextResolved.grantToken);
+                      return null;
+                  }
+                  return buildSystemFileDescriptor({
+                      activeTransport,
+                      initialEpoch,
+                      resolved: nextResolved,
+                      revokeGrantBestEffort,
+                      state,
+                  });
+              }
+            : null;
+
+    return Object.freeze({
+        displayPath: resolved.displayPath,
+        fileName: resolved.fileName,
+        fileUrl,
+        grantToken: resolved.grantToken,
+        mimeType: resolved.mimeType,
+        navigateSibling,
+        readBase64,
+        revoke,
+        siblingCount,
+        siblingIndex,
+        sizeBytes: resolved.sizeBytes,
+    });
 }
 
 /**

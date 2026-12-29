@@ -1121,8 +1121,11 @@ interface ShellSystemFileDescriptor {
     fileUrl: string | null;
     grantToken: string;
     mimeType: string;
+    navigateSibling?: ((offset: -1 | 1) => Promise<Readonly<ShellSystemFileDescriptor> | null>) | null;
     readBase64: () => Promise<SystemFileBinary>;
     revoke: () => Promise<boolean>;
+    siblingCount?: number;
+    siblingIndex?: number;
     sizeBytes: number;
 }
 

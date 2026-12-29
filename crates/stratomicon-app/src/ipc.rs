@@ -170,7 +170,7 @@ impl AppState {
     /// Resolves `Settings -> File handling` routing for a validated desktop file path requested by
     /// an active plugin holding hash-pinned `system_fs:read`, delegating in-vault files to
     /// `openVaultFile` and minting a bounded read-only capability grant for plugin-handled
-    /// out-of-vault files.
+    /// out-of-vault files (including same-folder or caller-supplied sibling navigation metadata).
     ///
     /// # Errors
     ///
@@ -181,11 +181,12 @@ impl AppState {
         plugin_id: &str,
         raw_path: &str,
         mime_type: Option<&str>,
+        siblings: Option<&[String]>,
     ) -> Result<ResolvedSystemFileOpenDto, IpcError> {
         let validated_path = system_fs::grants::validate_open_system_path(raw_path)?;
         #[cfg(target_os = "android")]
         {
-            let _ = (plugin_id, validated_path, mime_type);
+            let _ = (plugin_id, validated_path, mime_type, siblings);
             Err(IpcError::SystemFsUnavailable)
         }
         #[cfg(not(target_os = "android"))]
@@ -211,7 +212,7 @@ impl AppState {
             };
 
             let meta = system_fs::grants::open_and_sample_system_file(&validated_path)?;
-            let dispatch = {
+            let (dispatch, allowed_extensions) = {
                 let core = self.bridge.lock_core()?;
                 if core.get_runtime_status().vault_epoch != expected_epoch {
                     return Err(IpcError::Core(CoreError::StaleVaultEpoch));
@@ -231,7 +232,29 @@ impl AppState {
                     Err(CoreError::FileNotFound) => return Err(IpcError::SystemFsNotFound),
                     Err(error) => return Err(IpcError::from(error)),
                 }
-                core.classify_system_file(&meta.file_name, mime_type, &meta.sample, meta.size_bytes)
+                let classified = core.classify_system_file(
+                    &meta.file_name,
+                    mime_type,
+                    &meta.sample,
+                    meta.size_bytes,
+                );
+                let matching_extensions = match &classified {
+                    SystemFileDispatch::PluginHandled {
+                        handler,
+                        plugin_id: target_plugin_id,
+                    } => handler
+                        .window_slot
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|slot_id| !slot_id.is_empty())
+                        .map_or_default(|slot_id| {
+                            collect_matching_handler_extensions(&core, target_plugin_id, slot_id)
+                        }),
+                    SystemFileDispatch::ExternalOpen | SystemFileDispatch::Unhandled => {
+                        BTreeSet::new()
+                    }
+                };
+                (classified, matching_extensions)
             };
 
             let content_type = stratomicon_library::mime_type_for_path(&meta.file_name);
@@ -251,6 +274,20 @@ impl AppState {
                     else {
                         return Ok(ResolvedSystemFileOpenDto::Unhandled);
                     };
+                    let explicit_siblings = system_fs::grants::normalize_explicit_siblings(
+                        siblings,
+                        &validated_path,
+                        &meta.canonical_path,
+                        &allowed_extensions,
+                    );
+                    let (sibling_index, sibling_count) =
+                        system_fs::grants::resolve_open_sibling_position(
+                            &validated_path,
+                            &meta.canonical_path,
+                            &meta.file_name,
+                            explicit_siblings.as_deref(),
+                            &allowed_extensions,
+                        );
                     let grant_token =
                         self.system_fs
                             .mint_grant(system_fs::grants::SystemFileGrant {
@@ -259,11 +296,13 @@ impl AppState {
                                 content_type,
                                 #[cfg(unix)]
                                 device: meta.device,
+                                explicit_siblings,
                                 file_name: meta.file_name.clone(),
                                 #[cfg(unix)]
                                 inode: meta.inode,
                                 target_plugin_id: target_plugin_id.clone(),
                                 vault_epoch: expected_epoch,
+                                window_slot: window_slot.clone(),
                             })?;
                     if let Err(error) = self.verify_system_file_grant_postcondition(
                         plugin_id,
@@ -279,6 +318,8 @@ impl AppState {
                         grant_token,
                         mime_type: content_type.to_owned(),
                         plugin_id: target_plugin_id,
+                        sibling_count,
+                        sibling_index,
                         size_bytes: meta.size_bytes,
                         window_slot,
                     })
@@ -612,6 +653,165 @@ impl AppState {
         )?)
     }
 
+    /// Steps backward (`-1`) or forward (`1`) from a live system-file capability grant to the
+    /// next valid regular non-symlink sibling routed to the exact same viewer plugin and slot,
+    /// minting a fresh capability grant or returning `Unhandled` at folder boundaries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when `offset` is not `-1`/`1`, the grant is invalid or revoked,
+    /// `system_fs:read` or target viewer authorization changed, `vault_epoch` changed, or Android.
+    pub fn step_system_file_grant_sibling(
+        &self,
+        token: &str,
+        offset: i32,
+    ) -> Result<ResolvedSystemFileOpenDto, IpcError> {
+        if offset != -1 && offset != 1 {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = token;
+            Err(IpcError::SystemFsUnavailable)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let grant = self.system_fs.lookup_grant(token)?;
+            let allowed_extensions = {
+                let core = self.bridge.lock_core()?;
+                let verification = if core.get_runtime_status().vault_epoch != grant.vault_epoch {
+                    Err(IpcError::Core(CoreError::StaleVaultEpoch))
+                } else if let Err(error) = core.require_plugin_host_permission(
+                    &grant.caller_plugin_id,
+                    PluginPermission::SystemFsRead,
+                ) {
+                    Err(IpcError::from(error))
+                } else if !core.is_plugin_active(&grant.target_plugin_id) {
+                    Err(IpcError::Core(CoreError::Plugin(
+                        stratomicon_core::PluginError::PluginDisabled,
+                    )))
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = verification {
+                    drop(core);
+                    let _ = self.system_fs.revoke_grant_token(token);
+                    return Err(error);
+                }
+                collect_matching_handler_extensions(
+                    &core,
+                    &grant.target_plugin_id,
+                    &grant.window_slot,
+                )
+            };
+
+            let step_plan =
+                system_fs::grants::build_sibling_step_plan(&grant, &allowed_extensions, offset);
+            let mut skipped_count = 0_usize;
+
+            for (candidate_index, candidate_path) in step_plan
+                .candidates
+                .into_iter()
+                .take(system_fs::grants::MAX_SIBLING_STEP_PROBES)
+            {
+                let Ok(meta) = system_fs::grants::open_and_sample_system_file(&candidate_path)
+                else {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                };
+                let matches_target = {
+                    let core = self.bridge.lock_core()?;
+                    if core.get_runtime_status().vault_epoch != grant.vault_epoch {
+                        return Err(IpcError::Core(CoreError::StaleVaultEpoch));
+                    }
+                    core.require_plugin_host_permission(
+                        &grant.caller_plugin_id,
+                        PluginPermission::SystemFsRead,
+                    )?;
+                    if !core.is_plugin_active(&grant.target_plugin_id) {
+                        return Err(IpcError::Core(CoreError::Plugin(
+                            stratomicon_core::PluginError::PluginDisabled,
+                        )));
+                    }
+                    matches!(
+                        core.inspect_system_path_in_vault(&meta.canonical_path),
+                        Ok(VaultContainmentCheck::OutsideVault)
+                    ) && matches!(
+                        core.classify_system_file(
+                            &meta.file_name,
+                            None,
+                            &meta.sample,
+                            meta.size_bytes,
+                        ),
+                        SystemFileDispatch::PluginHandled {
+                            ref handler,
+                            ref plugin_id,
+                        } if plugin_id == &grant.target_plugin_id
+                            && handler.window_slot.as_deref() == Some(grant.window_slot.as_str())
+                    )
+                };
+                if !matches_target {
+                    skipped_count = skipped_count.saturating_add(1);
+                    continue;
+                }
+
+                let content_type = stratomicon_library::mime_type_for_path(&meta.file_name);
+                let next_token = self
+                    .system_fs
+                    .mint_grant(system_fs::grants::SystemFileGrant {
+                        caller_plugin_id: grant.caller_plugin_id.clone(),
+                        canonical_path: meta.canonical_path,
+                        content_type,
+                        #[cfg(unix)]
+                        device: meta.device,
+                        explicit_siblings: grant.explicit_siblings.clone(),
+                        file_name: meta.file_name.clone(),
+                        #[cfg(unix)]
+                        inode: meta.inode,
+                        target_plugin_id: grant.target_plugin_id.clone(),
+                        vault_epoch: grant.vault_epoch,
+                        window_slot: grant.window_slot.clone(),
+                    })?;
+                if let Err(error) = self.verify_system_file_grant_postcondition(
+                    &grant.caller_plugin_id,
+                    &grant.target_plugin_id,
+                    grant.vault_epoch,
+                ) {
+                    let _ = self.system_fs.revoke_grant_token(&next_token);
+                    return Err(error);
+                }
+
+                let (sibling_index, sibling_count) = if step_plan.is_explicit {
+                    (candidate_index, step_plan.total_count.max(1))
+                } else {
+                    let adjusted_count = step_plan.total_count.saturating_sub(skipped_count).max(1);
+                    let adjusted_index = if offset > 0 {
+                        candidate_index
+                            .saturating_sub(skipped_count)
+                            .min(adjusted_count.saturating_sub(1))
+                    } else {
+                        candidate_index.min(adjusted_count.saturating_sub(1))
+                    };
+                    (adjusted_index, adjusted_count)
+                };
+
+                return Ok(ResolvedSystemFileOpenDto::PluginHandled {
+                    display_path: meta.display_path,
+                    file_name: meta.file_name,
+                    grant_token: next_token,
+                    mime_type: content_type.to_owned(),
+                    plugin_id: grant.target_plugin_id,
+                    sibling_count,
+                    sibling_index,
+                    size_bytes: meta.size_bytes,
+                    window_slot: grant.window_slot,
+                });
+            }
+
+            Ok(ResolvedSystemFileOpenDto::Unhandled)
+        }
+    }
+
     /// Stops the embedded HTTP/MCP server cleanly on desktop targets.
     ///
     /// # Errors
@@ -792,6 +992,35 @@ impl AppState {
         }
         Ok(status.vault_epoch)
     }
+}
+
+/// Collects lowercase dot-prefixed extensions currently routing to `(target_plugin_id, window_slot)`
+/// under active plugins and `Settings -> File handling` overrides without touching disk.
+#[cfg(not(target_os = "android"))]
+fn collect_matching_handler_extensions(
+    core: &stratomicon_core::CoreApi,
+    target_plugin_id: &str,
+    window_slot: &str,
+) -> BTreeSet<String> {
+    let expected_handler = format!("plugin:{target_plugin_id}");
+    let mut extensions = BTreeSet::new();
+    for entry in core.list_file_handlers() {
+        if entry.effective_handler != expected_handler {
+            continue;
+        }
+        let probe_name = format!("probe{}", entry.extension);
+        if matches!(
+            core.classify_system_file(&probe_name, None, &[], 0),
+            SystemFileDispatch::PluginHandled {
+                ref handler,
+                ref plugin_id,
+            } if plugin_id == target_plugin_id
+                && handler.window_slot.as_deref() == Some(window_slot)
+        ) {
+            extensions.insert(entry.extension);
+        }
+    }
+    extensions
 }
 
 /// Handles a single core event by revoking affected desktop OS directory watchers and active jobs.

@@ -45,6 +45,16 @@ export function normalizeResolvedSystemFileOpen(payload, transportKind) {
         ) {
             throw new TransportError("invalid_response", message, transportKind);
         }
+        const siblingCount =
+            Number.isInteger(record.siblingCount) && /** @type {number} */ (record.siblingCount) >= 1
+                ? /** @type {number} */ (record.siblingCount)
+                : 1;
+        const siblingIndex =
+            Number.isInteger(record.siblingIndex) &&
+            /** @type {number} */ (record.siblingIndex) >= 0 &&
+            /** @type {number} */ (record.siblingIndex) < siblingCount
+                ? /** @type {number} */ (record.siblingIndex)
+                : 0;
         return {
             displayPath: record.displayPath,
             fileName: typeof record.fileName === "string" ? record.fileName : "",
@@ -52,6 +62,8 @@ export function normalizeResolvedSystemFileOpen(payload, transportKind) {
             kind: "plugin_handled",
             mimeType: typeof record.mimeType === "string" ? record.mimeType : "",
             pluginId: record.pluginId,
+            siblingCount,
+            siblingIndex,
             sizeBytes: Number.isFinite(record.sizeBytes) ? /** @type {number} */ (record.sizeBytes) : 0,
             windowSlot: record.windowSlot,
         };

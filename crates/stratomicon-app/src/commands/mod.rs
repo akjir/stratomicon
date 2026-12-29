@@ -186,6 +186,7 @@ macro_rules! build_tauri_invoke_handler {
             system_fs::plugin_system_fs_watch_directory,
             system_fs::read_system_file_grant_base64,
             system_fs::revoke_system_file_grant,
+            system_fs::step_system_file_grant_sibling,
             thumbnails::clear_thumbnail_cache,
             thumbnails::get_thumbnail_cache_stats,
             thumbnails::get_vault_thumbnail,

@@ -1327,3 +1327,249 @@ test("app-images registers insert-image-block clipboard action for vault and OS 
         handle.dispose();
     }
 });
+
+test("app-images:viewer navigates out-of-vault system folder siblings via Prev/Next buttons and arrow keys, stops at boundaries, and revokes superseded grants", async (t) => {
+    const harness = createFakeImagesShellHarness([
+        makeImageEntry("assets/vault-a.png", 1024, 1000),
+        makeImageEntry("assets/vault-b.png", 2048, 2000),
+    ]);
+    const activation = await activateAppImages(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const windowType = harness.getRegisteredWindowType();
+    const revokedTokens = [];
+    const tokens = ["A".repeat(44), "B".repeat(44), "C".repeat(44)];
+    const entries = [
+        { displayPath: "/home/stefan/Pictures/01-first.png", fileName: "01-first.png", mimeType: "image/png", sizeBytes: 111 },
+        { displayPath: "/home/stefan/Pictures/02-second.webp", fileName: "02-second.webp", mimeType: "image/webp", sizeBytes: 222 },
+        { displayPath: "/home/stefan/Pictures/03-third.jpg", fileName: "03-third.jpg", mimeType: "image/jpeg", sizeBytes: 333 },
+    ];
+
+    /** @type {Array<{ resolve: (value: any) => void }>} */
+    const deferredSteps = [];
+    let deferNextStep = false;
+
+    const makeSystemDescriptor = (index) => {
+        const entry = entries[index];
+        const grantToken = tokens[index];
+        return Object.freeze({
+            displayPath: entry.displayPath,
+            fileName: entry.fileName,
+            fileUrl: `stratomicon-plugin://localhost/system-file/${grantToken}`,
+            grantToken,
+            mimeType: entry.mimeType,
+            navigateSibling: async (offset) => {
+                if (deferNextStep) {
+                    deferNextStep = false;
+                    return await new Promise((resolve) => {
+                        deferredSteps.push({ resolve });
+                    });
+                }
+                const targetIndex = index + offset;
+                if (targetIndex < 0 || targetIndex >= entries.length) {
+                    return null;
+                }
+                return makeSystemDescriptor(targetIndex);
+            },
+            async readBase64() {
+                return {
+                    bytesBase64: PNG_HEADER_BASE64,
+                    fileName: entry.fileName,
+                    mimeType: entry.mimeType,
+                    sizeBytes: entry.sizeBytes,
+                };
+            },
+            async revoke() {
+                revokedTokens.push(grantToken);
+                return true;
+            },
+            siblingCount: entries.length,
+            siblingIndex: index,
+            sizeBytes: entry.sizeBytes,
+        });
+    };
+
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountPane = windowType.mount({
+        container: paneContainer,
+        launchParams: { systemFile: makeSystemDescriptor(0) },
+        restoredState: null,
+        windowId: "win-sys-nav-1",
+        windowShell: winShell.api,
+    });
+    await flushMicrotasks();
+
+    const prevButton = paneContainer.querySelector('[data-action="prev"]');
+    const nextButton = paneContainer.querySelector('[data-action="next"]');
+    const navGroup = prevButton?.parentNode;
+    const readout = navGroup?.querySelector(".image-viewer-meta");
+    const img = paneContainer.querySelector("img.image-viewer-img");
+    const shellEl = paneContainer.querySelector(".image-viewer-shell");
+
+    assert.ok(prevButton && nextButton && navGroup && readout && img && shellEl);
+    assert.equal(navGroup.hidden, false, "system folder with >1 images must show Prev/Next controls");
+    assert.equal(prevButton.disabled, true, "Prev must be disabled at first image");
+    assert.equal(nextButton.disabled, false, "Next must be enabled before last image");
+    assert.equal(readout.textContent, "1 / 3");
+    assert.equal(winShell.meta.title, "01-first.png");
+    assert.equal(img.src, `stratomicon-plugin://localhost/system-file/${tokens[0]}`);
+
+    // Click Next to step to second image; first grant must be revoked.
+    nextButton.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "02-second.webp");
+    assert.equal(winShell.meta.subtitle, "/home/stefan/Pictures/02-second.webp");
+    assert.equal(winShell.meta.badge, "WEBP");
+    assert.equal(img.src, `stratomicon-plugin://localhost/system-file/${tokens[1]}`);
+    assert.equal(readout.textContent, "2 / 3");
+    assert.equal(prevButton.disabled, false);
+    assert.equal(nextButton.disabled, false);
+    assert.deepEqual(revokedTokens, [tokens[0]]);
+
+    // ArrowRight steps to third (last) image and disables Next (stop, no wrap).
+    shellEl.dispatchEvent({ key: "ArrowRight", preventDefault() {}, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "03-third.jpg");
+    assert.equal(readout.textContent, "3 / 3");
+    assert.equal(prevButton.disabled, false);
+    assert.equal(nextButton.disabled, true, "Next must stop and disable at last image");
+    assert.deepEqual(revokedTokens, [tokens[0], tokens[1]]);
+
+    // ArrowLeft steps back to second image.
+    shellEl.dispatchEvent({ key: "ArrowLeft", preventDefault() {}, type: "keydown" });
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "02-second.webp");
+    assert.equal(readout.textContent, "2 / 3");
+    assert.deepEqual(revokedTokens, [tokens[0], tokens[1], tokens[2]]);
+
+    // Switching the same window from a system image to a vault image preserves vault sibling navigation.
+    windowType.onOpenVaultFile({
+        newWindow: false,
+        opened: { fileName: "vault-a.png", sizeBytes: 1024 },
+        relativePath: "assets/vault-a.png",
+        siblings: null,
+        windowId: "win-sys-nav-1",
+    });
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "vault-a.png");
+    assert.equal(navGroup.hidden, false);
+    assert.equal(readout.textContent, "1 / 2");
+    nextButton.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "vault-b.png");
+    assert.equal(readout.textContent, "2 / 2");
+
+    // External deletion at boundary (navigateSibling returns null) updates bounds and disables Next.
+    const boundaryToken = "Y".repeat(44);
+    const boundaryFile = Object.freeze({
+        displayPath: "/home/stefan/Pictures/02-second.webp",
+        fileName: "02-second.webp",
+        fileUrl: `stratomicon-plugin://localhost/system-file/${boundaryToken}`,
+        grantToken: boundaryToken,
+        mimeType: "image/webp",
+        navigateSibling: async () => null,
+        async readBase64() {
+            return { bytesBase64: PNG_HEADER_BASE64, fileName: "02-second.webp", mimeType: "image/webp", sizeBytes: 222 };
+        },
+        async revoke() {
+            return true;
+        },
+        siblingCount: 3,
+        siblingIndex: 1,
+        sizeBytes: 222,
+    });
+    windowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: boundaryFile,
+        windowId: "win-sys-nav-1",
+    });
+    await flushMicrotasks();
+    assert.equal(readout.textContent, "2 / 3");
+    assert.equal(nextButton.disabled, false);
+    nextButton.click();
+    await flushMicrotasks();
+    assert.equal(readout.textContent, "2 / 2", "boundary null must clamp sibling count to reached end");
+    assert.equal(nextButton.disabled, true, "Next must disable immediately after hitting deleted boundary");
+    assert.equal(prevButton.disabled, false);
+
+    // Switching files while an async system step is pending must unlock Next on the new file and ignore stale completion.
+    deferNextStep = true;
+    windowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: makeSystemDescriptor(0),
+        windowId: "win-sys-nav-1",
+    });
+    await flushMicrotasks();
+    nextButton.click();
+    assert.equal(nextButton.disabled, true, "Next must disable while async step is pending");
+    assert.equal(deferredSteps.length, 1);
+    const supersededToken = "X".repeat(44);
+    const supersededRevoked = [];
+    windowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: makeSystemDescriptor(1),
+        windowId: "win-sys-nav-1",
+    });
+    await flushMicrotasks();
+    assert.equal(nextButton.disabled, false, "switching to another system file must clear stale pending lock");
+    deferredSteps.shift().resolve(
+        Object.freeze({
+            displayPath: "/home/stefan/Pictures/02-second.webp",
+            fileName: "02-second.webp",
+            fileUrl: `stratomicon-plugin://localhost/system-file/${supersededToken}`,
+            grantToken: supersededToken,
+            mimeType: "image/webp",
+            async readBase64() {
+                return { bytesBase64: PNG_HEADER_BASE64, fileName: "02-second.webp", mimeType: "image/webp", sizeBytes: 222 };
+            },
+            async revoke() {
+                supersededRevoked.push(supersededToken);
+                return true;
+            },
+            siblingCount: 3,
+            siblingIndex: 1,
+            sizeBytes: 222,
+        })
+    );
+    await flushMicrotasks();
+    assert.deepEqual(supersededRevoked, [supersededToken], "superseded step must revoke its stale grant");
+
+    // In-flight system sibling navigation resolving after window unmount revokes the late grant cleanly.
+    const lateToken = "Z".repeat(44);
+    const lateRevoked = [];
+    deferNextStep = true;
+    windowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: makeSystemDescriptor(0),
+        windowId: "win-sys-nav-1",
+    });
+    await flushMicrotasks();
+    nextButton.click();
+    assert.equal(deferredSteps.length, 1);
+    unmountPane();
+    deferredSteps[0].resolve(
+        Object.freeze({
+            displayPath: "/home/stefan/Pictures/02-second.webp",
+            fileName: "02-second.webp",
+            fileUrl: `stratomicon-plugin://localhost/system-file/${lateToken}`,
+            grantToken: lateToken,
+            mimeType: "image/webp",
+            async readBase64() {
+                return { bytesBase64: PNG_HEADER_BASE64, fileName: "02-second.webp", mimeType: "image/webp", sizeBytes: 222 };
+            },
+            async revoke() {
+                lateRevoked.push(lateToken);
+                return true;
+            },
+            siblingCount: 3,
+            siblingIndex: 1,
+            sizeBytes: 222,
+        })
+    );
+    await flushMicrotasks();
+    assert.deepEqual(lateRevoked, [lateToken], "late sibling resolution after unmount must revoke its grant");
+});

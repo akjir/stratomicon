@@ -55,12 +55,26 @@ const BACKDROP_LABELS = Object.freeze({
  * @param {{
  *   container: HTMLElement,
  *   documentObject?: Document,
- *   file: { displayPath?: string, fileName?: string, fileUrl?: string | null, grantToken?: string | null, mimeType?: string, readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes?: number, sourceKind?: "vault" | "system" },
+ *   file: {
+ *     canNavigateSiblings?: boolean,
+ *     displayPath?: string,
+ *     fileName?: string,
+ *     fileUrl?: string | null,
+ *     grantToken?: string | null,
+ *     mimeType?: string,
+ *     readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ *     relativePath: string,
+ *     siblingCount?: number,
+ *     siblingIndex?: number,
+ *     sizeBytes?: number,
+ *     sourceKind?: "vault" | "system",
+ *   },
  *   globalObject?: StratomiconGlobalObject,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
  *   onDimensionsLoaded?: ((metrics: { naturalHeight: number, naturalWidth: number, relativePath: string }) => void) | null,
  *   onNavigateSibling?: ((nextRelativePath: string) => void) | null,
+ *   onNavigateSystemSibling?: ((offset: -1 | 1) => Promise<void> | void) | null,
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   preferences?: Partial<import("./image_model.js").ImagePreferences> | null,
  *   siblings?: Array<VaultFileEntry>,
@@ -77,6 +91,8 @@ export function createImageViewportController(options) {
     let currentFile = normalizeFileDescriptor(options.file);
     let siblings = Array.isArray(options.siblings) ? options.siblings : [];
     let disposed = false;
+    let systemNavigationPending = false;
+    let systemNavigationToken = 0;
 
     const userOverrides = {
         backdrop: false,
@@ -152,10 +168,19 @@ export function createImageViewportController(options) {
 
     const updateSiblingControls = () => {
         if (currentFile.sourceKind === "system") {
-            dom.navGroup.hidden = true;
-            dom.prevButton.disabled = true;
-            dom.nextButton.disabled = true;
-            dom.siblingReadout.textContent = "";
+            const totalCount = currentFile.siblingCount;
+            const currentIndex = currentFile.siblingIndex;
+            const showNav =
+                typeof options.onNavigateSystemSibling === "function" &&
+                currentFile.canNavigateSiblings &&
+                totalCount > 1 &&
+                currentIndex >= 0 &&
+                currentIndex < totalCount;
+            dom.navGroup.hidden = !showNav;
+            dom.prevButton.disabled = !showNav || systemNavigationPending || currentIndex <= 0;
+            dom.nextButton.disabled =
+                !showNav || systemNavigationPending || currentIndex + 1 >= totalCount;
+            dom.siblingReadout.textContent = showNav ? `${currentIndex + 1} / ${totalCount}` : "";
             return;
         }
         const nav = resolveSiblingNavigation(siblings, currentFile.relativePath);
@@ -379,6 +404,33 @@ export function createImageViewportController(options) {
     };
 
     const navigateSiblingByOffset = (offset) => {
+        if (currentFile.sourceKind === "system") {
+            if (
+                systemNavigationPending ||
+                !currentFile.canNavigateSiblings ||
+                typeof options.onNavigateSystemSibling !== "function"
+            ) {
+                return;
+            }
+            const normalizedOffset = offset < 0 ? -1 : 1;
+            if (
+                (normalizedOffset < 0 && currentFile.siblingIndex <= 0) ||
+                (normalizedOffset > 0 && currentFile.siblingIndex + 1 >= currentFile.siblingCount)
+            ) {
+                return;
+            }
+            systemNavigationToken += 1;
+            const activeNavigationToken = systemNavigationToken;
+            systemNavigationPending = true;
+            updateSiblingControls();
+            void Promise.resolve(options.onNavigateSystemSibling(normalizedOffset)).finally(() => {
+                if (!disposed && systemNavigationToken === activeNavigationToken) {
+                    systemNavigationPending = false;
+                    updateSiblingControls();
+                }
+            });
+            return;
+        }
         if (typeof options.onNavigateSibling !== "function") {
             return;
         }
@@ -444,6 +496,8 @@ export function createImageViewportController(options) {
             return;
         }
         cancelActivePan();
+        systemNavigationToken += 1;
+        systemNavigationPending = false;
         currentFile = normalizeFileDescriptor(nextFile);
         state.naturalWidth = 0;
         state.naturalHeight = 0;
@@ -519,6 +573,24 @@ export function createImageViewportController(options) {
                 ? `system:${currentFile.grantToken ?? currentFile.displayPath}`
                 : `vault:${currentFile.relativePath}`,
         getState: () => ({ ...state }),
+        handleSystemSiblingBoundary(offset) {
+            if (disposed || currentFile.sourceKind !== "system") {
+                return;
+            }
+            if (offset > 0) {
+                currentFile = {
+                    ...currentFile,
+                    siblingCount: Math.max(1, currentFile.siblingIndex + 1),
+                };
+            } else if (offset < 0) {
+                currentFile = {
+                    ...currentFile,
+                    siblingCount: Math.max(1, currentFile.siblingCount - currentFile.siblingIndex),
+                    siblingIndex: 0,
+                };
+            }
+            updateSiblingControls();
+        },
         loadFile,
         reload(cacheBustToken = Date.now()) {
             loadFile(currentFile, { cacheBustToken });
@@ -932,8 +1004,34 @@ function makeToolbarButton(documentObject, label, title) {
 
 /**
  * Normalizes a partial vault or host-granted system image descriptor.
- * @param {{ displayPath?: string, fileName?: string, fileUrl?: string | null, grantToken?: string | null, mimeType?: string, readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes?: number, sourceKind?: "vault" | "system" } | null | undefined} file Candidate file metadata.
- * @returns {{ displayPath: string, fileName: string, fileUrl: string | null, grantToken: string | null, mimeType: string, readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null, relativePath: string, sizeBytes: number, sourceKind: "vault" | "system" }}
+ * @param {{
+ *   canNavigateSiblings?: boolean,
+ *   displayPath?: string,
+ *   fileName?: string,
+ *   fileUrl?: string | null,
+ *   grantToken?: string | null,
+ *   mimeType?: string,
+ *   readBase64?: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ *   relativePath: string,
+ *   siblingCount?: number,
+ *   siblingIndex?: number,
+ *   sizeBytes?: number,
+ *   sourceKind?: "vault" | "system",
+ * } | null | undefined} file Candidate file metadata.
+ * @returns {{
+ *   canNavigateSiblings: boolean,
+ *   displayPath: string,
+ *   fileName: string,
+ *   fileUrl: string | null,
+ *   grantToken: string | null,
+ *   mimeType: string,
+ *   readBase64: (() => Promise<{ bytesBase64?: string, mimeType?: string } | null>) | null,
+ *   relativePath: string,
+ *   siblingCount: number,
+ *   siblingIndex: number,
+ *   sizeBytes: number,
+ *   sourceKind: "vault" | "system",
+ * }}
  */
 function normalizeFileDescriptor(file) {
     const sourceKind = file?.sourceKind === "system" ? "system" : "vault";
@@ -950,7 +1048,18 @@ function normalizeFileDescriptor(file) {
         typeof file?.sizeBytes === "number" && Number.isFinite(file.sizeBytes)
             ? file.sizeBytes
             : 0;
+    const siblingCount =
+        Number.isInteger(file?.siblingCount) && /** @type {number} */ (file?.siblingCount) >= 1
+            ? /** @type {number} */ (file?.siblingCount)
+            : 1;
+    const siblingIndex =
+        Number.isInteger(file?.siblingIndex) &&
+        /** @type {number} */ (file?.siblingIndex) >= 0 &&
+        /** @type {number} */ (file?.siblingIndex) < siblingCount
+            ? /** @type {number} */ (file?.siblingIndex)
+            : 0;
     return {
+        canNavigateSiblings: Boolean(file?.canNavigateSiblings),
         displayPath,
         fileName,
         fileUrl: typeof file?.fileUrl === "string" && file.fileUrl.length > 0 ? file.fileUrl : null,
@@ -961,6 +1070,8 @@ function normalizeFileDescriptor(file) {
         mimeType: typeof file?.mimeType === "string" ? file.mimeType : "",
         readBase64: typeof file?.readBase64 === "function" ? file.readBase64 : null,
         relativePath,
+        siblingCount,
+        siblingIndex,
         sizeBytes,
         sourceKind,
     };

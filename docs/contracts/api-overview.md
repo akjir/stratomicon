@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `179` |
-| Tauri IPC commands (`tauri.enabled`) | `179` |
+| Total public RPC commands | `180` |
+| Tauri IPC commands (`tauri.enabled`) | `180` |
 | HTTP RPC commands (`http.enabled`) | `132` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -201,6 +201,7 @@
 | `set_plugin_wasm_approval` | `plugins` | `write` | `none` | `set_plugin_wasm_approval` | `POST /api/plugins/wasm-approval` | off | `setPluginWasmApproval` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_vault_path` | `vault` | `write` | `none` | `set_vault_path` | `POST /api/runtime/vault-path` | off | `setVaultPath` | `RuntimeStatusDto` | `vault_lifecycle` |
 | `start_server` | `vault` | `write` | `none` | `start_server` | `POST /api/server/start` | off | `startServer` | `ServerStatusDto` | `desktop_server_control` |
+| `step_system_file_grant_sibling` | `system_fs` | `read` | `none` | `step_system_file_grant_sibling` | off | off | `stepSystemFileGrantSibling` | `ResolvedSystemFileOpenDto` | `desktop_host_only` |
 | `stop_server` | `vault` | `write` | `none` | `stop_server` | `POST /api/server/stop` | off | `stopServer` | `ServerStatusDto` | `desktop_server_control` |
 | `test_webdav_connection` | `sync` | `read` | `none` | `test_webdav_connection` | `POST /api/sync/webdav/test` | off | `testWebdavConnection` | `WebDavConnectionTestResultDto` | `core_read` |
 | `trigger_sync` | `sync` | `write` | `none` | `trigger_sync` | `POST /api/sync/trigger` | off | `triggerSync` | `SyncCycleSummaryDto` | `core_write` |
