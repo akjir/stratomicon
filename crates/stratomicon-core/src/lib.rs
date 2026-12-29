@@ -32,6 +32,7 @@ mod api;
 mod change_group;
 mod clock;
 mod config;
+mod context_menus;
 mod error;
 mod events;
 mod fs_util;
@@ -112,6 +113,14 @@ pub use crate::config::{
     DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
     MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH,
     MIN_EDITOR_TAB_WIDTH,
+};
+pub use crate::context_menus::{
+    validate_context_menus_config, ContextMenuNode, ContextMenuNodeKind, ContextMenuProfile,
+    ContextMenusConfig, ContextMenusSnapshot, CONTEXT_MENUS_FILE_NAME,
+    CONTEXT_MENUS_SCHEMA_VERSION, MAX_CONTEXT_MENUS_FILE_BYTES, MAX_CONTEXT_MENU_DEPTH,
+    MAX_CONTEXT_MENU_ICON_BYTES, MAX_CONTEXT_MENU_ID_BYTES, MAX_CONTEXT_MENU_LABEL_BYTES,
+    MAX_CONTEXT_MENU_NODES_PER_PROFILE, MAX_CONTEXT_MENU_PROFILES, MAX_CONTEXT_MENU_RING_ITEMS,
+    MAX_CONTEXT_MENU_SHORT_LABEL_BYTES,
 };
 pub use crate::error::CoreError;
 pub use crate::events::{

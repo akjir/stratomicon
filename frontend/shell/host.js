@@ -136,6 +136,7 @@ export function createShellHost(options) {
         commandRegistry,
         documentObject,
         getContextMenuMode: () => state.contextMenuMode,
+        getCustomMenus: () => state.customContextMenus,
         getRadialMarkingMode: () => state.radialMarkingMode,
         getRadialMenuTrigger: () => state.radialMenuTrigger,
         globalObject,
@@ -426,6 +427,8 @@ export function createShellHost(options) {
         addListener,
         documentObject,
         elements,
+        getAvailableActions: () => commandRegistry.listAllActions(),
+        getCustomContextMenus: () => state.customContextMenus,
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onContextMenuModeChange: (nextMode) => actions.setContextMenuMode(nextMode, { persist: true }),
@@ -440,6 +443,7 @@ export function createShellHost(options) {
         onModalStateChange: syncAppShellInert,
         onNotify: notify,
         onPluginsChanged: actions.handlePluginsChanged,
+        onPreviewRadialMenu: (items) => contextMenu.openPreviewRadial?.(items),
         onRadialMarkingModeChange: (nextEnabled) =>
             actions.setRadialMarkingMode(nextEnabled, { persist: true }),
         onRadialMenuTriggerChange: (nextTrigger) =>
@@ -447,8 +451,32 @@ export function createShellHost(options) {
         onRebuildIndex: vaultLifecycle.triggerRebuildIndex,
         onReducedMotionChange: (nextMode) => actions.setReducedMotion(nextMode, { persist: true }),
         onReloadPlugins: actions.reloadPlugins,
+        onResetContextMenus: async () => {
+            if (typeof state.transport?.resetContextMenus !== "function") {
+                state.customContextMenus = null;
+                return { config: null, updatedUtc: null };
+            }
+            const snapshot = await state.transport.resetContextMenus();
+            if (!state.disposed) {
+                state.customContextMenus = snapshot?.config ?? null;
+                settingsController?.setCustomContextMenus?.(state.customContextMenus);
+            }
+            return snapshot;
+        },
         onResetWorkspaceState: vaultLifecycle.handleResetWorkspaceState,
         onRestoreWorkspaceStateChange: vaultLifecycle.handleRestoreWorkspaceStateChange,
+        onSaveContextMenus: async (nextConfig) => {
+            if (typeof state.transport?.saveContextMenus !== "function") {
+                state.customContextMenus = nextConfig;
+                return { config: nextConfig, updatedUtc: null };
+            }
+            const snapshot = await state.transport.saveContextMenus(nextConfig);
+            if (!state.disposed) {
+                state.customContextMenus = snapshot?.config ?? null;
+                settingsController?.setCustomContextMenus?.(state.customContextMenus);
+            }
+            return snapshot;
+        },
         onThemeChange: actions.persistThemeOption,
         onUiDensityChange: (nextDensity) => actions.setUiDensity(nextDensity, { persist: true }),
         onWindowFrameChange: windowChrome.handleWindowFrameChange,
@@ -747,15 +775,22 @@ async function bootstrapShellHost(hostDeps, transport) {
     );
 
     const capturedConfigWriteState = captureConfigWriteState?.() ?? null;
-    const [, , config, plugins] = await Promise.all([
+    const [, , config, plugins, , contextMenusSnapshot] = await Promise.all([
         windowChrome.refreshWindowState(),
         windowChrome.refreshPlatformCapabilities(),
         fetchOptionalBootstrapConfig(transport),
         settingsController.refreshPluginsList(),
         settingsController.refreshLinkHandlers?.(),
+        typeof transport.getContextMenus === "function"
+            ? transport.getContextMenus().catch(() => null)
+            : Promise.resolve(null),
     ]);
     if (state.disposed) {
         return;
+    }
+    if (contextMenusSnapshot !== null && contextMenusSnapshot !== undefined) {
+        state.customContextMenus = contextMenusSnapshot.config ?? null;
+        settingsController.setCustomContextMenus?.(state.customContextMenus);
     }
     if (config !== null) {
         eventController.applyConfigSnapshotToShell(config, {

@@ -10,6 +10,10 @@
 import { createContextMenu } from "../shared/context_menu.js";
 import { isEditableTarget } from "../shared/dom.js";
 import { createRadialContextMenu } from "../shared/radial_menu.js";
+import {
+    DEFAULT_CUSTOM_PROFILE_ID,
+    resolveCustomRadialProfile,
+} from "../shared/radial_menu_config.js";
 import { normalizeContextMenuTrigger } from "./context_menu_resolver.js";
 
 export const DEFAULT_CONTEXT_MENU_MODE = "classic";
@@ -148,6 +152,7 @@ export function buildCustomRadialMenuItems(actionRegistry, targetItems, options 
  *   commandRegistry?: ShellActionRegistry | null,
  *   documentObject: Document,
  *   getContextMenuMode?: () => "classic" | "radial_default" | "radial_trigger",
+ *   getCustomMenus?: () => ContextMenusConfig | null,
  *   getRadialMarkingMode?: () => boolean,
  *   getRadialMenuTrigger?: () => string,
  *   globalObject?: StratomiconGlobalObject,
@@ -164,6 +169,8 @@ export function createShellContextMenuHost(options) {
         typeof options.getContextMenuMode === "function"
             ? options.getContextMenuMode
             : () => DEFAULT_CONTEXT_MENU_MODE;
+    const getCustomMenus =
+        typeof options.getCustomMenus === "function" ? options.getCustomMenus : () => null;
     const getRadialMarkingMode =
         typeof options.getRadialMarkingMode === "function"
             ? options.getRadialMarkingMode
@@ -217,6 +224,72 @@ export function createShellContextMenuHost(options) {
         activePresentation = radialMenu.isOpen() ? "radial" : null;
     };
 
+    const resolveConfiguredProfileItems = (profileKey, targetItems) => {
+        const customConfig = getCustomMenus();
+        const profile =
+            customConfig?.profiles && Object.hasOwn(customConfig.profiles, profileKey)
+                ? customConfig.profiles[profileKey]
+                : null;
+        if (!profile || !Array.isArray(profile.items) || profile.items.length === 0) {
+            return null;
+        }
+        /** @type {ReadonlyArray<Readonly<ShellActionSnapshot>>} */
+        const actionsList =
+            commandRegistry && typeof commandRegistry.listAllActions === "function"
+                ? commandRegistry.listAllActions()
+                : commandRegistry && typeof commandRegistry.getCommands === "function"
+                  ? commandRegistry.getCommands().map((entry) => ({
+                        category: entry.category,
+                        contexts: ["global"],
+                        danger: false,
+                        description: entry.description ?? "",
+                        icon: entry.icon ?? null,
+                        id: entry.id,
+                        isBuiltIn: entry.pluginId === null,
+                        keywords: entry.keywords ?? [],
+                        menuGroup: "default",
+                        menuOrder: 100,
+                        pluginId: entry.pluginId ?? null,
+                        shortLabel: "",
+                        shortcut: entry.shortcut ?? null,
+                        title: entry.title,
+                    }))
+                  : [];
+        /** @type {Map<string, Readonly<ShellActionSnapshot>>} */
+        const actionsById = new Map();
+        for (const entry of actionsList) {
+            actionsById.set(entry.id, entry);
+        }
+        const resolved = resolveCustomRadialProfile(profile, {
+            actionsById,
+            executeAction: (actionId) => {
+                commandRegistry?.executeCommand(actionId);
+            },
+            onOpenCommandPalette,
+            targetItems,
+        });
+        return resolved.length > 0 ? resolved : null;
+    };
+
+    const resolveCustomMenuItems = (targetItems, preferredProfileId = DEFAULT_CUSTOM_PROFILE_ID) => {
+        const preferred = resolveConfiguredProfileItems(preferredProfileId, targetItems);
+        if (preferred !== null) {
+            return preferred;
+        }
+        if (preferredProfileId !== DEFAULT_CUSTOM_PROFILE_ID) {
+            const fallbackCustom = resolveConfiguredProfileItems(
+                DEFAULT_CUSTOM_PROFILE_ID,
+                targetItems
+            );
+            if (fallbackCustom !== null) {
+                return fallbackCustom;
+            }
+        }
+        return buildCustomRadialMenuItems(commandRegistry, targetItems, {
+            onOpenCommandPalette,
+        });
+    };
+
     /**
      * Opens either the classic cascading menu or the radial pie menu according to live Shell mode
      * and triggering modifier/input metadata.
@@ -225,8 +298,16 @@ export function createShellContextMenuHost(options) {
      * @param {Array<ContextMenuItem>} items Target context menu items.
      * @param {string | null} [ownerPluginId] Owning plugin ID.
      * @param {Readonly<ContextMenuTriggerInfo> | null} [rawTrigger] Trigger metadata.
+     * @param {string | null} [contextKind] Optional primary target context kind for per-context custom profiles.
      */
-    const open = (clientX, clientY, items, ownerPluginId = null, rawTrigger = null) => {
+    const open = (
+        clientX,
+        clientY,
+        items,
+        ownerPluginId = null,
+        rawTrigger = null,
+        contextKind = null
+    ) => {
         const mode = normalizeContextMenuMode(getContextMenuMode());
         const trigger = rawTrigger ? normalizeContextMenuTrigger(rawTrigger) : null;
 
@@ -240,16 +321,23 @@ export function createShellContextMenuHost(options) {
                 openClassic(clientX, clientY, items, ownerPluginId);
                 return;
             }
-            openRadial(clientX, clientY, items, ownerPluginId, trigger);
+            const contextOverride =
+                typeof contextKind === "string" && contextKind.length > 0
+                    ? resolveConfiguredProfileItems(contextKind, items)
+                    : null;
+            openRadial(clientX, clientY, contextOverride ?? items, ownerPluginId, trigger);
             return;
         }
 
         // mode === "radial_trigger": unmodified right-click stays classic; matching trigger opens custom radial pie.
         const triggerSpec = normalizeRadialMenuTrigger(getRadialMenuTrigger());
         if (trigger !== null && matchesRadialTriggerEvent(trigger, triggerSpec)) {
-            const customItems = buildCustomRadialMenuItems(commandRegistry, items, {
-                onOpenCommandPalette,
-            });
+            const customItems = resolveCustomMenuItems(
+                items,
+                typeof contextKind === "string" && contextKind.length > 0
+                    ? contextKind
+                    : DEFAULT_CUSTOM_PROFILE_ID
+            );
             openRadial(clientX, clientY, customItems, ownerPluginId, trigger);
             return;
         }
@@ -257,14 +345,34 @@ export function createShellContextMenuHost(options) {
     };
 
     const openGlobalRadialAt = (clientX, clientY, trigger) => {
-        const customItems = buildCustomRadialMenuItems(commandRegistry, null, {
-            onOpenCommandPalette,
-        });
+        const customItems = resolveCustomMenuItems(null, DEFAULT_CUSTOM_PROFILE_ID);
         if (customItems.length === 0) {
             return false;
         }
         openRadial(clientX, clientY, customItems, null, trigger);
         return radialMenu.isOpen();
+    };
+
+    const openPreviewRadial = (items) => {
+        if (!Array.isArray(items) || items.length === 0) {
+            return;
+        }
+        const width =
+            typeof globalObject.innerWidth === "number" && Number.isFinite(globalObject.innerWidth)
+                ? globalObject.innerWidth
+                : 1024;
+        const height =
+            typeof globalObject.innerHeight === "number" && Number.isFinite(globalObject.innerHeight)
+                ? globalObject.innerHeight
+                : 768;
+        openRadial(Math.round(width / 2), Math.round(height / 2), items, null, {
+            altKey: false,
+            buttons: 0,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            source: "keyboard",
+        });
     };
 
     const readFallbackPointerPoint = () => {
@@ -548,6 +656,7 @@ export function createShellContextMenuHost(options) {
             return classicMenu.isOpen() || radialMenu.isOpen();
         },
         open,
+        openPreviewRadial,
     };
 }
 

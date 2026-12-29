@@ -299,6 +299,10 @@ export function mountSandboxedPluginIframe(container, options) {
     const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
         createPluginBridgeRpcDispatcher({
             fileCallbacks: options.fileCallbacks ?? null,
+            getFrameClientRect: () =>
+                typeof currentIframe?.getBoundingClientRect === "function"
+                    ? currentIframe.getBoundingClientRect()
+                    : null,
             globalObject,
             isAlive: () =>
                 sessionId === sessionGeneration &&

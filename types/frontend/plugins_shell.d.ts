@@ -561,6 +561,38 @@ interface RadialHitResult {
     slot: Readonly<RadialRingSlot> | null;
 }
 
+/** Custom radial context menu slice kind persisted in `context_menus.json`. */
+type ContextMenuNodeKind = "action" | "context_slot" | "submenu";
+
+/** One persisted slice node inside a custom radial context menu profile. */
+interface ContextMenuNode {
+    actionId?: string;
+    angle?: number;
+    children?: ContextMenuNode[];
+    icon?: string;
+    id: string;
+    kind: ContextMenuNodeKind;
+    label?: string;
+    shortLabel?: string;
+}
+
+/** Named radial context menu profile stored in `context_menus.json`. */
+interface ContextMenuProfile {
+    items: ContextMenuNode[];
+}
+
+/** User-defined custom radial context menus configuration (`context_menus.json`). */
+interface ContextMenusConfig {
+    profiles: Record<string, ContextMenuProfile>;
+    version: number;
+}
+
+/** Resolved snapshot returned by `getContextMenus`, `saveContextMenus`, and `resetContextMenus`. */
+interface ContextMenusSnapshot {
+    config: ContextMenusConfig | null;
+    updatedUtc: string | null;
+}
+
 /** Reusable safe-DOM context menu controller owned by the App Shell. */
 interface ContextMenuController {
     close: () => void;
@@ -573,7 +605,8 @@ interface ContextMenuController {
         clientY: number,
         items: ContextMenuItem[],
         ownerPluginId?: string | null,
-        trigger?: Readonly<ContextMenuTriggerInfo> | null
+        trigger?: Readonly<ContextMenuTriggerInfo> | null,
+        contextKind?: string | null
     ) => void;
 }
 
@@ -581,6 +614,7 @@ interface ContextMenuController {
 interface ShellContextMenuHost extends ContextMenuController {
     bindGlobalTriggers: (targetDocument?: Document) => () => void;
     getActivePresentation: () => "classic" | "radial" | null;
+    openPreviewRadial?: (items: ContextMenuItem[]) => void;
 }
 
 /* =========================================================================
@@ -2333,6 +2367,7 @@ interface ShellHostState {
     activeVaultEpoch: number;
     contextMenuMode: "classic" | "radial_default" | "radial_trigger";
     coreEventUnsubscribe: CoreEventSubscriptionDispose | null;
+    customContextMenus: ContextMenusConfig | null;
     disposed: boolean;
     eventListeners: Map<string, Set<(payload?: unknown) => void>>;
     externalFileDropUnsubscribe: (() => void) | null;
@@ -2394,6 +2429,7 @@ interface ShellSettingsController {
         sectionOptions?: { isCore?: boolean }
     ) => () => void;
     setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger") => void;
+    setCustomContextMenus?: (config: ContextMenusConfig | null) => void;
     setExternalPluginsPath: (nextPath: string | null) => void;
     setFileHandlers: (entries: FileHandlerPreference[]) => void;
     setLinkHandlers?: (entries: LinkHandlerPreference[]) => void;

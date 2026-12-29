@@ -47,6 +47,7 @@ impl CoreApi {
             self.logging.configure_default_directory_under(parent);
             self.thumbnails
                 .set_cache_root(parent.join("caches").join("thumbnails"));
+            self.context_menus.configure_directory(parent);
         }
         let session_context = self.build_log_session_start_context_if_enabling();
         self.logging

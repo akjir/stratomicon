@@ -78,6 +78,7 @@ const RATE_WINDOW_MS = 1_000;
  * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
+ *   getFrameClientRect?: (() => { bottom?: number, height: number, left: number, right?: number, top: number, width: number } | null) | null,
  *   globalObject?: typeof globalThis | Record<string, any> | null,
  *   isAlive: () => boolean,
  *   isAuthorizedInteractive?: () => boolean,

@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `180` |
-| Tauri IPC commands (`tauri.enabled`) | `180` |
-| HTTP RPC commands (`http.enabled`) | `132` |
+| Total public RPC commands | `183` |
+| Tauri IPC commands (`tauri.enabled`) | `183` |
+| HTTP RPC commands (`http.enabled`) | `135` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `205` |
+| Registered wire error codes | `207` |
 
 ## 2. Auxiliary Endpoints
 
@@ -58,6 +58,7 @@
 | `get_active_schema` | `entities` | `read` | `none` | `get_active_schema` | `GET /api/schema` | `get_active_schema` | `getActiveSchema` | `ActiveSchemaDto` | `core_read` |
 | `get_change_group` | `change_groups` | `read` | `none` | `get_change_group` | `POST /api/change-groups/get` | `get_change_group` | `getChangeGroup` | `ChangeGroupSummaryDto` | `core_read` |
 | `get_config` | `config` | `read` | `none` | `get_config` | `GET /api/config` | `get_config` | `getConfig` | `ConfigSnapshotDto` | `core_read` |
+| `get_context_menus` | `config` | `read` | `none` | `get_context_menus` | `GET /api/context-menus` | off | `getContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
 | `get_history_snapshot` | `history` | `read` | `none` | `get_history_snapshot` | `POST /api/history/snapshot` | `get_history_snapshot` | `getHistorySnapshot` | `HistorySnapshotDto` | `core_read` |
 | `get_index_health` | `index` | `read` | `none` | `get_index_health` | `GET /api/index/health` | `get_index_health` | `getIndexHealth` | `IndexHealthSnapshotDto` | `core_read` |
@@ -176,12 +177,14 @@
 | `rename_folder` | `folders` | `write` | `none` | `rename_folder` | `POST /api/folders/rename` | `rename_folder` | `renameFolder` | `RenamedFolderDto` | `core_write` |
 | `rename_vault` | `vault` | `write` | `none` | `rename_vault` | `POST /api/vaults/rename` | off | `renameVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `repair_index` | `index` | `write` | `none` | `repair_index` | `POST /api/index/repair` | `repair_index` | `repairIndex` | `IndexRepairReportDto` | `core_write` |
+| `reset_context_menus` | `config` | `write` | `none` | `reset_context_menus` | `POST /api/context-menus/reset` | off | `resetContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `reset_lock_telemetry` | `diagnostics` | `write` | `none` | `reset_lock_telemetry` | `POST /api/diagnostics/lock-telemetry/reset` | off | `resetLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
 | `resolve_sync_conflict` | `sync` | `write` | `optional` | `resolve_sync_conflict` | `POST /api/sync/conflicts/resolve` | off | `resolveSyncConflict` | `ResolveSyncConflictResultDto` | `core_write` |
 | `restore_document_version` | `history` | `write` | `optional` | `restore_document_version` | `POST /api/history/restore` | `restore_document_version` | `restoreDocumentVersion` | `RestoreDocumentVersionResultDto` | `core_write` |
 | `reveal_file_in_explorer` | `platform` | `read` | `none` | `reveal_file_in_explorer` | `POST /api/files/reveal` | off | `revealFileInExplorer` | `null` | `native_platform_ui` |
 | `reveal_vault_in_explorer` | `platform` | `read` | `none` | `reveal_vault_in_explorer` | `POST /api/vaults/reveal` | off | `revealVaultInExplorer` | `null` | `native_platform_ui` |
 | `revoke_system_file_grant` | `system_fs` | `write` | `none` | `revoke_system_file_grant` | off | off | `revokeSystemFileGrant` | `boolean` | `desktop_host_only` |
+| `save_context_menus` | `config` | `write` | `none` | `save_context_menus` | `POST /api/context-menus/save` | off | `saveContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `save_entity` | `entities` | `write` | `required` | `save_entity` | `POST /api/entities/save` | `save_entity` | `saveEntity` | `EntityDetailDto` | `core_write` |
 | `save_file` | `platform` | `read` | `none` | `save_file` | off | off | `saveFile` | `Option<String>` | `native_platform_ui` |
 | `save_raw_config_nom` | `config` | `write` | `none` | `save_raw_config_nom` | `POST /api/config/save-raw` | off | `saveRawConfigNom` | `ConfigSnapshotDto` | `privileged_config_mutation` |

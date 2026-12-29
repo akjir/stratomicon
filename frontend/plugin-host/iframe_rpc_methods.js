@@ -52,11 +52,18 @@ const COMMAND_STANDARD_CONTEXTS = new Set([
 const COMMAND_WHEN_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
 const FORBIDDEN_WHEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
-const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set(["logging:changed", "shell:command-run"]);
+const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set([
+    "logging:changed",
+    "shell:command-run",
+    "shell:context-menu-select",
+]);
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
 const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);
 const MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32;
 const MAX_CONCURRENT_PLUGIN_MODALS = 1;
+const MAX_EXTERNAL_CONTEXT_MENU_DEPTH = 4;
+const MAX_EXTERNAL_CONTEXT_MENU_ITEMS = 32;
+const MAX_EXTERNAL_CONTEXT_MENU_TOKEN_CHARS = 32;
 const MAX_HEADER_ACTIONS = 6;
 const MAX_ICON_NAME_CHARS = 32;
 const MAX_KNOWN_MODULE_PATHS = 512;
@@ -119,6 +126,7 @@ const SYSTEM_FS_MULTI_ARG_METHODS = Object.freeze([
 export function buildRpcMethodTable(options, activeModalReleasers) {
     const {
         fileCallbacks = null,
+        getFrameClientRect = null,
         globalObject = globalThis,
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
@@ -361,6 +369,14 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         }
         onCustomShellEvent?.("shell:command-run", eventPayload);
     };
+    const dispatchContextMenuSelect = (itemToken) => {
+        const eventPayload = { itemToken };
+        if (typeof sendEvent === "function") {
+            sendEvent("shell:context-menu-select", eventPayload);
+            return;
+        }
+        onCustomShellEvent?.("shell:context-menu-select", eventPayload);
+    };
     attachShellRpcMethods(
         table,
         shellApi,
@@ -372,6 +388,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         activeModalReleasers,
         onCustomShellEvent,
         dispatchCommandRun,
+        dispatchContextMenuSelect,
+        getFrameClientRect,
         isInteractiveAuthorized,
         requireExternalLaunchActivation,
         requestClipboardAction
@@ -468,6 +486,8 @@ function attachShellRpcMethods(
     activeModalReleasers,
     onCustomShellEvent,
     dispatchCommandRun,
+    dispatchContextMenuSelect,
+    getFrameClientRect,
     isInteractiveAuthorized,
     requireExternalLaunchActivation,
     requestClipboardAction
@@ -713,6 +733,42 @@ function attachShellRpcMethods(
                 ? params.tone
                 : "info";
         shellApi.notify(clampString(String(params.message ?? ""), MAX_MODAL_BODY_CHARS), tone);
+        return true;
+    });
+    table.set("shell.openContextMenu", (params) => {
+        if (!isInteractiveAuthorized()) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active focus to invoke shell.openContextMenu.`
+            );
+        }
+        if (typeof shellRecord.openContextMenu !== "function") {
+            throw bridgeError(
+                "transport_unavailable",
+                "Context menu host is unavailable in this environment."
+            );
+        }
+        const hostCoords = translateIframeContextMenuCoords(
+            params.clientX,
+            params.clientY,
+            typeof getFrameClientRect === "function" ? getFrameClientRect() : null
+        );
+        const sanitizedContext = sanitizeExternalContextMenuContext(params.context, pluginId);
+        const sanitizedItems = sanitizeExternalContextMenuItems(
+            params.items,
+            dispatchContextMenuSelect,
+            1,
+            { count: 0 }
+        );
+        const sanitizedTrigger = sanitizeExternalContextMenuTrigger(params.trigger);
+        shellRecord.openContextMenu({
+            clientX: hostCoords.clientX,
+            clientY: hostCoords.clientY,
+            context: sanitizedContext,
+            includeGlobal: Boolean(params.includeGlobal),
+            items: sanitizedItems,
+            trigger: sanitizedTrigger,
+        });
         return true;
     });
     table.set("shell.openEntity", (params) =>
@@ -1352,4 +1408,189 @@ function sanitizeIconName(rawIcon) {
     }
     const trimmed = clampString(rawIcon.trim().toLowerCase(), MAX_ICON_NAME_CHARS);
     return /^[a-z0-9-]+$/.test(trimmed) ? trimmed : null;
+}
+
+function translateIframeContextMenuCoords(rawLocalX, rawLocalY, frameRect) {
+    const localX = typeof rawLocalX === "number" && Number.isFinite(rawLocalX) ? rawLocalX : 0;
+    const localY = typeof rawLocalY === "number" && Number.isFinite(rawLocalY) ? rawLocalY : 0;
+    if (
+        frameRect &&
+        typeof frameRect === "object" &&
+        Number.isFinite(frameRect.left) &&
+        Number.isFinite(frameRect.top)
+    ) {
+        const width =
+            Number.isFinite(frameRect.width) && frameRect.width > 0 ? frameRect.width : 0;
+        const height =
+            Number.isFinite(frameRect.height) && frameRect.height > 0 ? frameRect.height : 0;
+        const clampedX = width > 0 ? Math.max(0, Math.min(localX, width)) : 0;
+        const clampedY = height > 0 ? Math.max(0, Math.min(localY, height)) : 0;
+        return {
+            clientX: Math.round(frameRect.left + clampedX),
+            clientY: Math.round(frameRect.top + clampedY),
+        };
+    }
+    return {
+        clientX: Math.round(Math.max(0, Math.min(localX, 16_384))),
+        clientY: Math.round(Math.max(0, Math.min(localY, 16_384))),
+    };
+}
+
+function sanitizeExternalContextMenuContext(rawContext, pluginId) {
+    if (!isPlainObject(rawContext)) {
+        return null;
+    }
+    const rawKind = typeof rawContext.kind === "string" ? rawContext.kind.trim() : "";
+    const validKind =
+        COMMAND_STANDARD_CONTEXTS.has(rawKind) ||
+        (COMMAND_CUSTOM_CONTEXT_PATTERN.test(rawKind) && rawKind.startsWith(`${pluginId}:`));
+    if (!validKind) {
+        return null;
+    }
+    /** @type {Record<string, boolean | number | string>} */
+    const data = Object.create(null);
+    if (isPlainObject(rawContext.data)) {
+        let count = 0;
+        for (const key of Object.keys(rawContext.data)) {
+            if (count >= COMMAND_FIELD_LIMITS.whenContextEntries) {
+                break;
+            }
+            if (
+                FORBIDDEN_WHEN_KEYS.has(key) ||
+                key.length === 0 ||
+                key.length > COMMAND_FIELD_LIMITS.whenContextKey ||
+                !COMMAND_WHEN_KEY_PATTERN.test(key)
+            ) {
+                continue;
+            }
+            const value = rawContext.data[key];
+            if (typeof value === "boolean") {
+                data[key] = value;
+                count += 1;
+            } else if (typeof value === "number" && Number.isFinite(value)) {
+                data[key] = value;
+                count += 1;
+            } else if (typeof value === "string") {
+                const cleaned = sanitizeCommandText(value, COMMAND_FIELD_LIMITS.whenContextValue);
+                if (cleaned !== null) {
+                    data[key] = cleaned;
+                    count += 1;
+                }
+            }
+        }
+    }
+    return {
+        data,
+        kind: rawKind,
+        ownerPluginId: pluginId,
+    };
+}
+
+function sanitizeExternalContextMenuTrigger(rawTrigger) {
+    if (!isPlainObject(rawTrigger)) {
+        return {
+            altKey: false,
+            buttons: null,
+            ctrlKey: false,
+            metaKey: false,
+            shiftKey: false,
+            source: "contextmenu",
+        };
+    }
+    const source =
+        rawTrigger.source === "keyboard" || rawTrigger.source === "pointer"
+            ? rawTrigger.source
+            : "contextmenu";
+    const buttons =
+        typeof rawTrigger.buttons === "number" &&
+        Number.isFinite(rawTrigger.buttons) &&
+        rawTrigger.buttons >= 0
+            ? rawTrigger.buttons
+            : null;
+    return {
+        altKey: Boolean(rawTrigger.altKey),
+        buttons,
+        ctrlKey: Boolean(rawTrigger.ctrlKey),
+        metaKey: Boolean(rawTrigger.metaKey),
+        shiftKey: Boolean(rawTrigger.shiftKey),
+        source,
+    };
+}
+
+function sanitizeExternalContextMenuItems(rawItems, dispatchSelect, depth, budget) {
+    if (!Array.isArray(rawItems) || depth > MAX_EXTERNAL_CONTEXT_MENU_DEPTH) {
+        return [];
+    }
+    /** @type {Array<ContextMenuItem>} */
+    const sanitized = [];
+    for (const entry of rawItems) {
+        if (budget.count >= MAX_EXTERNAL_CONTEXT_MENU_ITEMS) {
+            break;
+        }
+        if (!isPlainObject(entry)) {
+            continue;
+        }
+        if (entry.type === "separator") {
+            sanitized.push({ type: "separator" });
+            budget.count += 1;
+            continue;
+        }
+        const label = sanitizeCommandText(entry.label, MAX_LABEL_CHARS);
+        if (label === null) {
+            continue;
+        }
+        budget.count += 1;
+        const children =
+            Array.isArray(entry.children) && depth < MAX_EXTERNAL_CONTEXT_MENU_DEPTH
+                ? sanitizeExternalContextMenuItems(
+                      entry.children,
+                      dispatchSelect,
+                      depth + 1,
+                      budget
+                  )
+                : null;
+        const rawToken = typeof entry.selectToken === "string" ? entry.selectToken.trim() : "";
+        const selectToken =
+            rawToken.length > 0 &&
+            rawToken.length <= MAX_EXTERNAL_CONTEXT_MENU_TOKEN_CHARS &&
+            COMMAND_ID_PATTERN.test(rawToken)
+                ? rawToken
+                : null;
+        /** @type {ContextMenuItem} */
+        const item = {
+            checked: Boolean(entry.checked),
+            danger: Boolean(entry.danger),
+            disabled: Boolean(entry.disabled),
+            label,
+        };
+        const actionId =
+            typeof entry.actionId === "string" &&
+            entry.actionId.length > 0 &&
+            entry.actionId.length <= COMMAND_FIELD_LIMITS.id &&
+            COMMAND_ID_PATTERN.test(entry.actionId)
+                ? entry.actionId
+                : null;
+        if (actionId !== null) {
+            item.actionId = actionId;
+        }
+        const iconName = sanitizeIconName(entry.icon);
+        if (iconName !== null) {
+            item.icon = iconName;
+        }
+        const shortLabel = sanitizeCommandText(entry.shortLabel, COMMAND_FIELD_LIMITS.shortLabel);
+        if (shortLabel !== null) {
+            item.shortLabel = shortLabel;
+        }
+        const shortcut = sanitizeCommandText(entry.shortcut, COMMAND_FIELD_LIMITS.shortcut);
+        if (shortcut !== null) {
+            item.shortcut = shortcut;
+        }
+        if (children !== null && children.length > 0) {
+            item.children = children;
+        } else if (selectToken !== null) {
+            item.onSelect = () => dispatchSelect(selectToken);
+        }
+        sanitized.push(item);
+    }
+    return sanitized;
 }

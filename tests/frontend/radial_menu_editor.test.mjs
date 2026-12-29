@@ -1,0 +1,750 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
+import {
+    buildDefaultCustomRadialConfig,
+    resolveCustomRadialProfile,
+} from "../../frontend/shared/radial_menu_config.js";
+import { createShellActionRegistry } from "../../frontend/shell/action_registry.js";
+import { createShellContextMenuHost } from "../../frontend/shell/context_menu_host.js";
+import { createShellApiForPlugin } from "../../frontend/shell/plugin_api.js";
+import { normalizeContextMenusSnapshot } from "../../frontend/transport/norm_config_plugins.js";
+import { createRadialMenuEditorController } from "../../frontend/views/radial_menu_editor.js";
+import { createMockDocument, createMockGlobalObject, waitForCondition } from "./helpers/mock_dom.mjs";
+import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
+
+function makeSampleActions() {
+    return [
+        {
+            category: "Shell",
+            contexts: ["global"],
+            danger: false,
+            icon: "settings",
+            id: "shell:open-settings",
+            isBuiltIn: true,
+            pluginId: null,
+            shortLabel: "Settings",
+            shortcut: "Ctrl+,",
+            title: "Open settings",
+        },
+        {
+            category: "Shell",
+            contexts: ["global"],
+            danger: false,
+            icon: "sun",
+            id: "shell:toggle-theme",
+            isBuiltIn: true,
+            pluginId: null,
+            shortLabel: "Theme",
+            shortcut: "",
+            title: "Toggle theme",
+        },
+        {
+            category: "Documents",
+            contexts: ["nom-entity"],
+            danger: true,
+            icon: "trash",
+            id: "app-docs:entity-delete",
+            isBuiltIn: false,
+            pluginId: "app-docs",
+            shortLabel: "Delete",
+            shortcut: "",
+            title: "Delete document",
+        },
+    ];
+}
+
+test("normalizeContextMenusSnapshot validates nested profiles, strips prototype keys, and rejects invalid versions", () => {
+    const emptySnapshot = normalizeContextMenusSnapshot(
+        { config: null, updatedUtc: null },
+        "http"
+    );
+    assert.equal(emptySnapshot.config, null);
+    assert.equal(emptySnapshot.updatedUtc, null);
+
+    const payloadWithProto = JSON.parse(
+        JSON.stringify({
+            config: {
+                profiles: {
+                    __proto__: { items: [{ id: "bad", kind: "context_slot" }] },
+                    custom: {
+                        items: [
+                            {
+                                actionId: "shell:open-settings",
+                                angle: 270,
+                                icon: "settings",
+                                id: "n1",
+                                kind: "action",
+                                label: "Settings",
+                                shortLabel: "Settings",
+                            },
+                            {
+                                children: [
+                                    {
+                                        id: "c1",
+                                        kind: "context_slot",
+                                        label: "Context",
+                                    },
+                                ],
+                                id: "sub1",
+                                kind: "submenu",
+                                label: "Tools",
+                            },
+                        ],
+                    },
+                },
+                version: 1,
+            },
+            updatedUtc: "2026-12-29T20:00:00Z",
+        })
+    );
+
+    const normalized = normalizeContextMenusSnapshot(payloadWithProto, "tauri");
+    assert.equal(normalized.config !== null, true);
+    assert.equal(normalized.config?.version, 1);
+    assert.equal(Object.hasOwn(normalized.config?.profiles ?? {}, "__proto__"), false);
+    assert.equal(Object.hasOwn(normalized.config?.profiles ?? {}, "custom"), true);
+    assert.equal(normalized.config?.profiles.custom.items.length, 2);
+    assert.equal(normalized.config?.profiles.custom.items[0].angle, 270);
+    assert.equal(normalized.config?.profiles.custom.items[1].children?.length, 1);
+    assert.equal(normalized.updatedUtc, "2026-12-29T20:00:00Z");
+
+    assert.throws(
+        () => normalizeContextMenusSnapshot({ config: { profiles: {}, version: 2 } }, "http"),
+        /invalid context menus snapshot/i
+    );
+    assert.throws(
+        () =>
+            normalizeContextMenusSnapshot(
+                {
+                    config: {
+                        profiles: {
+                            custom: { items: [{ id: "x", kind: "bogus" }] },
+                        },
+                        version: 1,
+                    },
+                },
+                "http"
+            ),
+        /invalid context menus snapshot/i
+    );
+});
+
+test("resolveCustomRadialProfile preserves pinned angles, binds live target items, expands context_slot, and skips unavailable items", () => {
+    const executed = [];
+    const actionsById = new Map(makeSampleActions().map((entry) => [entry.id, entry]));
+
+    const profile = {
+        items: [
+            {
+                actionId: "shell:toggle-theme",
+                angle: 270,
+                id: "n-theme",
+                kind: "action",
+                label: "Switch theme",
+                shortLabel: "Theme",
+            },
+            {
+                actionId: "app-docs:entity-delete",
+                angle: 90,
+                id: "n-delete",
+                kind: "action",
+                label: "Remove doc",
+                shortLabel: "Remove",
+            },
+            {
+                actionId: "disabled-plugin:missing-action",
+                id: "n-missing",
+                kind: "action",
+                label: "Missing",
+            },
+            {
+                id: "n-ctx",
+                kind: "context_slot",
+                label: "Context",
+            },
+            {
+                children: [
+                    {
+                        actionId: "disabled-plugin:only-child",
+                        id: "n-dead-child",
+                        kind: "action",
+                        label: "Dead",
+                    },
+                ],
+                id: "n-empty-sub",
+                kind: "submenu",
+                label: "Empty submenu",
+            },
+            {
+                children: [
+                    {
+                        actionId: "shell:open-settings",
+                        id: "n-sub-settings",
+                        kind: "action",
+                        label: "Settings",
+                    },
+                ],
+                id: "n-live-sub",
+                kind: "submenu",
+                label: "More",
+            },
+        ],
+    };
+
+    // Without targetItems: context_slot, contextual-only action, missing action, and empty submenu are skipped.
+    const blankResolved = resolveCustomRadialProfile(profile, {
+        actionsById,
+        executeAction: (actionId) => executed.push(`global:${actionId}`),
+        targetItems: [],
+    });
+    assert.deepEqual(
+        blankResolved.map((entry) => entry.actionId),
+        ["shell:toggle-theme", "shell:custom-submenu:n-live-sub"]
+    );
+    assert.equal(blankResolved[0].angle, 270);
+    assert.equal(blankResolved[0].label, "Switch theme");
+    blankResolved[0].onSelect?.();
+    assert.deepEqual(executed, ["global:shell:toggle-theme"]);
+
+    // With live targetItems: contextual action binds directly to live target closure, and context_slot expands.
+    const entityTargetItems = [
+        {
+            actionId: "app-docs:entity-delete",
+            danger: true,
+            icon: "trash",
+            label: "Delete document",
+            onSelect: () => executed.push("target:delete:Doc1234567"),
+            shortLabel: "Delete",
+        },
+        {
+            actionId: "app-docs:entity-rename",
+            icon: "edit",
+            label: "Rename document",
+            onSelect: () => executed.push("target:rename:Doc1234567"),
+            shortLabel: "Rename",
+        },
+    ];
+    const contextResolved = resolveCustomRadialProfile(profile, {
+        actionsById,
+        executeAction: (actionId) => executed.push(`global:${actionId}`),
+        targetItems: entityTargetItems,
+    });
+    assert.deepEqual(
+        contextResolved.map((entry) => entry.actionId),
+        [
+            "shell:toggle-theme",
+            "app-docs:entity-delete",
+            "shell:custom-context:n-ctx",
+            "shell:custom-submenu:n-live-sub",
+        ]
+    );
+    assert.equal(contextResolved[1].angle, 90);
+    assert.equal(contextResolved[1].label, "Remove doc");
+    assert.equal(contextResolved[1].shortLabel, "Remove");
+    assert.equal(contextResolved[2].children?.length, 2);
+    contextResolved[1].onSelect?.();
+    assert.equal(executed.includes("target:delete:Doc1234567"), true);
+
+    // Preview mode (`allowNonGlobalFallback: true`) retains non-global actions even with empty targetItems.
+    const previewResolved = resolveCustomRadialProfile(profile, {
+        actionsById,
+        allowNonGlobalFallback: true,
+        executeAction: (actionId) => executed.push(`preview:${actionId}`),
+        targetItems: [],
+    });
+    assert.equal(
+        previewResolved.some((entry) => entry.actionId === "app-docs:entity-delete"),
+        true
+    );
+});
+
+test("createRadialMenuEditorController edits slices, enforces 8-slice limit, drills submenus, preserves unavailable actions, previews, saves, and resets", async (t) => {
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+
+    const notifications = [];
+    const savedConfigs = [];
+    const previewedRings = [];
+    let resetCalls = 0;
+
+    const initialConfig = {
+        profiles: {
+            custom: {
+                items: [
+                    {
+                        actionId: "ext-offline:legacy-cmd",
+                        angle: 270,
+                        id: "slice-offline",
+                        kind: "action",
+                        label: "Offline plugin action",
+                        shortLabel: "Offline",
+                    },
+                ],
+            },
+        },
+        version: 1,
+    };
+
+    const controller = createRadialMenuEditorController({
+        container,
+        documentObject,
+        getAvailableActions: () => makeSampleActions(),
+        getCustomMenus: () => initialConfig,
+        onConfirmAction: async () => true,
+        onNotify: (message, tone) => notifications.push({ message, tone }),
+        onPreviewMenu: (items) => previewedRings.push(items),
+        onResetContextMenus: async () => {
+            resetCalls += 1;
+            return { config: null, updatedUtc: null };
+        },
+        onSaveContextMenus: async (config) => {
+            savedConfigs.push(config);
+            return { config, updatedUtc: "2026-12-29T21:00:00Z" };
+        },
+    });
+    t.after(() => controller.dispose());
+
+    // Unavailable plugin action stays selectable and preserved without silent corruption.
+    const actionSelect = container.querySelector('[data-testid="radial-editor-action-select"]');
+    assert.equal(actionSelect !== null, true);
+    const unavailableOptionTexts = [...actionSelect.children].map((opt) => opt.textContent);
+    assert.equal(
+        unavailableOptionTexts.some((text) => text.includes("[Unavailable] ext-offline:legacy-cmd")),
+        true
+    );
+
+    // Add a submenu, edit its label and pinned angle, then drill into it and add an action.
+    container.querySelector('[data-testid="radial-editor-add-submenu"]').dispatchEvent({ type: "click" });
+    const labelInput = container.querySelector('[data-testid="radial-editor-label-input"]');
+    labelInput.value = "Quick tools";
+    labelInput.dispatchEvent({ type: "change" });
+    const angleSelect = container.querySelector('[data-testid="radial-editor-angle-select"]');
+    angleSelect.value = "90";
+    angleSelect.dispatchEvent({ type: "change" });
+
+    container.querySelector('[data-testid="radial-editor-open-submenu"]').dispatchEvent({ type: "click" });
+    container.querySelector('[data-testid="radial-editor-add-action"]').dispatchEvent({ type: "click" });
+
+    // Navigate back to Root via first breadcrumb button.
+    const rootCrumb = container.querySelector(".radial-editor-crumb");
+    assert.equal(rootCrumb !== null, true);
+    rootCrumb.dispatchEvent({ type: "click" });
+
+    // Add slices until 8-slice ring limit is reached and verify add buttons disable.
+    for (let count = 0; count < 6; count += 1) {
+        container.querySelector('[data-testid="radial-editor-add-context"]').dispatchEvent({ type: "click" });
+    }
+    assert.equal(
+        container.querySelector('[data-testid="radial-editor-add-action"]').disabled,
+        true
+    );
+    assert.equal(
+        container.querySelector('[data-testid="radial-editor-add-submenu"]').disabled,
+        true
+    );
+
+    // Trigger Preview live menu.
+    container.querySelector('[data-testid="radial-editor-preview-btn"]').dispatchEvent({ type: "click" });
+    assert.equal(previewedRings.length, 1);
+    assert.equal(previewedRings[0].length > 0, true);
+
+    // Switch to nom-entity profile (leave empty to confirm Save prunes empty non-custom profiles).
+    const profileSelect = container.querySelector('[data-testid="radial-editor-profile-select"]');
+    profileSelect.value = "nom-entity";
+    profileSelect.dispatchEvent({ type: "change" });
+
+    // Save changes and inspect persisted payload.
+    container.querySelector('[data-testid="radial-editor-save-btn"]').dispatchEvent({ type: "click" });
+    await waitForCondition(() => savedConfigs.length === 1, "save callback must complete");
+    assert.equal(savedConfigs[0].version, 1);
+    assert.equal(Object.hasOwn(savedConfigs[0].profiles, "nom-entity"), false);
+    assert.equal(savedConfigs[0].profiles.custom.items.length, 8);
+    assert.equal(savedConfigs[0].profiles.custom.items[0].actionId, "ext-offline:legacy-cmd");
+    assert.equal(savedConfigs[0].profiles.custom.items[1].label, "Quick tools");
+    assert.equal(savedConfigs[0].profiles.custom.items[1].angle, 90);
+    assert.equal(savedConfigs[0].profiles.custom.items[1].children?.length, 1);
+
+    // Reset to default restores the built-in curated custom profile.
+    container.querySelector('[data-testid="radial-editor-reset-btn"]').dispatchEvent({ type: "click" });
+    await waitForCondition(() => resetCalls === 1, "reset callback must complete");
+    const defaultCount = buildDefaultCustomRadialConfig().profiles.custom.items.length;
+    const countBadgeText = container.querySelector(".radial-editor-count-badge")?.textContent ?? "";
+    assert.equal(countBadgeText.startsWith(`${defaultCount} / 8`), true);
+
+    // Dispose clears container safely.
+    controller.dispose();
+    assert.equal(container.children.length, 0);
+});
+
+test("createShellContextMenuHost consumes saved custom and per-context profiles and opens live preview", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const registry = createShellActionRegistry();
+    const invoked = [];
+
+    registry.registerAction(
+        null,
+        {
+            category: "Shell",
+            icon: "sun",
+            id: "shell:toggle-theme",
+            run: () => invoked.push("shell:toggle-theme"),
+            shortLabel: "Theme",
+            title: "Toggle theme",
+        },
+        { isBuiltIn: true }
+    );
+
+    let mode = "radial_default";
+    let customMenus = {
+        profiles: {
+            custom: {
+                items: [
+                    {
+                        actionId: "shell:toggle-theme",
+                        angle: 270,
+                        id: "c-theme",
+                        kind: "action",
+                        label: "Custom theme",
+                        shortLabel: "Theme",
+                    },
+                ],
+            },
+            "nom-entity": {
+                items: [
+                    {
+                        actionId: "app-docs:entity-rename",
+                        angle: 0,
+                        id: "e-rename",
+                        kind: "action",
+                        label: "Quick rename",
+                        shortLabel: "Rename",
+                    },
+                    {
+                        actionId: "shell:toggle-theme",
+                        angle: 180,
+                        id: "e-theme",
+                        kind: "action",
+                        label: "Theme",
+                        shortLabel: "Theme",
+                    },
+                ],
+            },
+        },
+        version: 1,
+    };
+
+    const host = createShellContextMenuHost({
+        commandRegistry: registry,
+        documentObject,
+        getContextMenuMode: () => mode,
+        getCustomMenus: () => customMenus,
+        getRadialMarkingMode: () => true,
+        getRadialMenuTrigger: () => "ctrl+right-click",
+        globalObject,
+    });
+    t.after(() => host.dispose());
+
+    // 1. radial_default with contextKind="nom-entity" uses saved nom-entity profile and binds live rename closure.
+    const entityItems = [
+        {
+            actionId: "app-docs:entity-rename",
+            icon: "edit",
+            label: "Rename document",
+            onSelect: () => invoked.push("entity:rename:Doc01"),
+            shortLabel: "Rename",
+        },
+    ];
+    host.open(
+        300,
+        240,
+        entityItems,
+        "app-docs",
+        { altKey: false, buttons: 2, ctrlKey: false, metaKey: false, shiftKey: false, source: "contextmenu" },
+        "nom-entity"
+    );
+    assert.equal(host.isOpen(), true);
+    assert.equal(host.getActivePresentation(), "radial");
+    const radialButtons = documentObject.body.querySelectorAll(".radial-menu-node");
+    assert.equal(radialButtons.length, 2);
+    const renameButton = radialButtons.find((btn) => btn.textContent.includes("Rename"));
+    assert.equal(renameButton !== undefined, true);
+    renameButton.dispatchEvent({ type: "click" });
+    assert.deepEqual(invoked, ["entity:rename:Doc01"]);
+
+    // 2. Shift+Right-Click in radial_default still falls back to classic list menu.
+    host.open(
+        300,
+        240,
+        entityItems,
+        "app-docs",
+        { altKey: false, buttons: 2, ctrlKey: false, metaKey: false, shiftKey: true, source: "contextmenu" },
+        "nom-entity"
+    );
+    assert.equal(host.getActivePresentation(), "classic");
+    host.close();
+
+    // 3. radial_trigger + matching Ctrl+Right-Click uses saved custom profile on blank surface.
+    mode = "radial_trigger";
+    host.open(
+        200,
+        200,
+        [],
+        null,
+        { altKey: false, buttons: 2, ctrlKey: true, metaKey: false, shiftKey: false, source: "contextmenu" },
+        null
+    );
+    assert.equal(host.getActivePresentation(), "radial");
+    const customNodes = documentObject.body.querySelectorAll(".radial-menu-node");
+    assert.equal(customNodes.length, 1);
+    customNodes[0].dispatchEvent({ type: "click" });
+    assert.equal(invoked.includes("shell:toggle-theme"), true);
+
+    // 4. openPreviewRadial opens radial menu centered in viewport.
+    host.openPreviewRadial([
+        { actionId: "preview:1", label: "Preview item", onSelect: () => invoked.push("preview"), shortLabel: "Preview" },
+    ]);
+    assert.equal(host.getActivePresentation(), "radial");
+    host.close();
+});
+
+test("sandboxed external iframe shell.openContextMenu translates and clamps coords, enforces focus, routes selection, and blocks spoofed events", async (t) => {
+    const hostDoc = createMockDocument();
+    const hostContainer = hostDoc.createElement("div");
+    hostDoc.body.appendChild(hostContainer);
+
+    const openedMenus = [];
+    const selectedTokens = [];
+    const rpcErrors = [];
+    let focusedPluginId = "ext-radial";
+
+    const registry = createShellActionRegistry({
+        getPluginPermissions: (pluginId) => (pluginId === "ext-radial" ? ["file:read"] : []),
+    });
+
+    let exposedPluginApi = null;
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-radial": {
+                activate(context) {
+                    exposedPluginApi = context;
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const pluginDescriptor = {
+        active: true,
+        approvedHostPermissions: [],
+        enabled: true,
+        id: "ext-radial",
+        name: "External radial",
+        origin: "external",
+        permissions: ["file:read"],
+        required: false,
+        riskLevel: "low",
+        status: "active",
+        ui: { entry: "ui/index.js", styles: null, tagName: null },
+        uiSlots: [{ id: "main", region: "window", title: "Main", windowMode: "multi" }],
+        version: "0.1.0",
+        wasmMode: "none",
+    };
+
+    const shellApi = createShellApiForPlugin(
+        {
+            clipboardController: null,
+            closeWindowById: async () => false,
+            commandRegistry: registry,
+            contextMenu: {
+                close() {},
+                closeForOwner() {},
+                containsNode: () => false,
+                dispose() {},
+                isOpen: () => false,
+                open(clientX, clientY, items, ownerPluginId, trigger, contextKind) {
+                    openedMenus.push({ clientX, clientY, contextKind, items, ownerPluginId, trigger });
+                },
+            },
+            copyText: async () => false,
+            documentObject: hostDoc,
+            emit() {},
+            focusWindowById: () => false,
+            getActiveEntity: () => null,
+            getFocusedPluginId: () => focusedPluginId,
+            globalObject: harness.globalObject,
+            isModalOpen: () => false,
+            isPluginSettingsTabActive: () => false,
+            notify() {},
+            on: () => () => {},
+            openEntity: () => false,
+            openExternalLink: async () => false,
+            openFileHandlerWindow: () => false,
+            openSystemFile: async () => false,
+            openVaultFile: async () => false,
+            openVaultPath: async () => null,
+            overlayController: null,
+            setTheme() {},
+            setWindowActiveEntity: () => false,
+            settingsController: { closeSettings() {}, openSettings() {}, registerPluginSection: () => () => {} },
+            spawnWindowByType: () => null,
+            state: {
+                activeEntity: null,
+                activeVaultEpoch: 1,
+                disposed: false,
+                platformCapabilities: null,
+                pluginDescriptors: new Map([["ext-radial", pluginDescriptor]]),
+                theme: "dark",
+                transport: null,
+                vaultSnapshot: null,
+            },
+            toggleTheme() {},
+            triggerRebuildIndex: async () => null,
+            vaultController: { openQuickSwitcher() {} },
+            workspaceStore: {
+                getActiveWorkspace: () => ({ focusedWindowId: "win-ext-1" }),
+                getAllWindows: () => [{ pluginId: focusedPluginId, windowId: "win-ext-1" }],
+                getWindow: (windowId) =>
+                    windowId === "win-ext-1"
+                        ? { pluginId: focusedPluginId, windowId: "win-ext-1" }
+                        : null,
+                getWindowType: () => null,
+            },
+        },
+        pluginDescriptor
+    );
+
+    const mount = mountSandboxedPluginIframe(hostContainer, {
+        documentObject: hostDoc,
+        entrySource: "export function activate() {}",
+        fetchAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: pluginDescriptor,
+        scopedConfig: { get: async () => ({}), removeOption: async () => {}, setOption: async () => {} },
+        scopedLog: {
+            batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
+            debug: async () => ({ recorded: true }),
+            error: async () => ({ recorded: true }),
+            event: async () => ({ recorded: true }),
+            info: async () => ({ recorded: true }),
+            warn: async () => ({ recorded: true }),
+        },
+        scopedTransport: { call: async () => null },
+        shellApi,
+        slotId: "main",
+        surface: "window",
+        vaultEpoch: 1,
+    });
+    t.after(() => mount.dispose());
+    await mount.ready;
+    await waitForCondition(() => exposedPluginApi !== null, "sandbox plugin must activate");
+
+    // Set host-verified iframe bounding rectangle: left=120, top=80, width=400, height=300.
+    const iframe = hostContainer.querySelector("iframe");
+    assert.equal(iframe !== null, true);
+    iframe.getBoundingClientRect = () => ({
+        bottom: 380,
+        height: 300,
+        left: 120,
+        right: 520,
+        top: 80,
+        width: 400,
+    });
+
+    // 1. Authorized openContextMenu translates coords, clamps overflow, forces ownerPluginId, and routes nested onSelect.
+    await exposedPluginApi.shell.openContextMenu({
+        clientX: 9999,
+        clientY: -50,
+        context: {
+            data: { entityId: "ExtDoc0001" },
+            kind: "ext-radial:item",
+            ownerPluginId: "app-docs",
+        },
+        items: [
+            {
+                children: [
+                    {
+                        icon: "check",
+                        label: "Run nested item",
+                        onSelect: () => selectedTokens.push("nested-selected"),
+                    },
+                ],
+                icon: "folder",
+                label: "Submenu",
+            },
+        ],
+        trigger: { ctrlKey: true, source: "contextmenu" },
+    });
+
+    assert.equal(openedMenus.length, 1);
+    assert.equal(openedMenus[0].clientX, 520); // 120 + clamped(400)
+    assert.equal(openedMenus[0].clientY, 80); // 80 + clamped(0)
+    assert.equal(openedMenus[0].ownerPluginId, "ext-radial");
+    assert.equal(openedMenus[0].contextKind, "ext-radial:item");
+    assert.equal(openedMenus[0].trigger?.ctrlKey, true);
+    assert.equal(openedMenus[0].items.length, 1);
+    assert.equal(openedMenus[0].items[0].children?.length, 1);
+
+    // Selecting the sanitized nested item routes back to sandbox callback via host-only shell:context-menu-select.
+    openedMenus[0].items[0].children[0].onSelect?.();
+    await waitForCondition(() => selectedTokens.length === 1, "nested sandbox menu callback must execute");
+    assert.deepEqual(selectedTokens, ["nested-selected"]);
+
+    // 2. Spoofing shell:context-menu-select via shell.emit is rejected with permission_denied.
+    try {
+        await exposedPluginApi.shell.emit("shell:context-menu-select", { token: "cm-1" });
+    } catch (error) {
+        rpcErrors.push(error?.code ?? String(error));
+    }
+    assert.equal(rpcErrors.includes("permission_denied"), true);
+
+    // 3. Nested items across submenus respect the total 32-item budget without fan-out amplification.
+    const wideSubmenus = Array.from({ length: 10 }, (_, groupIdx) => ({
+        children: Array.from({ length: 10 }, (_, leafIdx) => ({
+            label: `Item ${groupIdx}-${leafIdx}`,
+            onSelect: () => selectedTokens.push(`leaf-${groupIdx}-${leafIdx}`),
+        })),
+        label: `Group ${groupIdx}`,
+    }));
+    await exposedPluginApi.shell.openContextMenu({
+        clientX: 40,
+        clientY: 40,
+        items: wideSubmenus,
+    });
+    const countTotalNodes = (list) =>
+        list.reduce(
+            (sum, entry) =>
+                sum + 1 + (Array.isArray(entry.children) ? countTotalNodes(entry.children) : 0),
+            0
+        );
+    assert.equal(countTotalNodes(openedMenus[1].items) <= 32, true);
+
+    // 4. Unfocused iframe cannot call shell.openContextMenu.
+    focusedPluginId = "other-plugin";
+    let deniedCode = "";
+    try {
+        await exposedPluginApi.shell.openContextMenu({
+            clientX: 40,
+            clientY: 40,
+            items: [{ label: "Blocked", onSelect: () => {} }],
+        });
+    } catch (error) {
+        deniedCode = String(error?.code ?? error);
+    }
+    assert.equal(deniedCode, "permission_denied");
+
+    // 5. Post-unmount invocation of stale onSelect closure does not fire callback.
+    mount.dispose();
+    await settleSandboxMessages();
+    openedMenus[0].items[0].children[0].onSelect?.();
+    await settleSandboxMessages();
+    assert.equal(selectedTokens.length, 1);
+});

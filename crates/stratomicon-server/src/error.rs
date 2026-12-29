@@ -369,6 +369,7 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         CoreError::BinaryFileTooLarge { .. }
         | CoreError::ConfigFileTooLarge { .. }
         | CoreError::ConfigValueTooLarge { .. }
+        | CoreError::ContextMenusTooLarge { .. }
         | CoreError::NomFileTooLarge { .. }
         | CoreError::RawTextFileTooLarge { .. }
         | CoreError::ThumbnailTooLarge { .. }
@@ -496,6 +497,7 @@ mod tests {
             CoreError::BinaryFileTooLarge { .. }
             | CoreError::ConfigFileTooLarge { .. }
             | CoreError::ConfigValueTooLarge { .. }
+            | CoreError::ContextMenusTooLarge { .. }
             | CoreError::NomFileTooLarge { .. }
             | CoreError::RawTextFileTooLarge { .. }
             | CoreError::ThumbnailTooLarge { .. }
@@ -533,6 +535,7 @@ mod tests {
             | CoreError::ConfigMaxScopesExceeded { .. }
             | CoreError::ConfigUnexpectedToken { .. }
             | CoreError::ConfigUnterminatedString { .. }
+            | CoreError::ContextMenusInvalidPayload
             | CoreError::EmptyVaultPath
             | CoreError::EntityDirectiveMismatch
             | CoreError::EntityIdMismatch

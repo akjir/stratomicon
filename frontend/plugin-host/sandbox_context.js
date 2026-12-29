@@ -16,6 +16,7 @@
  *   activeLocalOverlayServices: Set<any>,
  *   clipboardActionHandlers?: Map<string, Function>,
  *   commandHandlers?: Map<string, Function>,
+ *   contextMenuHandlers?: Map<string, Function>,
  *   createWindowController: (rootElement: any, initialDrawerState: any) => any,
  *   documentObject: any,
  *   domAndTheme: { dom: any, helpers: any, theme: any },
@@ -61,6 +62,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         activeLocalOverlayServices,
         clipboardActionHandlers = new Map(),
         commandHandlers = new Map(),
+        contextMenuHandlers = new Map(),
         createWindowController,
         documentObject,
         domAndTheme,
@@ -797,6 +799,9 @@ export function createSandboxPluginContext(runtimeDeps) {
             }),
     });
 
+    let nextContextMenuTokenSeq = 0;
+    const MAX_SANDBOX_CONTEXT_MENU_ITEMS = 32;
+
     const shell = Object.freeze({
         clipboard,
         closeSettings: () => sendRpcRequest("shell.closeSettings", {}),
@@ -813,6 +818,102 @@ export function createSandboxPluginContext(runtimeDeps) {
         getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
         notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
         on: onLocal,
+        openContextMenu: (spec) => {
+            if (!spec || typeof spec !== "object") {
+                return Promise.resolve(false);
+            }
+            contextMenuHandlers.clear();
+            const budget = { count: 0 };
+            /** @type {Array<string>} */
+            const registeredTokens = [];
+            const serializeMenuItems = (rawItems, depth) => {
+                if (!Array.isArray(rawItems) || depth > 4) {
+                    return [];
+                }
+                const out = [];
+                for (const entry of rawItems) {
+                    if (
+                        budget.count >= MAX_SANDBOX_CONTEXT_MENU_ITEMS ||
+                        !entry ||
+                        typeof entry !== "object"
+                    ) {
+                        continue;
+                    }
+                    if (entry.type === "separator") {
+                        budget.count += 1;
+                        out.push({ type: "separator" });
+                        continue;
+                    }
+                    budget.count += 1;
+                    /** @type {Record<string, unknown>} */
+                    const projected = {
+                        checked: Boolean(entry.checked),
+                        danger: Boolean(entry.danger),
+                        disabled: Boolean(entry.disabled),
+                        label: typeof entry.label === "string" ? entry.label : "",
+                    };
+                    if (typeof entry.actionId === "string" && entry.actionId.length > 0) {
+                        projected.actionId = entry.actionId;
+                    }
+                    if (typeof entry.icon === "string" && entry.icon.length > 0) {
+                        projected.icon = entry.icon;
+                    }
+                    if (typeof entry.shortLabel === "string" && entry.shortLabel.length > 0) {
+                        projected.shortLabel = entry.shortLabel;
+                    }
+                    if (typeof entry.shortcut === "string" && entry.shortcut.length > 0) {
+                        projected.shortcut = entry.shortcut;
+                    }
+                    if (Array.isArray(entry.children) && entry.children.length > 0 && depth < 4) {
+                        projected.children = serializeMenuItems(entry.children, depth + 1);
+                    } else if (typeof entry.onSelect === "function") {
+                        nextContextMenuTokenSeq += 1;
+                        const token = `cm-${nextContextMenuTokenSeq}`;
+                        contextMenuHandlers.set(token, entry.onSelect);
+                        registeredTokens.push(token);
+                        projected.selectToken = token;
+                    }
+                    out.push(projected);
+                }
+                return out;
+            };
+            const rawTrigger = spec.trigger && typeof spec.trigger === "object" ? spec.trigger : null;
+            const projectedTrigger =
+                rawTrigger !== null
+                    ? {
+                          altKey: Boolean(rawTrigger.altKey),
+                          buttons:
+                              typeof rawTrigger.buttons === "number" &&
+                              Number.isFinite(rawTrigger.buttons)
+                                  ? rawTrigger.buttons
+                                  : null,
+                          ctrlKey: Boolean(rawTrigger.ctrlKey),
+                          metaKey: Boolean(rawTrigger.metaKey),
+                          shiftKey: Boolean(rawTrigger.shiftKey),
+                          source:
+                              typeof rawTrigger.source === "string"
+                                  ? rawTrigger.source
+                                  : rawTrigger.type === "keydown"
+                                    ? "keyboard"
+                                    : rawTrigger.type === "contextmenu"
+                                      ? "contextmenu"
+                                      : "pointer",
+                      }
+                    : null;
+            return sendRpcRequest("shell.openContextMenu", {
+                clientX: Number.isFinite(spec.clientX) ? spec.clientX : 0,
+                clientY: Number.isFinite(spec.clientY) ? spec.clientY : 0,
+                context: spec.context ?? null,
+                includeGlobal: Boolean(spec.includeGlobal),
+                items: Array.isArray(spec.items) ? serializeMenuItems(spec.items, 1) : [],
+                trigger: projectedTrigger,
+            }).catch((error) => {
+                for (const token of registeredTokens) {
+                    contextMenuHandlers.delete(token);
+                }
+                throw error;
+            });
+        },
         openEntity: (entityId, blockId = null, options = {}) =>
             sendRpcRequest("shell.openEntity", { blockId, entityId, options }),
         openExternalLink: (kind, target, options = {}) =>

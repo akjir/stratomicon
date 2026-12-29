@@ -84,6 +84,7 @@ export function createInitialShellState(documentObject) {
         activeVaultEpoch: 0,
         contextMenuMode: DEFAULT_CONTEXT_MENU_MODE,
         coreEventUnsubscribe: null,
+        customContextMenus: null,
         disposed: false,
         eventListeners: new Map(),
         externalFileDropUnsubscribe: null,
@@ -828,12 +829,16 @@ export function queryShellElements(documentObject) {
         settingsCoreNavList: documentObject.getElementById("settings-core-nav-list"),
         settingsModal: documentObject.getElementById("settings-modal"),
         settingsPaneAppearance: documentObject.getElementById("settings-pane-appearance"),
+        settingsPaneContextMenu: documentObject.getElementById("settings-pane-context-menu"),
         settingsPaneFileHandling: documentObject.getElementById("settings-pane-file-handling"),
         settingsPanePlugins: documentObject.getElementById("settings-pane-plugins"),
         settingsPaneServer: documentObject.getElementById("settings-pane-server"),
         settingsPluginNavList: documentObject.getElementById("settings-plugin-nav-list"),
         settingsPluginNavSection: documentObject.getElementById("settings-plugin-nav-section"),
         settingsPluginPanes: documentObject.getElementById("settings-plugin-panes"),
+        settingsRadialMenuEditorRoot: documentObject.getElementById(
+            "settings-radial-menu-editor-root"
+        ),
         settingsRebuildIndexButton: documentObject.getElementById("settings-rebuild-index-button"),
         settingsReducedMotionSelect: documentObject.getElementById("settings-reduced-motion-select"),
         settingsResetWorkspaceStateButton: documentObject.getElementById(
@@ -843,6 +848,7 @@ export function queryShellElements(documentObject) {
             "settings-restore-workspace-state-checkbox"
         ),
         settingsTabAppearance: documentObject.getElementById("settings-tab-appearance"),
+        settingsTabContextMenu: documentObject.getElementById("settings-tab-context-menu"),
         settingsTabFileHandling: documentObject.getElementById("settings-tab-file-handling"),
         settingsTabPlugins: documentObject.getElementById("settings-tab-plugins"),
         settingsTabServer: documentObject.getElementById("settings-tab-server"),

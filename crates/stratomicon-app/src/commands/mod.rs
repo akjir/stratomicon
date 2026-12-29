@@ -5,6 +5,7 @@
 
 pub(crate) mod change_groups;
 pub(crate) mod config_logs;
+pub(crate) mod context_menus;
 pub(crate) mod entities;
 pub(crate) mod entity_patches;
 pub(crate) mod files;
@@ -63,6 +64,9 @@ macro_rules! build_tauri_invoke_handler {
             config_logs::reset_lock_telemetry,
             config_logs::save_raw_config_nom,
             config_logs::set_config_option,
+            context_menus::get_context_menus,
+            context_menus::reset_context_menus,
+            context_menus::save_context_menus,
             entities::copy_folder,
             entities::create_entity,
             entities::create_folder,

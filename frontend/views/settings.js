@@ -11,6 +11,7 @@
 import { attachModalFocusTrap } from "../shared/dom.js";
 import { createSettingsFileHandlingController } from "./file_handling.js";
 import { normalizeRuntimeErrorsMap } from "./plugins.js";
+import { createRadialMenuEditorController } from "./radial_menu_editor.js";
 import {
     SETTINGS_TAB_TITLES,
     bindSettingsNavKeyboard,
@@ -26,7 +27,7 @@ import { createSettingsServerPaneController } from "./settings_server_pane.js";
 
 /**
  * Creates the Shell Settings controller bound to skeleton DOM elements.
- * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
+ * @param {{ addListener: (target: any, event: string, handler: Function, capture?: boolean) => void, documentObject: Document, elements: Record<string, any>, getAvailableActions?: () => ReadonlyArray<Readonly<ShellActionSnapshot>>, getCustomContextMenus?: () => ContextMenusConfig | null, isOverlayModalOpen?: (() => boolean) | null, onConfirmAction?: ((spec: ShellDialogSpec) => Promise<boolean>) | null, onContextMenuModeChange?: (mode: "classic" | "radial_default" | "radial_trigger") => Promise<void> | void, onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void, onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void, onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void, onModalStateChange?: (() => void) | null, onNotify: (message: string, tone?: string) => void, onPluginsChanged: (plugins?: Array<PluginDescriptor>) => Promise<void>, onPreviewRadialMenu?: ((items: Array<ContextMenuItem>) => void) | null, onRadialMarkingModeChange?: (enabled: boolean) => Promise<void> | void, onRadialMenuTriggerChange?: (trigger: string) => Promise<void> | void, onRebuildIndex?: (() => Promise<unknown> | void) | null, onReducedMotionChange?: (mode: "no-preference" | "reduce" | "system") => Promise<void> | void, onReloadPlugins?: (() => Promise<Array<PluginDescriptor> | void> | Array<PluginDescriptor> | void) | null, onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null, onResetWorkspaceState?: () => Promise<void> | void, onRestoreWorkspaceStateChange?: (enabled: boolean) => Promise<void> | void, onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null, onThemeChange: (theme: string) => void, onUiDensityChange?: (density: "comfortable" | "compact") => Promise<void> | void, onWindowFrameChange: (frameMode: string) => Promise<void>, onWindowHeaderModeChange?: (mode: "auto" | "pinned") => Promise<void> | void, onWindowHoverFocusChange?: (enabled: boolean) => Promise<void> | void }} options Controller dependencies.
  * @returns {ShellSettingsController & { setPluginRuntimeErrors: (errorMap: Map<string, string> | Record<string, string> | null | undefined) => void, setReducedMotion: (mode: string) => void, setUiDensity: (density: string) => void }}
  */
 export function createShellSettingsController(options) {
@@ -34,6 +35,8 @@ export function createShellSettingsController(options) {
         addListener,
         documentObject,
         elements,
+        getAvailableActions = () => [],
+        getCustomContextMenus = () => null,
         isOverlayModalOpen = null,
         onConfirmAction = null,
         onContextMenuModeChange,
@@ -43,13 +46,16 @@ export function createShellSettingsController(options) {
         onModalStateChange = null,
         onNotify,
         onPluginsChanged,
+        onPreviewRadialMenu = null,
         onRadialMarkingModeChange,
         onRadialMenuTriggerChange,
         onRebuildIndex = null,
         onReducedMotionChange,
         onReloadPlugins = null,
+        onResetContextMenus = null,
         onResetWorkspaceState,
         onRestoreWorkspaceStateChange,
+        onSaveContextMenus = null,
         onThemeChange,
         onUiDensityChange,
         onWindowFrameChange,
@@ -156,6 +162,17 @@ export function createShellSettingsController(options) {
         onNotify,
         state,
     });
+    const radialMenuEditor = createRadialMenuEditorController({
+        container: elements.settingsRadialMenuEditorRoot ?? null,
+        documentObject,
+        getAvailableActions,
+        getCustomMenus: getCustomContextMenus,
+        onConfirmAction,
+        onNotify,
+        onPreviewMenu: onPreviewRadialMenu,
+        onResetContextMenus,
+        onSaveContextMenus,
+    });
 
     const setActiveSettingsTab = (tabId) => {
         if (state.disposed) {
@@ -177,7 +194,9 @@ export function createShellSettingsController(options) {
         renderPluginSettingsSections(elements, state);
         syncRestoreWorkspaceStateControls(elements, state);
 
-        if (normalized === "file_handling") {
+        if (normalized === "context_menu") {
+            radialMenuEditor.refresh();
+        } else if (normalized === "file_handling") {
             void fileHandlingPane.refreshFileHandlers();
         } else if (normalized === "server") {
             void serverPane.refreshServerStatus();
@@ -329,6 +348,7 @@ export function createShellSettingsController(options) {
             }
             state.disposed = true;
             state.transport = null;
+            radialMenuEditor.dispose();
             closeSettingsInternal(false);
             externalWarningTrap.deactivate(false);
             settingsTrap.deactivate(false);
@@ -495,6 +515,11 @@ export function createShellSettingsController(options) {
                     mode === "auto" ? "auto" : "pinned";
             }
         },
+        setCustomContextMenus(nextConfig) {
+            if (!state.disposed) {
+                radialMenuEditor.setCustomMenus(nextConfig ?? null);
+            }
+        },
         setContextMenuMode(mode) {
             if (state.disposed) {
                 return;
@@ -621,6 +646,9 @@ function bindSettingsModalListeners(context) {
     });
     bindSettingsNavKeyboard(bindListener, elements, documentObject, setActiveSettingsTab);
     bindListener(elements.settingsTabAppearance, "click", () => setActiveSettingsTab("appearance"));
+    bindListener(elements.settingsTabContextMenu, "click", () =>
+        setActiveSettingsTab("context_menu")
+    );
     bindListener(elements.settingsTabFileHandling, "click", () =>
         setActiveSettingsTab("file_handling")
     );

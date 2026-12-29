@@ -25,6 +25,7 @@ export {
 } from "./errors.js";
 export {
     normalizeConfigSnapshot,
+    normalizeContextMenusSnapshot,
     normalizePluginDescriptor,
     normalizePluginList,
     normalizeWorkspaceStateEntry,

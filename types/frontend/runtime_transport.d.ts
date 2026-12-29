@@ -309,6 +309,7 @@ interface StratomiconTransport {
     getActiveSchema: () => Promise<ActiveSchema>;
     getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getConfig: () => Promise<ConfigSnapshot>;
+    getContextMenus?: () => Promise<ContextMenusSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
@@ -604,6 +605,7 @@ interface StratomiconTransport {
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
     repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
+    resetContextMenus?: () => Promise<ContextMenusSnapshot>;
     resetLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     resolveSyncConflict?: (
         request: ResolveSyncConflictRequest
@@ -627,6 +629,7 @@ interface StratomiconTransport {
         token: string,
         offset: -1 | 1
     ) => Promise<ResolvedSystemFileOpen>;
+    saveContextMenus?: (config: ContextMenusConfig) => Promise<ContextMenusSnapshot>;
     saveEntity: (
         file: NomFile,
         expectedRevision: string,

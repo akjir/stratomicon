@@ -197,6 +197,109 @@ export function normalizeWorkspaceStateEntry(payload, transportKind) {
 }
 
 /**
+ * Validates the device-local custom radial context menus snapshot returned by
+ * `getContextMenus`, `saveContextMenus`, and `resetContextMenus`.
+ * @param {unknown} payload Raw deserialized snapshot payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {ContextMenusSnapshot}
+ */
+export function normalizeContextMenusSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid context menus snapshot.";
+    const record = requirePlainObject(payload, message, transportKind);
+    const updatedUtc =
+        record.updatedUtc === null || record.updatedUtc === undefined
+            ? null
+            : typeof record.updatedUtc === "string"
+              ? record.updatedUtc
+              : null;
+    if (record.config === null || record.config === undefined) {
+        return { config: null, updatedUtc };
+    }
+    const rawConfig = requirePlainObject(record.config, message, transportKind);
+    const version = Number(rawConfig.version);
+    if (!Number.isSafeInteger(version) || version !== 1) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const rawProfiles = requirePlainObject(rawConfig.profiles ?? {}, message, transportKind);
+    /** @type {Record<string, ContextMenuProfile>} */
+    const profiles = Object.create(null);
+    for (const [profileKey, rawProfile] of Object.entries(rawProfiles)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(profileKey)) {
+            continue;
+        }
+        const profileObj = requirePlainObject(rawProfile, message, transportKind);
+        const rawItems = Array.isArray(profileObj.items) ? profileObj.items : [];
+        profiles[profileKey] = {
+            items: normalizeContextMenuNodeList(rawItems, 1, transportKind, message),
+        };
+    }
+    return {
+        config: { profiles, version },
+        updatedUtc,
+    };
+}
+
+/**
+ * Normalizes a nested list of custom radial context menu nodes up to depth 4.
+ * @param {Array<unknown>} rawItems Raw item array.
+ * @param {number} depth Current nesting depth (`1..=4`).
+ * @param {string} transportKind Origin transport identifier.
+ * @param {string} message Error message on malformed payloads.
+ * @returns {Array<ContextMenuNode>}
+ */
+function normalizeContextMenuNodeList(rawItems, depth, transportKind, message) {
+    if (depth > 4) {
+        return [];
+    }
+    /** @type {Array<ContextMenuNode>} */
+    const normalized = [];
+    for (const entry of rawItems.slice(0, 8)) {
+        const nodeObj = requirePlainObject(entry, message, transportKind);
+        const id = typeof nodeObj.id === "string" ? nodeObj.id : "";
+        const kind = nodeObj.kind;
+        if (
+            id.length === 0 ||
+            (kind !== "action" && kind !== "context_slot" && kind !== "submenu")
+        ) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        const angle =
+            typeof nodeObj.angle === "number" &&
+            Number.isInteger(nodeObj.angle) &&
+            nodeObj.angle >= 0 &&
+            nodeObj.angle <= 359
+                ? nodeObj.angle
+                : undefined;
+        const children =
+            kind === "submenu" && Array.isArray(nodeObj.children)
+                ? normalizeContextMenuNodeList(nodeObj.children, depth + 1, transportKind, message)
+                : [];
+        /** @type {ContextMenuNode} */
+        const item = { id, kind };
+        if (typeof nodeObj.actionId === "string" && nodeObj.actionId.length > 0) {
+            item.actionId = nodeObj.actionId;
+        }
+        if (angle !== undefined) {
+            item.angle = angle;
+        }
+        if (children.length > 0) {
+            item.children = children;
+        }
+        if (typeof nodeObj.icon === "string" && nodeObj.icon.length > 0) {
+            item.icon = nodeObj.icon;
+        }
+        if (typeof nodeObj.label === "string" && nodeObj.label.length > 0) {
+            item.label = nodeObj.label;
+        }
+        if (typeof nodeObj.shortLabel === "string" && nodeObj.shortLabel.length > 0) {
+            item.shortLabel = nodeObj.shortLabel;
+        }
+        normalized.push(item);
+    }
+    return normalized;
+}
+
+/**
  * Validates a boolean mutation acknowledgment returned by workspace state save/clear endpoints.
  * @param {unknown} payload Raw deserialized mutation payload.
  * @param {string} transportKind Origin transport identifier.

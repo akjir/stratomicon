@@ -233,6 +233,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const pendingRequests = new Map();
     const clipboardActionHandlers = new Map();
     const commandHandlers = new Map();
+    const contextMenuHandlers = new Map();
     const eventListeners = new Map();
     const slotActivateHandlers = [];
     const slotActionHandlers = [];
@@ -560,6 +561,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
         activeLocalOverlayServices.clear();
         commandHandlers.clear();
+        contextMenuHandlers.clear();
         runtime.activeWindowController = null;
         const elementToDisconnect = runtime.mountedElement;
         const mountedTagName = runtime.mountedTagName;
@@ -602,6 +604,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         eventListeners.clear();
         clipboardActionHandlers.clear();
         commandHandlers.clear();
+        contextMenuHandlers.clear();
         if (runtime.activePort !== null) {
             const port = runtime.activePort;
             runtime.activePort = null;
@@ -655,6 +658,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "plugin:custom-event": (payload) => {
             if (payload?.eventName === "shell:command-run") {
                 invokeCommandHandler(payload?.payload?.commandId, payload?.payload?.context ?? null);
+                return;
+            }
+            if (payload?.eventName === "shell:context-menu-select") {
+                const token =
+                    typeof payload?.payload?.itemToken === "string"
+                        ? payload.payload.itemToken
+                        : "";
+                const handler = contextMenuHandlers.get(token);
+                contextMenuHandlers.clear();
+                if (typeof handler === "function") {
+                    runIsolated(handler);
+                }
                 return;
             }
             if (typeof payload?.eventName === "string") {
@@ -711,6 +726,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         },
         "shell:command-run": (payload) => {
             invokeCommandHandler(payload?.commandId, payload?.context ?? null);
+        },
+        "shell:context-menu-select": (payload) => {
+            const token = typeof payload?.itemToken === "string" ? payload.itemToken : "";
+            const handler = contextMenuHandlers.get(token);
+            contextMenuHandlers.clear();
+            if (typeof handler === "function") {
+                runIsolated(handler);
+            }
         },
         "shell:open-entity": (payload) => {
             invokeHandlerList(windowOpenEntityHandlers, payload);
@@ -1148,6 +1171,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             activeLocalOverlayServices,
             clipboardActionHandlers,
             commandHandlers,
+            contextMenuHandlers,
             createWindowController: buildWindowController,
             documentObject,
             domAndTheme,

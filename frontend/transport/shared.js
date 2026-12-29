@@ -34,6 +34,7 @@ import {
 } from "./norm_nom.js";
 import {
     normalizeConfigSnapshot,
+    normalizeContextMenusSnapshot,
     normalizeLockTelemetrySnapshot,
     normalizeLogBatchRecordResponse,
     normalizeLogDeltaSnapshot,
@@ -185,6 +186,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeChangeGroupSummary,
     },
     getConfig: { normalize: normalizeConfigSnapshot },
+    getContextMenus: { normalize: normalizeContextMenusSnapshot },
     getEntity: {
         buildArgs: (entityId) => ({ entityId }),
         normalize: normalizeEntityDetail,
@@ -528,6 +530,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (forceRebuild = false) => ({ forceRebuild: Boolean(forceRebuild) }),
         normalize: normalizeIndexRepairReport,
     },
+    resetContextMenus: { normalize: normalizeContextMenusSnapshot },
     resetLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     resolveSyncConflict: {
         buildArgs: (request) => ({ request }),
@@ -544,6 +547,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     revealVaultInExplorer: {
         buildArgs: (vaultId) => ({ vaultId }),
         normalize: NORMALIZE_NULL,
+    },
+    saveContextMenus: {
+        buildArgs: (config) => ({ config }),
+        normalize: normalizeContextMenusSnapshot,
     },
     saveEntity: {
         buildArgs: (file, expectedRevision, changeGroupId = null) =>

@@ -6,6 +6,7 @@
 
 mod change_groups;
 mod config_logs;
+mod context_menus;
 mod entities;
 mod files;
 mod history;

@@ -4466,4 +4466,90 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let _ = fs::remove_dir_all(&vault_dir);
     }
+
+    #[tokio::test]
+    async fn http_api_persists_resets_and_validates_device_local_context_menus() {
+        let workspace = unique_temp_dir("context-menus-http");
+        let config_path = workspace.join("config.nom");
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_config_path(&config_path)
+            .expect("config.nom must attach");
+        let router = build_router(state);
+
+        let (initial_status, initial_body) =
+            send_json(&router, Method::GET, "/api/context-menus", None, &[]).await;
+        assert_eq!(initial_status, StatusCode::OK);
+        assert_eq!(initial_body["config"], Value::Null);
+
+        let payload = json!({
+            "config": {
+                "version": 1,
+                "profiles": {
+                    "custom": {
+                        "items": [
+                            {
+                                "id": "slot-context",
+                                "kind": "context_slot",
+                                "label": "Context",
+                                "shortLabel": "Context",
+                                "icon": "edit",
+                                "angle": 270
+                            },
+                            {
+                                "id": "act-settings",
+                                "kind": "action",
+                                "actionId": "shell:open-settings",
+                                "label": "Open settings",
+                                "shortLabel": "Settings",
+                                "icon": "settings",
+                                "angle": 90
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let (save_status, save_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/context-menus/save",
+            Some(payload),
+            &[],
+        )
+        .await;
+        assert_eq!(save_status, StatusCode::OK);
+        assert_eq!(
+            save_body["config"]["profiles"]["custom"]["items"][1]["actionId"],
+            json!("shell:open-settings")
+        );
+        assert!(workspace.join("context_menus.json").is_file());
+
+        // Rejects invalid version with 400 context_menus_invalid_payload.
+        let (bad_status, bad_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/context-menus/save",
+            Some(json!({ "config": { "version": 99, "profiles": {} } })),
+            &[],
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_body["code"], json!("context_menus_invalid_payload"));
+
+        // Resets cleanly back to default and removes file on disk.
+        let (reset_status, reset_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/context-menus/reset",
+            Some(json!({})),
+            &[],
+        )
+        .await;
+        assert_eq!(reset_status, StatusCode::OK);
+        assert_eq!(reset_body["config"], Value::Null);
+        assert!(!workspace.join("context_menus.json").exists());
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

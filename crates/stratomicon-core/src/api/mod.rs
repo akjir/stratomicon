@@ -8,6 +8,7 @@
 
 mod change_groups;
 mod config;
+mod context_menus;
 mod entities;
 mod events;
 mod file_handlers;
@@ -30,6 +31,7 @@ use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::WasmEngine;
 
 use crate::clock::{SyncClock, SystemClock};
+use crate::context_menus::ContextMenuStore;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::index_health::IndexHealthSnapshot;
@@ -58,6 +60,7 @@ pub struct CoreApi {
     change_groups: ChangeGroupService,
     clock: Arc<dyn SyncClock>,
     config: ConfigService,
+    context_menus: ContextMenuStore,
     events: EventBus,
     logging: LogService,
     plugins: PluginService,
@@ -90,6 +93,7 @@ impl CoreApi {
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
+            context_menus: ContextMenuStore::new(),
             events: EventBus::new(),
             logging: LogService::with_runtime_mode(mode),
             plugins: PluginService::new(read_handle.clone()),
@@ -120,6 +124,7 @@ impl CoreApi {
             change_groups: ChangeGroupService::new(),
             clock,
             config: ConfigService::new(),
+            context_menus: ContextMenuStore::new(),
             events: EventBus::new(),
             logging: LogService::with_runtime_mode(mode),
             plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),

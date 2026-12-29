@@ -250,12 +250,12 @@ test("Settings modal traps Tab/Shift+Tab, restores focus, supports ARIA tablist 
         // 3. ARIA tablist ArrowDown / ArrowUp / Home / End navigate across visible tabs.
         elements.settingsTabAppearance.focus();
         elements.settingsTabAppearance.dispatchEvent({ key: "ArrowDown", type: "keydown" });
-        assert.equal(elements.settingsActiveTitle.textContent, "File handling");
-        assert.equal(doc.activeElement, elements.settingsTabFileHandling);
+        assert.equal(elements.settingsActiveTitle.textContent, "Context menu");
+        assert.equal(doc.activeElement === elements.settingsTabContextMenu, true);
 
-        elements.settingsTabFileHandling.dispatchEvent({ key: "End", type: "keydown" });
+        elements.settingsTabContextMenu.dispatchEvent({ key: "End", type: "keydown" });
         assert.equal(elements.settingsActiveTitle.textContent, "Plugins");
-        assert.equal(doc.activeElement, elements.settingsTabPlugins);
+        assert.equal(doc.activeElement === elements.settingsTabPlugins, true);
         await flushMicrotasks();
 
         // ArrowDown wraps from last visible tab back to first ("Appearance").

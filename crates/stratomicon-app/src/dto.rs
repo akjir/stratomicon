@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
     AppendBlockRequestDto, BeginChangeGroupRequestDto, ConfigScopeDto,
-    ConfigureWebDavSyncRequestDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
-    DeleteBlockRequestDto, EntityFilterDto, InsertBlockAfterRequestDto, LinkGraphRequestDto,
-    ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto, PluginDescriptorDto,
-    PluginLogBatchEntryDto, PurgeDocumentHistoryRequestDto, RemoveEntityFieldRequestDto,
-    ResolveSyncConflictRequestDto, RestoreDocumentVersionRequestDto, RuntimeStatusDto,
-    ServerStatusDto, SetEntityFieldRequestDto, TestWebDavConnectionRequestDto,
+    ConfigureWebDavSyncRequestDto, ContextMenusConfigDto, CoreEventEnvelopeDto,
+    CreateEntityRequestDto, DeleteBlockRequestDto, EntityFilterDto, InsertBlockAfterRequestDto,
+    LinkGraphRequestDto, ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto,
+    PluginDescriptorDto, PluginLogBatchEntryDto, PurgeDocumentHistoryRequestDto,
+    RemoveEntityFieldRequestDto, ResolveSyncConflictRequestDto, RestoreDocumentVersionRequestDto,
+    RuntimeStatusDto, ServerStatusDto, SetEntityFieldRequestDto, TestWebDavConnectionRequestDto,
     UpdateBlockRequestDto, VaultFileFilterDto, VaultQueryDto, VaultSnapshotDto,
     WorkspaceStateBatchUpdateDto,
 };

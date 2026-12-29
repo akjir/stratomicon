@@ -526,7 +526,8 @@ export function createShellHostActions(context) {
             Number.isFinite(event?.clientY) ? event.clientY : 0,
             resolvedItems,
             null,
-            trigger
+            trigger,
+            "workspace-pill"
         );
     };
 

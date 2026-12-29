@@ -10,6 +10,7 @@ import { hasHiddenOrInertAncestor, reconcileElementChildren } from "../shared/do
 
 export const SETTINGS_TAB_TITLES = new Map([
     ["appearance", "Appearance"],
+    ["context_menu", "Context menu"],
     ["file_handling", "File handling"],
     ["plugins", "Plugins"],
     ["server", "Local server"],
@@ -138,6 +139,7 @@ export function renderPluginSettingsSections(elements, state) {
         const combinedCoreNav = [];
         for (const [id, button] of [
             ["appearance", elements.settingsTabAppearance],
+            ["context_menu", elements.settingsTabContextMenu],
             ["file_handling", elements.settingsTabFileHandling],
             ["server", elements.settingsTabServer],
             ["plugins", elements.settingsTabPlugins],
@@ -197,6 +199,9 @@ export function resolveActiveSettingsTabButton(elements, state) {
     if (state.activeTab === "appearance") {
         return elements.settingsTabAppearance ?? null;
     }
+    if (state.activeTab === "context_menu") {
+        return elements.settingsTabContextMenu ?? null;
+    }
     if (state.activeTab === "file_handling") {
         return elements.settingsTabFileHandling ?? null;
     }
@@ -238,6 +243,7 @@ export function runSectionCleanup(handle) {
 export function syncBuiltInSettingsPanes(elements, activeTab) {
     for (const [id, button, pane] of [
         ["appearance", elements.settingsTabAppearance, elements.settingsPaneAppearance],
+        ["context_menu", elements.settingsTabContextMenu, elements.settingsPaneContextMenu],
         ["file_handling", elements.settingsTabFileHandling, elements.settingsPaneFileHandling],
         ["server", elements.settingsTabServer, elements.settingsPaneServer],
         ["plugins", elements.settingsTabPlugins, elements.settingsPanePlugins],

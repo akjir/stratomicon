@@ -10,6 +10,7 @@
 mod bridge;
 mod change_groups;
 mod config;
+mod context_menus;
 mod contract;
 mod entities;
 mod entity_patches;
@@ -38,6 +39,10 @@ pub use crate::change_groups::{
 pub use crate::config::{
     config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
     ConfigSnapshotDto,
+};
+pub use crate::context_menus::{
+    ContextMenuNodeDto, ContextMenuNodeKindDto, ContextMenuProfileDto, ContextMenusConfigDto,
+    ContextMenusSnapshotDto,
 };
 pub use crate::contract::{
     load_api_contract, ApiCategory, ApiCommandContract, ApiContract, ApiContractError,

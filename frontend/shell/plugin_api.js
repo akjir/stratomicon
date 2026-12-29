@@ -452,6 +452,11 @@ export function createShellApiForPlugin(
             const clientX = Number.isFinite(spec.clientX) ? spec.clientX : 0;
             const clientY = Number.isFinite(spec.clientY) ? spec.clientY : 0;
             const trigger = normalizeContextMenuTrigger(spec.trigger);
+            const rawPrimaryContext = Array.isArray(spec.context) ? spec.context[0] : spec.context;
+            const contextKind =
+                typeof rawPrimaryContext?.kind === "string" && rawPrimaryContext.kind.length > 0
+                    ? rawPrimaryContext.kind
+                    : null;
             const resolvedItems = resolveContextMenuItemsWithRegistry(
                 commandRegistry,
                 spec.context ?? null,
@@ -461,7 +466,7 @@ export function createShellApiForPlugin(
                     ownerPluginId: pluginId,
                 }
             );
-            contextMenu.open(clientX, clientY, resolvedItems, pluginId, trigger);
+            contextMenu.open(clientX, clientY, resolvedItems, pluginId, trigger, contextKind);
         },
         /**
          * @param {string} entityId

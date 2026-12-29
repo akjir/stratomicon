@@ -79,8 +79,8 @@
   <!-- Sub-card B2: App local data dir -->
   <rect x="840" y="134" width="316" height="178" rx="6" class="sub-card" />
   <text x="854" y="156" class="title-sm">Inside &lt;app_local_data_dir&gt;/</text>
-  <text x="854" y="178" class="mono">• config.nom (tier device)</text>
-  <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, hashes</text>
+  <text x="854" y="178" class="mono">• config.nom + context_menus.json</text>
+  <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, radial pies</text>
   <text x="854" y="214" class="mono">• vaults/&lt;vault_id&gt;/config.nom (vault_local)</text>
   <text x="854" y="230" class="label-muted">  excluded_paths, restore_state, sync.*, bookmarks</text>
   <text x="854" y="250" class="mono-purple">• vaults/&lt;id&gt;/workspace_state + thumbnails/</text>

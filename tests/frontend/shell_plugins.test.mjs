@@ -369,7 +369,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         const pluginNavList = doc.getElementById("settings-plugin-nav-list");
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Backups", "File handling", "Local server", "Plugins"]
+            ["Appearance", "Backups", "Context menu", "File handling", "Local server", "Plugins"]
         );
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, false);
         assert.deepEqual(
@@ -436,14 +436,14 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         assert.equal(doc.getElementById("settings-pane-appearance").hidden, false);
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Backups", "File handling", "Local server", "Plugins"]
+            ["Appearance", "Backups", "Context menu", "File handling", "Local server", "Plugins"]
         );
 
         // Disposing Core Backups restores the built-in Settings tabs cleanly.
         disposeCoreSettings();
         assert.deepEqual(
             coreNavList.childNodes.map((node) => node.textContent),
-            ["Appearance", "File handling", "Local server", "Plugins"]
+            ["Appearance", "Context menu", "File handling", "Local server", "Plugins"]
         );
     } finally {
         app.dispose();

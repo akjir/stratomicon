@@ -1054,6 +1054,42 @@
       }
     },
     {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_context_menus"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getContextMenus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_context_menus",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ContextMenusSnapshotDto",
+      "securityBoundary": "config_local_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/context-menus"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "get_context_menus",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -6122,6 +6158,44 @@
       }
     },
     {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "reset_context_menus"
+      },
+      "errorCodes": [
+        "invalid_vault_path_segment",
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "resetContextMenus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "reset_context_menus",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "ContextMenusSnapshotDto",
+      "securityBoundary": "config_local_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/context-menus/reset"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "reset_context_menus",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "diagnostics",
       "coreBridge": {
         "exposed": true,
@@ -6390,6 +6464,46 @@
         },
         "tauri": {
           "command": "revoke_system_file_grant",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "config",
+      "coreBridge": {
+        "exposed": true,
+        "method": "save_context_menus"
+      },
+      "errorCodes": [
+        "context_menus_invalid_payload",
+        "context_menus_too_large",
+        "invalid_vault_path_segment",
+        "io_error",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "saveContextMenus",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "save_context_menus",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ config: ContextMenusConfigDto }",
+      "responseType": "ContextMenusSnapshotDto",
+      "securityBoundary": "config_local_only",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/context-menus/save"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "save_context_menus",
           "enabled": true
         }
       }
@@ -7920,6 +8034,18 @@
     {
       "code": "config_value_too_large",
       "description": "Configuration value exceeded the maximum permitted bound.",
+      "httpStatus": 413,
+      "source": "core"
+    },
+    {
+      "code": "context_menus_invalid_payload",
+      "description": "Custom radial context menu payload failed schema, depth, or text safety validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "context_menus_too_large",
+      "description": "Custom radial context menu payload exceeded the maximum byte or item limit.",
       "httpStatus": 413,
       "source": "core"
     },

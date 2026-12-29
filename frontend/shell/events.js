@@ -1319,6 +1319,20 @@ async function reconcileExternalConfigChanged(context, envelope) {
     }
     const scopeName = envelope.event?.scope?.name ?? null;
     const keys = Array.isArray(envelope.event?.keys) ? envelope.event.keys : [];
+    if (
+        keys.includes("context_menus") &&
+        typeof state.transport?.getContextMenus === "function"
+    ) {
+        try {
+            const contextMenusSnapshot = await state.transport.getContextMenus();
+            if (!isStaleVault() && getConfigFetchGeneration() === capturedConfigGeneration) {
+                state.customContextMenus = contextMenusSnapshot?.config ?? null;
+                settingsController.setCustomContextMenus?.(state.customContextMenus);
+            }
+        } catch {
+            // Ignore transient context-menu refresh failures.
+        }
+    }
     if (scopeName === "app" || keys.includes("window_frame")) {
         await refreshWindowState();
         if (isStaleVault()) {

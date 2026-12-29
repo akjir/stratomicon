@@ -394,7 +394,7 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
         const coreSettingsList = doc.getElementById("settings-core-nav-list");
         assert.deepEqual(
             coreSettingsList.childNodes.map((node) => node.textContent),
-            ["Appearance", "Diagnostics", "File handling", "Local server", "Plugins"]
+            ["Appearance", "Context menu", "Diagnostics", "File handling", "Local server", "Plugins"]
         );
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
         assert.equal(doc.getElementById("settings-plugin-nav-list").childNodes.length, 0);

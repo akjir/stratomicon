@@ -152,6 +152,15 @@ pub enum CoreError {
         /// Maximum permitted byte length or item count.
         max_length: usize,
     },
+    /// Custom radial context menu payload failed schema, depth, or text safety validation.
+    ContextMenusInvalidPayload,
+    /// Custom radial context menu payload or file exceeded the maximum allowed byte or item cap.
+    ContextMenusTooLarge {
+        /// Actual byte length or item count.
+        length: usize,
+        /// Maximum permitted byte length or item count.
+        max_length: usize,
+    },
     /// Two `.nom` files in the vault declared the same entity identifier.
     DuplicateEntityId,
     /// Vault path input was empty or contained only whitespace.
@@ -452,6 +461,7 @@ impl Display for CoreError {
                 )
             }
             Self::ConfigValueTooLarge { length, max_length }
+            | Self::ContextMenusTooLarge { length, max_length }
             | Self::WorkspaceStateTooLarge { length, max_length } => {
                 write!(
                     formatter,
@@ -789,6 +799,14 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
             "workspace_state_too_large",
             "Workspace state payload exceeds the maximum allowed size.",
         ),
+        CoreError::ContextMenusInvalidPayload => ErrorPresentation::new(
+            "context_menus_invalid_payload",
+            "Context menus configuration is invalid or exceeds nesting limits.",
+        ),
+        CoreError::ContextMenusTooLarge { .. } => ErrorPresentation::new(
+            "context_menus_too_large",
+            "Context menus configuration exceeds the maximum allowed size.",
+        ),
         _ => ErrorPresentation::new("internal_core_error", "Core operation failed."),
     }
 }
@@ -990,6 +1008,8 @@ mod tests {
             CoreError::ConfigUnexpectedToken { .. } => "config_unexpected_token",
             CoreError::ConfigUnterminatedString { .. } => "config_unterminated_string",
             CoreError::ConfigValueTooLarge { .. } => "config_value_too_large",
+            CoreError::ContextMenusInvalidPayload => "context_menus_invalid_payload",
+            CoreError::ContextMenusTooLarge { .. } => "context_menus_too_large",
             CoreError::DuplicateEntityId => "duplicate_entity_id",
             CoreError::EmptyVaultPath => "empty_vault_path",
             CoreError::EntityDirectiveMismatch => "entity_directive_mismatch",
@@ -1102,6 +1122,12 @@ mod tests {
             CoreError::ConfigUnexpectedToken { .. } => MSG_CONFIG_UNEXPECTED_TOKEN,
             CoreError::ConfigUnterminatedString { .. } => MSG_CONFIG_UNTERMINATED_STRING,
             CoreError::ConfigValueTooLarge { .. } => MSG_CONFIG_VALUE_TOO_LARGE,
+            CoreError::ContextMenusInvalidPayload => {
+                "Context menus configuration is invalid or exceeds nesting limits."
+            }
+            CoreError::ContextMenusTooLarge { .. } => {
+                "Context menus configuration exceeds the maximum allowed size."
+            }
             CoreError::DuplicateEntityId => "Vault contains duplicate entity IDs.",
             CoreError::EmptyVaultPath => "Vault path must not be empty.",
             CoreError::EntityDirectiveMismatch => {
@@ -1275,6 +1301,11 @@ mod tests {
             CoreError::ConfigValueTooLarge {
                 length: 5_000,
                 max_length: 4_096,
+            },
+            CoreError::ContextMenusInvalidPayload,
+            CoreError::ContextMenusTooLarge {
+                length: 200_000,
+                max_length: 131_072,
             },
             CoreError::DuplicateEntityId,
             CoreError::EmptyVaultPath,
