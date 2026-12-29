@@ -872,6 +872,10 @@ async function main() {
         );
         logLine("[e2e] 3. Real CSS @container queries and docked/overlay drawer switching verified.");
 
+        // 3b. Real Gallery grid scroll isolation and surface-size container query scaling.
+        await runGalleryGridScalingCheck(cdp);
+        logLine("[e2e] 3b. Real Gallery grid scroll isolation and multi-size scaling verified.");
+
         // 4. Real `<iframe sandbox="allow-scripts">` external plugin handshake + drawer mirror + async zero reload.
         await cdp.waitFor(
             `Boolean(document.querySelector('#tile-ribbon-actions button[data-plugin-id="mock-external"]'))`,
@@ -1135,7 +1139,7 @@ async function main() {
         assert.deepEqual(pageErrors, [], `unexpected page exceptions: ${pageErrors.join(" | ")}`);
         assert.deepEqual(consoleErrors, [], `unexpected console errors: ${consoleErrors.join(" | ")}`);
         suitePassed = true;
-        const totalChecks = mermaidNompPath !== null ? 9 : 8;
+        const totalChecks = mermaidNompPath !== null ? 10 : 9;
         logLine(
             `[e2e] ALL ${totalChecks} REAL-ENGINE CHROMIUM SMOKE CHECKS PASSED (0 page errors, 0 console errors).`
         );
@@ -1832,6 +1836,223 @@ async function runExternalMermaidNompCheck(deps) {
     await cdp.waitFor(
         `document.querySelector('iframe[data-plugin-id="stratomicon-mermaid"]') === null`,
         "stratomicon-mermaid sandbox iframe teardown on plugin disable"
+    );
+}
+
+/**
+ * Exercises `app-gallery` grid scroll isolation and `@container app-gallery-surface` scaling
+ * across wide, short, and compact tiled dimensions in real Chromium.
+ * @param {CdpClient} cdp Connected CDP client.
+ */
+async function runGalleryGridScalingCheck(cdp) {
+    await cdp.waitFor(
+        `Boolean(document.querySelector('#tile-ribbon-actions button[data-plugin-id="app-gallery"]'))`,
+        "app-gallery ribbon launcher button"
+    );
+    await cdp.evaluate(`(() => {
+        document.querySelector('#tile-ribbon-actions button[data-plugin-id="app-gallery"]')?.click();
+    })()`);
+    await cdp.waitFor(
+        `Boolean(document.querySelector('.tile-window[data-plugin-id="app-gallery"] .app-gallery-layout'))`,
+        "app-gallery window mount with .app-gallery-layout"
+    );
+
+    // Maximize Gallery first and wait for mount's initial async listVaultFiles() refresh to settle
+    // so it cannot overwrite the synthetic 48-card stress grid mid-measurement.
+    await cdp.evaluate(`(async () => {
+        document.querySelector('.tile-window[data-plugin-id="app-gallery"] .tile-window-max-btn')?.click();
+        await fetch('/api/files').then((response) => response.text()).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 120));
+    })()`);
+    await cdp.waitFor(
+        `document.getElementById("app-shell")?.dataset?.effectiveMode === "maximized-user"`,
+        "maximized Gallery tile for wide layout check"
+    );
+
+    // Populate a 48-card grid using the exact DOM structure from gallery_view.js (without remote src
+    // so minimal CI environments lacking OS thumbnailers stay at zero console errors).
+    const populated = await cdp.evaluate(`(() => {
+        const tile = document.querySelector('.tile-window[data-plugin-id="app-gallery"]');
+        const layout = tile?.querySelector('.app-gallery-layout');
+        if (!layout) {
+            return false;
+        }
+        layout.querySelector('.app-gallery-empty-state')?.remove();
+        layout.querySelector('.app-gallery-scroll')?.remove();
+        const scroll = document.createElement('div');
+        scroll.className = 'app-gallery-scroll';
+        const grid = document.createElement('div');
+        grid.className = 'app-gallery-grid';
+        grid.setAttribute('data-density', 'medium');
+        const fragment = document.createDocumentFragment();
+        for (let index = 0; index < 48; index += 1) {
+            const card = document.createElement('div');
+            card.className = 'app-gallery-card';
+            card.setAttribute('data-relative-path', 'assets/sample_' + index + '.png');
+            const thumb = document.createElement('div');
+            thumb.className = 'app-gallery-card-thumb';
+            const img = document.createElement('img');
+            img.className = 'app-gallery-card-img';
+            img.alt = 'sample_' + index + '.png';
+            thumb.appendChild(img);
+            const footer = document.createElement('div');
+            footer.className = 'app-gallery-card-footer';
+            const name = document.createElement('div');
+            name.className = 'app-gallery-card-name';
+            name.textContent = 'sample_' + index + '.png';
+            const meta = document.createElement('div');
+            meta.className = 'app-gallery-card-meta';
+            const badge = document.createElement('span');
+            badge.className = 'app-gallery-format-pill';
+            badge.textContent = 'PNG';
+            const size = document.createElement('span');
+            size.textContent = '200 KiB';
+            meta.append(badge, size);
+            footer.append(name, meta);
+            card.append(thumb, footer);
+            fragment.appendChild(card);
+        }
+        grid.appendChild(fragment);
+        scroll.appendChild(grid);
+        layout.appendChild(scroll);
+        return true;
+    })()`);
+    assert.equal(populated, true, "gallery layout must accept populated 48-card test grid");
+
+    const measureGallery = async () =>
+        cdp.evaluate(`(() => {
+            const tile = document.querySelector('.tile-window[data-plugin-id="app-gallery"]');
+            const root = tile?.querySelector('.app-gallery-root');
+            const scroll = tile?.querySelector('.app-gallery-scroll');
+            const grid = tile?.querySelector('.app-gallery-grid');
+            const count = tile?.querySelector('.app-gallery-bar-count');
+            const cards = Array.from(grid?.querySelectorAll('.app-gallery-card') ?? []);
+            if (!tile || !root || !scroll || !grid || cards.length === 0) {
+                return { ready: false };
+            }
+            const firstCard = cards[0];
+            const firstRect = firstCard.getBoundingClientRect();
+            const thumbRect = firstCard.querySelector('.app-gallery-card-thumb').getBoundingClientRect();
+            const rootRect = root.getBoundingClientRect();
+            const cols = cards.filter((card) => Math.abs(card.getBoundingClientRect().top - firstRect.top) < 2).length;
+            scroll.scrollTop = 0;
+            scroll.scrollTop = 120;
+            const scrolled = scroll.scrollTop > 0;
+            scroll.scrollTop = 0;
+            return {
+                barCountDisplay: count ? getComputedStyle(count).display : '',
+                cardFits: firstRect.height <= scroll.clientHeight + 1,
+                cardHeight: Math.round(firstRect.height),
+                cardWidth: Math.round(firstRect.width),
+                cols,
+                overflowX: scroll.scrollWidth > scroll.clientWidth + 1,
+                ready: true,
+                rootHeight: Math.round(rootRect.height),
+                rootWidth: Math.round(rootRect.width),
+                scrollClientHeight: scroll.clientHeight,
+                scrollHeight: scroll.scrollHeight,
+                scrolled,
+                thumbHeight: Math.round(thumbRect.height),
+                thumbWidth: Math.round(thumbRect.width),
+            };
+        })()`);
+
+    // 1. Wide maximized Gallery tile (1280x820).
+    const wide = await measureGallery();
+    assert.equal(wide.ready, true, "wide gallery must render populated grid");
+    assert.equal(wide.scrolled, true, "wide gallery .app-gallery-scroll must scroll vertically");
+    assert.equal(wide.overflowX, false, "wide gallery must not overflow horizontally");
+    assert.ok(wide.cols >= 5, `wide gallery expected >= 5 columns, got ${wide.cols}`);
+    assert.ok(wide.thumbHeight >= 110, `wide gallery thumb height must stay >= 110px, got ${wide.thumbHeight}`);
+    assert.ok(
+        Math.abs(wide.thumbWidth / wide.thumbHeight - 4 / 3) < 0.15,
+        `wide gallery thumb must preserve 4:3 framing, got ${wide.thumbWidth}x${wide.thumbHeight}`
+    );
+    assert.equal(wide.cardFits, true, "wide gallery card must fit vertically inside scroll viewport");
+
+    // 2. Short wide Gallery tile (1280x380 -> Screenshot 1 regression check).
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+        deviceScaleFactor: 1,
+        height: 380,
+        mobile: false,
+        width: 1280,
+    });
+    await cdp.waitFor(
+        `(() => {
+            const root = document.querySelector('.tile-window[data-plugin-id="app-gallery"] .app-gallery-root');
+            return Boolean(root && root.getBoundingClientRect().height <= 340);
+        })()`,
+        "short gallery surface height <= 340px"
+    );
+    const shortWide = await measureGallery();
+    assert.equal(shortWide.scrolled, true, "short gallery must scroll vertically instead of collapsing rows");
+    assert.equal(shortWide.overflowX, false, "short gallery must not overflow horizontally");
+    assert.ok(
+        shortWide.thumbHeight >= 80,
+        `short gallery thumbnails must stay clearly visible (>= 80px), got ${shortWide.thumbHeight}`
+    );
+    assert.ok(
+        shortWide.cardWidth < wide.cardWidth,
+        `short gallery must scale cards smaller than wide gallery (${shortWide.cardWidth} < ${wide.cardWidth})`
+    );
+    assert.equal(shortWide.cardFits, true, "short gallery card must fit vertically inside scroll viewport");
+
+    // 3. Compact narrow+short Gallery surface (390x360 -> surface <= 400x320, Screenshot 4 regression check).
+    await cdp.evaluate(`(() => {
+        document.querySelector('.tile-window[data-plugin-id="app-gallery"] .tile-window-max-btn')?.click();
+    })()`);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+        deviceScaleFactor: 1,
+        height: 360,
+        mobile: false,
+        width: 390,
+    });
+    await cdp.waitFor(
+        `(() => {
+            const root = document.querySelector('.tile-window[data-plugin-id="app-gallery"] .app-gallery-root');
+            return Boolean(root && root.getBoundingClientRect().width <= 400 && root.getBoundingClientRect().height <= 320);
+        })()`,
+        "compact gallery surface <= 400x320"
+    );
+    const compact = await measureGallery();
+    assert.equal(compact.scrolled, true, "compact gallery tile must scroll vertically");
+    assert.equal(compact.overflowX, false, "compact gallery tile must not overflow horizontally");
+    assert.ok(
+        compact.cols < wide.cols && compact.cols <= 3,
+        `compact gallery tile must show fewer columns than wide (${compact.cols} vs ${wide.cols})`
+    );
+    assert.ok(
+        compact.cardWidth < wide.cardWidth,
+        `compact gallery cards must scale smaller than wide (${compact.cardWidth} < ${wide.cardWidth})`
+    );
+    assert.ok(
+        compact.thumbHeight >= 72,
+        `compact gallery thumbnails must remain visible (>= 72px), got ${compact.thumbHeight}`
+    );
+    assert.equal(compact.cardFits, true, "compact gallery card must fit vertically inside scroll viewport");
+    assert.equal(
+        compact.barCountDisplay,
+        "none",
+        "gallery toolbar count must hide below 400px surface width so controls stay compact"
+    );
+
+    // Close Gallery tile and restore desktop viewport before subsequent E2E steps.
+    await cdp.evaluate(`(() => {
+        document.querySelector('.tile-window[data-plugin-id="app-gallery"] .tile-window-close-btn')?.click();
+    })()`);
+    await cdp.waitFor(
+        `document.querySelector('.tile-window[data-plugin-id="app-gallery"]') === null`,
+        "closing Gallery tile after scaling check"
+    );
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+        deviceScaleFactor: 1,
+        height: 820,
+        mobile: false,
+        width: 1280,
+    });
+    await cdp.waitFor(
+        `document.getElementById("app-shell")?.dataset?.breakpoint === "desktop"`,
+        "desktop breakpoint restoration after Gallery scaling check"
     );
 }
 

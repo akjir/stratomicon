@@ -52,13 +52,16 @@ const SORT_LABELS = Object.freeze([
  *   activeFormat: string | null,
  *   container: HTMLElement,
  *   density: "compact" | "medium" | "large",
+ *   densitySelectElement: HTMLSelectElement | null,
  *   detailsDrawerContainer: HTMLElement | null,
  *   disposers: Array<() => void>,
  *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
  *   gridElement: HTMLElement | null,
  *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
+ *   intersectingLoaders: Set<ReturnType<typeof createManagedGalleryLoader>>,
  *   isTileHidden: boolean,
+ *   scrollElement: HTMLElement | null,
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
  *   selectedPath: string | null,
@@ -147,7 +150,10 @@ export function createGalleryWorkspaceController(options) {
             pane.thumbnailObserver = null;
         }
         pane.activeCardElement = null;
+        pane.densitySelectElement = null;
         pane.gridElement = null;
+        pane.scrollElement = null;
+        pane.intersectingLoaders.clear();
         for (const loader of pane.thumbnailLoaders) {
             loader.dispose();
         }
@@ -366,12 +372,19 @@ export function createGalleryWorkspaceController(options) {
         onStateChanged();
     };
 
-    const renderGallerySurface = (pane, filteredImages) => {
+    const renderGallerySurface = (pane, filteredImages, renderOptions = {}) => {
+        const savedScrollTop =
+            renderOptions.preserveScrollTop && pane.scrollElement !== null
+                ? pane.scrollElement.scrollTop
+                : 0;
         disposeThumbnailResources(pane);
 
         const root = documentObject.createElement("div");
         root.className = "app-gallery-root";
         root.tabIndex = 0;
+
+        const layout = documentObject.createElement("div");
+        layout.className = "app-gallery-layout";
 
         const bar = documentObject.createElement("div");
         bar.className = "app-gallery-bar";
@@ -396,10 +409,21 @@ export function createGalleryWorkspaceController(options) {
             densitySelect.appendChild(optionElement);
         }
         densitySelect.value = pane.density;
+        pane.densitySelectElement = densitySelect;
         densitySelect.addEventListener("change", () => {
+            const previousBucket = resolveThumbnailBucketForDensity(pane.density);
+            const restoreDensityFocus = documentObject.activeElement === densitySelect;
             pane.userOverrodeDensity = true;
             pane.density = /** @type {GalleryWindowRuntime["density"]} */ (densitySelect.value);
-            grid.setAttribute("data-density", pane.density);
+            const nextBucket = resolveThumbnailBucketForDensity(pane.density);
+            if (previousBucket !== nextBucket && pane.gridElement !== null) {
+                renderGallerySurface(pane, getFilteredImages(pane), {
+                    preserveScrollTop: true,
+                    restoreDensityFocus,
+                });
+            } else {
+                pane.gridElement?.setAttribute("data-density", pane.density);
+            }
             onStateChanged();
         });
 
@@ -433,12 +457,10 @@ export function createGalleryWorkspaceController(options) {
         countLabel.textContent = `${filteredImages.length} of ${allImages.length}`;
 
         bar.append(importButton, pane.fileInput, densitySelect, sortSelect, refreshButton, countLabel);
-        root.appendChild(bar);
+        layout.appendChild(bar);
 
-        const grid = documentObject.createElement("div");
-        grid.className = "app-gallery-grid";
-        grid.setAttribute("data-density", pane.density);
-        pane.gridElement = grid;
+        /** @type {HTMLDivElement | null} */
+        let mountedScrollContainer = null;
 
         if (filteredImages.length === 0) {
             const empty = documentObject.createElement("div");
@@ -454,9 +476,19 @@ export function createGalleryWorkspaceController(options) {
                     ? "Import images, drag image files onto this window, or paste from your clipboard (Ctrl+V)."
                     : "Clear or adjust your folder, format, or search filter.";
             empty.append(emptyHeading, emptyCopy);
-            root.appendChild(empty);
+            layout.appendChild(empty);
         } else {
-            /** @type {WeakMap<Element, { load: () => void, loaded: boolean, trim: () => void }>} */
+            const grid = documentObject.createElement("div");
+            grid.className = "app-gallery-grid";
+            grid.setAttribute("data-density", pane.density);
+            pane.gridElement = grid;
+
+            const scrollContainer = documentObject.createElement("div");
+            scrollContainer.className = "app-gallery-scroll";
+            pane.scrollElement = scrollContainer;
+            mountedScrollContainer = scrollContainer;
+
+            /** @type {WeakMap<Element, { enter: () => void, leave: () => void }>} */
             const cardLoaderBindings = new WeakMap();
             const IntersectionObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
                 globalObject?.IntersectionObserver
@@ -471,23 +503,20 @@ export function createGalleryWorkspaceController(options) {
                                       continue;
                                   }
                                   if (entry.isIntersecting) {
-                                      if (!binding.loaded) {
-                                          binding.loaded = true;
-                                          binding.load();
-                                      }
-                                  } else if (binding.loaded) {
-                                      binding.loaded = false;
-                                      binding.trim();
+                                      binding.enter();
+                                  } else {
+                                      binding.leave();
                                   }
                               }
                           },
-                          { root: grid, rootMargin: "240px 0px" }
+                          { root: scrollContainer, rootMargin: "240px 0px" }
                       )
                     : null;
             pane.thumbnailObserver = observer;
 
             const fragment = documentObject.createDocumentFragment();
             let eagerLoadedCount = 0;
+            const thumbnailSize = resolveThumbnailBucketForDensity(pane.density);
             for (const entry of filteredImages) {
                 const isSelected = pane.selectedPath === entry.relativePath;
                 const built = buildGalleryCardElement({
@@ -497,6 +526,7 @@ export function createGalleryWorkspaceController(options) {
                 });
                 /** @type {ReturnType<typeof createManagedGalleryLoader> | null} */
                 let cardLoader = null;
+                let isLoaded = false;
                 const ensureCardLoader = () => {
                     if (cardLoader !== null) {
                         return cardLoader;
@@ -523,7 +553,7 @@ export function createGalleryWorkspaceController(options) {
                                 }
                             }
                         },
-                        size: pane.density === "large" ? "lg" : "md",
+                        size: thumbnailSize,
                         thumbnails: context.thumbnails ?? null,
                         transport,
                     });
@@ -536,10 +566,23 @@ export function createGalleryWorkspaceController(options) {
                 const cacheBustToken = resolveCacheBustToken(entry.relativePath);
                 if (observer !== null) {
                     cardLoaderBindings.set(built.card, {
-                        load: () =>
-                            ensureCardLoader().load(entry.relativePath, { cacheBustToken }),
-                        loaded: false,
-                        trim: () => cardLoader?.unload(),
+                        enter: () => {
+                            const loader = ensureCardLoader();
+                            pane.intersectingLoaders.add(loader);
+                            if (!isLoaded) {
+                                isLoaded = true;
+                                loader.load(entry.relativePath, { cacheBustToken });
+                            }
+                        },
+                        leave: () => {
+                            if (cardLoader !== null) {
+                                pane.intersectingLoaders.delete(cardLoader);
+                            }
+                            if (isLoaded) {
+                                isLoaded = false;
+                                cardLoader?.unload();
+                            }
+                        },
                     });
                     observer.observe(built.card);
                 } else if (eagerLoadedCount < EAGER_THUMBNAIL_FALLBACK_CAP) {
@@ -595,10 +638,18 @@ export function createGalleryWorkspaceController(options) {
                 }
             });
 
-            root.appendChild(grid);
+            scrollContainer.appendChild(grid);
+            layout.appendChild(scrollContainer);
         }
 
+        root.appendChild(layout);
         pane.container.replaceChildren(root);
+        if (mountedScrollContainer !== null && savedScrollTop > 0) {
+            mountedScrollContainer.scrollTop = savedScrollTop;
+        }
+        if (renderOptions.restoreDensityFocus && typeof densitySelect.focus === "function") {
+            densitySelect.focus({ preventScroll: true });
+        }
     };
 
     const syncWindowView = (pane) => {
@@ -665,13 +716,16 @@ export function createGalleryWorkspaceController(options) {
             density: GALLERY_DENSITIES.includes(/** @type {any} */ (saved?.density))
                 ? /** @type {GalleryWindowRuntime["density"]} */ (saved.density)
                 : preferences.galleryDensity,
+            densitySelectElement: null,
             detailsDrawerContainer: null,
             disposers: [],
             fileInput,
             foldersDrawerContainer: null,
             gridElement: null,
             hiddenTileTrimTimerId: null,
+            intersectingLoaders: new Set(),
             isTileHidden: false,
+            scrollElement: null,
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
             selectedPath:
@@ -880,7 +934,11 @@ export function createGalleryWorkspaceController(options) {
                     }
                 }, hiddenTileTrimDelayMs);
             } else {
-                for (const loader of pane.thumbnailLoaders) {
+                const restoreTargets =
+                    pane.thumbnailObserver !== null
+                        ? pane.intersectingLoaders
+                        : pane.thumbnailLoaders;
+                for (const loader of restoreTargets) {
                     loader.restoreIfTrimmed();
                 }
             }
@@ -912,8 +970,19 @@ export function createGalleryWorkspaceController(options) {
         applyPreferences(nextPreferences) {
             for (const pane of openWindows.values()) {
                 if (!pane.userOverrodeDensity) {
+                    const previousBucket = resolveThumbnailBucketForDensity(pane.density);
                     pane.density = nextPreferences.galleryDensity;
-                    pane.gridElement?.setAttribute("data-density", pane.density);
+                    const nextBucket = resolveThumbnailBucketForDensity(pane.density);
+                    if (previousBucket !== nextBucket && pane.gridElement !== null) {
+                        renderGallerySurface(pane, getFilteredImages(pane), {
+                            preserveScrollTop: true,
+                        });
+                    } else {
+                        pane.gridElement?.setAttribute("data-density", pane.density);
+                        if (pane.densitySelectElement !== null) {
+                            pane.densitySelectElement.value = pane.density;
+                        }
+                    }
                 }
             }
         },
@@ -1190,6 +1259,15 @@ function findAncestorCard(target, grid) {
         current = /** @type {HTMLElement | null} */ (current.parentNode ?? null);
     }
     return null;
+}
+
+/**
+ * Maps gallery card density to the corresponding central thumbnail size bucket.
+ * @param {GalleryWindowRuntime["density"]} density Selected card density.
+ * @returns {"lg" | "md"}
+ */
+function resolveThumbnailBucketForDensity(density) {
+    return density === "large" ? "lg" : "md";
 }
 
 /**

@@ -972,3 +972,183 @@ test("gallery_view trims hidden workspace tiles after grace delay and restores t
         "returning to gallery tile must restore thumbnail src immediately"
     );
 });
+
+test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes IntersectionObserver to scroll viewport, upgrades density buckets preserving scrollTop, and restores only intersecting cards", async (t) => {
+    /** @type {Array<{ callback: (entries: Array<any>) => void, options: any, targets: Array<any> }>} */
+    const observerInstances = [];
+    class RecordingIntersectionObserver {
+        constructor(callback, options) {
+            this.record = { callback, options, targets: [] };
+            observerInstances.push(this.record);
+        }
+        disconnect() {
+            this.record.targets.length = 0;
+        }
+        observe(target) {
+            this.record.targets.push(target);
+        }
+    }
+
+    /** @type {Array<{ path: string, size: string }>} */
+    const requestedThumbnails = [];
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/alpha.png", 1024, 1000),
+        makeImageEntry("assets/beta.png", 2048, 2000),
+    ]);
+    harness.context.globalObject.IntersectionObserver = RecordingIntersectionObserver;
+    const origRequest = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        requestedThumbnails.push({
+            path: reqOptions.target?.relativePath ?? "",
+            size: reqOptions.size ?? "",
+        });
+        return origRequest(reqOptions);
+    };
+
+    const controller = createGalleryWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({ galleryDensity: "medium", importFolder: "assets/images" }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => {
+        controller.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = controller.mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-scroll-contract",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const layout = container.querySelector(".app-gallery-layout");
+    const scrollContainer = container.querySelector(".app-gallery-scroll");
+    const grid = container.querySelector(".app-gallery-grid");
+    assert.ok(layout !== null, "gallery must mount .app-gallery-layout inside .app-gallery-root");
+    assert.ok(scrollContainer !== null, "gallery must mount a dedicated .app-gallery-scroll viewport");
+    assert.ok(grid !== null, "gallery must mount .app-gallery-grid inside .app-gallery-scroll");
+    assert.ok(
+        grid.parentNode === scrollContainer,
+        ".app-gallery-grid must be a direct child of .app-gallery-scroll"
+    );
+
+    const activeObserver = observerInstances.at(-1);
+    assert.ok(activeObserver !== undefined, "gallery must create an IntersectionObserver");
+    assert.ok(
+        activeObserver.options?.root === scrollContainer,
+        "IntersectionObserver root must bind to .app-gallery-scroll rather than .app-gallery-grid"
+    );
+
+    // First card enters viewport, second card enters then scrolls out before tile hide.
+    const [firstCard, secondCard] = activeObserver.targets;
+    activeObserver.callback([
+        { isIntersecting: true, target: firstCard },
+        { isIntersecting: true, target: secondCard },
+    ]);
+    await flushMicrotasks();
+    assert.equal(requestedThumbnails.length, 2);
+    assert.equal(requestedThumbnails[0].size, "md");
+
+    activeObserver.callback([{ isIntersecting: false, target: secondCard }]);
+    await flushMicrotasks();
+
+    // Hide tile past grace delay, then show again: only currently intersecting firstCard restores.
+    container.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const firstImg = firstCard.querySelector("img.app-gallery-card-img");
+    const secondImg = secondCard.querySelector("img.app-gallery-card-img");
+    assert.equal(firstImg.getAttribute("src"), null);
+    assert.equal(secondImg.getAttribute("src"), null);
+
+    requestedThumbnails.length = 0;
+    container.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(
+        firstImg.src,
+        "stratomicon-plugin://localhost/thumb/vault/md/assets/alpha.png",
+        "currently intersecting card must restore on tile visibility"
+    );
+    assert.equal(
+        secondImg.getAttribute("src"),
+        null,
+        "scrolled-off card must remain unloaded on tile visibility"
+    );
+    assert.equal(requestedThumbnails.length, 1);
+
+    // Applying preferences across same-bucket densities (medium -> compact) keeps toolbar select in sync.
+    controller.applyPreferences({ galleryDensity: "compact", importFolder: "assets/images" });
+    const syncedDensitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
+    assert.equal(
+        syncedDensitySelect?.value,
+        "compact",
+        "applyPreferences must sync toolbar density select even within the same thumbnail bucket"
+    );
+    assert.equal(
+        container.querySelector(".app-gallery-grid")?.getAttribute("data-density"),
+        "compact"
+    );
+
+    // Switch density compact -> large while density select holds focus: preserves scrollTop, focus, and upgrades bucket to "lg".
+    scrollContainer.scrollTop = 180;
+    const densitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
+    assert.ok(densitySelect !== null, "density select must exist");
+    harness.doc.activeElement = densitySelect;
+    densitySelect.value = "large";
+    densitySelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+
+    const updatedScroll = container.querySelector(".app-gallery-scroll");
+    const updatedGrid = container.querySelector(".app-gallery-grid");
+    const replacementDensitySelect = container.querySelector(
+        'select[aria-label="Thumbnail density"]'
+    );
+    assert.ok(updatedScroll !== null && updatedGrid !== null);
+    assert.equal(updatedGrid.getAttribute("data-density"), "large");
+    assert.equal(
+        updatedScroll.scrollTop,
+        180,
+        "switching density across thumbnail bucket boundary must preserve scrollTop"
+    );
+    assert.ok(
+        harness.doc.activeElement === replacementDensitySelect,
+        "switching density across bucket boundary while focused must preserve keyboard focus on density select"
+    );
+    const largeObserver = observerInstances.at(-1);
+    assert.ok(largeObserver !== undefined);
+    requestedThumbnails.length = 0;
+    largeObserver.callback([{ isIntersecting: true, target: largeObserver.targets[0] }]);
+    await flushMicrotasks();
+    assert.equal(
+        requestedThumbnails[0]?.size,
+        "lg",
+        "large density must request lg (512px) thumbnails"
+    );
+
+    // Switch density large -> compact: updates data-density and downgrades bucket back to "md".
+    const updatedDensitySelect = container.querySelector('select[aria-label="Thumbnail density"]');
+    updatedDensitySelect.value = "compact";
+    updatedDensitySelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    const compactObserver = observerInstances.at(-1);
+    requestedThumbnails.length = 0;
+    compactObserver.callback([{ isIntersecting: true, target: compactObserver.targets[0] }]);
+    await flushMicrotasks();
+    assert.equal(
+        container.querySelector(".app-gallery-grid")?.getAttribute("data-density"),
+        "compact"
+    );
+    assert.equal(
+        requestedThumbnails[0]?.size,
+        "md",
+        "compact density must request md (256px) thumbnails"
+    );
+});

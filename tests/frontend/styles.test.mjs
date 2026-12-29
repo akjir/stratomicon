@@ -1694,11 +1694,19 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
 
     for (const gallerySelector of [
         ".app-gallery-root",
+        ".app-gallery-layout",
+        ".app-gallery-scroll",
         ".app-gallery-grid",
         "--app-gallery-grid-min",
+        "grid-auto-rows: max-content",
+        "container-name: app-gallery-surface",
+        "container-type: size",
         ".app-gallery-drop-active",
         ".app-gallery-drawer-body",
         "@container tile-window-body (max-width: 560px)",
+        "@container app-gallery-surface (max-width: 640px) or (max-height: 460px)",
+        "@container app-gallery-surface (max-width: 440px) or (max-height: 340px)",
+        "@container app-gallery-surface (max-width: 400px)",
         "@media (prefers-reduced-motion: reduce)",
     ]) {
         assert.ok(
@@ -1711,6 +1719,20 @@ test("app-docs.css, app-sync.css, app-images.css, and app-gallery.css define res
         false,
         "app-gallery.css must scope drop-active state to .app-gallery-drop-active"
     );
+    for (const nonShrinkingBlock of [
+        ".app-gallery-bar",
+        ".app-gallery-card-thumb",
+        ".app-gallery-card-footer",
+    ]) {
+        const blockMatch = appGalleryStyles.match(
+            new RegExp(`${nonShrinkingBlock.replace(".", "\\.")}\\s*\\{([^}]+)\\}`)
+        );
+        assert.ok(blockMatch !== null, `app-gallery.css must define ${nonShrinkingBlock}`);
+        assert.ok(
+            blockMatch[1].includes("flex: 0 0 auto") || blockMatch[1].includes("flex-shrink: 0"),
+            `${nonShrinkingBlock} must prevent flex shrinking so thumbnails and footers cannot collapse`
+        );
+    }
 
     for (const tableSelector of [
         ".table-block-resting",
