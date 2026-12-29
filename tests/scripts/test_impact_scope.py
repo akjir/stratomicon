@@ -303,6 +303,23 @@ class ImpactScopeGitDiffTests(unittest.TestCase):
         self.assertEqual(result["rust_crates"], ["stratomicon-core"])
         self.assertEqual(result["cross_clippy_crates"], ["stratomicon-core"])
 
+    def test_explicit_paths_preserve_leading_dot_for_dotfiles(self) -> None:
+        ci_scope = run_impact(REPO_ROOT, "--mode", "merge", "--paths", ".github/workflows/ci.yml")
+        self.assertTrue(ci_scope["check_full_rules"])
+        self.assertIn(".github/workflows/ci.yml", ci_scope["changed_paths"])
+        self.assertIn("tests/scripts/test_verify.py", ci_scope["script_tests"])
+
+        cargo_cfg_scope = run_impact(REPO_ROOT, "--mode", "merge", "--paths", "./.cargo/config.toml")
+        self.assertEqual(cargo_cfg_scope["changed_paths"], [".cargo/config.toml"])
+        self.assertTrue(cargo_cfg_scope["check_full_rules"])
+        self.assertIn("stratomicon-core", cargo_cfg_scope["rust_crates"])
+
+        agent_scope = run_impact(
+            REPO_ROOT, "--mode", "task", "--paths", ".agents/skills/wt-task/SKILL.md"
+        )
+        self.assertEqual(agent_scope["changed_paths"], [".agents/skills/wt-task/SKILL.md"])
+        self.assertEqual(agent_scope["rule_paths"], [".agents/skills/wt-task/SKILL.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -286,7 +286,15 @@ def discover_plugins(root: pathlib.Path) -> list[PluginInfo]:
 def collect_changed_paths(root: pathlib.Path, args: argparse.Namespace) -> list[str]:
     """Collects normalized relative paths from explicit flags or Git status/diff."""
     if args.paths:
-        return sorted({path.replace("\\", "/").lstrip("./") for path in args.paths if path.strip()})
+        normalized_paths: set[str] = set()
+        for path in args.paths:
+            cleaned = path.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            cleaned = cleaned.lstrip("/").rstrip("/")
+            if cleaned:
+                normalized_paths.add(cleaned)
+        return sorted(normalized_paths)
 
     paths: set[str] = set()
     if args.since:

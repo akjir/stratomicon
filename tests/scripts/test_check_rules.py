@@ -762,6 +762,21 @@ class MaskingAndScopingTests(unittest.TestCase):
             )
             self.assertEqual(filtered, [f1])
 
+    def test_filter_workspace_files_preserves_leading_dot_paths(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-scope-dot-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            dot_skill = root / ".agents" / "skills" / "demo" / "SKILL.md"
+            dot_ci = root / ".github" / "workflows" / "ci.yml"
+            for item in (dot_skill, dot_ci):
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_text("x\n", encoding="utf-8", newline="\n")
+            filtered = CHECK_RULES.filter_workspace_files(
+                [dot_skill, dot_ci],
+                [".agents/skills/demo/SKILL.md", "./.github/workflows/ci.yml"],
+                root=root,
+            )
+            self.assertEqual(filtered, [dot_skill, dot_ci])
+
 
 class FrontendLayerBoundaryTests(unittest.TestCase):
     """Verifies check_frontend_layer_boundaries enforces the frontend folder DAG."""
@@ -1273,6 +1288,32 @@ class AuditDiffTests(unittest.TestCase):
             self.assertIn("frontend/views/demo.js", added)
             findings = CHECK_RULES.audit_diff_lines(root, added)
             self.assertTrue(any("P-SECRET-HYGIENE" in item for item in findings), findings)
+
+    def test_audit_diff_skips_file_type_and_metadata_is_file_but_flags_path_probes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="stratomicon-audit-ft-") as temp_dir:
+            root = pathlib.Path(temp_dir).resolve()
+            rust_file = root / "crates" / "stratomicon-core" / "src" / "probe.rs"
+            rust_file.parent.mkdir(parents=True, exist_ok=True)
+            rust_file.write_text(
+                "pub fn check(file_type: std::fs::FileType, meta: std::fs::Metadata, path: &std::path::Path) -> bool {\n"
+                "    let safe_a = file_type.is_file();\n"
+                "    let safe_b = meta.is_dir();\n"
+                "    let risky = path.is_file();\n"
+                "    safe_a && safe_b && risky\n"
+                "}\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            added = {
+                "crates/stratomicon-core/src/probe.rs": [
+                    (2, "    let safe_a = file_type.is_file();"),
+                    (3, "    let safe_b = meta.is_dir();"),
+                    (4, "    let risky = path.is_file();"),
+                ],
+            }
+            findings = CHECK_RULES.audit_diff_lines(root, added)
+            self.assertEqual(len(findings), 1, findings)
+            self.assertIn(":4 | P-ATOMIC-STATE", findings[0])
 
 
 if __name__ == "__main__":

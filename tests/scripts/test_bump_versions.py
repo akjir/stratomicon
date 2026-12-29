@@ -422,6 +422,13 @@ class BumpVersionsScriptTests(unittest.TestCase):
         preview = self.run_bump("--staged")
         self.assertNotIn("stratomicon-app", preview.stdout)
 
+    def test_explicit_paths_preserve_leading_dots_and_strip_only_dot_slash(self) -> None:
+        """--paths strips leading './' without corrupting dotfiles like .github/workflows/ci.yml."""
+        preview_dot = self.run_bump("--paths", ".github/workflows/ci.yml", "./.cargo/config.toml")
+        self.assertIn("No crate or plugin version bumps required.", preview_dot.stdout)
+        preview_core = self.run_bump("--paths", "./crates/stratomicon-core/src/lib.rs")
+        self.assertIn("stratomicon-core 0.11.0", preview_core.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

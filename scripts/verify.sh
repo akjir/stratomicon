@@ -907,29 +907,41 @@ run_frontend_e2e() {
 compute_workspace_stamp() {
     resolve_python_cmd
     "${PYTHON_CMD[@]}" - <<'PY'
-import hashlib, pathlib, subprocess
+import hashlib, os, pathlib, stat, subprocess
 
-def git_out(*args: str) -> bytes:
-    proc = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return proc.stdout if proc.returncode == 0 else b""
+proc = subprocess.run(
+    ["git", "-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    check=False,
+)
+raw_entries = proc.stdout.split(b"\0") if proc.returncode == 0 else []
+rel_paths = sorted({item.decode("utf-8", errors="surrogateescape") for item in raw_entries if item})
 
 h = hashlib.sha256()
-h.update(b"head:")
-h.update(git_out("rev-parse", "HEAD"))
-h.update(b"\nstatus:")
-status = git_out("-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall")
-h.update(status)
-h.update(b"\ndiff:")
-h.update(git_out("diff", "HEAD"))
-for line in status.decode("utf-8", errors="replace").splitlines():
-    if line.startswith("?? "):
-        rel = line[3:].strip()
-        p = pathlib.Path(rel)
-        if p.is_file():
-            h.update(b"\nuntracked:")
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
+h.update(b"tree-v2\n")
+for rel in rel_paths:
+    path = pathlib.Path(rel)
+    try:
+        st = path.lstat()
+    except OSError:
+        continue
+    h.update(rel.encode("utf-8", errors="surrogateescape"))
+    h.update(b"\0")
+    if stat.S_ISLNK(st.st_mode):
+        h.update(b"L\0")
+        h.update(os.readlink(path).encode("utf-8", errors="surrogateescape"))
+        h.update(b"\0")
+    elif stat.S_ISREG(st.st_mode):
+        mode_tag = b"X\0" if (st.st_mode & 0o111) else b"F\0"
+        h.update(mode_tag)
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
 print(h.hexdigest())
 PY
 }
@@ -1239,9 +1251,19 @@ run_scoped_verification() {
             if [[ -n "${rust_pid:-}" ]] && kill -0 "$rust_pid" 2>/dev/null; then
                 kill "$rust_pid" 2>/dev/null || true
             fi
-            rm -rf "${scope_log_dir:-}"
+            if [[ -n "${scope_log_dir:-}" && -d "$scope_log_dir" ]]; then
+                rm -rf "$scope_log_dir"
+            fi
         }
-        trap cleanup_scoped_parallel EXIT INT TERM
+        on_scoped_parallel_signal() {
+            local exit_code="$1"
+            trap - EXIT INT TERM
+            cleanup_scoped_parallel
+            exit "$exit_code"
+        }
+        trap cleanup_scoped_parallel EXIT
+        trap 'on_scoped_parallel_signal 130' INT
+        trap 'on_scoped_parallel_signal 143' TERM
         (
             set -euo pipefail
             run_scoped_js_rules_track
@@ -1259,15 +1281,27 @@ run_scoped_verification() {
 
         if ((js_rc != 0)); then
             echo "=== FAILED SCOPED JS/RULES TRACK (exit ${js_rc}) ===" >&2
-            cat "$js_log" >&2
-        else
+            if [[ -f "$js_log" ]]; then
+                cat "$js_log" >&2
+            else
+                echo "(scoped JS/Rules log unavailable: ${js_log})" >&2
+            fi
+        elif [[ -f "$js_log" ]]; then
             cat "$js_log"
         fi
         if ((rust_rc != 0)); then
             echo "=== FAILED SCOPED RUST TRACK (exit ${rust_rc}) ===" >&2
-            cat "$rust_log" >&2
-        else
-            grep -E '^(\[scope\]|Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|test result:)' "$rust_log" || true
+            if [[ -f "$rust_log" ]]; then
+                cat "$rust_log" >&2
+            else
+                echo "(scoped Rust log unavailable: ${rust_log})" >&2
+            fi
+        elif [[ -f "$rust_log" ]]; then
+            if [[ "$QUIET_MODE" != "true" ]]; then
+                cat "$rust_log"
+            else
+                grep -E '^(\[scope\]|Rule check |Frontend tests |Python script tests |Ran [0-9]+ script test|WARNING:|NOTE:|test result:)' "$rust_log" || true
+            fi
         fi
         trap - EXIT INT TERM
         rm -rf "$scope_log_dir"

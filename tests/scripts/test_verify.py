@@ -416,6 +416,35 @@ class VerifySinceScopedTests(unittest.TestCase):
         self.assertIn("MINGW*|MSYS*|CYGWIN*)", verify_text)
         self.assertIn("DEFAULT_SCRIPT_TESTS_TIMEOUT_SECS=420", verify_text)
         self.assertIn("on_parallel_verify_signal()", verify_text)
+        self.assertIn("on_scoped_parallel_signal()", verify_text)
+
+    def test_workspace_stamp_stays_stable_across_git_commit_and_invalidates_on_edit(self) -> None:
+        """compute_workspace_stamp hashes workspace tree content so pre-push reuses Step 4 stamps after commit."""
+        target = self.repo_dir / "docs" / "note.md"
+        target.write_text("# Updated note\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "docs/note.md"], cwd=self.repo_dir)
+
+        stamp_cmd = (
+            'source <(sed -n \'/^resolve_python_cmd()/,/^}/p;/^compute_workspace_stamp()/,/^}/p\' scripts/verify.sh) '
+            "&& compute_workspace_stamp"
+        )
+        before_commit = run_cmd([BASH_EXECUTABLE, "-c", stamp_cmd], cwd=self.repo_dir).stdout.strip()
+        run_cmd(["git", "commit", "-m", "Update note"], cwd=self.repo_dir)
+        after_commit = run_cmd([BASH_EXECUTABLE, "-c", stamp_cmd], cwd=self.repo_dir).stdout.strip()
+        self.assertEqual(
+            before_commit,
+            after_commit,
+            "identical workspace tree before and after git commit must share the same verify stamp",
+        )
+
+        target.write_text("# Changed again\n", encoding="utf-8", newline="\n")
+        after_edit = run_cmd([BASH_EXECUTABLE, "-c", stamp_cmd], cwd=self.repo_dir).stdout.strip()
+        self.assertNotEqual(after_commit, after_edit)
+
+        untracked = self.repo_dir / "docs" / "extra.md"
+        untracked.write_text("# Extra\n", encoding="utf-8", newline="\n")
+        after_untracked = run_cmd([BASH_EXECUTABLE, "-c", stamp_cmd], cwd=self.repo_dir).stdout.strip()
+        self.assertNotEqual(after_edit, after_untracked)
 
 
 class ResolveBashExecutableTests(unittest.TestCase):

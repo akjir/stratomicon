@@ -358,6 +358,9 @@ cmd_create() {
     fi
 
     mkdir -p "$WT_BASE_DIR" "$CARGO_CACHE_DIR"
+    if [[ ! -e "${CARGO_CACHE_DIR}/CACHEDIR.TAG" ]]; then
+        printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by Stratomicon wt.sh.\n' > "${CARGO_CACHE_DIR}/CACHEDIR.TAG"
+    fi
     git -C "$PRIMARY_ROOT" worktree add --no-track -b "$branch" "$wt_path" "$base_ref" >&2
 
     local cargo_lock_seeded="no"

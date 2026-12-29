@@ -198,7 +198,10 @@ AUDIT_RUST_SHELL_SPAWN_RE = re.compile(
 AUDIT_RUST_PROD_PANIC_RE = re.compile(
     r"(?:\.(?:unwrap|expect)\s*\(|\b(?:panic|todo|unimplemented)!\s*\()"
 )
-AUDIT_RUST_RACE_PATH_PROBE_RE = re.compile(r"\.(?:is_file|is_dir)\s*\(\s*\)")
+AUDIT_RUST_RACE_PATH_PROBE_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\.(?:is_file|is_dir)\s*\(\s*\)")
+AUDIT_RUST_SAFE_FILETYPE_RECEIVERS = frozenset(
+    {"file_type", "filetype", "ft", "metadata", "meta", "entry_meta", "entry_type"}
+)
 AUDIT_RUST_RAW_CANONICALIZE_RE = re.compile(r"\bfs::canonicalize\s*\(")
 AUDIT_RUST_REMOVE_ZERO_RE = re.compile(r"\.remove\(\s*0\s*\)")
 AUDIT_RUST_CHAINED_REPLACE_RE = re.compile(r"\.replace\([^)]*\)\s*\.replace\(")
@@ -366,7 +369,10 @@ def filter_workspace_files(
     """Filters workspace files to those matching any relative file or directory prefix in `raw_paths`."""
     prefixes: list[str] = []
     for raw in raw_paths:
-        normalized = raw.replace("\\", "/").strip().lstrip("./").rstrip("/")
+        normalized = raw.replace("\\", "/").strip()
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        normalized = normalized.lstrip("/").rstrip("/")
         if normalized:
             prefixes.append(normalized)
     if not prefixes:
@@ -4246,10 +4252,12 @@ def audit_diff_lines(
                         findings.append(
                             f"[Stability] {rel}:{line_no} | P-NULL-SAFE | unwrap/expect/panic macro in production Rust code"
                         )
-                if AUDIT_RUST_RACE_PATH_PROBE_RE.search(raw_line):
-                    findings.append(
-                        f"[Security] {rel}:{line_no} | P-ATOMIC-STATE | Path::is_file/is_dir probe (verify non-race-exposed path vs symlink_metadata retry)"
-                    )
+                for race_match in AUDIT_RUST_RACE_PATH_PROBE_RE.finditer(raw_line):
+                    if race_match.group(1) not in AUDIT_RUST_SAFE_FILETYPE_RECEIVERS:
+                        findings.append(
+                            f"[Security] {rel}:{line_no} | P-ATOMIC-STATE | Path::is_file/is_dir probe (verify non-race-exposed path vs symlink_metadata retry)"
+                        )
+                        break
                 if not allow_raw_canon and AUDIT_RUST_RAW_CANONICALIZE_RE.search(raw_line):
                     findings.append(
                         f"[Security] {rel}:{line_no} | P-TRANSPORT-SECURITY | raw fs::canonicalize outside centralized containment helper"

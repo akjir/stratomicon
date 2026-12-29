@@ -822,6 +822,8 @@ def resolve_impact_plan(
         if rel_path.startswith("docs/") or rel_path in FULL_RULES_FILES:
             check_full_rules = True
             rule_paths.add(rel_path)
+            if rel_path == ".github/workflows/ci.yml" and (root / "tests/scripts/test_verify.py").is_file():
+                script_tests.add("tests/scripts/test_verify.py")
             continue
 
         if rel_path.startswith(".agents/"):
@@ -1028,9 +1030,15 @@ def main(argv: list[str] | None = None) -> int:
 
     from_git = False
     if args.paths is not None:
-        changed_paths = sorted(
-            {item.replace("\\", "/").lstrip("./") for item in args.paths if item.strip()}
-        )
+        normalized_paths: set[str] = set()
+        for item in args.paths:
+            cleaned = item.strip().replace("\\", "/")
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            cleaned = cleaned.lstrip("/").rstrip("/")
+            if cleaned:
+                normalized_paths.add(cleaned)
+        changed_paths = sorted(normalized_paths)
     elif args.crate or args.frontend or args.plugin:
         if args.since or args.staged:
             from_git = True
