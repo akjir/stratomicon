@@ -77,13 +77,7 @@
                 </div>
 
                 <div class="tile-topbar-group tile-topbar-center">
-                    <button
-                        type="button"
-                        class="tile-active-window-pill"
-                        id="tile-active-window-pill"
-                        title="Open fast window switcher (Alt+P)"
-                        data-i18n-title="topbar.fastSwitcherTitle"
-                    ></button>
+                    <div class="tile-active-window-pill" id="tile-active-window-pill"></div>
                 </div>
 
                 <div class="tile-topbar-group tile-topbar-right">
@@ -203,18 +197,22 @@
             <div class="tile-main-frame">
                 <!-- Region A: Left Ribbon / Mobile Bottom Navigation Bar -->
                 <nav class="tile-ribbon" id="tile-ribbon" aria-label="Application ribbon" data-i18n-aria-label="ribbon.aria">
+                    <div class="tile-ribbon-top" id="tile-ribbon-top">
+                        <button
+                            type="button"
+                            class="tile-ribbon-btn tile-ribbon-switcher-btn"
+                            id="tile-ribbon-switcher-btn"
+                            aria-expanded="false"
+                            aria-haspopup="dialog"
+                            title="Open fast window switcher (Alt+P)"
+                            aria-label="Fast window switcher"
+                            data-i18n-title="topbar.fastSwitcherTitle"
+                            data-i18n-aria-label="ribbon.switcherTitle"
+                        ></button>
+                    </div>
                     <div class="tile-ribbon-actions" id="tile-ribbon-actions"></div>
                     <div class="tile-ribbon-bottom" id="tile-ribbon-bottom">
                         <div class="tile-ribbon-bottom-plugins" id="tile-ribbon-bottom-plugins" hidden></div>
-                        <button
-                            type="button"
-                            class="tile-ribbon-btn tile-ribbon-mobile-only"
-                            id="tile-ribbon-switcher-btn"
-                            title="Fast window switcher"
-                            aria-label="Fast window switcher"
-                            data-i18n-title="ribbon.switcherTitle"
-                            data-i18n-aria-label="ribbon.switcherTitle"
-                        ></button>
                         <button
                             type="button"
                             class="tile-ribbon-btn"

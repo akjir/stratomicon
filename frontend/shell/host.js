@@ -5,11 +5,12 @@
  * Stratomicon 3-Region Tile App Shell and Plugin GUI Framework Host.
  *
  * Regions:
- * A. Ribbon       - Compact 44px left icon launcher rail (bottom navigation bar below 640px).
- * B. Top Bar      - Fixed-expandable Hyprland workspace strip (1..5 -> 9), Fast Switcher pill,
- *                   frameless OS drag surface, plugin status pills, icon-only layout controls
- *                   (tiled/maximum, balance splits, window headers), shortcuts/theme, and pinned
- *                   desktop OS window controls.
+ * A. Ribbon       - Compact 44px left icon launcher rail (bottom navigation bar below 640px) with
+ *                   a pinned non-draggable Fast Switcher trigger at top-left.
+ * B. Top Bar      - Fixed-expandable Hyprland workspace strip (1..5 -> 9), passive active-window
+ *                   icon/title display, frameless OS drag surface, plugin status pills, icon-only
+ *                   layout controls (tiled/maximum, balance splits, window headers), shortcuts/theme,
+ *                   and pinned desktop OS window controls.
  * C. Tiling Stage - Flat zero-reparent BSP stage projecting per-window mini-shells
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
@@ -254,7 +255,6 @@ export function createShellHost(options) {
         onBalanceSplits: actions.balanceSplits,
         onCycleWindow: actions.cycleActiveWorkspaceWindow,
         onExpandWorkspaces: () => workspaceStore.expandWorkspaces(),
-        onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
         onOpenShortcuts: openShortcutsModal,
         onRenameWorkspace: actions.handleRenameWorkspace,
         onSwitchWorkspace: (workspaceId) => workspaceStore.switchWorkspace(workspaceId),
@@ -270,7 +270,8 @@ export function createShellHost(options) {
         documentObject,
         globalObject,
         onLaunchPlugin: actions.launchWindowFromRibbon,
-        onOpenFastSwitcher: () => fastSwitcher?.open({ initialScope: "workspace" }),
+        onOpenFastSwitcher: (anchor) =>
+            fastSwitcher?.open({ anchor: anchor ?? null, initialScope: "workspace" }),
         onReorderItems: (nextOrder) => actions.setRibbonOrder(nextOrder, { persist: true }),
         store: workspaceStore,
     });
@@ -356,6 +357,7 @@ export function createShellHost(options) {
             actions.syncPresetCommands();
             return /** @type {any} */ (commandRegistry.getCommands());
         },
+        globalObject,
         onCloseWindow: (windowId) => {
             void actions.closeWindowById(windowId);
         },
@@ -365,7 +367,10 @@ export function createShellHost(options) {
         },
         onFocusWindow: actions.focusWindowById,
         onMoveWindowToNextWorkspace: actions.moveWindowToNextWorkspace,
-        onOpenStateChange: syncAppShellInert,
+        onOpenStateChange: (open) => {
+            ribbonBar?.setSwitcherOpen?.(open);
+            syncAppShellInert();
+        },
         onSpawnType: actions.launchWindowFromRibbon,
         store: workspaceStore,
     });

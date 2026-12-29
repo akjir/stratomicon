@@ -3,10 +3,10 @@
 
 /**
  * Region B (Top Bar) controller: fixed-expandable Hyprland workspace strip (1..5 -> 9) with
- * drag-drop targets and inline rename, Active Window Fast Switcher pill, frameless OS drag zone,
- * plugin `top_bar` status pills, icon-only workspace layout controls (tiled/maximum toggle,
- * balance split ratios, window header visibility toggle), keyboard shortcuts trigger, theme
- * toggle, and pinned desktop OS window controls.
+ * drag-drop targets and inline rename, passive active-window icon/title display, frameless OS
+ * drag zone, plugin `top_bar` status pills, icon-only workspace layout controls (tiled/maximum
+ * toggle, balance split ratios, window header visibility toggle), keyboard shortcuts trigger,
+ * theme toggle, and pinned desktop OS window controls.
  */
 
 import { reconcileElementChildren, sortByOrderThenId } from "../shared/dom.js";
@@ -15,7 +15,7 @@ import { MAX_WORKSPACES } from "./types.js";
 
 /**
  * Creates the Region B Top Bar controller bound to static skeleton containers in `index.html`.
- * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenFastSwitcher: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, onBalanceSplits?: () => void, onCycleWindow?: (delta: -1 | 1) => void, onExpandWorkspaces: () => void, onOpenShortcuts: () => void, onRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, onSwitchWorkspace: (workspaceId: number) => void, onToggleHeaderVisibility: () => void, onToggleMaximizeMode: () => void, onToggleTheme: () => void, onWorkspaceContextMenu?: (workspaceId: number, event: MouseEvent) => void, store: TileWorkspaceStore }} options Controller dependencies.
  */
 export function createTopBar(options) {
     const {
@@ -24,7 +24,6 @@ export function createTopBar(options) {
         onBalanceSplits = null,
         onCycleWindow = null,
         onExpandWorkspaces,
-        onOpenFastSwitcher,
         onOpenShortcuts,
         onRenameWorkspace,
         onSwitchWorkspace,
@@ -41,9 +40,9 @@ export function createTopBar(options) {
     const addWorkspaceBtn =
         container.querySelector("#tile-ws-add-btn") ??
         createChild(documentObject, "button", "tile-ws-add-btn");
-    const switcherPill =
+    const activeWindowIndicator =
         container.querySelector("#tile-active-window-pill") ??
-        createChild(documentObject, "button", "tile-active-window-pill");
+        createChild(documentObject, "div", "tile-active-window-pill");
     const modeToggleBtn =
         container.querySelector("#tile-mode-toggle-btn") ??
         createChild(documentObject, "button", "tile-topbar-icon-btn");
@@ -81,21 +80,23 @@ export function createTopBar(options) {
     let lastModeKey = "";
     let lastShowCustomControls = /** @type {boolean | null} */ (null);
     let lastShowMobileCycle = /** @type {boolean | null} */ (null);
-    let lastSwitcherKey = "";
+    let lastActiveTitleKey = "";
     let lastThemeIcon = "";
     let lastWindowMaximized = /** @type {boolean | null} */ (null);
 
     const prevWindowBtn = createCycleButton(documentObject, -1, "Previous window", "arrow-left");
     const nextWindowBtn = createCycleButton(documentObject, 1, "Next window", "arrow-right");
     const centerCluster =
-        container.querySelector(".tile-topbar-center") ?? switcherPill.parentNode ?? container;
-    if (switcherPill.parentNode === centerCluster) {
-        insertChildBefore(centerCluster, prevWindowBtn, switcherPill);
-        const switcherChildren = Array.from(centerCluster.childNodes ?? []);
-        const switcherIndex = switcherChildren.indexOf(switcherPill);
-        const afterSwitcher =
-            switcherIndex >= 0 ? (switcherChildren[switcherIndex + 1] ?? null) : null;
-        insertChildBefore(centerCluster, nextWindowBtn, afterSwitcher);
+        container.querySelector(".tile-topbar-center") ??
+        activeWindowIndicator.parentNode ??
+        container;
+    if (activeWindowIndicator.parentNode === centerCluster) {
+        insertChildBefore(centerCluster, prevWindowBtn, activeWindowIndicator);
+        const centerChildren = Array.from(centerCluster.childNodes ?? []);
+        const indicatorIndex = centerChildren.indexOf(activeWindowIndicator);
+        const afterIndicator =
+            indicatorIndex >= 0 ? (centerChildren[indicatorIndex + 1] ?? null) : null;
+        insertChildBefore(centerCluster, nextWindowBtn, afterIndicator);
     } else {
         centerCluster.append(prevWindowBtn, nextWindowBtn);
     }
@@ -152,7 +153,6 @@ export function createTopBar(options) {
     bind(prevWindowBtn, "click", () => onCycleWindow?.(-1));
     bind(nextWindowBtn, "click", () => onCycleWindow?.(1));
     bind(connectionPill, "click", () => activeConnectionRetry?.());
-    bind(switcherPill, "click", onOpenFastSwitcher);
     bind(modeToggleBtn, "click", onToggleMaximizeMode);
     bind(balanceBtn, "click", () => onBalanceSplits?.());
     bind(headerModeBtn, "click", onToggleHeaderVisibility);
@@ -332,19 +332,15 @@ export function createTopBar(options) {
         const focusedRecord = activeWorkspace?.focusedWindowId
             ? store.getWindow(activeWorkspace.focusedWindowId)
             : null;
-        const switcherIcon = focusedRecord ? focusedRecord.icon : "grid";
-        const switcherTitle = focusedRecord ? focusedRecord.title : "Empty workspace";
-        const switcherCounter = focusedRecord
-            ? `${Math.max(1, openWindows.findIndex((item) => item.windowId === focusedRecord.windowId) + 1)}/${openWindows.length}`
-            : "0";
-        const switcherKey = `${switcherIcon}\0${switcherTitle}\0${switcherCounter}`;
-        if (switcherKey !== lastSwitcherKey) {
-            switcherPill.replaceChildren(
-                createShellIcon(documentObject, switcherIcon, "ui-icon-xs"),
-                createSpan(documentObject, "tile-active-window-title", switcherTitle),
-                createSpan(documentObject, "tile-active-window-counter", switcherCounter)
+        const activeTitleIcon = focusedRecord ? focusedRecord.icon : "grid";
+        const activeTitleText = focusedRecord ? focusedRecord.title : "Empty workspace";
+        const activeTitleKey = `${activeTitleIcon}\0${activeTitleText}`;
+        if (activeTitleKey !== lastActiveTitleKey) {
+            activeWindowIndicator.replaceChildren(
+                createShellIcon(documentObject, activeTitleIcon, "ui-icon-xs"),
+                createSpan(documentObject, "tile-active-window-title", activeTitleText)
             );
-            lastSwitcherKey = switcherKey;
+            lastActiveTitleKey = activeTitleKey;
         }
 
         const isMaximized = policy.effectiveMode !== "tiled";

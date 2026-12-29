@@ -253,28 +253,22 @@ body.tile-is-resizing-column {
     color: var(--text);
 }
 
-/* Active Window Fast Switcher Pill & Top Bar Controls */
+/* Passive Active Window Title & Top Bar Controls */
 .tile-active-window-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     height: 26px;
-    max-width: 280px;
+    max-width: 300px;
     min-width: 0;
-    padding: 0 10px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--surface-alt);
-    color: var(--text);
+    padding: 0 4px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-muted);
     font: inherit;
     font-size: 12px;
-    cursor: pointer;
-    transition: border-color 110ms ease, background-color 110ms ease;
-}
-
-.tile-active-window-pill:hover {
-    border-color: var(--accent);
-    background: var(--surface-hover);
+    cursor: default;
 }
 
 .tile-active-window-title {
@@ -282,14 +276,7 @@ body.tile-is-resizing-column {
     text-overflow: ellipsis;
     white-space: nowrap;
     font-weight: 500;
-}
-
-.tile-active-window-counter {
-    font-family: var(--font-mono);
-    font-size: 11px;
     color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
 }
 
 .tile-mobile-cycle-btn {
@@ -497,6 +484,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     user-select: none;
 }
 
+.tile-ribbon-top,
 .tile-ribbon-actions,
 .tile-ribbon-bottom,
 .tile-ribbon-bottom-plugins {
@@ -506,7 +494,20 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     gap: 6px;
 }
 
+.tile-ribbon-top {
+    flex-shrink: 0;
+    padding-bottom: 8px;
+    margin-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.tile-ribbon-actions {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
 .tile-ribbon-bottom {
+    flex-shrink: 0;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
 }
@@ -529,6 +530,24 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 .tile-ribbon-btn:hover {
     background: var(--surface-hover);
     color: var(--text);
+}
+
+.tile-ribbon-switcher-btn {
+    background: var(--surface-alt);
+    border-color: var(--border-subtle);
+    color: var(--text);
+}
+
+.tile-ribbon-switcher-btn:hover {
+    background: var(--surface-hover);
+    border-color: var(--accent);
+    color: var(--text);
+}
+
+.tile-ribbon-switcher-btn[aria-expanded="true"] {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
 }
 
 .tile-ribbon-btn[aria-pressed="true"] {
@@ -599,8 +618,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     color: var(--on-accent);
 }
 
-.tile-ribbon-mobile-label,
-.tile-ribbon-mobile-only {
+.tile-ribbon-mobile-label {
     display: none;
 }
 
@@ -619,6 +637,16 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     padding: 4px 8px;
     border-right: none;
     border-top: 1px solid var(--border);
+}
+
+.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-top {
+    flex-direction: row;
+    flex-shrink: 0;
+    padding-bottom: 0;
+    margin-bottom: 0;
+    padding-right: 6px;
+    border-bottom: none;
+    border-right: 1px solid var(--border-subtle);
 }
 
 .tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-actions {
@@ -698,10 +726,6 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     line-height: 1;
 }
 
-.tile-app-shell[data-ribbon-placement="bottom"] .tile-ribbon-mobile-only {
-    display: inline-flex;
-}
-
 .tile-app-shell[data-breakpoint="mobile"] .tile-topbar-desktop-only,
 .tile-app-shell[data-breakpoint="tablet"] .tile-os-window-controls {
     display: none;
@@ -713,7 +737,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 
 .tile-app-shell[data-breakpoint="mobile"] .tile-active-window-pill {
     max-width: 145px;
-    padding: 0 8px;
+    padding: 0 2px;
 }
 
 .tile-app-shell[data-breakpoint="mobile"] .tile-mobile-cycle-btn {

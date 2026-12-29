@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Accessible Fast Switcher and Command Palette overlay (centered modal on desktop/tablet,
- * thumb-reachable bottom sheet on mobile) for switching open windows, closing/moving windows,
+ * Accessible Fast Switcher and Command Palette overlay (anchored beside the Ribbon trigger when
+ * opened by pointer click on desktop/tablet, centered modal when opened via keyboard shortcuts,
+ * and thumb-reachable bottom sheet on mobile) for switching open windows, closing/moving windows,
  * spawning plugins, and executing shell or plugin commands (`>` prefix or Commands scope).
  */
 
@@ -11,17 +12,24 @@ import { collectFocusableElements, restoreFocusSafely } from "../shared/dom.js";
 import { createShellIcon } from "../shared/icons.js";
 import { MAX_TITLE_LENGTH, isTypeLaunchable, sanitizeLabel } from "./types.js";
 
+const ANCHOR_DIALOG_GAP_PX = 8;
+const ANCHOR_ESTIMATED_WIDTH_PX = 560;
+const ANCHOR_MAX_HEIGHT_PX = 540;
+const ANCHOR_MIN_HEIGHT_PX = 200;
+const ANCHOR_VIEWPORT_MARGIN_PX = 16;
 const COMMAND_PREFIX_PATTERN = /^\s*>+\s*/;
+const MOBILE_SHEET_MAX_WIDTH_PX = 719;
 const SCOPE_ORDER = Object.freeze(["workspace", "all", "launch", "commands"]);
 
 /**
  * Creates the Fast Switcher and Command Palette controller.
- * @param {{ documentObject: Document, getCommands?: () => Array<{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, pluginId?: string | null, shortcut?: string, title: string }>, onCloseWindow: (windowId: string) => void, onExecuteCommand?: (commandId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onOpenStateChange?: (open: boolean) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
+ * @param {{ documentObject: Document, getCommands?: () => Array<{ category?: string, description?: string, icon?: string, id: string, keywords?: Array<string>, pluginId?: string | null, shortcut?: string, title: string }>, globalObject?: StratomiconGlobalObject, onCloseWindow: (windowId: string) => void, onExecuteCommand?: (commandId: string) => void, onFocusWindow: (windowId: string) => void, onMoveWindowToNextWorkspace: (windowId: string) => void, onOpenStateChange?: (open: boolean) => void, onSpawnType: (typeId: string) => void, store: TileWorkspaceStore }} options Switcher dependencies.
  */
 export function createFastSwitcher(options) {
     const {
         documentObject,
         getCommands = null,
+        globalObject = /** @type {StratomiconGlobalObject} */ (globalThis),
         onCloseWindow,
         onExecuteCommand = null,
         onFocusWindow,
@@ -35,6 +43,9 @@ export function createFastSwitcher(options) {
     let scope = "workspace";
     let selectedIndex = 0;
     let previousSelectedIndex = -1;
+    let resizeBound = false;
+    /** @type {HTMLElement | null} */
+    let activeAnchorElement = null;
     /** @type {Array<Record<string, any>>} */
     let renderedEntries = [];
     /** @type {Array<HTMLElement>} */
@@ -44,6 +55,7 @@ export function createFastSwitcher(options) {
 
     const backdrop = documentObject.createElement("div");
     backdrop.className = "tile-switcher-backdrop tile-fast-switcher-backdrop";
+    backdrop.dataset.placement = "centered";
     backdrop.hidden = true;
 
     const dialog = documentObject.createElement("section");
@@ -110,12 +122,101 @@ export function createFastSwitcher(options) {
         target?.focus?.();
     };
 
+    const clearAnchorStyles = () => {
+        backdrop.dataset.placement = "centered";
+        dialog.style.left = "";
+        dialog.style.top = "";
+        dialog.style.maxHeight = "";
+    };
+
+    const applyAnchorPosition = (anchorElement) => {
+        const rawWidth = globalObject?.innerWidth;
+        const rawHeight = globalObject?.innerHeight;
+        const viewportWidth =
+            typeof rawWidth === "number" && Number.isFinite(rawWidth) ? rawWidth : 1280;
+        const viewportHeight =
+            typeof rawHeight === "number" && Number.isFinite(rawHeight) ? rawHeight : 800;
+        if (
+            !anchorElement ||
+            typeof anchorElement.getBoundingClientRect !== "function" ||
+            viewportWidth <= MOBILE_SHEET_MAX_WIDTH_PX
+        ) {
+            clearAnchorStyles();
+            return;
+        }
+        backdrop.dataset.placement = "anchored";
+        const anchorRect = anchorElement.getBoundingClientRect();
+        const ribbonElement =
+            typeof anchorElement.closest === "function"
+                ? /** @type {HTMLElement | null} */ (anchorElement.closest(".tile-ribbon"))
+                : null;
+        const ribbonRect =
+            ribbonElement && typeof ribbonElement.getBoundingClientRect === "function"
+                ? ribbonElement.getBoundingClientRect()
+                : null;
+        const dialogRect =
+            typeof dialog.getBoundingClientRect === "function"
+                ? dialog.getBoundingClientRect()
+                : null;
+        const dialogWidth =
+            dialogRect && Number.isFinite(dialogRect.width) && dialogRect.width > 0
+                ? dialogRect.width
+                : Math.min(
+                      ANCHOR_ESTIMATED_WIDTH_PX,
+                      Math.max(240, viewportWidth - ANCHOR_VIEWPORT_MARGIN_PX * 2)
+                  );
+        const anchorRight = Number.isFinite(anchorRect.right) ? anchorRect.right : 0;
+        const rightEdge =
+            ribbonRect && Number.isFinite(ribbonRect.right) && ribbonRect.right > anchorRight
+                ? ribbonRect.right
+                : anchorRight;
+        const rawLeft = rightEdge + ANCHOR_DIALOG_GAP_PX;
+        const maxLeft = Math.max(
+            ANCHOR_VIEWPORT_MARGIN_PX,
+            viewportWidth - dialogWidth - ANCHOR_VIEWPORT_MARGIN_PX
+        );
+        const clampedLeft = Math.max(ANCHOR_VIEWPORT_MARGIN_PX, Math.min(rawLeft, maxLeft));
+
+        const rawTop = Number.isFinite(anchorRect.top) ? anchorRect.top : ANCHOR_VIEWPORT_MARGIN_PX;
+        const maxTop = Math.max(
+            ANCHOR_VIEWPORT_MARGIN_PX,
+            viewportHeight - ANCHOR_MIN_HEIGHT_PX - ANCHOR_VIEWPORT_MARGIN_PX
+        );
+        const clampedTop = Math.max(ANCHOR_VIEWPORT_MARGIN_PX, Math.min(rawTop, maxTop));
+        const availableHeight = Math.max(
+            0,
+            viewportHeight - clampedTop - ANCHOR_VIEWPORT_MARGIN_PX
+        );
+        const clampedMaxHeight = Math.min(ANCHOR_MAX_HEIGHT_PX, availableHeight);
+
+        dialog.style.left = `${Math.round(clampedLeft)}px`;
+        dialog.style.top = `${Math.round(clampedTop)}px`;
+        dialog.style.maxHeight = `${Math.round(clampedMaxHeight)}px`;
+    };
+
+    const handleWindowResize = () => {
+        if (!isOpen || !activeAnchorElement) {
+            return;
+        }
+        applyAnchorPosition(activeAnchorElement);
+    };
+
+    const clearAnchorState = () => {
+        activeAnchorElement = null;
+        if (resizeBound) {
+            globalObject?.removeEventListener?.("resize", handleWindowResize);
+            resizeBound = false;
+        }
+        clearAnchorStyles();
+    };
+
     const closeInternal = (restoreFocus) => {
         if (!isOpen) {
             return;
         }
         isOpen = false;
         backdrop.hidden = true;
+        clearAnchorState();
         documentObject.removeEventListener("keydown", handleDocumentKeyDown, true);
         onOpenStateChange?.(false);
         const restoreTarget = previousFocusElement;
@@ -518,6 +619,7 @@ export function createFastSwitcher(options) {
         dispose() {
             unsubscribeStore();
             documentObject.removeEventListener("keydown", handleDocumentKeyDown, true);
+            clearAnchorState();
             const wasOpen = isOpen;
             isOpen = false;
             previousFocusElement = null;
@@ -530,6 +632,11 @@ export function createFastSwitcher(options) {
             }
         },
         isOpen: () => isOpen,
+        /**
+         * Opens the Fast Switcher overlay, anchored beside `anchor` on desktop/tablet when provided
+         * or centered when omitted.
+         * @param {{ anchor?: HTMLElement | null, initialQuery?: string, initialScope?: string }} [openOptions]
+         */
         open(openOptions = {}) {
             if (!isOpen) {
                 previousFocusElement = /** @type {HTMLElement | null} */ (
@@ -539,6 +646,21 @@ export function createFastSwitcher(options) {
             }
             isOpen = true;
             backdrop.hidden = false;
+            const rawAnchor = openOptions?.anchor ?? null;
+            const anchorElement =
+                rawAnchor !== null && typeof rawAnchor.getBoundingClientRect === "function"
+                    ? rawAnchor
+                    : null;
+            if (anchorElement) {
+                activeAnchorElement = anchorElement;
+                applyAnchorPosition(anchorElement);
+                if (!resizeBound && typeof globalObject?.addEventListener === "function") {
+                    globalObject.addEventListener("resize", handleWindowResize);
+                    resizeBound = true;
+                }
+            } else {
+                clearAnchorState();
+            }
             onOpenStateChange?.(true);
             searchInput.value =
                 typeof openOptions.initialQuery === "string" ? openOptions.initialQuery : "";

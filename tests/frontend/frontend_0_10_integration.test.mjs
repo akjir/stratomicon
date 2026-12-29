@@ -1056,8 +1056,8 @@ test("Android hardware Back handler dismisses active surfaces in strict priority
         const shortcutsBackdrop = documentObject.querySelector(".tile-shortcuts-backdrop");
         assert.equal(shortcutsBackdrop.hidden, false);
 
-        // Layer 3: open Fast Switcher on top.
-        documentObject.getElementById("tile-active-window-pill").click();
+        // Layer 3: open Fast Switcher on top via Ribbon top-left trigger.
+        documentObject.getElementById("tile-ribbon-switcher-btn").click();
         const switcherBackdrop = documentObject.querySelector(".tile-fast-switcher-backdrop");
         assert.equal(switcherBackdrop.hidden, false);
 

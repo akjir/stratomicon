@@ -3,7 +3,7 @@ name = "stratomicon-app"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-version = "0.40.0"
+version = "0.41.0"
 
 [lib]
 name = "stratomicon_app"

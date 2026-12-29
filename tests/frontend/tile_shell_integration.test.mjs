@@ -860,3 +860,66 @@ test("desktop hover-to-focus routes hotkeys immediately to hovered tiles, skips 
         app.dispose();
     }
 });
+
+test("production Tile Shell opens Fast Switcher anchored from Ribbon top-left trigger, centered from Alt+P/Alt+Shift+P, and renders passive Top Bar title without window counter", async () => {
+    const { app, documentObject } = await createProductionTileShellHarness();
+    try {
+        // Spawn a second window so the workspace has 2 windows.
+        documentObject.querySelector('.tile-ribbon-btn[data-type-id="app-docs:documents"]').click();
+        await flushMicrotasks();
+
+        const topBarTitleHost = documentObject.getElementById("tile-active-window-pill");
+        assert.ok(topBarTitleHost);
+        assert.equal(topBarTitleHost.tagName, "DIV", "top bar active title must be a passive div");
+        assert.equal(
+            topBarTitleHost.querySelector(".tile-active-window-counter") === null,
+            true,
+            "top bar active title must not display a window count indicator"
+        );
+        assert.equal(
+            topBarTitleHost.querySelector(".tile-active-window-title") !== null,
+            true,
+            "top bar active title must keep the active window title"
+        );
+
+        const switcherBackdrop = documentObject.querySelector(".tile-fast-switcher-backdrop");
+        assert.ok(switcherBackdrop);
+        assert.equal(switcherBackdrop.hidden, true);
+
+        // Clicking the passive Top Bar title must not open Fast Switcher.
+        topBarTitleHost.click();
+        assert.equal(switcherBackdrop.hidden, true);
+
+        // Clicking Ribbon top-left trigger opens Fast Switcher anchored next to the Ribbon.
+        const ribbonTop = documentObject.getElementById("tile-ribbon-top");
+        const ribbonSwitcherBtn = documentObject.getElementById("tile-ribbon-switcher-btn");
+        assert.ok(ribbonTop && ribbonSwitcherBtn);
+        assert.equal(
+            ribbonSwitcherBtn.parentElement === ribbonTop,
+            true,
+            "switcher trigger must live inside #tile-ribbon-top"
+        );
+        ribbonSwitcherBtn.click();
+        assert.equal(switcherBackdrop.hidden, false);
+        assert.equal(switcherBackdrop.dataset.placement, "anchored");
+        assert.equal(ribbonSwitcherBtn.getAttribute("aria-expanded"), "true");
+
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+        assert.equal(switcherBackdrop.hidden, true);
+        assert.equal(ribbonSwitcherBtn.getAttribute("aria-expanded"), "false");
+
+        // Alt+P opens Fast Switcher centered.
+        documentObject.dispatchEvent({ altKey: true, key: "p", type: "keydown" });
+        assert.equal(switcherBackdrop.hidden, false);
+        assert.equal(switcherBackdrop.dataset.placement, "centered");
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+
+        // Alt+Shift+P opens Command Palette centered.
+        documentObject.dispatchEvent({ altKey: true, key: "p", shiftKey: true, type: "keydown" });
+        assert.equal(switcherBackdrop.hidden, false);
+        assert.equal(switcherBackdrop.dataset.placement, "centered");
+        documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    } finally {
+        app.dispose();
+    }
+});

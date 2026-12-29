@@ -2326,3 +2326,75 @@ test("app-docs.css aligns nested tree chevrons under parent first letters with c
         "inline rename row horizontal padding + 1px border must keep folder chevron and file text stationary"
     );
 });
+
+test("Ribbon top-left Fast Switcher trigger, anchored switcher backdrop, and understated passive Top Bar title follow STRAT-UI tokens", () => {
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const tokensCss = readFileSync(TOKENS_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
+
+    // 1. Pinned .tile-ribbon-top separated from .tile-ribbon-actions and distinct .tile-ribbon-switcher-btn.
+    const ribbonTopBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-top\s*\{([^}]*)\}/,
+        ".tile-ribbon-top"
+    );
+    assert.ok(
+        ribbonTopBody.includes("border-bottom: 1px solid var(--border-subtle);"),
+        ".tile-ribbon-top must visually separate the pinned switcher button from plugin launchers"
+    );
+    const ribbonSwitcherBtnBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-switcher-btn\s*\{([^}]*)\}/,
+        ".tile-ribbon-switcher-btn"
+    );
+    assert.ok(
+        ribbonSwitcherBtnBody.includes("background: var(--surface-alt);") &&
+            ribbonSwitcherBtnBody.includes("border-color: var(--border-subtle);"),
+        ".tile-ribbon-switcher-btn must stand out subtly using Tier 2 semantic tokens"
+    );
+    const mobileRibbonTopBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-top\s*\{([^}]*)\}/,
+        "mobile .tile-ribbon-top"
+    );
+    assert.ok(
+        mobileRibbonTopBody.includes("flex-shrink: 0;") &&
+            mobileRibbonTopBody.includes("border-right: 1px solid var(--border-subtle);"),
+        "mobile bottom bar must keep .tile-ribbon-top pinned on the leading edge with vertical separator"
+    );
+
+    // 2. Passive understated Top Bar active window title without button border, fill, hover, or counter.
+    const activeTitleBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-active-window-pill\s*\{([^}]*)\}/,
+        ".tile-active-window-pill"
+    );
+    assert.ok(
+        activeTitleBody.includes("background: transparent;") &&
+            activeTitleBody.includes("border: none;") &&
+            activeTitleBody.includes("cursor: default;"),
+        ".tile-active-window-pill must render as an understated non-button bar title"
+    );
+    assert.equal(
+        tileShellStyles.includes(".tile-active-window-pill:hover"),
+        false,
+        "passive .tile-active-window-pill must not style a button hover highlight"
+    );
+    assert.equal(
+        tileShellStyles.includes(".tile-active-window-counter"),
+        false,
+        "retired .tile-active-window-counter rule must be removed"
+    );
+    assert.equal(
+        tokensCss.includes(".tile-active-window-pill"),
+        false,
+        "tokens.css must remove transition override for passive non-transitioning .tile-active-window-pill"
+    );
+
+    // 3. Anchored Fast Switcher positioning mode in overlays.css.
+    assert.ok(
+        shellStyles.includes('.tile-switcher-backdrop[data-placement="anchored"]') &&
+            shellStyles.includes('.tile-switcher-backdrop[data-placement="anchored"] .tile-switcher-dialog'),
+        "overlays.css must support anchored Fast Switcher positioning beside the Ribbon trigger"
+    );
+});

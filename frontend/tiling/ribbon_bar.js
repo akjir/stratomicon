@@ -2,9 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Region A (Left Ribbon / Mobile Bottom Navigation Bar) controller listing plugin window
- * launchers with per-plugin open-window indicators, plugin ribbon actions, Core bottom utility
- * slots, mobile switcher trigger, and anchored Vault/Settings buttons.
+ * Region A (Left Ribbon / Mobile Bottom Navigation Bar) controller hosting the pinned non-draggable
+ * Fast Switcher trigger at the top/leading edge, reorderable plugin window launchers with open-window
+ * indicators, plugin ribbon actions, Core bottom utility slots, and anchored Vault/Settings buttons.
  */
 
 import { reconcileElementChildren } from "../shared/dom.js";
@@ -21,7 +21,7 @@ import {
 
 /**
  * Creates the Region A Ribbon launcher bar controller bound to static skeleton containers.
- * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: () => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
+ * @param {{ container: HTMLElement, documentObject: Document, globalObject?: StratomiconGlobalObject, onLaunchPlugin: (typeId: string) => void, onOpenFastSwitcher: (anchor?: HTMLElement | null) => void, onReorderItems?: (nextOrder: string[]) => void, store: TileWorkspaceStore }} options Ribbon dependencies.
  */
 export function createRibbonBar(options) {
     const {
@@ -40,7 +40,9 @@ export function createRibbonBar(options) {
     const bottomPluginsHost =
         container.querySelector("#tile-ribbon-bottom-plugins") ??
         createContainer(documentObject, "div", "tile-ribbon-bottom-plugins");
-    const mobileSwitcherBtn = container.querySelector("#tile-ribbon-switcher-btn");
+    const switcherBtn = /** @type {HTMLButtonElement | null} */ (
+        container.querySelector("#tile-ribbon-switcher-btn")
+    );
 
     const abortController = new AbortController();
     const disposers = [];
@@ -109,11 +111,21 @@ export function createRibbonBar(options) {
     });
     disposers.push(() => topDragController.dispose(), () => bottomDragController.dispose());
 
-    if (mobileSwitcherBtn && mobileSwitcherBtn.childNodes.length === 0) {
-        mobileSwitcherBtn.appendChild(createShellIcon(documentObject, "grid"));
+    if (switcherBtn && switcherBtn.childNodes.length === 0) {
+        switcherBtn.appendChild(createShellIcon(documentObject, "grid"));
     }
 
-    bind(mobileSwitcherBtn, "click", onOpenFastSwitcher);
+    bind(switcherBtn, "click", () => onOpenFastSwitcher(switcherBtn));
+
+    const setSwitcherOpen = (open) => {
+        if (!switcherBtn) {
+            return;
+        }
+        const nextValue = open ? "true" : "false";
+        if (switcherBtn.getAttribute("aria-expanded") !== nextValue) {
+            switcherBtn.setAttribute("aria-expanded", nextValue);
+        }
+    };
 
     const getOrCreateButtonEntry = (key, kind, spec) => {
         const existingEntry = buttonEntries.get(key);
@@ -482,6 +494,7 @@ export function createRibbonBar(options) {
             disposers.length = 0;
         },
         render,
+        setSwitcherOpen,
     };
 }
 

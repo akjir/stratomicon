@@ -10,8 +10,8 @@ For normative contracts, see [UI Framework `0.2.0`](../specs/strat-ui-framework-
 
 Instead of locking you into one main editor surrounded by global sidebars, Stratomicon works like a fast tiling window manager inside the app:
 
-- **Region A (Ribbon):** Launches plugin windows (shows open counts), hosts Core bottom utility icons (like Diagnostic logs), supports zone-scoped drag-and-drop icon reordering persisted in `device` `app.ribbon_order` (automatically deleting a plugin's saved position if disabled), and permanently anchors the **Vault switcher** and **Settings** buttons. On phones (`< 640px`), Region A moves to a **Bottom Navigation Bar**.
-- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`, with right-click workspace menus and up to 8 saved layout presets), the centered **Active Window Fast Switcher** pill (`Alt+P`) and **Command Palette** (`Alt+Shift+P` or typing `>`) with mobile prev/next window cycle buttons, right-side plugin status pills (such as sync conflicts) and HTTP SSE connection status pill (shown on reconnect/disconnect), grouped icon-only workspace layout controls (Tiled/Maximized single toggle, Balance split ratios, and Pinned vs Auto window header toggle where default Pinned is neutral and Auto highlights with `--accent`), `?` shortcuts, theme toggle, and desktop OS window buttons.
+- **Region A (Ribbon):** Pins a visually separated, non-draggable **Fast Switcher** trigger at the top-left (clicking opens Fast Switcher anchored beside the Ribbon on desktop/tablet; `Alt+P` / `Alt+Shift+P` opens it centered), launches plugin windows (shows open counts), hosts Core bottom utility icons (like Diagnostic logs), supports zone-scoped drag-and-drop icon reordering persisted in `device` `app.ribbon_order` (automatically deleting a plugin's saved position if disabled), and permanently anchors the **Vault switcher** and **Settings** buttons. On phones (`< 640px`), Region A moves to a **Bottom Navigation Bar**.
+- **Region B (Top Bar):** Holds Workspaces `1..5` (expandable via `+` up to `9`, with right-click workspace menus and up to 8 saved layout presets), the understated passive **Active Window Title** (icon and title without window counter or button chrome) with mobile prev/next window cycle buttons, right-side plugin status pills (such as sync conflicts) and HTTP SSE connection status pill (shown on reconnect/disconnect), grouped icon-only workspace layout controls (Tiled/Maximized single toggle, Balance split ratios, and Pinned vs Auto window header toggle where default Pinned is neutral and Auto highlights with `--accent`), `?` shortcuts, theme toggle, and desktop OS window buttons.
 - **Region C (Tiling Stage):** Arranges any combination of plugin windows side by side (for example, a `.nom` document workspace next to a Kanban task board and a live diagnostic log viewer). There is no global bottom status bar: temporary feedback appears as bottom-right floating **Undo toasts**.
 
 ![Stratomicon Tile App Shell and per-window mini-shell](../assets/app-shell-layout.svg)
@@ -93,7 +93,7 @@ flowchart LR
     D1["Wide Desktop >= 1600px\nLeft 44px Ribbon + 38px Top Bar\nMulti-column BSP (8px gap)"]
     --> D2["Desktop 1024..1599px\nLeft 44px Ribbon + 38px Top Bar\nStandard BSP (6px gap)"]
     --> D3["Tablet 720..1023px\nLeft 44px Ribbon\nUp to 2-column tiling"]
-    --> D4["Compact < 720px\nAuto-Max Mode engages\n1 focused window full-stage +\nFast Switcher pill"]
+    --> D4["Compact < 720px\nAuto-Max Mode engages\n1 focused window full-stage +\nRibbon Fast Switcher"]
     --> D5["Mobile < 640px / Android\nRegion A moves to 54px Bottom Bar\n44px Top Bar + prev/next cycle\n40px touch headers + Android Back"]
 ```
 

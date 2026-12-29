@@ -932,7 +932,7 @@ test("top bar reconciles status items without detaching surviving containers, re
     wsStrip.id = "tile-workspace-strip";
     const statusSlot = documentObject.createElement("div");
     statusSlot.id = "topbar-status-slot";
-    const switcherPill = documentObject.createElement("button");
+    const switcherPill = documentObject.createElement("div");
     switcherPill.id = "tile-active-window-pill";
     const modeBtn = documentObject.createElement("button");
     modeBtn.id = "tile-mode-toggle-btn";
@@ -972,8 +972,10 @@ test("top bar reconciles status items without detaching surviving containers, re
 
     const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
     store.spawnWindow("mock-notes:doc");
+    store.spawnWindow("mock-board:kanban");
     const renamedCalls = [];
     let balanceCalls = 0;
+    let unexpectedSwitcherCalls = 0;
     const topBar = createTopBar({
         container: topBarContainer,
         documentObject,
@@ -981,7 +983,9 @@ test("top bar reconciles status items without detaching surviving containers, re
             balanceCalls += 1;
         },
         onExpandWorkspaces: () => {},
-        onOpenFastSwitcher: () => {},
+        onOpenFastSwitcher: () => {
+            unexpectedSwitcherCalls += 1;
+        },
         onOpenShortcuts: () => {},
         onRenameWorkspace: (id, label) => renamedCalls.push({ id, label }),
         onSwitchWorkspace: (id) => store.switchWorkspace(id),
@@ -995,6 +999,27 @@ test("top bar reconciles status items without detaching surviving containers, re
     topBar.render({ policy, theme: "dark", topBarItems: [itemB] });
     const pill1Before = wsStrip.querySelector('.tile-ws-pill[data-workspace-id="1"]');
     const modeIconBefore = modeBtn.firstChild ?? modeBtn.childNodes[0];
+    assert.equal(
+        switcherPill.querySelector(".tile-active-window-counter") === null,
+        true,
+        "top bar active window title must omit the window counter indicator"
+    );
+    assert.equal(
+        switcherPill.children.length,
+        2,
+        "top bar active window title must render only icon and title"
+    );
+    assert.equal(
+        switcherPill.querySelector(".tile-active-window-title")?.textContent,
+        "Task board",
+        "top bar active window title must display the focused window title"
+    );
+    switcherPill.click();
+    assert.equal(
+        unexpectedSwitcherCalls,
+        0,
+        "clicking passive top bar active window title must not open Fast Switcher"
+    );
     assert.equal(modeBtn.children.length, 1, "modeToggleBtn must render icon-only");
     assert.equal(modeBtn.getAttribute("aria-pressed"), "false");
     assert.equal(balanceBtn.children.length, 1, "balanceBtn must render icon-only");
@@ -6060,4 +6085,185 @@ test("tile drag controller exposes isDragging state across window drag lifecycle
     assert.equal(drag.isDragging(), true);
     drag.cancel();
     assert.equal(drag.isDragging(), false);
+});
+
+test("ribbon top-left switcher button passes anchor element, stays non-draggable, and reflects open state", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ document: documentObject });
+    const ribbonContainer = documentObject.createElement("nav");
+    ribbonContainer.id = "tile-ribbon";
+    const topZone = documentObject.createElement("div");
+    topZone.id = "tile-ribbon-top";
+    topZone.className = "tile-ribbon-top";
+    const switcherBtn = documentObject.createElement("button");
+    switcherBtn.id = "tile-ribbon-switcher-btn";
+    switcherBtn.className = "tile-ribbon-btn tile-ribbon-switcher-btn";
+    topZone.appendChild(switcherBtn);
+    const actionsHost = documentObject.createElement("div");
+    actionsHost.id = "tile-ribbon-actions";
+    const bottomHost = documentObject.createElement("div");
+    bottomHost.id = "tile-ribbon-bottom-plugins";
+    ribbonContainer.append(topZone, actionsHost, bottomHost);
+    documentObject.body.appendChild(ribbonContainer);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const anchorCalls = [];
+    const reorderCalls = [];
+    const ribbon = createRibbonBar({
+        container: ribbonContainer,
+        documentObject,
+        globalObject,
+        onLaunchPlugin: () => {},
+        onOpenFastSwitcher: (anchor) => anchorCalls.push(anchor),
+        onReorderItems: (order) => reorderCalls.push(order),
+        store,
+    });
+    t.after(() => ribbon.dispose());
+
+    ribbon.render({ ribbonActions: [], ribbonBottomActions: [] });
+    assert.equal(
+        switcherBtn.dataset.ribbonOrderKey === undefined,
+        true,
+        "pinned ribbon switcher button must never carry data-ribbon-order-key"
+    );
+    assert.equal(
+        switcherBtn.childNodes.length,
+        1,
+        "ribbon switcher button must mount its icon"
+    );
+
+    // Dragging the pinned switcher button must not trigger ribbon reordering.
+    switcherBtn.dispatchEvent({
+        bubbles: true,
+        button: 0,
+        clientX: 20,
+        clientY: 50,
+        isPrimary: true,
+        pointerId: 1,
+        type: "pointerdown",
+    });
+    globalObject.dispatchEvent({
+        clientX: 20,
+        clientY: 160,
+        pointerId: 1,
+        type: "pointermove",
+    });
+    globalObject.dispatchEvent({
+        clientX: 20,
+        clientY: 160,
+        pointerId: 1,
+        type: "pointerup",
+    });
+    assert.equal(reorderCalls.length, 0, "dragging ribbon switcher button must never reorder items");
+
+    // Clicking passes the trigger button as anchor and setSwitcherOpen updates aria-expanded.
+    switcherBtn.click();
+    assert.equal(anchorCalls.length, 1);
+    assert.equal(
+        anchorCalls[0] === switcherBtn,
+        true,
+        "clicking #tile-ribbon-switcher-btn must pass itself as the Fast Switcher anchor"
+    );
+    ribbon.setSwitcherOpen(true);
+    assert.equal(switcherBtn.getAttribute("aria-expanded"), "true");
+    ribbon.setSwitcherOpen(false);
+    assert.equal(switcherBtn.getAttribute("aria-expanded"), "false");
+});
+
+test("fast switcher opens anchored beside ribbon trigger on click and centered on keyboard shortcut", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({
+        document: documentObject,
+        innerHeight: 800,
+        innerWidth: 1280,
+    });
+    const ribbon = documentObject.createElement("nav");
+    ribbon.className = "tile-ribbon";
+    ribbon.getBoundingClientRect = () => ({
+        bottom: 800,
+        height: 762,
+        left: 0,
+        right: 44,
+        top: 38,
+        width: 44,
+    });
+    const triggerBtn = documentObject.createElement("button");
+    triggerBtn.id = "tile-ribbon-switcher-btn";
+    triggerBtn.getBoundingClientRect = () => ({
+        bottom: 78,
+        height: 32,
+        left: 6,
+        right: 38,
+        top: 46,
+        width: 32,
+    });
+    ribbon.appendChild(triggerBtn);
+    documentObject.body.appendChild(ribbon);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    store.spawnWindow("mock-notes:doc");
+
+    const switcher = createFastSwitcher({
+        documentObject,
+        globalObject,
+        onCloseWindow: () => {},
+        onFocusWindow: () => {},
+        onMoveWindowToNextWorkspace: () => {},
+        onSpawnType: () => {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    const backdrop = documentObject.querySelector(".tile-fast-switcher-backdrop");
+    const dialog = documentObject.querySelector(".tile-switcher-dialog");
+
+    // 1. Anchored opening from Ribbon trigger positions dialog next to the ribbon on desktop.
+    switcher.open({ anchor: triggerBtn, initialScope: "workspace" });
+    assert.equal(backdrop.hidden, false);
+    assert.equal(backdrop.dataset.placement, "anchored");
+    assert.equal(dialog.style.left, "52px", "dialog left must sit 8px right of the 44px ribbon");
+    assert.equal(dialog.style.top, "46px", "dialog top must align with trigger button top");
+    assert.ok(
+        dialog.style.maxHeight.endsWith("px"),
+        "anchored dialog must bound maxHeight within remaining viewport height"
+    );
+
+    // Viewport resize clamps anchored position safely when space narrows (including very short viewports).
+    globalObject.innerWidth = 740;
+    globalObject.innerHeight = 420;
+    globalObject.dispatchEvent({ type: "resize" });
+    assert.equal(dialog.style.maxHeight, "358px", "resize must recompute clamped anchored maxHeight");
+
+    globalObject.innerHeight = 200;
+    globalObject.dispatchEvent({ type: "resize" });
+    assert.equal(dialog.style.top, "16px", "short viewport must clamp top to viewport margin");
+    assert.equal(
+        dialog.style.maxHeight,
+        "168px",
+        "short viewport must never allow maxHeight to overflow bottom viewport margin"
+    );
+
+    // Closing resets placement and clears inline anchor styles.
+    switcher.close();
+    assert.equal(backdrop.dataset.placement, "centered");
+    assert.equal(dialog.style.left, "");
+    assert.equal(dialog.style.top, "");
+    assert.equal(dialog.style.maxHeight, "");
+
+    // 2. Keyboard shortcut opening (no anchor) uses centered modal placement.
+    globalObject.innerWidth = 1280;
+    globalObject.innerHeight = 800;
+    switcher.open({ initialScope: "workspace" });
+    assert.equal(backdrop.dataset.placement, "centered");
+    assert.equal(dialog.style.left, "");
+    assert.equal(dialog.style.top, "");
+    assert.equal(dialog.style.maxHeight, "");
+
+    // 3. Narrow mobile viewport (< 720px) falls back to centered/bottom-sheet even with anchor.
+    globalObject.innerWidth = 390;
+    globalObject.innerHeight = 780;
+    switcher.open({ anchor: triggerBtn, initialScope: "workspace" });
+    assert.equal(backdrop.dataset.placement, "centered");
+    assert.equal(dialog.style.left, "");
+    assert.equal(dialog.style.top, "");
 });

@@ -157,6 +157,16 @@
     backdrop-filter: blur(2px);
 }
 
+.tile-switcher-backdrop[data-placement="anchored"] {
+    display: block;
+    padding: 0;
+}
+
+.tile-switcher-backdrop[data-placement="anchored"] .tile-switcher-dialog {
+    position: fixed;
+    width: min(560px, calc(100vw - 68px));
+}
+
 .tile-switcher-dialog,
 .tile-shortcuts-dialog {
     width: min(560px, 100%);
@@ -394,12 +404,16 @@
 }
 
 @media (max-width: 719px) {
-    .tile-switcher-backdrop {
+    .tile-switcher-backdrop,
+    .tile-switcher-backdrop[data-placement="anchored"] {
+        display: flex;
         align-items: flex-end;
         padding: 0;
     }
 
-    .tile-switcher-dialog {
+    .tile-switcher-dialog,
+    .tile-switcher-backdrop[data-placement="anchored"] .tile-switcher-dialog {
+        position: static;
         width: 100%;
         max-height: 78dvh;
         border-radius: 14px 14px 0 0;

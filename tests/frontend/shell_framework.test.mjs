@@ -98,10 +98,11 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
         'id="tile-header-mode-btn"',
         'id="topbar-status-slot"',
         'id="tile-ribbon"',
+        'id="tile-ribbon-top"',
+        'id="tile-ribbon-switcher-btn"',
         'id="tile-ribbon-actions"',
         'id="tile-ribbon-bottom"',
         'id="tile-ribbon-bottom-plugins"',
-        'id="tile-ribbon-switcher-btn"',
         'id="ribbon-vault-button"',
         'id="ribbon-settings-button"',
         'id="tile-stage"',
@@ -129,6 +130,21 @@ test("index.html defines a pure 3-region Tile App Shell skeleton without legacy 
             html.indexOf('<option value="pinned" data-i18n="settings.appearance.windowHeadersPinned">') <
                 html.indexOf('<option value="auto" data-i18n="settings.appearance.windowHeadersAuto">'),
         "index.html must list pinned window headers as the default option"
+    );
+
+    assert.ok(
+        html.indexOf('id="tile-ribbon-top"') < html.indexOf('id="tile-ribbon-switcher-btn"') &&
+            html.indexOf('id="tile-ribbon-switcher-btn"') < html.indexOf('id="tile-ribbon-actions"'),
+        "index.html must place #tile-ribbon-switcher-btn inside #tile-ribbon-top above #tile-ribbon-actions"
+    );
+    assert.equal(
+        html.includes("tile-ribbon-mobile-only"),
+        false,
+        "index.html must keep #tile-ribbon-switcher-btn visible on all viewports without tile-ribbon-mobile-only"
+    );
+    assert.ok(
+        /<div\s+class="tile-active-window-pill"\s+id="tile-active-window-pill"\s*><\/div>/.test(html),
+        "index.html must render #tile-active-window-pill as a passive non-button div without switcher tooltip"
     );
 
     for (const removedId of [
