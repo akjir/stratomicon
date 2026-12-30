@@ -80,6 +80,13 @@ impl SystemFsRuntime {
             .cancel_unauthorized_for_plugin(plugin_id, active, approved_permissions);
     }
 
+    /// Returns true when at least one single-file capability grant is currently live.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn has_active_grants(&self) -> bool {
+        self.grants.has_active_grants()
+    }
+
     /// Returns true when at least one cancelable System-FS job is currently registered.
     #[cfg(not(target_os = "android"))]
     #[must_use]
@@ -186,6 +193,12 @@ impl SystemFsRuntime {
     ) -> Result<JobLease, IpcError> {
         self.jobs
             .register_job_with_permission(plugin_id, required_permission, requested_id)
+    }
+
+    /// Schedules an off-lock plugin permission and active-state reconciliation for active grants.
+    #[cfg(not(target_os = "android"))]
+    pub fn schedule_grant_revocation_check(&self, core: Arc<Mutex<CoreApi>>) {
+        self.grants.schedule_plugin_revocation_check(core);
     }
 
     /// Schedules an off-lock plugin permission and active-state reconciliation for active jobs.

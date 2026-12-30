@@ -68,7 +68,7 @@
   <rect x="510" y="134" width="318" height="178" rx="6" class="sub-card" />
   <text x="524" y="156" class="title-sm">Inside &lt;vault_root&gt;/.stratomicon/</text>
   <text x="524" y="178" class="mono">• index.sqlite3</text>
-  <text x="524" y="194" class="label-muted">  Disposable SQLite v6 WAL + FTS5 cache</text>
+  <text x="524" y="194" class="label-muted">  Disposable SQLite v7 WAL + FTS5 cache</text>
   <text x="524" y="214" class="mono">• index-recovery.json</text>
   <text x="524" y="230" class="label-muted">  Crash-safe dirty-path repair ledger</text>
   <text x="524" y="250" class="mono-amber">• history/ (manifest.json + blobs/)</text>

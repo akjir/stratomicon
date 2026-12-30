@@ -593,3 +593,225 @@ test("clipboard broker syncs desktop file lists natively, suppresses self-write 
 
     broker.dispose();
 });
+
+test("regression: clipboard broker enforces external caller isolation, serializes OS writes across write/writeText, clears vault-scoped items on close, and guards copy epoch", async (t) => {
+    const documentObject = createMockDocument();
+    const workspaceStore = createTestWorkspaceStore("win-core");
+    let vaultEpoch = 1;
+    let osFingerprint = { byteLength: 0, fingerprint: "empty-fp", itemCount: 0, kind: "empty" };
+    let osSnapshot = { byteLength: 0, fingerprint: "empty-fp", itemCount: 0, kind: "empty", paths: null, text: null };
+    const osWriteLog = [];
+    let releaseFirstOsWrite = null;
+    let pauseNextOsWrite = false;
+    let firstOsWriteStarted = null;
+    const firstOsWriteGate = new Promise((resolve) => {
+        firstOsWriteStarted = resolve;
+    });
+
+    const transport = {
+        kind: "tauri",
+        async readClipboardFingerprint() {
+            return osFingerprint;
+        },
+        async readClipboardSnapshot() {
+            return osSnapshot;
+        },
+        async writeClipboardText(text) {
+            osWriteLog.push(`start:${text}`);
+            if (pauseNextOsWrite) {
+                pauseNextOsWrite = false;
+                firstOsWriteStarted?.();
+                await new Promise((resolve) => {
+                    releaseFirstOsWrite = resolve;
+                });
+            }
+            osFingerprint = { byteLength: text.length, fingerprint: `fp:${text}`, itemCount: 1, kind: "text" };
+            osSnapshot = { ...osFingerprint, paths: null, text };
+            osWriteLog.push(`end:${text}`);
+            return true;
+        },
+    };
+
+    const broker = createShellClipboardController({
+        actionTimeoutMs: 100,
+        documentObject,
+        emit: () => {},
+        getTransport: () => transport,
+        getVaultEpoch: () => vaultEpoch,
+        workspaceStore,
+    });
+    t.after(() => broker.dispose());
+
+    // 1. External caller cannot see or invoke Core/foreign actions, and always gets sanitized surfaceContext.
+    let coreActionRuns = 0;
+    let extActionCtx = null;
+    broker.registerAction("app-docs", true, {
+        accepts: ["text/plain"],
+        id: "core-insert",
+        label: "Core insert",
+        run: () => {
+            coreActionRuns += 1;
+            return { accepted: true };
+        },
+        surfaces: ["global"],
+    });
+    broker.registerAction("ext-a", false, {
+        accepts: ["text/plain"],
+        id: "own-insert",
+        label: "Own insert",
+        run: (_payload, ctx) => {
+            extActionCtx = ctx;
+            return { accepted: true };
+        },
+        surfaces: ["global"],
+    });
+    broker.registerAction("ext-b", false, {
+        accepts: ["text/plain"],
+        id: "other-insert",
+        label: "Other insert",
+        run: () => ({ accepted: true }),
+        surfaces: ["global"],
+    });
+
+    await broker.write(
+        { effect: "copy", payload: "hello", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-core" }
+    );
+
+    const extMenuSync = broker.resolvePasteMenuSync(
+        { dangerousFn: () => "boom", surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.deepEqual(
+        extMenuSync.map((entry) => entry.actionId),
+        ["ext-a:own-insert"],
+        "external caller resolvePasteMenuSync must only expose actions owned by callerPluginId"
+    );
+    const extMenuAsync = await broker.resolvePasteMenu(
+        { dangerousFn: () => "boom", surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.deepEqual(
+        extMenuAsync.map((entry) => entry.actionId),
+        ["ext-a:own-insert"],
+        "external caller resolvePasteMenu must only expose actions owned by callerPluginId"
+    );
+
+    const blockedCoreExec = await broker.executeAction(
+        "app-docs:core-insert",
+        { injectCallback: () => true, surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.equal(blockedCoreExec.accepted, false, "external caller must not invoke Core clipboard actions");
+    assert.equal(coreActionRuns, 0);
+
+    const blockedForeignExec = await broker.executeAction(
+        "ext-b:other-insert",
+        { surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.equal(blockedForeignExec.accepted, false, "external caller must not invoke foreign external actions");
+
+    const ownExec = await broker.executeAction(
+        "ext-a:own-insert",
+        { callback: () => "strip-me", paneId: "p1", surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.equal(ownExec.accepted, true);
+    assert.deepEqual(extActionCtx, { paneId: "p1", surface: "global" });
+
+    // External caller dispatchPasteToFocusedWindow must not invoke Core target and sanitizes surfaceContext.
+    let coreTargetPasted = 0;
+    let extTargetCtx = null;
+    broker.registerClipboardTarget("win-core", "app-docs", {
+        accepts: ["text/plain"],
+        onPaste: () => {
+            coreTargetPasted += 1;
+            return { accepted: true };
+        },
+        priority: 200,
+    });
+    broker.registerClipboardTarget("win-core", "ext-a", {
+        accepts: ["text/plain"],
+        onPaste: (_payload, ctx) => {
+            extTargetCtx = ctx;
+            return { accepted: true };
+        },
+        priority: 100,
+    });
+    const extPasteResult = await broker.dispatchPasteToFocusedWindow(
+        { hostileFn: () => true, surface: "global" },
+        { callerIsCore: false, callerPluginId: "ext-a" }
+    );
+    assert.equal(extPasteResult.accepted, true);
+    assert.equal(coreTargetPasted, 0, "external paste caller must not invoke Core window target");
+    assert.deepEqual(extTargetCtx, { surface: "global" });
+
+    // 2. clearVaultScoped() clears vault-scoped items unconditionally even when vaultEpoch is unchanged,
+    //    while preserving plain-text items.
+    await broker.write(
+        {
+            effect: "copy",
+            payload: { entries: [{ isFolder: false, relativePath: "notes/secret.nom" }] },
+            syncToOs: false,
+            types: ["stratomicon/vault-files"],
+        },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-core" }
+    );
+    assert.equal(broker.clearVaultScoped(), true);
+    assert.equal(broker.getInfo().hasContent, false, "clearVaultScoped must clear vault-scoped item at same epoch");
+
+    await broker.write(
+        { effect: "copy", payload: "plain survives", syncToOs: false, types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-core" }
+    );
+    assert.equal(broker.clearVaultScoped(), false, "clearVaultScoped must keep non-vault plain-text items");
+    assert.equal(broker.getInfo().hasContent, true);
+
+    // 3. Overlapping write() and writeText() serialize strictly on one inFlightOsWritePromise tail,
+    //    and concurrent syncFromOs() waits until the entire chain completes.
+    osWriteLog.length = 0;
+    pauseNextOsWrite = true;
+    const firstWrite = broker.write(
+        { effect: "copy", payload: "first-os", types: ["text/plain"] },
+        { sourcePluginId: "app-docs", sourceWindowId: "win-core" }
+    );
+    await firstOsWriteGate;
+    const secondWriteText = broker.writeText("second-os", { sourcePluginId: "app-docs" });
+    const midChainSync = broker.syncFromOs();
+    assert.deepEqual(osWriteLog, ["start:first-os"], "second writeText must wait for in-flight write()");
+    releaseFirstOsWrite?.();
+    await Promise.all([firstWrite, secondWriteText, midChainSync]);
+    assert.deepEqual(
+        osWriteLog,
+        ["start:first-os", "end:first-os", "start:second-os", "end:second-os"],
+        "write() and writeText() must serialize OS writes without overlap"
+    );
+    assert.equal((await broker.read("app-docs"))?.text, "second-os");
+
+    // 4. dispatchCopyToFocusedWindow aborts without writing if vaultEpoch changes during async onCopy.
+    let resolveDelayedCopy = null;
+    let markCopyStarted = null;
+    const copyStarted = new Promise((resolve) => {
+        markCopyStarted = resolve;
+    });
+    broker.registerClipboardTarget("win-epoch", "app-docs", {
+        accepts: ["stratomicon/vault-files"],
+        onCopy: () =>
+            new Promise((resolve) => {
+                resolveDelayedCopy = resolve;
+                markCopyStarted?.();
+            }),
+    });
+    workspaceStore.setFocusedWindowId("win-epoch");
+    const pendingCopy = broker.dispatchCopyToFocusedWindow("copy");
+    await copyStarted;
+    vaultEpoch = 2;
+    resolveDelayedCopy?.({
+        payload: { entries: [{ isFolder: false, relativePath: "notes/stale.nom" }] },
+        syncToOs: false,
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(await pendingCopy, false, "copy must abort when vaultEpoch changes mid-handler");
+    assert.equal((await broker.read("app-docs"))?.text, "second-os", "stale copy must not overwrite clipboard");
+});

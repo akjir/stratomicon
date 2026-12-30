@@ -32,10 +32,6 @@ use crate::package::safe_fs::{
 /// Maximum initial buffer reservation when reading an unpacked regular file (64 KiB).
 const INITIAL_FILE_RESERVE_BYTES: usize = 64 * 1024;
 
-/// Maximum bounded retries when a concurrent atomic rename swaps a regular directory asset inode
-/// between containment walking and no-follow opening.
-const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 64;
-
 /// Maximum total directory entries scanned (including skipped hidden/symlink entries) while
 /// traversing an unpacked plugin directory to bound filesystem traversal work.
 const MAX_SCANNED_DIRECTORY_ENTRIES: usize = MAX_ARCHIVE_ENTRIES * 8;
@@ -160,9 +156,11 @@ impl PluginPackageSource {
             .map(|(etag, _)| etag)
     }
 
-    /// Computes both a lightweight quoted HTTP `ETag` validator and exact byte size for
-    /// `raw_relative_path` without reading or decompressing the asset body (`0` disk I/O for
-    /// `.nomp`, one `stat` for folders).
+    /// Computes both a quoted HTTP `ETag` validator and exact byte size for `raw_relative_path`.
+    ///
+    /// Uses `0` disk I/O for `.nomp` archives and one `stat` for unpinned directories; for pinned
+    /// directory packages, verifies the opened file bytes against the load-time SHA-256 digest so
+    /// same-size disk tampering fails closed.
     ///
     /// # Errors
     ///
@@ -198,6 +196,23 @@ impl PluginPackageSource {
                 ))
             }
             Self::Directory(canonical_root) => {
+                if matches!(integrity, AssetIntegrityCheck::Pinned { .. }) {
+                    let (file, open_metadata) =
+                        open_contained_directory_file(canonical_root, raw_relative_path)?;
+                    let (etag, total_size) = format_directory_asset_etag_and_size(
+                        raw_relative_path,
+                        package_sha256,
+                        &open_metadata,
+                        max_bytes,
+                        integrity,
+                    )?;
+                    let bytes = read_opened_directory_file_bounded(file, &open_metadata, max_bytes)
+                        .map_err(|error| {
+                            safe_fs::map_pinned_size_error(error, max_bytes, integrity)
+                        })?;
+                    safe_fs::verify_pinned_bytes(&bytes, integrity)?;
+                    return Ok((etag, total_size));
+                }
                 let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
                 format_directory_asset_etag_and_size(
                     raw_relative_path,
@@ -313,14 +328,9 @@ impl PluginPackageSource {
         match self {
             Self::Archive(archive) => archive.read_entry(raw_relative_path, max_bytes),
             Self::Directory(canonical_root) => {
-                let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                read_bounded_directory_file(
-                    canonical_root,
-                    raw_relative_path,
-                    &target.path,
-                    target.identity,
-                    max_bytes,
-                )
+                let (file, open_metadata) =
+                    open_contained_directory_file(canonical_root, raw_relative_path)?;
+                read_opened_directory_file_bounded(file, &open_metadata, max_bytes)
             }
             Self::Inline => Err(PluginError::AssetNotFound),
         }
@@ -352,16 +362,23 @@ impl PluginPackageSource {
                 Ok(slice_verified_range(bytes, start, length))
             }
             Self::Directory(canonical_root) => {
-                let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                read_bounded_directory_file_range(
-                    canonical_root,
-                    raw_relative_path,
-                    &target.path,
-                    target.identity,
-                    start,
-                    length,
-                    max_bytes,
-                )
+                let (mut file, open_metadata) =
+                    open_contained_directory_file(canonical_root, raw_relative_path)?;
+                let file_len = open_metadata.len();
+                let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
+                if open_length > max_bytes {
+                    return Err(PluginError::AssetTooLarge {
+                        length: open_length,
+                        max_length: max_bytes,
+                    });
+                }
+                if length == 0 || start >= file_len {
+                    return Ok(Vec::new());
+                }
+                let remaining =
+                    usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
+                let to_read = length.min(remaining).min(max_bytes);
+                read_opened_directory_file_range(&mut file, start, to_read)
             }
             Self::Inline => Err(PluginError::AssetNotFound),
         }
@@ -609,6 +626,9 @@ fn evaluate_head_asset_conditional(
 
 /// Formats the quoted SHA-256 `ETag` validator and total byte size from already-read directory asset
 /// [`Metadata`] while enforcing `max_bytes` and `integrity`.
+///
+/// Pinned directory assets derive their `ETag` deterministically from `expected_file.sha256` and
+/// `expected_file.byte_len` rather than disk `mtime_ns`.
 fn format_directory_asset_etag_and_size(
     raw_relative_path: &str,
     package_sha256: Option<&str>,
@@ -618,22 +638,36 @@ fn format_directory_asset_etag_and_size(
 ) -> Result<(String, u64), PluginError> {
     let size_u64 = metadata.len();
     safe_fs::verify_pinned_size_for_read(size_u64, max_bytes, integrity)?;
-    let mtime_ns = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0_u128, |duration| duration.as_nanos());
     let mut hasher = Sha256::new();
     hasher.update(b"stratomicon-plugin-asset-etag-v1\0");
     if let Some(digest) = package_sha256 {
         hasher.update(digest.as_bytes());
     }
     hasher.update(b"\0");
-    hasher.update(b"dir\0");
-    hasher.update(raw_relative_path.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(&mtime_ns.to_le_bytes());
-    hasher.update(&size_u64.to_le_bytes());
+    match integrity {
+        AssetIntegrityCheck::Pinned {
+            expected: Some(expected_file),
+            ..
+        } => {
+            hasher.update(b"dir-pinned\0");
+            hasher.update(raw_relative_path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&expected_file.sha256);
+            hasher.update(&expected_file.byte_len.to_le_bytes());
+        }
+        AssetIntegrityCheck::Pinned { expected: None, .. } | AssetIntegrityCheck::Unpinned => {
+            let mtime_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                .map_or(0_u128, |duration| duration.as_nanos());
+            hasher.update(b"dir\0");
+            hasher.update(raw_relative_path.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&mtime_ns.to_le_bytes());
+            hasher.update(&size_u64.to_le_bytes());
+        }
+    }
     let digest = hasher.finalize();
     let prefix = digest.get(..16).unwrap_or(&digest);
     Ok((format!("\"{}\"", encode_hex_lower(prefix)), size_u64))
@@ -674,10 +708,10 @@ fn open_contained_directory_file(
 ) -> Result<(File, Metadata), PluginError> {
     let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
 
-    for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+    for attempt in 0..safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
         let Some(target) = resolve_contained_directory_file_once(canonical_root, normalized)?
         else {
-            if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+            if attempt + 1 < safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
                 safe_fs::pause_between_concurrent_rename_retries(attempt);
             }
             continue;
@@ -700,7 +734,7 @@ fn open_contained_directory_file(
                     normalized,
                     open_identity,
                 )? {
-                    if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                    if attempt + 1 < safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
                         safe_fs::pause_between_concurrent_rename_retries(attempt);
                     }
                     continue;
@@ -708,7 +742,7 @@ fn open_contained_directory_file(
                 return Ok((file, open_metadata));
             }
             OpenRegularFileOutcome::IdentityChanged => {
-                if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+                if attempt + 1 < safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
                     safe_fs::pause_between_concurrent_rename_retries(attempt);
                 }
             }
@@ -861,26 +895,6 @@ fn read_archive_asset_conditional(
     Ok(ConditionalPluginAssetRead::Full { body, etag })
 }
 
-/// Reads a validated directory file enforcing `max_bytes` both before and during streaming.
-fn read_bounded_directory_file(
-    canonical_root: &Path,
-    expected_relative: &str,
-    path: &Path,
-    expected_identity: FileIdentity,
-    max_bytes: usize,
-) -> Result<Vec<u8>, PluginError> {
-    let mut output = Vec::new();
-    read_bounded_directory_file_into(
-        canonical_root,
-        expected_relative,
-        path,
-        expected_identity,
-        max_bytes,
-        &mut output,
-    )?;
-    Ok(output)
-}
-
 /// Reads a validated regular non-symlink directory file into `output`, pinning its verified file
 /// identity and opened descriptor containment across open while enforcing `max_bytes` via
 /// `Read::take(max_bytes + 1)`.
@@ -928,47 +942,12 @@ fn read_bounded_directory_file_into(
     Ok(())
 }
 
-/// Seeks and reads at most `length` bytes starting at `start` from a validated non-symlink
-/// directory file whose total size does not exceed `max_bytes`.
-fn read_bounded_directory_file_range(
-    canonical_root: &Path,
-    expected_relative: &str,
-    path: &Path,
-    expected_identity: FileIdentity,
-    start: u64,
-    length: usize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, PluginError> {
-    let (mut file, open_metadata, _) = safe_fs::open_verified_regular_file(
-        path,
-        Some(expected_identity),
-        RegularFileOpenPolicy::DirectoryAsset,
-    )?;
-    verify_opened_fd_contained(&file, canonical_root, expected_relative)?;
-    let file_len = open_metadata.len();
-    let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
-    if open_length > max_bytes {
-        return Err(PluginError::AssetTooLarge {
-            length: open_length,
-            max_length: max_bytes,
-        });
-    }
-    if length == 0 || start >= file_len {
-        return Ok(Vec::new());
-    }
-
-    let remaining = usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
-    let to_read = length.min(remaining).min(max_bytes);
-    file.seek(SeekFrom::Start(start))?;
-    let mut output = Vec::with_capacity(to_read.min(INITIAL_FILE_RESERVE_BYTES));
-    let limit = u64::try_from(to_read).unwrap_or(u64::MAX);
-    file.take(limit).read_to_end(&mut output)?;
-    Ok(output)
-}
-
 /// Evaluates `If-None-Match`, `Range`, and full `GET` against one opened regular directory file
 /// descriptor while enforcing `request.integrity` so `ETag`, `total_size`, and body bytes always
 /// reflect the verified file version.
+///
+/// For pinned directory packages, bytes are verified against the load-time SHA-256 digest before
+/// evaluating `If-None-Match` or `Range` so same-size disk tampering fails closed.
 fn read_directory_asset_conditional(
     canonical_root: &Path,
     request: &ConditionalAssetRequest<'_>,
@@ -982,6 +961,33 @@ fn read_directory_asset_conditional(
         request.max_bytes,
         request.integrity,
     )?;
+    if matches!(request.integrity, AssetIntegrityCheck::Pinned { .. }) {
+        let bytes = read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)
+            .map_err(|error| {
+                safe_fs::map_pinned_size_error(error, request.max_bytes, request.integrity)
+            })?;
+        safe_fs::verify_pinned_bytes(&bytes, request.integrity)?;
+        if if_none_match_matches(request.if_none_match, &etag) {
+            return Ok(ConditionalPluginAssetRead::NotModified { etag });
+        }
+        if let Some(raw_range) =
+            resolve_effective_range_header(request.if_range, request.range_header, &etag)
+        {
+            let max_chunk = u64::try_from(MAX_HTTP_RANGE_CHUNK_BYTES).unwrap_or(2 * 1024 * 1024);
+            match parse_single_byte_range(raw_range, total_size, max_chunk) {
+                ByteRangeResult::Ignore => {}
+                ByteRangeResult::Unsatisfiable => {
+                    return Ok(ConditionalPluginAssetRead::RangeNotSatisfiable { total_size });
+                }
+                ByteRangeResult::Satisfied { end, start } => {
+                    return Ok(build_partial_asset_read_from_bytes(
+                        bytes, etag, start, end, total_size,
+                    ));
+                }
+            }
+        }
+        return Ok(ConditionalPluginAssetRead::Full { body: bytes, etag });
+    }
     if if_none_match_matches(request.if_none_match, &etag) {
         return Ok(ConditionalPluginAssetRead::NotModified { etag });
     }
@@ -995,21 +1001,6 @@ fn read_directory_asset_conditional(
                 return Ok(ConditionalPluginAssetRead::RangeNotSatisfiable { total_size });
             }
             ByteRangeResult::Satisfied { end, start } => {
-                if matches!(request.integrity, AssetIntegrityCheck::Pinned { .. }) {
-                    let bytes =
-                        read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)
-                            .map_err(|error| {
-                                safe_fs::map_pinned_size_error(
-                                    error,
-                                    request.max_bytes,
-                                    request.integrity,
-                                )
-                            })?;
-                    safe_fs::verify_pinned_bytes(&bytes, request.integrity)?;
-                    return Ok(build_partial_asset_read_from_bytes(
-                        bytes, etag, start, end, total_size,
-                    ));
-                }
                 let expected_len = usize::try_from(end.saturating_sub(start).saturating_add(1))
                     .unwrap_or(MAX_HTTP_RANGE_CHUNK_BYTES)
                     .min(request.max_bytes);
@@ -1032,11 +1023,7 @@ fn read_directory_asset_conditional(
             }
         }
     }
-    let body = read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)
-        .map_err(|error| {
-            safe_fs::map_pinned_size_error(error, request.max_bytes, request.integrity)
-        })?;
-    safe_fs::verify_pinned_bytes(&body, request.integrity)?;
+    let body = read_opened_directory_file_bounded(file, &open_metadata, request.max_bytes)?;
     Ok(ConditionalPluginAssetRead::Full { body, etag })
 }
 
@@ -1097,11 +1084,11 @@ fn resolve_contained_directory_file(
     raw_relative_path: &str,
 ) -> Result<ResolvedDirectoryFile, PluginError> {
     let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
-    for attempt in 0..MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+    for attempt in 0..safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
         if let Some(resolved) = resolve_contained_directory_file_once(canonical_root, normalized)? {
             return Ok(resolved);
         }
-        if attempt + 1 < MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
+        if attempt + 1 < safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS {
             safe_fs::pause_between_concurrent_rename_retries(attempt);
         }
     }
@@ -1833,6 +1820,170 @@ mod tests {
             !hashed_outside,
             "compute_directory_package_sha256 traversed and hashed files outside canonical plugin root"
         );
+    }
+
+    #[test]
+    fn pinned_directory_head_and_conditional_get_fail_closed_on_same_size_tamper() {
+        use crate::manifest::types::PluginOrigin;
+
+        fn assert_tamper_error<T>(
+            result: &Result<T, PluginError>,
+            expect_core_error: bool,
+            label: &str,
+        ) {
+            if expect_core_error {
+                assert!(
+                    matches!(result, Err(PluginError::CorePluginHashMismatch)),
+                    "{label} must fail closed with CorePluginHashMismatch"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(PluginError::InvalidArchive { .. })),
+                    "{label} must fail closed with InvalidArchive"
+                );
+            }
+        }
+
+        let root = unique_temp_dir("pinned-same-size-tamper");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("ui")).expect("create ui dir");
+        let original = b"export const v = 1000;\n";
+        let tampered_same_size = b"export const v = 9999;\n";
+        assert_eq!(original.len(), tampered_same_size.len());
+        let asset_file = root.join("ui").join("view.js");
+        fs::write(&asset_file, original).expect("write original asset");
+
+        let canonical = fs::canonicalize(&root).expect("canonical root");
+        let source = PluginPackageSource::Directory(canonical);
+        let pinned_file = VerifiedPackageFile::from_bytes(original);
+
+        for (origin, expect_core_error) in
+            [(PluginOrigin::Core, true), (PluginOrigin::External, false)]
+        {
+            fs::write(&asset_file, original).expect("restore original asset");
+            let integrity = AssetIntegrityCheck::Pinned {
+                expected: Some(pinned_file),
+                origin,
+            };
+
+            // Untampered pinned directory serves deterministic SHA-256 ETag and 304 NotModified.
+            let (etag, size) = source
+                .compute_asset_etag_and_size("ui/view.js", Some("pkg-digest"), 4096, integrity)
+                .expect("pinned etag and size");
+            assert_eq!(size, u64::try_from(original.len()).expect("len u64"));
+
+            // Unpinned ETag uses mtime_ns (domain "dir\0") so pinned ETag ("dir-pinned\0") differs.
+            let (unpinned_etag, _) = source
+                .compute_asset_etag_and_size(
+                    "ui/view.js",
+                    Some("pkg-digest"),
+                    4096,
+                    AssetIntegrityCheck::Unpinned,
+                )
+                .expect("unpinned etag");
+            assert_ne!(
+                etag, unpinned_etag,
+                "pinned directory ETag must derive from pinned SHA-256, not unpinned mtime_ns"
+            );
+
+            // Rewriting the exact same original bytes updates disk mtime but keeps pinned ETag stable.
+            fs::write(&asset_file, original).expect("rewrite identical original bytes");
+            let (etag_after_rewrite, _) = source
+                .compute_asset_etag_and_size("ui/view.js", Some("pkg-digest"), 4096, integrity)
+                .expect("pinned etag after mtime touch");
+            assert_eq!(etag_after_rewrite, etag);
+
+            let untampered_head = source
+                .read_asset_conditional(&ConditionalAssetRequest {
+                    head_only: true,
+                    if_none_match: None,
+                    if_range: None,
+                    integrity,
+                    max_bytes: 4096,
+                    package_sha256: Some("pkg-digest"),
+                    range_header: None,
+                    raw_relative_path: "ui/view.js",
+                })
+                .expect("untampered pinned HEAD must succeed");
+            assert_eq!(
+                untampered_head,
+                ConditionalPluginAssetRead::Head {
+                    etag: etag.clone(),
+                    total_size: size,
+                }
+            );
+
+            let untampered_not_modified = source
+                .read_asset_conditional(&ConditionalAssetRequest {
+                    head_only: false,
+                    if_none_match: Some(&etag),
+                    if_range: None,
+                    integrity,
+                    max_bytes: 4096,
+                    package_sha256: Some("pkg-digest"),
+                    range_header: None,
+                    raw_relative_path: "ui/view.js",
+                })
+                .expect("untampered pinned conditional GET must return 304");
+            assert_eq!(
+                untampered_not_modified,
+                ConditionalPluginAssetRead::NotModified { etag: etag.clone() }
+            );
+
+            // Overwrite with same-size tampered payload: HEAD, GET with If-None-Match: "*",
+            // GET with matching ETag, unsatisfiable Range, and stat must all fail closed.
+            fs::write(&asset_file, tampered_same_size).expect("write same-size tamper");
+            assert_tamper_error(
+                &source.compute_asset_etag_and_size(
+                    "ui/view.js",
+                    Some("pkg-digest"),
+                    4096,
+                    integrity,
+                ),
+                expect_core_error,
+                "compute_asset_etag_and_size",
+            );
+            for (head_only, if_none_match, range_header, label) in [
+                (true, None, None, "pinned HEAD"),
+                (true, Some("*"), None, "pinned HEAD with If-None-Match: *"),
+                (
+                    true,
+                    Some(etag.as_str()),
+                    None,
+                    "pinned HEAD with matching ETag",
+                ),
+                (false, Some("*"), None, "pinned GET with If-None-Match: *"),
+                (
+                    false,
+                    Some(etag.as_str()),
+                    None,
+                    "pinned GET with matching ETag",
+                ),
+                (
+                    false,
+                    None,
+                    Some("bytes=9999-"),
+                    "pinned GET with unsatisfiable Range",
+                ),
+            ] {
+                assert_tamper_error(
+                    &source.read_asset_conditional(&ConditionalAssetRequest {
+                        head_only,
+                        if_none_match,
+                        if_range: None,
+                        integrity,
+                        max_bytes: 4096,
+                        package_sha256: Some("pkg-digest"),
+                        range_header,
+                        raw_relative_path: "ui/view.js",
+                    }),
+                    expect_core_error,
+                    label,
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

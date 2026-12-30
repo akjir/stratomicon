@@ -825,19 +825,17 @@ export async function openEntityById(runtime, controllers, entityId, blockId, op
 }
 
 /**
- * Routes a clicked vault file through native `.nom`, external OS launch, or tiled workspace windows.
+ * Routes a clicked vault file through native `.nom`, authoritative `shell.openVaultFile` routing,
+ * external OS launch, or tiled workspace windows.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} relativePath Vault-relative file path.
- * @param {{ inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
+ * @param {{ fromShellRouter?: boolean, inNewWindow?: boolean, opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null, paneId?: string, placement?: "auto" | "bottom" | "right" }} [openOptions] Window opening options.
  * @returns {Promise<void>}
  */
 export async function openVaultFileByPath(runtime, controllers, relativePath, openOptions = {}) {
     const { shell, state, transport } = runtime;
     const preloaded = openOptions.opened ?? null;
-    if (preloaded === null && typeof transport.openVaultFile !== "function") {
-        return;
-    }
     const inNewWindow = Boolean(openOptions.inNewWindow);
     const placement = openOptions.placement ?? "auto";
     const explicitPaneId =
@@ -846,6 +844,27 @@ export async function openVaultFileByPath(runtime, controllers, relativePath, op
             : null;
     const targetPane = runtime.getPane(explicitPaneId);
     if (!inNewWindow && targetPane === null && explicitPaneId !== null) {
+        return;
+    }
+    const isNomPath =
+        typeof relativePath === "string" && relativePath.trim().toLowerCase().endsWith(".nom");
+    if (
+        preloaded === null &&
+        !openOptions.fromShellRouter &&
+        !isNomPath &&
+        typeof shell.openVaultFile === "function"
+    ) {
+        if (!inNewWindow && targetPane !== null) {
+            shell.focusWindow?.(targetPane.paneId);
+        }
+        await shell.openVaultFile(relativePath, {
+            newWindow: inNewWindow,
+            placement,
+            targetWindowId: targetPane?.paneId,
+        });
+        return;
+    }
+    if (preloaded === null && typeof transport.openVaultFile !== "function") {
         return;
     }
     const capturedGeneration = state.vaultGeneration;

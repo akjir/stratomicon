@@ -77,6 +77,7 @@ export function createPdfToolkitController(options) {
     let activeTab = /** @type {ToolkitTabId} */ ("extract");
     let busy = false;
     let disposed = false;
+    let hasRendered = false;
     let operationGeneration = 0;
     let activeSourceKey = "";
     let lastReportPageCount = -1;
@@ -1051,6 +1052,17 @@ export function createPdfToolkitController(options) {
         const nextSourceKey = buildToolkitSourceKey(nextState.file);
         const nextPageCount = nextState.report?.pageCount ?? -1;
         const sourceChanged = nextSourceKey !== activeSourceKey;
+        const stateUnchanged =
+            hasRendered &&
+            !sourceChanged &&
+            Boolean(nextState.loading) === Boolean(inputState.loading) &&
+            (nextState.error ?? null) === (inputState.error ?? null) &&
+            Boolean(nextState.wasmEnabled) === Boolean(inputState.wasmEnabled) &&
+            nextState.report === inputState.report;
+        if (stateUnchanged) {
+            inputState = nextState;
+            return;
+        }
         const reportBecameAvailable =
             nextState.report !== null &&
             (inputState.report === null || nextPageCount !== lastReportPageCount);
@@ -1070,6 +1082,7 @@ export function createPdfToolkitController(options) {
             resetFormStateForFile(nextState.report);
         }
 
+        hasRendered = true;
         renderPanel();
     };
 

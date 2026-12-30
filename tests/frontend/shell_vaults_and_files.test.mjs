@@ -170,8 +170,8 @@ test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language
 
         // 1. Ribbon vault button hover tooltip displays current active vault name.
         const ribbonVaultButton = doc.getElementById("ribbon-vault-button");
-        assert.equal(ribbonVaultButton.title, "Switch vault (Current: Enki)");
-        assert.equal(ribbonVaultButton.getAttribute("aria-label"), "Switch vault (Current: Enki)");
+        assert.equal(ribbonVaultButton.title, "Switch vault (current: Enki)");
+        assert.equal(ribbonVaultButton.getAttribute("aria-label"), "Switch vault (current: Enki)");
 
         // 2. Clicking ribbon button opens quick switcher popover with active checkmark and Manage vaults...
         ribbonVaultButton.dispatchEvent({ type: "click" });
@@ -189,7 +189,7 @@ test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language
         popoverItems[1].dispatchEvent({ type: "click" });
         await flushMicrotasks();
         assert.equal(popover.hidden, true);
-        assert.equal(ribbonVaultButton.title, "Switch vault (Current: TVault)");
+        assert.equal(ribbonVaultButton.title, "Switch vault (current: TVault)");
 
         // 3. Opening Manage vaults popup shows logo, name, dynamic version, Create, Open, Language, NO Sync, NO close buttons.
         ribbonVaultButton.dispatchEvent({ type: "click" });
@@ -292,7 +292,7 @@ test("Obsidian-style vault switcher popover, Manage vaults popup, logo, language
         doc.getElementById("vault-create-submit-button").parentNode.parentNode.dispatchEvent({ type: "submit" });
         await flushMicrotasks();
         assert.equal(vaultModal.hidden, true);
-        assert.equal(ribbonVaultButton.title, "Switch vault (Current: Compendium)");
+        assert.equal(ribbonVaultButton.title, "Switch vault (current: Compendium)");
 
         // 6. Open folder as vault opens existing folder with mustExist=true and seedIfEmpty=false, and Escape closes modal.
         ribbonVaultButton.dispatchEvent({ type: "click" });
@@ -891,7 +891,7 @@ test("startup with no selected vault opens Manage vaults dialog in Obsidian-styl
         assert.equal(vaultModal.getAttribute("data-vault-required"), null);
         assert.equal(
             docCreate.getElementById("ribbon-vault-button").title,
-            "Switch vault (Current: Personal)"
+            "Switch vault (current: Personal)"
         );
     } finally {
         appCreate.dispose();
@@ -961,7 +961,7 @@ test("startup with no selected vault opens Manage vaults dialog in Obsidian-styl
         assert.equal(vaultModal.classList.contains("vault-modal-required"), false);
         assert.equal(
             docOpen.getElementById("ribbon-vault-button").title,
-            "Switch vault (Current: ExistingNotes)"
+            "Switch vault (current: ExistingNotes)"
         );
     } finally {
         appOpen.dispose();
@@ -1033,7 +1033,7 @@ test("startup opens saved active vault when present and opens required Manage va
         assert.equal(docSaved.getElementById("vault-modal").hidden, true);
         assert.equal(
             docSaved.getElementById("ribbon-vault-button").title,
-            "Switch vault (Current: Notes)"
+            "Switch vault (current: Notes)"
         );
     } finally {
         appSaved.dispose();
@@ -1130,7 +1130,7 @@ test("startup opens saved active vault when present and opens required Manage va
         assert.equal(vaultModal.getAttribute("data-vault-required"), null);
         assert.equal(
             docMissing.getElementById("ribbon-vault-button").title,
-            "Switch vault (Current: Archive)"
+            "Switch vault (current: Archive)"
         );
 
         // External vault_closed opens Manage vaults in required mode; subsequent vault_opened closes it.
@@ -1289,7 +1289,7 @@ test("vault view handles Windows backslash paths, guards double-submits and disp
     controller.setVaultPath("C:\\Users\\Stefan\\Vaults\\MyWinNotes\\");
     assert.equal(
         doc.getElementById("ribbon-vault-button").title,
-        "Switch vault (Current: MyWinNotes)",
+        "Switch vault (current: MyWinNotes)",
         "ribbon tooltip must extract short vault name from Windows backslash path"
     );
     controller.openVaultManager();
@@ -1778,7 +1778,7 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
 
         const ribbonVaultBtn = doc.getElementById("ribbon-vault-button");
         const vaultModal = doc.getElementById("vault-modal");
-        assert.equal(ribbonVaultBtn.title, "Switch vault (Current: Alpha)");
+        assert.equal(ribbonVaultBtn.title, "Switch vault (current: Alpha)");
         assert.deepEqual(vaultOpenedPaths, ["/vaults/Alpha"]);
 
         // 1. Create new vault while getRuntimeStatus holds mid-activation and Vault A vault_closed fires.
@@ -1810,7 +1810,7 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
         assert.equal(vaultModal.hidden, true, "createVault must close modal after activation completes");
         assert.equal(
             ribbonVaultBtn.title,
-            "Switch vault (Current: Beta)",
+            "Switch vault (current: Beta)",
             "async vault_closed for Alpha must NOT abort or wipe Beta activation on createVault"
         );
         assert.equal(
@@ -1846,7 +1846,7 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
         await flushMicrotasks();
         assert.equal(
             ribbonVaultBtn.title,
-            "Switch vault (Current: Gamma)",
+            "Switch vault (current: Gamma)",
             "async vault_closed for old path must NOT wipe active vault on renameVault"
         );
         assert.equal(coreShell.getVaultSnapshot()?.vaultPath, "/vaults/Gamma");
@@ -1866,7 +1866,7 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
         await flushMicrotasks();
         assert.equal(
             ribbonVaultBtn.title,
-            "Switch vault (Current: Gamma)",
+            "Switch vault (current: Gamma)",
             "async vault_closed for pre-move path must NOT wipe active vault on moveVault"
         );
         assert.equal(coreShell.getVaultSnapshot()?.vaultPath, "/archive/Gamma");

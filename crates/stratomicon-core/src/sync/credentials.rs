@@ -7,7 +7,7 @@
 //! Secrets are held in redacted memory wrappers ([`SecretString`]) cleared on drop and are never
 //! written into `.nom` vault files, `config.nom`, `LogStore`, or serialized wire DTOs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::RwLock;
@@ -357,9 +357,16 @@ impl SyncCredentialProvider for InMemoryCredentialStore {
 
 /// Default credential provider combining an [`InMemoryCredentialStore`] with optional
 /// process-environment fallback (`STRATOMICON_WEBDAV_BEARER_TOKEN` / `STRATOMICON_WEBDAV_PASSWORD`).
-#[derive(Debug, Default)]
+///
+/// Clearing credentials for a `vault_key` suppresses environment-variable fallback strictly for
+/// that vault until explicit credentials are stored again via [`SyncCredentialProvider::store`],
+/// preventing env secrets from leaking across origin changes or explicit credential clears.
+#[derive(Default)]
 pub struct DefaultSyncCredentialProvider {
+    #[cfg(test)]
+    env_override: Option<WebDavAuth>,
     memory: InMemoryCredentialStore,
+    suppressed_env_vaults: RwLock<BTreeSet<String>>,
 }
 
 impl DefaultSyncCredentialProvider {
@@ -367,21 +374,104 @@ impl DefaultSyncCredentialProvider {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            #[cfg(test)]
+            env_override: None,
             memory: InMemoryCredentialStore::new(),
+            suppressed_env_vaults: RwLock::new(BTreeSet::new()),
         }
+    }
+
+    /// Creates a provider with deterministic simulated process-environment credentials for unit tests
+    /// without mutating process-global environment variables.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_env_override_for_test(auth: WebDavAuth) -> Self {
+        Self {
+            env_override: Some(auth),
+            memory: InMemoryCredentialStore::new(),
+            suppressed_env_vaults: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    /// Returns `true` when environment credential fallback has been explicitly suppressed for `vault_key`.
+    fn is_env_suppressed(&self, vault_key: &str) -> Result<bool, SyncError> {
+        let guard = self
+            .suppressed_env_vaults
+            .read()
+            .map_err(|_| SyncError::InvalidStoreData {
+                detail: "Credential store lock is unavailable.".to_owned(),
+            })?;
+        Ok(guard.contains(vault_key))
+    }
+
+    /// Resolves process-environment fallback credentials (or deterministic test override under `#[cfg(test)]`).
+    #[cfg(test)]
+    fn resolve_env_fallback(&self, configured_username: Option<&str>) -> Option<WebDavAuth> {
+        if let Some(override_auth) = &self.env_override {
+            return match override_auth.clone() {
+                WebDavAuth::Basic { password, username } => {
+                    let effective_username = configured_username
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map_or(username, ToOwned::to_owned);
+                    Some(WebDavAuth::Basic {
+                        password,
+                        username: effective_username,
+                    })
+                }
+                WebDavAuth::Bearer { token } => Some(WebDavAuth::Bearer { token }),
+                WebDavAuth::None => None,
+            };
+        }
+        resolve_env_webdav_auth(configured_username)
+    }
+
+    /// Resolves optional `WebDAV` credentials from process environment variables.
+    #[cfg(not(test))]
+    fn resolve_env_fallback(&self, configured_username: Option<&str>) -> Option<WebDavAuth> {
+        let _ = &self.memory;
+        resolve_env_webdav_auth(configured_username)
+    }
+}
+
+impl Debug for DefaultSyncCredentialProvider {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
+        let suppressed_count = self
+            .suppressed_env_vaults
+            .read()
+            .map_or(0, |guard| guard.len());
+        formatter
+            .debug_struct("DefaultSyncCredentialProvider")
+            .field("memory", &self.memory)
+            .field("suppressed_env_vault_count", &suppressed_count)
+            .finish_non_exhaustive()
     }
 }
 
 impl SyncCredentialProvider for DefaultSyncCredentialProvider {
     fn clear(&self, vault_key: &str) -> Result<bool, SyncError> {
-        self.memory.clear(vault_key)
+        let cleared_memory = self.memory.clear(vault_key)?;
+        let newly_suppressed = {
+            let mut guard =
+                self.suppressed_env_vaults
+                    .write()
+                    .map_err(|_| SyncError::InvalidStoreData {
+                        detail: "Credential store lock is unavailable.".to_owned(),
+                    })?;
+            guard.insert(vault_key.to_owned())
+        };
+        let cleared_env = newly_suppressed && self.resolve_env_fallback(None).is_some();
+        Ok(cleared_memory || cleared_env)
     }
 
     fn has_credentials(&self, vault_key: &str) -> Result<bool, SyncError> {
         if self.memory.has_credentials(vault_key)? {
             return Ok(true);
         }
-        Ok(resolve_env_webdav_auth(None).is_some())
+        if self.is_env_suppressed(vault_key)? {
+            return Ok(false);
+        }
+        Ok(self.resolve_env_fallback(None).is_some())
     }
 
     fn resolve(
@@ -394,11 +484,27 @@ impl SyncCredentialProvider for DefaultSyncCredentialProvider {
                 return Ok(Some(stored));
             }
         }
-        Ok(resolve_env_webdav_auth(configured_username))
+        if self.is_env_suppressed(vault_key)? {
+            return Ok(None);
+        }
+        Ok(self.resolve_env_fallback(configured_username))
     }
 
     fn store(&self, vault_key: &str, auth: WebDavAuth) -> Result<(), SyncError> {
-        self.memory.store(vault_key, auth)
+        let configured = auth.is_configured();
+        self.memory.store(vault_key, auth)?;
+        let mut guard =
+            self.suppressed_env_vaults
+                .write()
+                .map_err(|_| SyncError::InvalidStoreData {
+                    detail: "Credential store lock is unavailable.".to_owned(),
+                })?;
+        if configured {
+            guard.remove(vault_key);
+        } else {
+            guard.insert(vault_key.to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -584,5 +690,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn default_credential_provider_clear_suppresses_env_fallback_per_vault_until_store() {
+        let env_token = SecretString::new("env-bearer-secret").expect("valid token");
+        let provider =
+            DefaultSyncCredentialProvider::with_env_override_for_test(WebDavAuth::Bearer {
+                token: env_token.clone(),
+            });
+
+        assert!(provider.has_credentials("vault-a").expect("env active a"));
+        assert!(provider.has_credentials("vault-b").expect("env active b"));
+        assert_eq!(
+            provider.resolve("vault-a", None).expect("resolve a"),
+            Some(WebDavAuth::Bearer { token: env_token })
+        );
+
+        // Clearing vault-a suppresses env fallback for vault-a ONLY.
+        assert!(provider.clear("vault-a").expect("clear env-backed vault-a"));
+        assert!(
+            !provider
+                .clear("vault-a")
+                .expect("second clear returns false"),
+            "subsequent clear on already-suppressed vault must report false"
+        );
+        assert!(!provider.has_credentials("vault-a").expect("suppressed a"));
+        assert_eq!(provider.resolve("vault-a", None).expect("resolve a"), None);
+        assert!(
+            provider
+                .has_credentials("vault-b")
+                .expect("vault-b unaffected"),
+            "clearing vault-a must not suppress env fallback for vault-b"
+        );
+
+        // Explicit store lifts suppression and returns the stored credential.
+        let explicit_token = SecretString::new("explicit-secret").expect("valid explicit token");
+        provider
+            .store(
+                "vault-a",
+                WebDavAuth::Bearer {
+                    token: explicit_token.clone(),
+                },
+            )
+            .expect("store explicit");
+        assert!(provider
+            .has_credentials("vault-a")
+            .expect("explicit active"));
+        assert_eq!(
+            provider.resolve("vault-a", None).expect("resolve explicit"),
+            Some(WebDavAuth::Bearer {
+                token: explicit_token,
+            })
+        );
     }
 }

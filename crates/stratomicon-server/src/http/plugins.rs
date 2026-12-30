@@ -174,7 +174,7 @@ async fn handle_plugin_asset(
     })
     .await?;
     middleware::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
-    Ok(binary::build_conditional_binary_response(outcome))
+    Ok(binary::build_plugin_asset_binary_response(outcome))
 }
 
 /// Handles `POST /api/plugins/external-allowed`.

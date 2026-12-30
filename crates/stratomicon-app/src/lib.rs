@@ -10,6 +10,7 @@ mod commands;
 mod core_plugins;
 mod dto;
 mod error;
+mod fs_open_flags;
 mod ipc;
 mod platform_os;
 mod protocol;
@@ -143,14 +144,11 @@ pub fn try_run() -> Result<(), tauri::Error> {
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
             let app_state = app_handle.state::<AppState>();
-            app_state.core().shutdown_thumbnail_workers();
+            app_state.shutdown_for_exit();
             #[cfg(not(target_os = "android"))]
-            {
-                app_state.shutdown_vault_watcher();
-                app_handle
-                    .state::<platform_os::DesktopClipboardState>()
-                    .cleanup();
-            }
+            app_handle
+                .state::<platform_os::DesktopClipboardState>()
+                .cleanup();
         }
     });
     Ok(())

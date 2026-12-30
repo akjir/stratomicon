@@ -1194,10 +1194,11 @@ fn is_forbidden_windows_segment_rejects_latin1_superscript_dos_devices() {
 #[test]
 fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
     use std::fs::OpenOptions;
-    use std::os::unix::fs::OpenOptionsExt;
     use std::process::Command;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    use crate::fs_open_flags::apply_nonblock_open_flags;
 
     let root = unique_temp_dir("xdg-fifo-toctou").expect("temp dir");
     let regular_template = root.join("regular.desktop");
@@ -1268,11 +1269,10 @@ fn read_bounded_follow_symlinks_must_not_hang_on_fifo_toctou_swap() {
     stop.store(true, Ordering::SeqCst);
     swapper.join().expect("join swapper thread");
     if hung {
-        const LINUX_O_NONBLOCK: i32 = 0x800;
-        let _ = OpenOptions::new()
-            .write(true)
-            .custom_flags(LINUX_O_NONBLOCK)
-            .open(&fifo_anchor);
+        let mut wake_options = OpenOptions::new();
+        wake_options.write(true);
+        apply_nonblock_open_flags(&mut wake_options);
+        let _ = wake_options.open(&fifo_anchor);
     }
     reader.join().expect("join reader thread");
     let _ = fs::remove_dir_all(&root);

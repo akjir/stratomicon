@@ -16,7 +16,10 @@ use std::sync::Arc;
 use wasmi::{Caller, Engine, Extern, Linker, Memory, StoreLimits};
 
 use crate::error::PluginError;
-use crate::package::safe_fs::{self, FileIdentity, RegularFileOpenPolicy};
+use crate::package::safe_fs::{
+    self, CanonicalizeRegularFileOutcome, FileIdentity, OpenRegularFileOutcome,
+    RegularFileOpenPolicy,
+};
 use crate::wasm_runtime::abi::{
     WasmFileInput, GUEST_MEMORY_EXPORT, HOST_FILE_SIZE_IMPORT, HOST_IMPORT_MODULE,
     HOST_READ_FILE_SLICE_IMPORT, MAX_WASM_FILE_SLICE_BYTES,
@@ -99,6 +102,15 @@ impl SandboxStoreState {
             .and_then(|length| i64::try_from(length).ok())
             .unwrap_or(-1)
     }
+}
+
+/// Single-attempt outcome when opening a contained invocation-scoped regular file.
+enum ContainedScopedFileAttempt {
+    /// Target remained a contained regular non-symlink file, but a concurrent atomic replacement
+    /// changed its identity during canonicalization or open.
+    IdentityChanged,
+    /// Target opened safely inside `canonical_root` with verified identity and containment.
+    Opened(OpenedScopedFile),
 }
 
 /// Constructs a `wasmi` [`Linker`] defining exclusively `stratomicon_host::{file_size, read_file_slice}`.
@@ -209,17 +221,33 @@ fn handle_host_read_file_slice(
 /// relative segment with `symlink_metadata`, pinning directory and target file identities (plus
 /// non-deletable directory handles on Windows), opening with platform no-follow/non-blocking flags,
 /// and verifying the opened descriptor path on Linux and Android to defeat TOCTOU symlink,
-/// junction, and FIFO swaps.
+/// junction, and FIFO swaps while retrying bounded concurrent atomic regular-file replacements.
 fn open_contained_scoped_file(
     canonical_root: &Path,
     path: &Path,
 ) -> Result<OpenedScopedFile, PluginError> {
-    let root_metadata = fs::symlink_metadata(canonical_root)?;
+    retry_contained_scoped_file_open(
+        safe_fs::MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS,
+        |_| open_contained_scoped_file_once(canonical_root, path),
+        safe_fs::pause_between_concurrent_rename_retries,
+    )
+}
+
+/// Performs one containment-verified open attempt of `path` under `canonical_root`, returning
+/// [`ContainedScopedFileAttempt::IdentityChanged`] only when a concurrent atomic regular-file
+/// replacement changed the target's identity during canonicalization or open.
+fn open_contained_scoped_file_once(
+    canonical_root: &Path,
+    path: &Path,
+) -> Result<ContainedScopedFileAttempt, PluginError> {
+    let root_metadata =
+        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(canonical_root))?;
     if safe_fs::is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
         return Err(PluginError::InvalidRelativePath);
     }
-    let verified_root = fs::canonicalize(canonical_root)?;
-    let verified_root_metadata = fs::symlink_metadata(&verified_root)?;
+    let verified_root = safe_fs::retry_windows_transient_io(|| fs::canonicalize(canonical_root))?;
+    let verified_root_metadata =
+        safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&verified_root))?;
     if safe_fs::is_symlink_or_reparse_point(&verified_root_metadata)
         || !verified_root_metadata.is_dir()
     {
@@ -245,7 +273,7 @@ fn open_contained_scoped_file(
             return Err(PluginError::InvalidRelativePath);
         };
         current.push(segment);
-        let metadata = fs::symlink_metadata(&current)?;
+        let metadata = safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&current))?;
         if safe_fs::is_symlink_or_reparse_point(&metadata) {
             return Err(PluginError::InvalidRelativePath);
         }
@@ -266,30 +294,36 @@ fn open_contained_scoped_file(
     };
 
     verify_directory_identities(&directory_identities)?;
-    let canonical_target = fs::canonicalize(&current)?;
-    verify_canonical_target_matches(&verified_root, &current, &canonical_target)?;
-    let canonical_target_metadata = fs::symlink_metadata(&canonical_target)?;
-    if safe_fs::is_symlink_or_reparse_point(&canonical_target_metadata)
-        || !canonical_target_metadata.is_file()
-        || FileIdentity::from_metadata(&canonical_target_metadata) != expected_identity
-    {
-        return Err(PluginError::InvalidRelativePath);
-    }
+    let canonical_target = match safe_fs::canonicalize_directory_asset_checked(
+        &current,
+        expected_identity,
+        |canonical| verify_canonical_target_matches(&verified_root, &current, canonical).is_ok(),
+    )? {
+        CanonicalizeRegularFileOutcome::Resolved(canonical, _) => canonical,
+        CanonicalizeRegularFileOutcome::IdentityChanged => {
+            return Ok(ContainedScopedFileAttempt::IdentityChanged);
+        }
+    };
     verify_directory_identities(&directory_identities)?;
-    let (file, open_metadata, _) = safe_fs::open_verified_regular_file(
+    let (file, open_metadata) = match safe_fs::open_verified_regular_file_checked(
         &canonical_target,
         Some(expected_identity),
         RegularFileOpenPolicy::ScopedWasmFile,
-    )?;
+    )? {
+        OpenRegularFileOutcome::Opened(file, open_metadata, _) => (file, open_metadata),
+        OpenRegularFileOutcome::IdentityChanged => {
+            return Ok(ContainedScopedFileAttempt::IdentityChanged);
+        }
+    };
     #[cfg(any(target_os = "linux", target_os = "android"))]
     verify_opened_fd_contained(&file, &verified_root, &canonical_target)?;
     verify_directory_identities(&directory_identities)?;
     #[cfg(windows)]
     drop(pinned_directories);
-    Ok(OpenedScopedFile::File {
+    Ok(ContainedScopedFileAttempt::Opened(OpenedScopedFile::File {
         file,
         length: open_metadata.len(),
-    })
+    }))
 }
 
 /// Opens a Windows directory handle without dereferencing reparse points and without sharing
@@ -301,8 +335,8 @@ fn open_pinned_non_reparse_directory(path: &Path) -> Result<File, PluginError> {
         .access_mode(WINDOWS_FILE_LIST_DIRECTORY)
         .share_mode(WINDOWS_FILE_SHARE_READ_WRITE)
         .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS | WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
-    let directory = options.open(path)?;
-    let metadata = directory.metadata()?;
+    let directory = safe_fs::retry_windows_transient_io(|| options.open(path))?;
+    let metadata = safe_fs::retry_windows_transient_io(|| directory.metadata())?;
     if safe_fs::is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
         return Err(PluginError::InvalidRelativePath);
     }
@@ -381,6 +415,32 @@ fn read_exact_or_eof<R: Read + Seek>(
     Ok(filled)
 }
 
+/// Retries `attempt_open` up to `max_attempts` times while concurrent atomic regular-file
+/// replacements report [`ContainedScopedFileAttempt::IdentityChanged`], failing closed with
+/// [`PluginError::InvalidRelativePath`] once the bounded budget is exhausted.
+fn retry_contained_scoped_file_open<A, P>(
+    max_attempts: usize,
+    mut attempt_open: A,
+    mut pause: P,
+) -> Result<OpenedScopedFile, PluginError>
+where
+    A: FnMut(usize) -> Result<ContainedScopedFileAttempt, PluginError>,
+    P: FnMut(usize),
+{
+    let total_attempts = max_attempts.max(1);
+    for attempt in 0..total_attempts {
+        match attempt_open(attempt)? {
+            ContainedScopedFileAttempt::Opened(opened) => return Ok(opened),
+            ContainedScopedFileAttempt::IdentityChanged => {
+                if attempt + 1 < total_attempts {
+                    pause(attempt);
+                }
+            }
+        }
+    }
+    Err(PluginError::InvalidRelativePath)
+}
+
 /// Verifies that `canonical_target` remains strictly inside `verified_root` and matches the walked
 /// path `expected_path` segment-for-segment (case-insensitively on Windows to block 8.3 aliases).
 fn verify_canonical_target_matches(
@@ -430,7 +490,8 @@ fn verify_canonical_target_matches(
 /// with unchanged identity.
 fn verify_directory_identities(directories: &[(PathBuf, FileIdentity)]) -> Result<(), PluginError> {
     for (directory_path, expected_identity) in directories.iter().rev() {
-        let metadata = fs::symlink_metadata(directory_path)?;
+        let metadata =
+            safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(directory_path))?;
         if safe_fs::is_symlink_or_reparse_point(&metadata)
             || !metadata.is_dir()
             || FileIdentity::from_metadata(&metadata) != *expected_identity
@@ -972,5 +1033,63 @@ mod tests {
             verify_canonical_target_matches(&root, &expected, &root.join("other").join("ok.pdf")),
             Err(PluginError::InvalidRelativePath)
         ));
+    }
+
+    #[test]
+    fn retry_contained_scoped_file_open_recovers_from_identity_changes_and_stops_on_hard_errors() {
+        // 1. Transient IdentityChanged outcomes retry with pause indices and succeed when resolved.
+        let mut attempts = 0_usize;
+        let mut pauses = Vec::new();
+        let opened = retry_contained_scoped_file_open(
+            5,
+            |attempt| {
+                attempts += 1;
+                if attempt < 3 {
+                    Ok(ContainedScopedFileAttempt::IdentityChanged)
+                } else {
+                    Ok(ContainedScopedFileAttempt::Opened(OpenedScopedFile::Bytes(
+                        Arc::from(b"recovered".as_slice()),
+                    )))
+                }
+            },
+            |attempt| pauses.push(attempt),
+        )
+        .expect("transient IdentityChanged must recover");
+        assert_eq!(attempts, 4);
+        assert_eq!(pauses, vec![0, 1, 2]);
+        assert_eq!(opened.byte_length(), Some(9));
+
+        // 2. Hard security or missing-file errors abort immediately with zero retries or pauses.
+        let mut hard_attempts = 0_usize;
+        let mut hard_pauses = 0_usize;
+        let security_error = retry_contained_scoped_file_open(
+            5,
+            |_| {
+                hard_attempts += 1;
+                Err(PluginError::InvalidRelativePath)
+            },
+            |_| hard_pauses += 1,
+        );
+        assert!(matches!(
+            security_error,
+            Err(PluginError::InvalidRelativePath)
+        ));
+        assert_eq!(hard_attempts, 1);
+        assert_eq!(hard_pauses, 0);
+
+        // 3. Exhausting all attempts on sustained IdentityChanged fails closed.
+        let mut exhaust_attempts = 0_usize;
+        let mut exhaust_pauses = Vec::new();
+        let exhausted = retry_contained_scoped_file_open(
+            4,
+            |_| {
+                exhaust_attempts += 1;
+                Ok(ContainedScopedFileAttempt::IdentityChanged)
+            },
+            |attempt| exhaust_pauses.push(attempt),
+        );
+        assert!(matches!(exhausted, Err(PluginError::InvalidRelativePath)));
+        assert_eq!(exhaust_attempts, 4);
+        assert_eq!(exhaust_pauses, vec![0, 1, 2]);
     }
 }

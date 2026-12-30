@@ -20,8 +20,14 @@ pub const ABI_VERSION: u32 = 2;
 /// Maximum JSON request/response buffer size allocated in guest linear memory (`1 MiB`).
 pub const MAX_GUEST_JSON_BYTES: usize = 1024 * 1024;
 
+/// Static JSON wrapper prefix for successful `WasmInvocationResponse` envelopes.
+const OK_RESPONSE_PREFIX: &str = "{\"ok\":true,\"data\":";
+
+/// Static JSON wrapper suffix for successful `WasmInvocationResponse` envelopes.
+const OK_RESPONSE_SUFFIX: &str = ",\"error\":null}";
+
 /// Static JSON payload returned by `stratomicon_plugin_info` (`ABI v2`).
-const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.11.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
+const PLUGIN_INFO_JSON: &str = r#"{"abiVersion":2,"pluginId":"app-pdf","version":"0.12.0","commands":["inspect_pdf","plan_pdf_transform"],"hooks":[]}"#;
 
 #[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "stratomicon_host")]
@@ -73,7 +79,17 @@ where
                 Err(reason) => return json::encode_error_response(reason),
             };
             match pdf_transform::plan_pdf_transform_stream(byte_length, &request, read_slice) {
-                Ok(plan) => json::encode_ok_response(&plan.to_json()),
+                Ok(plan) => {
+                    let mut response = String::with_capacity(
+                        OK_RESPONSE_PREFIX.len()
+                            + plan.encoded_json_len()
+                            + OK_RESPONSE_SUFFIX.len(),
+                    );
+                    response.push_str(OK_RESPONSE_PREFIX);
+                    plan.write_json_into(&mut response);
+                    response.push_str(OK_RESPONSE_SUFFIX);
+                    response
+                }
                 Err(error) => json::encode_error_response(error.message()),
             }
         }
@@ -124,24 +140,25 @@ pub extern "C" fn stratomicon_dealloc(pointer: i32, length: i32) {
 #[no_mangle]
 pub extern "C" fn stratomicon_invoke(pointer: i32, length: i32) -> i64 {
     let Some(input_bytes) = read_guest_bytes(pointer, length) else {
-        return leak_json_response(&json::encode_error_response(
+        return leak_json_response(json::encode_error_response(
             "Invalid input buffer pointer or length.",
         ));
     };
     let total_file_size = query_host_file_size();
     let response_json = handle_invoke_with_reader(input_bytes, total_file_size, read_host_slice);
-    leak_json_response(&response_json)
+    leak_json_response(response_json)
 }
 
 /// Returns packed `(ptr << 32) | len` pointing to the static ABI v2 plugin metadata JSON.
 #[no_mangle]
 pub extern "C" fn stratomicon_plugin_info() -> i64 {
-    leak_json_response(PLUGIN_INFO_JSON)
+    leak_json_response(PLUGIN_INFO_JSON.to_owned())
 }
 
-/// Leaks a newly allocated UTF-8 response buffer into guest linear memory and returns `(ptr << 32) | len`.
-fn leak_json_response(response_json: &str) -> i64 {
-    let mut boxed = response_json.as_bytes().to_vec().into_boxed_slice();
+/// Leaks an owned UTF-8 response buffer into guest linear memory without duplicating its bytes
+/// and returns packed `(ptr << 32) | len`.
+fn leak_json_response(response_json: String) -> i64 {
+    let mut boxed = response_json.into_bytes().into_boxed_slice();
     let length = boxed.len();
     if length == 0 || length > MAX_GUEST_JSON_BYTES {
         return 0;
@@ -356,5 +373,47 @@ mod tests {
         stratomicon_dealloc(-1, 16);
         stratomicon_dealloc(16, 0);
         stratomicon_dealloc(16, -1);
+    }
+
+    #[test]
+    fn plan_pdf_transform_invoke_response_matches_encode_ok_and_guards_leak_bounds() {
+        let pdf = build_minimal_xref_pdf();
+        let transform_input = concat!(
+            "{\"abiVersion\":2,\"command\":\"plan_pdf_transform\",",
+            "\"payload\":{\"relativePath\":\"a.pdf\",\"pages\":[{\"page\":2,\"rotateDelta\":90}]}}"
+        );
+        let invoke_output = handle_invoke_with_reader(
+            transform_input.as_bytes(),
+            Some(pdf.len()),
+            |offset, destination| {
+                let slice = pdf.get(offset..)?;
+                let count = slice.len().min(destination.len());
+                destination[..count].copy_from_slice(&slice[..count]);
+                Some(count)
+            },
+        );
+        let direct_plan = pdf_transform::plan_pdf_transform_bytes(
+            &pdf,
+            &pdf_transform::PdfTransformRequest {
+                metadata: pdf_transform::MetadataTransform::Keep,
+                pages: vec![pdf_transform::PageTransformSpec {
+                    page: 2,
+                    rotate_delta: 90,
+                }],
+            },
+        )
+        .expect("direct plan");
+        let expected_output = json::encode_ok_response(&direct_plan.to_json());
+        assert_eq!(invoke_output, expected_output);
+        assert_eq!(invoke_output.capacity(), invoke_output.len());
+
+        assert_eq!(leak_json_response(String::new()), 0);
+        assert_eq!(leak_json_response("x".repeat(MAX_GUEST_JSON_BYTES + 1)), 0);
+        assert_eq!(
+            pack_pointer_and_length(0x0010_0000, 128),
+            Some(i64::from_ne_bytes(
+                ((0x0010_0000_u64 << 32) | 128_u64).to_ne_bytes()
+            ))
+        );
     }
 }

@@ -20,12 +20,17 @@ use super::shared::{
     MapSystemFsIo, MAX_DIR_ENTRIES, MAX_SEARCH_RESULTS, MAX_SEARCH_VISITED_DIRS,
 };
 
+/// Maximum immediate children inspected inside any single directory during recursive search.
+const MAX_SEARCH_ENTRIES_PER_DIR: usize = MAX_DIR_ENTRIES;
+
 /// Immutable parameters shared across directories visited by `search_directory`.
 struct SearchContext<'a> {
     cancel_flag: &'a AtomicBool,
     extensions: &'a BTreeSet<String>,
     include_hidden: bool,
+    max_entries_per_dir: usize,
     max_results: usize,
+    max_visited_dirs: usize,
     query_lower: &'a str,
 }
 
@@ -91,6 +96,23 @@ pub(super) fn search_directory(
     options: &SystemFsSearchOptionsDto,
     cancel_flag: &AtomicBool,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
+    search_directory_with_limits(
+        raw_root,
+        options,
+        cancel_flag,
+        MAX_SEARCH_VISITED_DIRS,
+        MAX_SEARCH_ENTRIES_PER_DIR,
+    )
+}
+
+/// Performs a bounded recursive search under explicit visited-directory and per-directory entry caps.
+fn search_directory_with_limits(
+    raw_root: &str,
+    options: &SystemFsSearchOptionsDto,
+    cancel_flag: &AtomicBool,
+    max_visited_dirs: usize,
+    max_entries_per_dir: usize,
+) -> Result<Vec<SystemFsEntryDto>, IpcError> {
     let root = validate_system_path(raw_root)?;
     if !root.is_dir() {
         return Err(IpcError::SystemFsNotFound);
@@ -106,7 +128,9 @@ pub(super) fn search_directory(
         cancel_flag,
         extensions: &normalized_extensions,
         include_hidden: options.include_hidden,
+        max_entries_per_dir,
         max_results,
+        max_visited_dirs,
         query_lower: &query_lower,
     };
 
@@ -117,12 +141,13 @@ pub(super) fn search_directory(
     while let Some(current_directory) = stack.pop() {
         check_not_cancelled(cancel_flag)?;
         visited_directories = visited_directories.saturating_add(1);
-        if visited_directories > MAX_SEARCH_VISITED_DIRS || results.len() >= max_results {
+        if visited_directories > max_visited_dirs || results.len() >= max_results {
             break;
         }
         scan_search_directory(
             &current_directory,
             &search_context,
+            visited_directories,
             &mut stack,
             &mut results,
         )?;
@@ -180,6 +205,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
 fn inspect_search_entry(
     item: &DirEntry,
     search_context: &SearchContext<'_>,
+    visited_directories: usize,
     stack: &mut Vec<PathBuf>,
     results: &mut Vec<SystemFsEntryDto>,
 ) {
@@ -196,7 +222,9 @@ fn inspect_search_entry(
 
     if is_dir {
         if search_context.include_hidden || !is_windows_hidden_entry(&path) {
-            stack.push(path.clone());
+            if visited_directories.saturating_add(stack.len()) < search_context.max_visited_dirs {
+                stack.push(path.clone());
+            }
         } else {
             return;
         }
@@ -278,21 +306,128 @@ fn normalize_extension_filters(raw_extensions: &[String]) -> BTreeSet<String> {
 fn scan_search_directory(
     directory: &Path,
     search_context: &SearchContext<'_>,
+    visited_directories: usize,
     stack: &mut Vec<PathBuf>,
     results: &mut Vec<SystemFsEntryDto>,
 ) -> Result<(), IpcError> {
     let Ok(read_dir) = fs::read_dir(directory) else {
         return Ok(());
     };
+    let mut scanned_entries = 0_usize;
     for item_result in read_dir {
         check_not_cancelled(search_context.cancel_flag)?;
-        if results.len() >= search_context.max_results {
+        if results.len() >= search_context.max_results
+            || scanned_entries >= search_context.max_entries_per_dir
+        {
             break;
         }
+        scanned_entries = scanned_entries.saturating_add(1);
         let Ok(item) = item_result else {
             continue;
         };
-        inspect_search_entry(&item, search_context, stack, results);
+        inspect_search_entry(&item, search_context, visited_directories, stack, results);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    static READ_OPS_TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_read_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = READ_OPS_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "stratomicon-read-ops-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        path
+    }
+
+    #[test]
+    fn search_directory_bounds_queued_subdirectories_and_per_directory_scanned_entries() {
+        let root = unique_read_temp_dir("search-bounds");
+        for index in 0..8_usize {
+            let child_dir = root.join(format!("dir-{index}"));
+            fs::create_dir_all(&child_dir).expect("create child dir");
+            fs::write(child_dir.join("needle.txt"), "hit").expect("write child hit");
+        }
+
+        let cancel = AtomicBool::new(false);
+        let extensions = BTreeSet::new();
+        let search_context = SearchContext {
+            cancel_flag: &cancel,
+            extensions: &extensions,
+            include_hidden: false,
+            max_entries_per_dir: 100,
+            max_results: 100,
+            max_visited_dirs: 3,
+            query_lower: "needle",
+        };
+        let mut stack = Vec::new();
+        let mut results = Vec::new();
+        scan_search_directory(&root, &search_context, 1, &mut stack, &mut results)
+            .expect("scan root with visited_dirs cap");
+        assert_eq!(
+            stack.len(),
+            2,
+            "stack pushes must stop once visited_directories + stack.len() reaches max_visited_dirs"
+        );
+
+        let bounded_hits = search_directory_with_limits(
+            root.to_str().expect("utf8 root"),
+            &SystemFsSearchOptionsDto {
+                extensions: Vec::new(),
+                include_hidden: false,
+                job_id: None,
+                max_results: Some(100),
+                query: "needle".to_owned(),
+            },
+            &cancel,
+            3,
+            100,
+        )
+        .expect("bounded dir search");
+        assert_eq!(
+            bounded_hits.len(),
+            2,
+            "only root + 2 queued subdirectories should be visited under max_visited_dirs = 3"
+        );
+
+        // Verify per-directory scanned entry cap stops scanning large flat directories.
+        let flat = root.join("flat");
+        fs::create_dir_all(&flat).expect("create flat dir");
+        for index in 0..10_usize {
+            fs::write(flat.join(format!("match-{index}.txt")), "x").expect("write flat file");
+        }
+        let per_dir_hits = search_directory_with_limits(
+            flat.to_str().expect("utf8 flat"),
+            &SystemFsSearchOptionsDto {
+                extensions: Vec::new(),
+                include_hidden: false,
+                job_id: None,
+                max_results: Some(100),
+                query: "match".to_owned(),
+            },
+            &cancel,
+            10,
+            4,
+        )
+        .expect("bounded per-dir scan");
+        assert_eq!(
+            per_dir_hits.len(),
+            4,
+            "scan_search_directory must stop after max_entries_per_dir entries"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

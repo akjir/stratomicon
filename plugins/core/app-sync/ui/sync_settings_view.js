@@ -32,7 +32,7 @@ const MAX_SYNC_INTERVAL_SECONDS = 86_400;
  * @returns {{
  *   dispose: () => void,
  *   mount: (container: HTMLElement) => () => void,
- *   refresh: () => Promise<void>,
+ *   refresh: (refreshOptions?: { background?: boolean }) => Promise<void>,
  *   syncStatusDisplay: (status: SyncStatus | null, conflictCount: number) => void,
  * }}
  */
@@ -61,6 +61,34 @@ export function createSyncSettingsViewController(options) {
     let dom = null;
     let busy = false;
     let clearStoredCredentials = false;
+    let configGeneration = 0;
+    let formDirty = false;
+    let saveGeneration = 0;
+    let saveInFlight = false;
+
+    const hasFocusedFormInput = () => {
+        if (!dom) {
+            return false;
+        }
+        const active = documentObject?.activeElement ?? null;
+        if (!active) {
+            return false;
+        }
+        if (
+            active === dom.urlInput ||
+            active === dom.basePathInput ||
+            active === dom.usernameInput ||
+            active === dom.passwordInput ||
+            active === dom.modeSelect ||
+            active === dom.intervalInput
+        ) {
+            return true;
+        }
+        return Boolean(
+            dom.enabledToggle?.root?.contains?.(active) ||
+                dom.allowInsecureToggle?.root?.contains?.(active)
+        );
+    };
 
     const setBusy = (nextBusy) => {
         busy = Boolean(nextBusy);
@@ -155,12 +183,19 @@ export function createSyncSettingsViewController(options) {
         dom.syncNowButton.disabled = busy || !canRunManualSync();
     };
 
-    const applyConfigToForm = (config) => {
+    const applyConfigToForm = (config, applyOptions = {}) => {
         loadedConfig = config;
-        clearStoredCredentials = false;
         if (!dom) {
             return;
         }
+        if (applyOptions.background === true && (formDirty || hasFocusedFormInput())) {
+            dom.clearCredsButton.hidden = !config?.hasCredentials;
+            dom.clearCredsButton.disabled = busy || !config?.hasCredentials;
+            dom.syncNowButton.disabled = busy || !canRunManualSync();
+            return;
+        }
+        formDirty = false;
+        clearStoredCredentials = false;
         dom.enabledToggle.setChecked(Boolean(config?.enabled));
         dom.urlInput.value = config?.url ?? "";
         dom.basePathInput.value = config?.basePath ?? "";
@@ -197,10 +232,10 @@ export function createSyncSettingsViewController(options) {
             url: dom.urlInput.value.trim(),
             username: dom.usernameInput.value.trim(),
         };
-        if (clearStoredCredentials) {
-            request.clearCredentials = true;
-        } else if (secretValue.length > 0) {
+        if (secretValue.length > 0) {
             request.password = secretValue;
+        } else if (clearStoredCredentials) {
+            request.clearCredentials = true;
         }
         return request;
     };
@@ -209,27 +244,42 @@ export function createSyncSettingsViewController(options) {
         if (isDisposed() || !dom || typeof transport.configureWebdavSync !== "function") {
             return;
         }
+        saveGeneration += 1;
+        const currentSaveGeneration = saveGeneration;
         const capturedEpoch = getVaultEpoch();
         const request = readNormalizedFormPayload();
+        saveInFlight = true;
         setBusy(true);
         showFeedbackBanner("", "info");
         try {
             const updated = await transport.configureWebdavSync(request);
-            if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
+            if (
+                isDisposed() ||
+                getVaultEpoch() !== capturedEpoch ||
+                currentSaveGeneration !== saveGeneration
+            ) {
                 return;
             }
-            applyConfigToForm(updated);
+            configGeneration += 1;
+            applyConfigToForm(updated, { background: false });
             showFeedbackBanner("WebDAV sync settings saved.", "success");
             shell.notify("Saved WebDAV sync settings.", "success");
             await onRefreshAll();
         } catch (error) {
-            if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+            if (
+                !isDisposed() &&
+                getVaultEpoch() === capturedEpoch &&
+                currentSaveGeneration === saveGeneration
+            ) {
                 const message = formatSyncError(error, "Unable to save WebDAV sync settings.");
                 showFeedbackBanner(message, "danger");
             }
         } finally {
-            if (!isDisposed()) {
-                setBusy(false);
+            if (currentSaveGeneration === saveGeneration) {
+                saveInFlight = false;
+                if (!isDisposed()) {
+                    setBusy(false);
+                }
             }
         }
     };
@@ -314,22 +364,35 @@ export function createSyncSettingsViewController(options) {
         }
     };
 
-    const refresh = async () => {
+    const refresh = async (refreshOptions = {}) => {
         if (isDisposed() || !dom) {
             return;
         }
+        if (refreshOptions.background === true && saveInFlight) {
+            return;
+        }
+        configGeneration += 1;
+        const requestGeneration = configGeneration;
         const capturedEpoch = getVaultEpoch();
         if (typeof transport.getWebdavSyncConfig === "function") {
             try {
                 const config = await transport.getWebdavSyncConfig();
-                if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
-                    applyConfigToForm(config);
+                if (
+                    !isDisposed() &&
+                    getVaultEpoch() === capturedEpoch &&
+                    requestGeneration === configGeneration
+                ) {
+                    applyConfigToForm(config, refreshOptions);
                 }
             } catch {
                 // Keep defaults when no vault is currently open.
             }
         }
-        if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+        if (
+            !isDisposed() &&
+            getVaultEpoch() === capturedEpoch &&
+            requestGeneration === configGeneration
+        ) {
             syncStatusDisplay(getStatus(), getConflictsCount());
         }
     };
@@ -384,10 +447,15 @@ export function createSyncSettingsViewController(options) {
         });
 
         // WebDAV configuration form section
+        const markDirty = () => {
+            formDirty = true;
+        };
+
         const enabledToggle = ui.components.createToggle(documentObject, {
             checked: false,
             description: "Enable WebDAV synchronization for the active vault.",
             label: "Enable WebDAV sync",
+            onChange: markDirty,
             signal,
         });
 
@@ -399,6 +467,7 @@ export function createSyncSettingsViewController(options) {
         });
         urlInput.dataset.syncField = "url";
         urlInput.dataset.nomPlainInput = "true";
+        urlInput.addEventListener("input", markDirty, { signal });
         const urlField = ui.components.createField(documentObject, {
             control: urlInput,
             hint: "HTTPS is required for remote servers. Never embed credentials inside the URL.",
@@ -413,6 +482,7 @@ export function createSyncSettingsViewController(options) {
         });
         basePathInput.dataset.syncField = "basePath";
         basePathInput.dataset.nomPlainInput = "true";
+        basePathInput.addEventListener("input", markDirty, { signal });
         const basePathField = ui.components.createField(documentObject, {
             control: basePathInput,
             hint: "Subfolder path on the WebDAV server for this vault.",
@@ -427,6 +497,7 @@ export function createSyncSettingsViewController(options) {
         });
         usernameInput.dataset.syncField = "username";
         usernameInput.dataset.nomPlainInput = "true";
+        usernameInput.addEventListener("input", markDirty, { signal });
         const usernameField = ui.components.createField(documentObject, {
             control: usernameInput,
             label: "Username",
@@ -442,9 +513,23 @@ export function createSyncSettingsViewController(options) {
         passwordInput.dataset.nomPlainInput = "true";
         const credentialsStatus = documentObject.createElement("p");
         credentialsStatus.className = "sync-settings-hint";
+        passwordInput.addEventListener(
+            "input",
+            () => {
+                formDirty = true;
+                if (passwordInput.value.length > 0 && clearStoredCredentials) {
+                    clearStoredCredentials = false;
+                    credentialsStatus.textContent = loadedConfig?.hasCredentials
+                        ? "A new secret will replace the stored credentials when you save settings."
+                        : "New credentials will be stored securely when you save settings.";
+                }
+            },
+            { signal }
+        );
         const clearCredsButton = ui.components.createButton(documentObject, {
             label: "Clear stored credentials",
             onClick: () => {
+                formDirty = true;
                 clearStoredCredentials = true;
                 passwordInput.value = "";
                 credentialsStatus.textContent =
@@ -465,6 +550,7 @@ export function createSyncSettingsViewController(options) {
         const modeSelect = ui.components.createSelect(documentObject, {
             ariaLabel: "Sync trigger mode",
             onChange: (value) => {
+                formDirty = true;
                 intervalField.root.hidden = value !== "interval";
             },
             options: [
@@ -490,6 +576,7 @@ export function createSyncSettingsViewController(options) {
         intervalInput.max = String(MAX_SYNC_INTERVAL_SECONDS);
         intervalInput.dataset.syncField = "syncIntervalSeconds";
         intervalInput.dataset.nomPlainInput = "true";
+        intervalInput.addEventListener("input", markDirty, { signal });
         const intervalField = ui.components.createField(documentObject, {
             control: intervalInput,
             hint: `Interval in seconds (${MIN_SYNC_INTERVAL_SECONDS} to ${MAX_SYNC_INTERVAL_SECONDS}).`,
@@ -502,6 +589,7 @@ export function createSyncSettingsViewController(options) {
             description:
                 "Permit plaintext HTTP strictly for local loopback or trusted private LAN endpoints.",
             label: "Allow insecure local HTTP",
+            onChange: markDirty,
             signal,
         });
 
@@ -576,6 +664,11 @@ export function createSyncSettingsViewController(options) {
     };
 
     const disposeMount = () => {
+        configGeneration += 1;
+        saveGeneration += 1;
+        saveInFlight = false;
+        formDirty = false;
+        clearStoredCredentials = false;
         if (mountAbort !== null) {
             mountAbort.abort();
             mountAbort = null;

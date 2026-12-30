@@ -121,7 +121,7 @@ export function buildShellShortcutActions(deps) {
  * Builds the context-menu items for a Top Bar workspace pill (rename, balance, swap submenu,
  * layout presets, close all windows, and shrink extra workspace slots), annotated with stable
  * `shell:workspace-*` action IDs.
- * @param {{ applyLayoutPresetById: (presetId: string, presetName: string, workspaceId: number) => boolean, balanceSplits: (workspaceId: number) => void, closeAllWindowsInWorkspace: (workspaceId: number) => Promise<void>, handleRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, notify: (message: string, tone?: string) => void, promptSaveLayoutPreset: (workspaceId: number) => void, workspaceId: number, workspaceStore: TileWorkspaceStore }} deps Menu builder dependencies.
+ * @param {{ applyLayoutPresetById: (presetId: string, presetName: string, workspaceId: number) => Promise<boolean> | boolean, balanceSplits: (workspaceId: number) => void, closeAllWindowsInWorkspace: (workspaceId: number) => Promise<void>, handleRenameWorkspace: (workspaceId: number, currentLabel: string | null) => void, notify: (message: string, tone?: string) => void, promptSaveLayoutPreset: (workspaceId: number) => void, workspaceId: number, workspaceStore: TileWorkspaceStore }} deps Menu builder dependencies.
  * @returns {Array<ContextMenuItem> | null}
  */
 export function buildWorkspaceContextMenuItems(deps) {
@@ -203,7 +203,9 @@ export function buildWorkspaceContextMenuItems(deps) {
                 children: presets.map((preset) => ({
                     actionId: `shell:apply-preset:${preset.id}`,
                     label: preset.name,
-                    onSelect: () => applyLayoutPresetById(preset.id, preset.name, workspaceId),
+                    onSelect: () => {
+                        void applyLayoutPresetById(preset.id, preset.name, workspaceId);
+                    },
                 })),
                 icon: "template",
                 label: "Apply layout preset",

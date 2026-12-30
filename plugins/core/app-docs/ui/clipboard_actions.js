@@ -19,9 +19,14 @@ import {
     resolveDefaultInsertGap,
     stripFixedAttributeFromBlock,
 } from "./fixed_blocks_model.js";
-import { cloneNomAst, findBlockRule, getBlockDirectFields, getBlockFieldString } from "./nom_ast_helpers.js";
 import { inlineToDisplayText } from "./inline.js";
 import { formatListBlockDisplayText } from "./list_block_component.js";
+import {
+    cloneNomAst,
+    findBlockRuleForEntityNode,
+    getBlockDirectFields,
+    getBlockFieldString,
+} from "./nom_ast_helpers.js";
 import {
     extractVaultFileName,
     formatErrorMessage,
@@ -36,6 +41,33 @@ import {
  * @typedef {import("./workspace_pane_state.js").AppBasePaneRuntimeExtended} AppBasePaneRuntime
  * @typedef {import("./workspace_types.js").AppBaseRuntime} AppBaseRuntime
  */
+
+/**
+ * @typedef {{
+ *   blockId: string | null,
+ *   clipboardId: string | null,
+ *   entityId: string | null,
+ *   isFolder: boolean,
+ *   kind: "nom-block" | "vault-entry",
+ *   pending: boolean,
+ *   relativePath: string | null,
+ *   vaultGeneration: number,
+ * }} ActiveCutTarget
+ */
+
+/** @type {WeakMap<AppBaseRuntime, ActiveCutTarget>} */
+const ACTIVE_CUT_BY_RUNTIME = new WeakMap();
+
+/**
+ * Clears tracked active cut dimming state and removes `.is-clipboard-cut` across owned containers.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ */
+export function clearCutDimmingState(runtime) {
+    ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+    for (const container of runtime.ownedContainers ?? []) {
+        clearCutDimmingInContainer(container);
+    }
+}
 
 /**
  * Copies or cuts one vault file or folder entry onto the unified Shell clipboard.
@@ -88,6 +120,21 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
         types.splice(1, 0, "stratomicon/nom-entities");
     }
 
+    /** @type {ActiveCutTarget | null} */
+    let pendingCut = null;
+    if (effect === "cut") {
+        pendingCut = {
+            blockId: null,
+            clipboardId: null,
+            entityId: summary?.id ?? entry.entityId ?? null,
+            isFolder,
+            kind: "vault-entry",
+            pending: true,
+            relativePath: normalizedPath,
+            vaultGeneration: state.vaultGeneration,
+        };
+        ACTIVE_CUT_BY_RUNTIME.set(runtime, pendingCut);
+    }
     const written = await shell.clipboard.write({
         dataByType,
         effect,
@@ -99,6 +146,16 @@ export async function copyOrCutVaultEntry(runtime, controllers, entry, effect) {
         },
         types,
     });
+    if (pendingCut !== null && ACTIVE_CUT_BY_RUNTIME.get(runtime) === pendingCut) {
+        if (written === null || runtime.disposed) {
+            ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+            syncCutDimmingClasses(runtime, null);
+        } else {
+            pendingCut.clipboardId = typeof written.id === "string" ? written.id : null;
+            pendingCut.pending = false;
+            syncCutDimmingClasses(runtime, written);
+        }
+    }
     if (written !== null && !runtime.disposed) {
         const displayName = extractVaultFileName(normalizedPath) || normalizedPath;
         controllers.save.setNotice(
@@ -155,6 +212,21 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
         dataByType["text/plain"] = plainText;
         types.push("text/plain");
     }
+    /** @type {ActiveCutTarget | null} */
+    let pendingCut = null;
+    if (effect === "cut") {
+        pendingCut = {
+            blockId: sourceBlock.id,
+            clipboardId: null,
+            entityId: entity.id,
+            isFolder: false,
+            kind: "nom-block",
+            pending: true,
+            relativePath: null,
+            vaultGeneration: state.vaultGeneration,
+        };
+        ACTIVE_CUT_BY_RUNTIME.set(runtime, pendingCut);
+    }
     const written = await shell.clipboard.write({
         dataByType,
         effect,
@@ -165,6 +237,16 @@ export async function copyOrCutBlock(runtime, controllers, blockIndex, effect, p
         },
         types,
     });
+    if (pendingCut !== null && ACTIVE_CUT_BY_RUNTIME.get(runtime) === pendingCut) {
+        if (written === null || runtime.disposed) {
+            ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+            syncCutDimmingClasses(runtime, null);
+        } else {
+            pendingCut.clipboardId = typeof written.id === "string" ? written.id : null;
+            pendingCut.pending = false;
+            syncCutDimmingClasses(runtime, written);
+        }
+    }
     if (written !== null && !runtime.disposed) {
         controllers.save.setNotice(
             effect === "cut" ? "Cut block." : "Copied block.",
@@ -343,13 +425,19 @@ export async function insertBlocksIntoPane(runtime, controllers, paneId, rawBloc
     ) {
         return false;
     }
-    const entityDirective = pane.activeDetail.file.entity.directive;
+    const activeEntity = pane.activeDetail.file.entity;
     const allowedBlocks = [];
     for (const candidate of rawBlocks ?? []) {
         if (!candidate || typeof candidate !== "object" || typeof candidate.directive !== "string") {
             continue;
         }
-        if (findBlockRule(runtime.state.activeSchema, entityDirective, candidate.directive) === null) {
+        if (
+            findBlockRuleForEntityNode(
+                runtime.state.activeSchema,
+                activeEntity,
+                candidate.directive
+            ) === null
+        ) {
             continue;
         }
         if (Array.isArray(candidate.children) && !candidate.fields) {
@@ -380,7 +468,6 @@ export async function insertBlocksIntoPane(runtime, controllers, paneId, rawBloc
         controllers.save.setNotice("Block type is not allowed in this document.", "warn");
         return false;
     }
-    const activeEntity = pane.activeDetail.file.entity;
     const effectiveIndex =
         typeof insertIndex === "number" && Number.isFinite(insertIndex)
             ? Math.trunc(insertIndex)
@@ -865,6 +952,21 @@ export function registerAppDocsWindowClipboardTarget(runtime, controllers, pane)
     });
 }
 
+/**
+ * Re-applies active `.is-clipboard-cut` visual dimming classes inside `container` after a tree
+ * or block-card re-render so cut indicators remain visible until paste consumes or overwrites them.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {HTMLElement | null | undefined} container Rendered DOM container.
+ */
+export function syncCutDimmingForContainer(runtime, container) {
+    if (!container || typeof container.querySelectorAll !== "function") {
+        return;
+    }
+    const info = runtime.shell?.clipboard?.getInfo?.() ?? null;
+    const target = resolveActiveCutTarget(runtime, info);
+    applyCutDimmingToContainer(runtime, container, target);
+}
+
 async function handleCutBlockConsumed(runtime, controllers, event) {
     if (runtime.disposed || event?.sourcePluginId !== "app-docs") {
         return;
@@ -879,51 +981,124 @@ async function handleCutBlockConsumed(runtime, controllers, event) {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
-    for (const pane of runtime.getVisiblePanes()) {
-        if (pane.activeDetail?.file?.entity?.id === entityId) {
-            if (pane.rawMode && pane.dirty) {
-                return;
-            }
-            const blocks = pane.activeDetail.file.entity.blocks ?? [];
-            const idx = blocks.findIndex((block) => block.id === blockId);
-            if (idx >= 0) {
-                if (!canDeleteOrCutBlock(pane.activeDetail.file.entity, idx)) {
-                    return;
-                }
-                const nextFile = cloneNomFile(pane.activeDetail.file);
-                nextFile.entity.blocks = nextFile.entity.blocks.filter((_, i) => i !== idx);
-                if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
-                    return;
-                }
-                await controllers.save.saveStructuredEntity(
-                    nextFile,
-                    "Moved cut block.",
-                    null,
-                    pane.paneId
-                );
-            }
+    const matchingPanes = runtime
+        .getVisiblePanes()
+        .filter((candidate) => candidate.activeDetail?.file?.entity?.id === entityId);
+    if (matchingPanes.length > 0) {
+        if (
+            matchingPanes.some(
+                (candidate) =>
+                    candidate.rawMode && Boolean(controllers.save?.isRawDirty?.(candidate.paneId))
+            )
+        ) {
             return;
         }
+        const targetPane =
+            matchingPanes.find((candidate) => !candidate.rawMode) ?? matchingPanes[0];
+        if (!targetPane.rawMode) {
+            if (
+                targetPane.inlineTarget !== null &&
+                typeof controllers.inline?.ensureInlineCommitted === "function"
+            ) {
+                const committed = await controllers.inline.ensureInlineCommitted(targetPane.paneId);
+                if (!committed) {
+                    return;
+                }
+            } else if (
+                Boolean(controllers.save?.isStructuredDirty?.(targetPane.paneId)) &&
+                typeof controllers.inline?.commitInlineEdit === "function"
+            ) {
+                const committed = await controllers.inline.commitInlineEdit(targetPane.paneId);
+                if (!committed) {
+                    return;
+                }
+            } else if (runtime.state.inFlightSavePromise !== null) {
+                await controllers.save.waitForInFlightSave();
+            }
+            if (
+                runtime.disposed ||
+                runtime.state.vaultGeneration !== capturedGeneration ||
+                targetPane.activeDetail?.file?.entity?.id !== entityId
+            ) {
+                return;
+            }
+            if (
+                runtime
+                    .getVisiblePanes()
+                    .some(
+                        (candidate) =>
+                            candidate.activeDetail?.file?.entity?.id === entityId &&
+                            candidate.rawMode &&
+                            Boolean(controllers.save?.isRawDirty?.(candidate.paneId))
+                    )
+            ) {
+                return;
+            }
+        }
+        const liveFile = targetPane.activeDetail?.file ?? null;
+        if (liveFile === null) {
+            return;
+        }
+        const blocks = liveFile.entity.blocks ?? [];
+        const idx = blocks.findIndex((block) => block.id === blockId);
+        if (idx >= 0) {
+            if (!canDeleteOrCutBlock(liveFile.entity, idx)) {
+                return;
+            }
+            const nextFile = cloneNomFile(liveFile);
+            nextFile.entity.blocks = nextFile.entity.blocks.filter((_, i) => i !== idx);
+            if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                return;
+            }
+            await controllers.save.saveStructuredEntity(
+                nextFile,
+                "Moved cut block.",
+                null,
+                targetPane.paneId
+            );
+        }
+        return;
     }
-    // Source entity not currently open in any pane: re-check fixed policy before deleting via CoreApi.
+    // Source entity not currently open in any pane: fetch revision and re-check fixed policy before deleting via CoreApi.
     if (
         !runtime.disposed &&
         runtime.state.vaultGeneration === capturedGeneration &&
-        typeof runtime.transport?.deleteBlock === "function"
+        typeof runtime.transport?.deleteBlock === "function" &&
+        typeof runtime.transport?.getEntity === "function"
     ) {
         try {
-            if (typeof runtime.transport.getEntity === "function") {
-                const sourceDetail = await runtime.transport.getEntity(entityId);
-                if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
-                    return;
-                }
-                const sourceEntity = sourceDetail?.file?.entity ?? null;
-                const sourceIndex = sourceEntity?.blocks?.findIndex((block) => block.id === blockId) ?? -1;
-                if (sourceEntity === null || sourceIndex < 0 || !canDeleteOrCutBlock(sourceEntity, sourceIndex)) {
-                    return;
-                }
+            const sourceDetail = await runtime.transport.getEntity(entityId);
+            if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                return;
             }
-            await runtime.transport.deleteBlock({ blockId, entityId });
+            const expectedRevision =
+                typeof sourceDetail?.revision === "string" && sourceDetail.revision.length > 0
+                    ? sourceDetail.revision
+                    : null;
+            const sourceEntity = sourceDetail?.file?.entity ?? null;
+            const sourceIndex =
+                sourceEntity?.blocks?.findIndex((block) => block.id === blockId) ?? -1;
+            if (
+                expectedRevision === null ||
+                sourceEntity === null ||
+                sourceIndex < 0 ||
+                !canDeleteOrCutBlock(sourceEntity, sourceIndex)
+            ) {
+                return;
+            }
+            const deletedResult = await runtime.transport.deleteBlock({
+                blockId,
+                entityId,
+                expectedRevision,
+            });
+            if (
+                !runtime.disposed &&
+                runtime.state.vaultGeneration === capturedGeneration &&
+                typeof deletedResult?.revision === "string" &&
+                deletedResult.revision.length > 0
+            ) {
+                runtime.state.entityRevisions?.set(entityId, deletedResult.revision);
+            }
         } catch {
             // Ignore if block was already removed or entity deleted.
         }
@@ -931,18 +1106,135 @@ async function handleCutBlockConsumed(runtime, controllers, event) {
 }
 
 function syncCutDimmingClasses(runtime, info) {
-    for (const container of runtime.ownedContainers) {
-        if (typeof container?.querySelectorAll !== "function") {
-            continue;
+    const resolvedInfo = info ?? runtime.shell?.clipboard?.getInfo?.() ?? null;
+    const target = resolveActiveCutTarget(runtime, resolvedInfo);
+    for (const container of runtime.ownedContainers ?? []) {
+        applyCutDimmingToContainer(runtime, container, target);
+    }
+}
+
+function resolveActiveCutTarget(runtime, info) {
+    if (
+        runtime.disposed ||
+        !info?.hasContent ||
+        info.effect !== "cut" ||
+        info.sourcePluginId !== "app-docs"
+    ) {
+        ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+        return null;
+    }
+    const infoId = typeof info.id === "string" && info.id.length > 0 ? info.id : null;
+    const tracked = ACTIVE_CUT_BY_RUNTIME.get(runtime) ?? null;
+    if (tracked !== null) {
+        if (tracked.vaultGeneration !== runtime.state.vaultGeneration) {
+            ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+            return null;
         }
-        for (const el of container.querySelectorAll(".is-clipboard-cut")) {
-            el.classList?.remove("is-clipboard-cut");
+        if (tracked.pending && infoId !== null) {
+            tracked.clipboardId = infoId;
+            tracked.pending = false;
+        }
+        if (
+            tracked.clipboardId === null ||
+            infoId === null ||
+            tracked.clipboardId === infoId
+        ) {
+            return tracked;
+        }
+        ACTIVE_CUT_BY_RUNTIME.delete(runtime);
+    }
+    const meta = /** @type {Record<string, any> | null} */ (info.samePluginMeta ?? null);
+    if (!meta || typeof meta !== "object") {
+        return null;
+    }
+    if (meta.kind === "nom-block" && typeof meta.blockId === "string" && meta.blockId.length > 0) {
+        return {
+            blockId: meta.blockId,
+            clipboardId: infoId,
+            entityId: typeof meta.entityId === "string" ? meta.entityId : null,
+            isFolder: false,
+            kind: "nom-block",
+            pending: false,
+            relativePath: null,
+            vaultGeneration: runtime.state.vaultGeneration,
+        };
+    }
+    if (meta.kind === "vault-entry" && typeof meta.relativePath === "string") {
+        const normalized = normalizeVaultRelativePath(meta.relativePath);
+        if (normalized.length > 0) {
+            return {
+                blockId: null,
+                clipboardId: infoId,
+                entityId: typeof meta.entityId === "string" ? meta.entityId : null,
+                isFolder: Boolean(meta.isFolder),
+                kind: "vault-entry",
+                pending: false,
+                relativePath: normalized,
+                vaultGeneration: runtime.state.vaultGeneration,
+            };
         }
     }
-    if (!info?.hasContent || info.effect !== "cut" || info.sourcePluginId !== "app-docs") {
+    return null;
+}
+
+function clearCutDimmingInContainer(container) {
+    if (typeof container?.querySelectorAll !== "function") {
         return;
     }
-    // Lightweight dimming for cut items is driven via clipboard:changed on active containers.
+    for (const element of container.querySelectorAll(".is-clipboard-cut")) {
+        element.classList?.remove("is-clipboard-cut");
+    }
+}
+
+function applyCutDimmingToContainer(runtime, container, target) {
+    clearCutDimmingInContainer(container);
+    if (
+        !target ||
+        target.vaultGeneration !== runtime.state.vaultGeneration ||
+        typeof container?.querySelectorAll !== "function"
+    ) {
+        return;
+    }
+    if (target.kind === "vault-entry" && target.relativePath) {
+        if (target.isFolder) {
+            for (const element of container.querySelectorAll("[data-folder-path]")) {
+                const rawPath =
+                    element.getAttribute?.("data-folder-path") ?? element.dataset?.folderPath ?? "";
+                if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
+                    element.classList?.add("is-clipboard-cut");
+                }
+            }
+            return;
+        }
+        for (const element of container.querySelectorAll("[data-relative-path]")) {
+            const rawPath =
+                element.getAttribute?.("data-relative-path") ?? element.dataset?.relativePath ?? "";
+            if (normalizeVaultRelativePath(rawPath) === target.relativePath) {
+                element.classList?.add("is-clipboard-cut");
+            }
+        }
+        return;
+    }
+    if (target.kind === "nom-block" && target.blockId) {
+        for (const element of container.querySelectorAll("[data-block-id]")) {
+            const candidateBlockId =
+                element.getAttribute?.("data-block-id") ?? element.dataset?.blockId ?? "";
+            if (candidateBlockId !== target.blockId) {
+                continue;
+            }
+            if (target.entityId) {
+                const owningPane = runtime.resolvePaneForNode?.(element) ?? null;
+                if (
+                    owningPane !== null &&
+                    owningPane.activeDetail !== null &&
+                    owningPane.activeDetail.file.entity.id !== target.entityId
+                ) {
+                    continue;
+                }
+            }
+            element.classList?.add("is-clipboard-cut");
+        }
+    }
 }
 
 function formatInterlinksFromPayload(runtime, payload) {

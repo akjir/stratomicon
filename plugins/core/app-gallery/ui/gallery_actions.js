@@ -375,6 +375,7 @@ export async function pasteIntoGallery(deps, pane, explicitPayload = null) {
             const isCut = payload.effect === "cut";
             const workingPaths = new Set(deps.getAllVaultPaths());
             let changedCount = 0;
+            let failedCount = 0;
             /** @type {string | null} */
             let lastTarget = null;
             for (const entry of imageEntries) {
@@ -392,28 +393,59 @@ export async function pasteIntoGallery(deps, pane, explicitPayload = null) {
                         continue;
                     }
                     const targetPath = buildUniqueImportTargetPath(workingPaths, destFolder, fileName);
-                    const moved = await filesApi.moveVaultFile(entry.relativePath, targetPath);
-                    if (isStale()) {
-                        return none;
+                    try {
+                        const moved = await filesApi.moveVaultFile(entry.relativePath, targetPath);
+                        if (isStale()) {
+                            return none;
+                        }
+                        rekeyDimensions(dimensionsByPath, entry.relativePath, moved.newRelativePath);
+                        workingPaths.delete(entry.relativePath);
+                        workingPaths.add(moved.newRelativePath);
+                        lastTarget = moved.newRelativePath;
+                        changedCount += 1;
+                    } catch (error) {
+                        if (isStale()) {
+                            return none;
+                        }
+                        failedCount += 1;
+                        shell.notify(
+                            typeof error?.message === "string" && error.message.length > 0
+                                ? error.message
+                                : `Could not move ${fileName}.`,
+                            "error"
+                        );
                     }
-                    rekeyDimensions(dimensionsByPath, entry.relativePath, moved.newRelativePath);
-                    workingPaths.delete(entry.relativePath);
-                    workingPaths.add(moved.newRelativePath);
-                    lastTarget = moved.newRelativePath;
-                    changedCount += 1;
                 } else {
                     const targetPath = buildUniqueImportTargetPath(workingPaths, destFolder, fileName);
-                    const copied = await filesApi.copyVaultFile(entry.relativePath, targetPath);
-                    if (isStale()) {
-                        return none;
+                    try {
+                        const copied = await filesApi.copyVaultFile(entry.relativePath, targetPath);
+                        if (isStale()) {
+                            return none;
+                        }
+                        workingPaths.add(copied.relativePath);
+                        lastTarget = copied.relativePath;
+                        changedCount += 1;
+                    } catch (error) {
+                        if (isStale()) {
+                            return none;
+                        }
+                        failedCount += 1;
+                        shell.notify(
+                            typeof error?.message === "string" && error.message.length > 0
+                                ? error.message
+                                : `Could not copy ${fileName}.`,
+                            "error"
+                        );
                     }
-                    workingPaths.add(copied.relativePath);
-                    lastTarget = copied.relativePath;
-                    changedCount += 1;
                 }
             }
             if (changedCount > 0) {
-                if (explicitPayload === null && isCut && typeof shell.clipboard?.consumeCut === "function") {
+                const consumeCut = isCut && failedCount === 0;
+                if (
+                    explicitPayload === null &&
+                    consumeCut &&
+                    typeof shell.clipboard?.consumeCut === "function"
+                ) {
                     shell.clipboard.consumeCut(payload.id);
                 }
                 pane.selectedPath = lastTarget;
@@ -433,7 +465,7 @@ export async function pasteIntoGallery(deps, pane, explicitPayload = null) {
                 }
                 return {
                     accepted: true,
-                    consumeCut: isCut,
+                    consumeCut,
                     effect: isCut ? "cut" : "copy",
                 };
             }

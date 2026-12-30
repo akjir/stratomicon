@@ -968,3 +968,29 @@ fn desktop_clipboard_state_write_files_rejects_empty_oversized_and_missing_paths
     state.cleanup();
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn resolve_windows_default_open_target_simplifies_safe_short_verbatim_paths_only() {
+    assert_eq!(
+        resolve_windows_default_open_target(Path::new(r"\\?\C:\Users\Alice\paper.pdf")),
+        r"C:\Users\Alice\paper.pdf"
+    );
+    assert_eq!(
+        resolve_windows_default_open_target(Path::new(r"\\?\UNC\server\share\paper.pdf")),
+        r"\\server\share\paper.pdf"
+    );
+
+    let long_verbatim = format!(r"\\?\C:\{}\paper.pdf", "a".repeat(260));
+    assert_eq!(
+        resolve_windows_default_open_target(Path::new(&long_verbatim)),
+        long_verbatim
+    );
+    assert_eq!(
+        resolve_windows_default_open_target(Path::new(r"\\?\C:\Users\..\secret.pdf")),
+        r"\\?\C:\Users\..\secret.pdf"
+    );
+    assert_eq!(
+        resolve_windows_default_open_target(Path::new("/tmp/paper.pdf")),
+        "/tmp/paper.pdf"
+    );
+}

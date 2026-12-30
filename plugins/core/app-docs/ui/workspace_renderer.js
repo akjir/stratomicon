@@ -5,7 +5,7 @@
  * Per-window viewport rendering for `.nom` Display/Raw views, document header chrome, and vault file panes.
  */
 
-import { copyOrCutBlock } from "./clipboard_actions.js";
+import { copyOrCutBlock, syncCutDimmingForContainer } from "./clipboard_actions.js";
 import { renderDisplayWorkspace } from "./display_view.js";
 import { DOCUMENT_EVENTS } from "./document_state_machine.js";
 import {
@@ -659,6 +659,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
             pane.activeDisplayView = displayHandle;
             pane.displayRenderPromise = displayHandle.ready;
             pane.renderedDisplayEntityId = detail.file.entity.id;
+            syncCutDimmingForContainer(runtime, viewport.displayBlocks);
             if (optionsObject.focusInlineTarget && displayHandle.focusTarget !== null) {
                 focusAndPlaceCaret(displayHandle.focusTarget, { preventScroll: true });
             }
@@ -666,6 +667,7 @@ function renderActiveWorkspace(runtime, controllers, paneId, optionsObject = {})
                 if (isStale()) {
                     return;
                 }
+                syncCutDimmingForContainer(runtime, viewport.displayBlocks);
                 if (viewport.displayBlocks?.style && viewport.displayBlocks.style.minHeight) {
                     viewport.displayBlocks.style.minHeight = "";
                 }

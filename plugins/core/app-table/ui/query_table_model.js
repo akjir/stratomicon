@@ -95,6 +95,7 @@ const SORTABLE_BUILTIN_MAP = new Map([
  *   field: string,
  *   fieldRef: string,
  *   op: FieldFilterOp,
+ *   valueKinds?: Array<"bare" | "quoted">,
  *   values: Array<string>,
  * }} QueryTableFilter
  * @typedef {{
@@ -425,14 +426,19 @@ export function parseQueryTableBlock(block, options = {}) {
                 const op = QUERY_FILTER_OP_SET.has(/** @type {FieldFilterOp} */ (rawOp))
                     ? /** @type {FieldFilterOp} */ (rawOp)
                     : "eq";
-                const values = args
-                    .slice(2)
-                    .map((arg) => (typeof arg?.value === "string" ? arg.value : ""));
+                const valueArgs = args.slice(2);
+                const values = valueArgs.map((arg) =>
+                    typeof arg?.value === "string" ? arg.value : ""
+                );
+                const valueKinds = valueArgs.map((arg) =>
+                    arg?.kind === "quoted" ? "quoted" : "bare"
+                );
                 spec.filters.push({
                     blockDirective: parsedRef.blockDirective,
                     field: parsedRef.field,
                     fieldRef: parsedRef.fieldRef,
                     op,
+                    valueKinds,
                     values,
                 });
                 break;
@@ -657,13 +663,18 @@ export function serializeQueryTableBlock(originalBlock, spec) {
         /** @type {Array<NomArgToken>} */
         const args = [toScalarToken(ref), { kind: "bare", value: filter.op }];
         if (filter.op !== "exists" && filter.op !== "missing") {
-            const values = filter.op === "in" ? filter.values.slice(0, 16) : filter.values.slice(0, 1);
-            for (const rawValue of values) {
-                const cleaned = sanitizeTableText(rawValue, 1024);
+            const limit = filter.op === "in" ? Math.min(16, filter.values.length) : Math.min(1, filter.values.length);
+            for (let valueIndex = 0; valueIndex < limit; valueIndex += 1) {
+                const cleaned = sanitizeTableText(filter.values[valueIndex], 1024);
+                const valueKind = filter.valueKinds?.[valueIndex] === "quoted" ? "quoted" : "bare";
                 if (filter.op === "in" && cleaned.length === 0) {
                     continue;
                 }
-                args.push(toFilterValueToken(cleaned));
+                args.push(
+                    valueKind === "quoted"
+                        ? { kind: "quoted", value: cleaned }
+                        : toFilterValueToken(cleaned)
+                );
             }
         }
         nextChildren.push({ arguments: args, kind: "field", name: "where" });
@@ -886,6 +897,24 @@ function compileDeclarativeBaseFilter(baseFilter, target) {
 }
 
 /**
+ * Compiles `in`-list entries honoring quoted provenance and coercing unquoted items only when
+ * every item shares a single scalar type category (`boolean`, `number`, or `string`).
+ * @param {Array<{ kind: "bare" | "quoted", value: string }>} entries Normalized `in` entries.
+ * @returns {Array<QueryValue>}
+ */
+function compileInFilterValues(entries) {
+    if (entries.some((entry) => entry.kind === "quoted")) {
+        return entries.map((entry) => entry.value);
+    }
+    const coerced = entries.map((entry) => coerceFilterScalar(entry.value));
+    const firstCategory = getQueryValueCategory(coerced[0]);
+    const isHomogeneous = coerced.every(
+        (candidate) => getQueryValueCategory(candidate) === firstCategory
+    );
+    return isHomogeneous ? coerced : entries.map((entry) => entry.value);
+}
+
+/**
  * Converts one `where` clause into a Step 14 `QueryFilter::Field` (recording warnings on invalid specs).
  * @param {QueryTableFilter} filter Clause to compile.
  * @param {"blocks" | "entities"} target Active query target.
@@ -915,14 +944,22 @@ function compileWhereFilter(filter, target, warnings) {
         return mapped;
     }
     if (filter.op === "in") {
-        const cleanedValues = filter.values
-            .map((item) => item.trim())
-            .filter((item) => item.length > 0);
-        if (cleanedValues.length === 0) {
+        /** @type {Array<{ kind: "bare" | "quoted", value: string }>} */
+        const entries = [];
+        for (let index = 0; index < filter.values.length; index += 1) {
+            const rawItem = filter.values[index];
+            const kind = filter.valueKinds?.[index] === "quoted" ? "quoted" : "bare";
+            const normalizedItem = kind === "quoted" ? rawItem : rawItem.trim();
+            if (normalizedItem.trim().length === 0) {
+                continue;
+            }
+            entries.push({ kind, value: normalizedItem });
+        }
+        if (entries.length === 0) {
             warnings.push(`Filter "${filter.fieldRef} in" requires at least one value.`);
             return null;
         }
-        mapped.values = cleanedValues.map(coerceFilterScalar);
+        mapped.values = compileInFilterValues(entries);
         return mapped;
     }
     const rawScalar = filter.values[0] ?? "";
@@ -934,7 +971,8 @@ function compileWhereFilter(filter, target, warnings) {
         mapped.value = rawScalar;
         return mapped;
     }
-    mapped.value = coerceFilterScalar(rawScalar);
+    const scalarKind = filter.valueKinds?.[0] === "quoted" ? "quoted" : "bare";
+    mapped.value = scalarKind === "quoted" ? rawScalar : coerceFilterScalar(rawScalar);
     return mapped;
 }
 
@@ -990,6 +1028,21 @@ function formatExtractedValues(values) {
         rawValues: values,
         text: values.join(", "),
     };
+}
+
+/**
+ * Classifies one compiled `QueryValue` scalar into its `stratomicon-core` homogeneity category.
+ * @param {QueryValue} value Candidate scalar value.
+ * @returns {"boolean" | "number" | "string"}
+ */
+function getQueryValueCategory(value) {
+    if (typeof value === "boolean") {
+        return "boolean";
+    }
+    if (typeof value === "number") {
+        return "number";
+    }
+    return "string";
 }
 
 /**

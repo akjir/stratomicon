@@ -116,6 +116,7 @@ export function subscribeHttpCoreEvents(parameters) {
                 void connect();
             }
         }, delayMs);
+        /** @type {{ unref?: () => void } | null} */ (state.retryTimerId)?.unref?.();
     };
 
     const connect = async () => {
@@ -137,7 +138,7 @@ export function subscribeHttpCoreEvents(parameters) {
                 method: "GET",
                 signal: controller.signal,
             });
-            if (!state.active) {
+            if (!state.active || state.abortController !== controller) {
                 cancelReadableBody(response?.body);
                 return;
             }
@@ -150,7 +151,7 @@ export function subscribeHttpCoreEvents(parameters) {
             state.activeReader = reader;
             state.retryAttempt = 0;
             reportConnectionState("connected");
-            if (!state.active) {
+            if (!state.active || state.abortController !== controller) {
                 return;
             }
 
@@ -168,19 +169,21 @@ export function subscribeHttpCoreEvents(parameters) {
             const stayedBounded = await readBoundedSseStream(
                 reader,
                 controller,
-                () => state.active,
+                () => state.active && state.abortController === controller,
                 deliverEnvelope
             );
-            if (!stayedBounded) {
+            if (!stayedBounded && state.abortController === controller) {
                 state.retryAttempt = Math.min(state.retryAttempt + 1, 10);
             }
         } catch {
             // Reconnect cleanly after transient stream or abort errors unless disposed.
         } finally {
-            state.activeReader = null;
-            state.abortController = null;
-            if (state.active) {
-                scheduleReconnect();
+            if (state.abortController === controller) {
+                state.activeReader = null;
+                state.abortController = null;
+                if (state.active) {
+                    scheduleReconnect();
+                }
             }
         }
     };
@@ -203,10 +206,17 @@ export function subscribeHttpCoreEvents(parameters) {
             clearTimeout(state.retryTimerId);
             state.retryTimerId = null;
         }
-        state.retryAttempt = 0;
-        if (state.abortController === null) {
-            void connect();
+        if (state.activeReader !== null && typeof state.activeReader.cancel === "function") {
+            void state.activeReader.cancel().catch(() => {});
+            state.activeReader = null;
         }
+        if (state.abortController !== null) {
+            const staleController = state.abortController;
+            state.abortController = null;
+            staleController.abort();
+        }
+        state.retryAttempt = 0;
+        void connect();
     };
     return dispose;
 }

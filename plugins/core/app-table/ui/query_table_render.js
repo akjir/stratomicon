@@ -92,6 +92,33 @@ export function isIndexDegradedError(error) {
 }
 
 /**
+ * Returns true when `error` indicates a stale, malformed, or out-of-range pagination cursor.
+ * @param {unknown} error Caught error.
+ * @returns {boolean}
+ */
+export function isInvalidCursorError(error) {
+    if (!error || typeof error !== "object") {
+        return false;
+    }
+    const record = /** @type {Record<string, unknown>} */ (error);
+    const code = typeof record.code === "string" ? record.code.trim().toLowerCase() : "";
+    if (code === "invalid_cursor" || code === "cursor_invalid" || code === "expired_cursor") {
+        return true;
+    }
+    const message = typeof record.message === "string" ? record.message.toLowerCase() : "";
+    if (!message.includes("cursor")) {
+        return false;
+    }
+    return (
+        code === "" ||
+        code === "invalid_query" ||
+        code === "invalid_identifier" ||
+        code === "bad_request" ||
+        record.status === 400
+    );
+}
+
+/**
  * Returns true when two `QuerySort` clauses target the same key, field, and block directive.
  * @param {QuerySort | null} left First clause.
  * @param {QuerySort | null} right Second clause.

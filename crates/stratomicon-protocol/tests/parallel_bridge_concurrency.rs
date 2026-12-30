@@ -19,12 +19,14 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use stratomicon_core::{
-        CoreError, CoreEvent, IndexHealthStatus, MutationSource, Revision, RuntimeMode,
+        CoreError, CoreEvent, IndexHealthStatus, MutationSource, OsThumbnailBackend,
+        OsThumbnailOutcome, OsThumbnailRequest, Revision, RuntimeMode,
     };
     use stratomicon_protocol::{
-        ConditionalBinaryResponse, ConfigureWebDavSyncRequestDto, CoreBridge, CoreBridgeError,
-        CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto,
-        NomFieldDto, OpenedVaultFileDto, VaultFileFilterDto, WebDavSyncModeDto,
+        ConditionalBinaryResponse, ConditionalThumbnailResponse, ConfigureWebDavSyncRequestDto,
+        CoreBridge, CoreBridgeError, CreateEntityRequestDto, EntityFilterDto, NomArgTokenDto,
+        NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto, VaultFileFilterDto,
+        WebDavSyncModeDto,
     };
 
     static TEST_VAULT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -902,5 +904,279 @@ mod tests {
 
         let _ = bridge.close_vault();
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn repair_index_force_rebuild_and_degraded_escalation_run_staging_off_core_mutex() {
+        let vault_root = unique_temp_vault("repair-off-lock");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        let vault_path_text = vault_root.to_string_lossy().into_owned();
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("configure core plugins");
+        bridge
+            .open_vault(&vault_path_text, false)
+            .expect("open vault");
+        for index in 0..25usize {
+            let _ = create_doc(
+                &bridge,
+                &format!("notes/Doc_{index:02}.nom"),
+                &format!("Document {index} body for off-lock repair test."),
+            );
+        }
+        let _ = bridge.reset_lock_telemetry();
+
+        let (rebuilding_tx, rebuilding_rx) = mpsc::channel();
+        let notified = Arc::new(AtomicBool::new(false));
+        let _subscription = bridge
+            .subscribe_events(Arc::new(move |envelope| {
+                if matches!(
+                    &envelope.event,
+                    CoreEvent::IndexHealthChanged { health }
+                        if health.status == IndexHealthStatus::Rebuilding
+                ) && !notified.swap(true, Ordering::AcqRel)
+                {
+                    let _ = rebuilding_tx.send(());
+                }
+            }))
+            .expect("subscribe");
+
+        let repair_bridge = bridge.clone();
+        let repair_handle = thread::spawn(move || repair_bridge.repair_index(true));
+
+        rebuilding_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repair_index(true) must emit Rebuilding via begin_index_rebuild");
+
+        // Concurrent write executes cleanly while off-lock staging runs (or immediately around swap)
+        // and must be preserved in the final committed index.
+        let concurrent_id = create_doc(
+            &bridge,
+            "notes/ConcurrentDuringRepair.nom",
+            "Created while repair_index(true) runs off-lock.",
+        );
+        let repair_report = repair_handle
+            .join()
+            .expect("join repair_index(true) thread")
+            .expect("repair_index(true) must succeed");
+        assert_eq!(repair_report.action, "full_rebuild");
+        assert_eq!(repair_report.health.status, "current");
+
+        let all_entities = bridge
+            .list_entities(EntityFilterDto::default())
+            .expect("list_entities after force repair");
+        assert_eq!(all_entities.len(), 26);
+        assert!(all_entities.iter().any(|entity| entity.id == concurrent_id));
+
+        let force_telemetry = bridge.lock_telemetry_snapshot();
+        assert!(
+            force_telemetry
+                .operations
+                .iter()
+                .any(|entry| entry.operation == "commit_index_rebuild"),
+            "repair_index(true) must commit through off-lock staging: {:?}",
+            force_telemetry.operations
+        );
+
+        // Verify repair_index(false) on a Degraded vault also escalates to off-lock staging.
+        let _ = bridge.close_vault().expect("close vault");
+        let database_path = vault_root.join(".stratomicon").join("index.sqlite3");
+        let _ = fs::remove_file(&database_path);
+        fs::create_dir_all(&database_path).expect("obstruct index.sqlite3");
+        let degraded = bridge
+            .open_vault(&vault_path_text, false)
+            .expect("open degraded vault");
+        assert_eq!(degraded.index_health.status, "degraded");
+        fs::remove_dir_all(&database_path).expect("clear obstruction");
+        let _ = bridge.reset_lock_telemetry();
+
+        let recovered = bridge
+            .repair_index(false)
+            .expect("repair_index(false) must recover degraded vault off-lock");
+        assert_eq!(recovered.action, "full_rebuild");
+        assert_eq!(recovered.health.status, "current");
+        assert_eq!(recovered.stats.entity_count, 26);
+
+        let degraded_telemetry = bridge.lock_telemetry_snapshot();
+        assert!(
+            degraded_telemetry
+                .operations
+                .iter()
+                .any(|entry| entry.operation == "commit_index_rebuild"),
+            "degraded repair_index(false) must commit through off-lock staging: {:?}",
+            degraded_telemetry.operations
+        );
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    const VALID_1X1_PNG_BYTES: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    const VALID_2X1_PNG_BYTES: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 248, 15, 129, 0,
+        15, 249, 3, 253, 216, 57, 113, 65, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    struct CountingThumbnailBackend {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl OsThumbnailBackend for CountingThumbnailBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:counting"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            if request.mime_type != "image/png" {
+                return Ok(OsThumbnailOutcome::Unsupported);
+            }
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            fs::write(&request.output_path, VALID_1X1_PNG_BYTES).map_err(CoreError::Io)?;
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:counting".to_owned(),
+                source_height: Some(1),
+                source_width: Some(1),
+            })
+        }
+    }
+
+    #[test]
+    fn resolve_vault_thumbnail_conditional_short_circuits_304_before_cache_read_or_generation() {
+        let vault_root = unique_temp_vault("thumb-304-fastpath");
+        let cache_root = unique_temp_vault("thumb-304-cache");
+        fs::create_dir_all(&vault_root).expect("create vault dir");
+        fs::create_dir_all(&cache_root).expect("create cache dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let calls = Arc::new(AtomicU64::new(0));
+        {
+            let core = bridge.lock_core().expect("lock core");
+            let runtime = core.thumbnail_runtime();
+            runtime.set_cache_root(cache_root.clone());
+            runtime.set_os_backend(Arc::new(CountingThumbnailBackend {
+                calls: Arc::clone(&calls),
+            }));
+        }
+        bridge
+            .open_vault(vault_root.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        fs::write(vault_root.join("sample.png"), VALID_1X1_PNG_BYTES).expect("write sample.png");
+        fs::write(vault_root.join("plain.txt"), b"not an image").expect("write plain.txt");
+
+        let first = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", None)
+            .expect("initial thumbnail generation");
+        let etag = match first {
+            ConditionalThumbnailResponse::Ready(artifact) => artifact.etag,
+            other => {
+                assert!(
+                    matches!(other, ConditionalThumbnailResponse::Ready(_)),
+                    "expected Ready thumbnail, got {other:?}"
+                );
+                String::new()
+            }
+        };
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bridge
+                .get_thumbnail_cache_stats()
+                .expect("cache stats after generate")
+                .total_entries,
+            1
+        );
+
+        // Conditional request with matching ETag returns 304 without calling provider.
+        let cached_hit = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", Some(&etag))
+            .expect("conditional 304 with populated cache");
+        assert_eq!(
+            cached_hit,
+            ConditionalThumbnailResponse::NotModified { etag: etag.clone() }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Clearing disk cache proves 304 short-circuits BEFORE cache reads or provider generation.
+        let cleared = bridge.clear_thumbnail_cache().expect("clear cache");
+        assert_eq!(cleared.removed_entries, 1);
+        assert_eq!(
+            bridge
+                .get_thumbnail_cache_stats()
+                .expect("cache stats after clear")
+                .total_entries,
+            0
+        );
+
+        let cold_hit = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", Some(&etag))
+            .expect("conditional 304 with empty disk cache");
+        assert_eq!(
+            cold_hit,
+            ConditionalThumbnailResponse::NotModified { etag: etag.clone() }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            bridge
+                .get_thumbnail_cache_stats()
+                .expect("cache must remain empty after 304 short-circuit")
+                .total_entries,
+            0
+        );
+
+        // Weak ETag variant also matches via RFC 9110 weak comparison without invoking provider.
+        let weak_etag = format!("W/{etag}");
+        let weak_hit = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", Some(&weak_etag))
+            .expect("conditional 304 with weak ETag");
+        assert_eq!(
+            weak_hit,
+            ConditionalThumbnailResponse::NotModified { etag: etag.clone() }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Wildcard If-None-Match on an unsupported file must fall through and return Unsupported.
+        let unsupported = bridge
+            .resolve_vault_thumbnail_conditional("plain.txt", "sm", Some("*"))
+            .expect("wildcard on unsupported file");
+        assert!(
+            matches!(
+                unsupported,
+                ConditionalThumbnailResponse::Unsupported { .. }
+            ),
+            "wildcard If-None-Match on unsupported file must not return NotModified: {unsupported:?}"
+        );
+
+        // Changing source bytes invalidates deterministic ETag and regenerates thumbnail.
+        fs::write(vault_root.join("sample.png"), VALID_2X1_PNG_BYTES)
+            .expect("overwrite sample.png with distinct size");
+        let regenerated = bridge
+            .resolve_vault_thumbnail_conditional("sample.png", "sm", Some(&etag))
+            .expect("stale ETag after source mutation");
+        match regenerated {
+            ConditionalThumbnailResponse::Ready(artifact) => {
+                assert_ne!(artifact.etag, etag);
+            }
+            other => {
+                assert!(
+                    matches!(other, ConditionalThumbnailResponse::Ready(_)),
+                    "expected Ready after file change, got {other:?}"
+                );
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_root);
+        let _ = fs::remove_dir_all(&cache_root);
     }
 }

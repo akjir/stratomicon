@@ -252,6 +252,11 @@
     color: var(--text);
 }
 
+.tile-win-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .tile-win-btn[aria-pressed="true"] {
     background: var(--accent-soft);
     color: var(--accent);
@@ -371,7 +376,7 @@
     position: absolute;
     inset: 0;
     z-index: 9;
-    background: rgba(0, 0, 0, 0.34);
+    background: var(--scrim);
 }
 
 .tile-drawer-tabs {

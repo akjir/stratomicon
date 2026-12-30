@@ -302,6 +302,7 @@ export async function mountPluginHostView(container, openedFile, options) {
             syncRules: openedFile.syncRules ?? null,
             thumbnails: createScopedPluginThumbnailsApi(options.transport, targetPlugin, {
                 globalObject,
+                signal: mountAbortController.signal,
             }),
             transport: scopedTransport,
             ui: STRATOMICON_UI,

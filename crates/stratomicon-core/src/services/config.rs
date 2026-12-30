@@ -517,7 +517,7 @@ impl ConfigService {
     ) -> Result<BTreeMap<String, ConfigValue>, CoreError> {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
-        if self.resolve_write_target_vault_local(plugins, scope, tier, key)? {
+        if self.resolve_write_target_vault_local(plugins, plugin_id, scope, tier, key)? {
             let _ = self.store.remove_vault_local_option(scope, key)?;
         } else {
             let _ = self.store.remove_option(scope, key)?;
@@ -546,7 +546,7 @@ impl ConfigService {
         plugins.require_permission(plugin_id, PluginPermission::ConfigWrite)?;
         ensure_writable_plugin_config_scope(plugins, plugin_id, scope)?;
         let enforce_external_quota = !plugins.is_core_plugin(plugin_id);
-        if self.resolve_write_target_vault_local(plugins, scope, tier, key)? {
+        if self.resolve_write_target_vault_local(plugins, plugin_id, scope, tier, key)? {
             let _ = self.store.set_vault_local_option_with_quota(
                 scope,
                 key,
@@ -801,10 +801,11 @@ impl ConfigService {
     }
 
     /// Resolves whether a write/remove with optional explicit `tier` targets `vault_local`,
-    /// enforcing manifest `tier_policy device_only` boundaries for plugin config sections.
+    /// enforcing manifest `tier_policy device_only` boundaries for both plugin and Core module scopes.
     fn resolve_write_target_vault_local(
         &self,
         plugins: &PluginRegistry,
+        plugin_id: &str,
         scope: &ConfigScope,
         tier: Option<ConfigTier>,
         key: &str,
@@ -816,11 +817,20 @@ impl ConfigService {
             Some(ConfigTier::VaultShared) => return Err(CoreError::ConfigScopeForbidden),
         };
         if targets_vault_local {
-            if let ConfigScope::Plugin(target_plugin_id) = scope {
-                if plugins.plugin_config_tier_policy(target_plugin_id, "config")
-                    == ConfigTierPolicy::DeviceOnly
-                {
-                    return Err(CoreError::ConfigScopeForbidden);
+            match scope {
+                ConfigScope::Plugin(target_plugin_id) => {
+                    if plugins.plugin_config_tier_policy(target_plugin_id, "config")
+                        == ConfigTierPolicy::DeviceOnly
+                    {
+                        return Err(CoreError::ConfigScopeForbidden);
+                    }
+                }
+                ConfigScope::Module(module_name) => {
+                    if plugins.plugin_config_tier_policy(plugin_id, module_name)
+                        == ConfigTierPolicy::DeviceOnly
+                    {
+                        return Err(CoreError::ConfigScopeForbidden);
+                    }
                 }
             }
         }
@@ -1222,6 +1232,82 @@ plugin 6lNkSvC001 2026-12-27T00:00:00Z {
         assert!(matches!(
             service.set_link_handler(&registry, "ftp", "external", &mut sink),
             Err(CoreError::UnsupportedLinkHandlerTarget)
+        ));
+    }
+
+    #[test]
+    fn resolve_write_target_enforces_manifest_device_only_policy_for_module_scopes() {
+        use stratomicon_plugin::{parse_plugin_manifest, PluginOrigin, PluginTrustPolicy};
+
+        let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+        let manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 6mOdTiEr01 2026-12-27T00:00:00Z {
+    plugin_spec 0.4.0
+    id app-editor-locked
+    name "Locked editor"
+    version 0.1.0
+    origin core
+    permissions config:read config:write
+    config_modules editor
+
+    config_section cfg-editor 2026-12-27T00:00:00Z {
+        section editor
+        tier_policy device_only
+    }
+}
+"#,
+        )
+        .expect("parse core plugin manifest");
+        registry
+            .register_plugin(manifest, PluginOrigin::Core, None, None)
+            .expect("register core plugin");
+
+        let mut service = ConfigService::new();
+        let mut events = crate::events::EventBus::new();
+        let mut log_store = crate::logging::LogStore::new();
+        let mut sink = EventLogSink::new(&mut events, &mut log_store, 1, crate::MutationSource::Ui);
+        service.attach_vault_local("8pQr2mK4nV", None, &mut sink);
+
+        let editor_scope = ConfigScope::module("editor").expect("editor scope");
+        // Writing to Device tier succeeds.
+        let device_section = service
+            .plugin_set_option_quiet_in_tier(
+                &registry,
+                "app-editor-locked",
+                &editor_scope,
+                Some(ConfigTier::Device),
+                "tab_width",
+                ConfigValue::Integer(4),
+            )
+            .expect("device write to device_only module must succeed");
+        assert_eq!(
+            device_section.get("tab_width"),
+            Some(&ConfigValue::Integer(4))
+        );
+
+        // Writing or removing in VaultLocal tier must fail with ConfigScopeForbidden.
+        assert!(matches!(
+            service.plugin_set_option_quiet_in_tier(
+                &registry,
+                "app-editor-locked",
+                &editor_scope,
+                Some(ConfigTier::VaultLocal),
+                "tab_width",
+                ConfigValue::Integer(2),
+            ),
+            Err(CoreError::ConfigScopeForbidden)
+        ));
+        assert!(matches!(
+            service.plugin_remove_option_quiet_in_tier(
+                &registry,
+                "app-editor-locked",
+                &editor_scope,
+                Some(ConfigTier::VaultLocal),
+                "tab_width",
+            ),
+            Err(CoreError::ConfigScopeForbidden)
         ));
     }
 }

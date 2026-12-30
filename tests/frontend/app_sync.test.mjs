@@ -411,3 +411,387 @@ test("app-sync conflict pill and app-sync:open-conflicts open Conflict Center vi
         abortController.abort();
     }
 });
+
+function createDeferred() {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+        resolve = res;
+        reject = rej;
+    });
+    return { promise, reject, resolve };
+}
+
+test("app-sync settings resets clearStoredCredentials on password input, filters core:config:changed, protects dirty/focused inputs, and guards configGeneration races", async () => {
+    const harness = createAppSyncHarness();
+    let getConfigCalls = 0;
+    let getStatusCalls = 0;
+    /** @type {Array<{ resolve: (value: any) => void }>} */
+    const deferredConfigs = [];
+    let deferNextConfig = false;
+
+    const origGetConfig = harness.transport.getWebdavSyncConfig.bind(harness.transport);
+    harness.transport.getWebdavSyncConfig = async () => {
+        getConfigCalls += 1;
+        if (deferNextConfig) {
+            deferNextConfig = false;
+            return await new Promise((resolve) => deferredConfigs.push({ resolve }));
+        }
+        return origGetConfig();
+    };
+    const origGetStatus = harness.transport.getSyncStatus.bind(harness.transport);
+    harness.transport.getSyncStatus = async () => {
+        getStatusCalls += 1;
+        return origGetStatus();
+    };
+
+    const abortController = new AbortController();
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+
+    try {
+        const settingsHost = harness.documentObject.createElement("div");
+        const unmountSettings = harness.getSettingsRegistration().mount(settingsHost);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const urlInput = settingsHost.querySelector('[data-sync-field="url"]');
+        const passwordInput = settingsHost.querySelector('[data-sync-field="password"]');
+        const clearBtn = settingsHost.querySelector('[data-sync-action="clear-credentials"]');
+        const saveBtn = settingsHost.querySelector('[data-sync-action="save-config"]');
+        assert.ok(urlInput !== null && passwordInput !== null && clearBtn !== null && saveBtn !== null);
+
+        // 1. Click Clear stored credentials, then type a new password -> must send password and NOT clearCredentials.
+        clearBtn.click();
+        assert.ok(settingsHost.textContent.includes("will be removed"));
+        passwordInput.value = "replacement-secret";
+        passwordInput.dispatchEvent({ type: "input" });
+        assert.equal(
+            settingsHost.textContent.includes("will be removed"),
+            false,
+            "typing a new password must update credentialsStatus away from removal warning"
+        );
+        saveBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(harness.state.savedConfigs.length, 1);
+        assert.equal(harness.state.savedConfigs[0].password, "replacement-secret");
+        assert.equal(
+            harness.state.savedConfigs[0].clearCredentials,
+            undefined,
+            "entering a new password after clicking Clear must not send clearCredentials"
+        );
+
+        // 2. Unrelated core:config:changed scope must NOT trigger status/config refresh.
+        const statusCallsBefore = getStatusCalls;
+        const configCallsBefore = getConfigCalls;
+        harness.shell.emit("core:config:changed", {
+            event: { keys: ["theme"], scope: { kind: "module", name: "global" } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(getStatusCalls, statusCallsBefore);
+        assert.equal(getConfigCalls, configCallsBefore);
+
+        // 3. Background sync config refresh skips overwriting dirty or focused form inputs.
+        urlInput.value = "https://draft.example.com/dav";
+        urlInput.dispatchEvent({ type: "input" });
+        harness.shell.emit("core:config:changed", {
+            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(getConfigCalls, configCallsBefore + 1);
+        assert.equal(
+            urlInput.value,
+            "https://draft.example.com/dav",
+            "background refresh must not overwrite dirty form input"
+        );
+
+        // Save resets dirty; focusing urlInput still protects it from background refresh.
+        saveBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        harness.state.config.url = "https://remote-changed.example.com/dav";
+        harness.documentObject.activeElement = urlInput;
+        harness.shell.emit("core:config:changed", {
+            event: { keys: [], scope: { kind: "module", name: "global" } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            urlInput.value,
+            "https://draft.example.com/dav",
+            "background refresh must not overwrite currently focused form input"
+        );
+        harness.documentObject.activeElement = null;
+
+        // 4. Shared configGeneration drops stale refresh() resolving after handleSaveConfig().
+        deferNextConfig = true;
+        harness.shell.emit("core:config:changed", {
+            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(deferredConfigs.length, 1);
+
+        urlInput.value = "https://saved-newest.example.com/dav";
+        urlInput.dispatchEvent({ type: "input" });
+        saveBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(urlInput.value, "https://saved-newest.example.com/dav");
+
+        // Now resolve the stale in-flight refresh with an old URL -> must be ignored!
+        deferredConfigs.shift().resolve({
+            ...harness.state.config,
+            url: "https://stale-old.example.com/dav",
+        });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            urlInput.value,
+            "https://saved-newest.example.com/dav",
+            "stale refresh() resolving after save must not overwrite newly saved config"
+        );
+
+        unmountSettings();
+    } finally {
+        activated.dispose();
+        abortController.abort();
+    }
+});
+
+test("app-sync monotonic dialogGeneration, conflictsGeneration, and statusGeneration prevent stale IPC dialog reopens, conflict hijacks, resurrections, and syncInProgress clobbering", async () => {
+    const conflictA = {
+        conflictId: "conf-a",
+        detail: "Conflict A",
+        detectedAt: "2026-12-25T10:02:00Z",
+        entityId: "EntityA001",
+        kind: "block_content_conflict",
+        localPath: null,
+        localRevision: "sha256:localA",
+        relativePath: "notes/a.nom",
+        remotePath: null,
+        remoteRevision: "sha256:remoteA",
+    };
+    const conflictB = {
+        conflictId: "conf-b",
+        detail: "Conflict B",
+        detectedAt: "2026-12-25T10:03:00Z",
+        entityId: "EntityB002",
+        kind: "block_content_conflict",
+        localPath: null,
+        localRevision: "sha256:localB",
+        relativePath: "notes/b.nom",
+        remotePath: null,
+        remoteRevision: "sha256:remoteB",
+    };
+    const harness = createAppSyncHarness({
+        conflicts: [conflictA, conflictB],
+    });
+
+    const deferredListCalls = [];
+    const deferredStatusCalls = [];
+    const deferredDetailCalls = new Map();
+    let deferList = false;
+    let deferStatus = false;
+
+    const origList = harness.transport.listSyncConflicts.bind(harness.transport);
+    harness.transport.listSyncConflicts = async () => {
+        if (deferList) {
+            const d = createDeferred();
+            deferredListCalls.push(d);
+            return d.promise;
+        }
+        return origList();
+    };
+    const origStatus = harness.transport.getSyncStatus.bind(harness.transport);
+    harness.transport.getSyncStatus = async () => {
+        if (deferStatus) {
+            const d = createDeferred();
+            deferredStatusCalls.push(d);
+            return d.promise;
+        }
+        return origStatus();
+    };
+    harness.transport.getSyncConflict = async (conflictId) => {
+        if (deferredDetailCalls.has(conflictId)) {
+            return deferredDetailCalls.get(conflictId).promise;
+        }
+        const report = conflictId === "conf-b" ? conflictB : conflictA;
+        return {
+            ...structuredClone(harness.state.conflictDetail),
+            report,
+        };
+    };
+
+    const abortController = new AbortController();
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+
+    try {
+        const topBarHost = harness.documentObject.createElement("div");
+        const unmountTopBar = harness.getTopBarRegistration().mount(topBarHost);
+        const pill = topBarHost.querySelector("#sync-conflicts-status-button");
+        assert.ok(pill !== null);
+
+        // 1. Stale getSyncConflict for conf-a resolving after conf-b opened must not hijack conf-b's dialog.
+        const slowA = createDeferred();
+        deferredDetailCalls.set("conf-a", slowA);
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-a" });
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-b" });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.ok(harness.getCurrentDialog()?.title.includes("notes/b.nom"));
+
+        slowA.resolve({ ...structuredClone(harness.state.conflictDetail), report: conflictA });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.ok(
+            harness.getCurrentDialog()?.title.includes("notes/b.nom"),
+            "stale getSyncConflict reply must not hijack another conflict dialog"
+        );
+        deferredDetailCalls.delete("conf-a");
+
+        // 2. Closing dialog (or vault change) while openConflictOverview is awaiting listSyncConflicts must not reopen dialog.
+        harness.getCurrentDialog()?.close();
+        assert.equal(harness.getCurrentDialog(), null);
+        deferList = true;
+        harness.shell.emit("app-sync:open-conflicts", {});
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(deferredListCalls.length, 1);
+        harness.shell.emit("core:vault:closed", {});
+        deferList = false;
+        deferredListCalls.shift().resolve([conflictA, conflictB]);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            harness.getCurrentDialog(),
+            null,
+            "stale openConflictOverview resolving after vault close must not reopen closed dialog"
+        );
+
+        // 3. Stale listSyncConflicts resolving after resolveSyncConflict must not resurrect resolved conflict.
+        harness.state.conflicts = [conflictA];
+        harness.shell.emit("core:sync:conflicts_changed", {});
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(pill.textContent, "1 conflict");
+
+        harness.shell.emit("app-sync:open-conflicts", { conflictId: "conf-a" });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const detailDialog = harness.getCurrentDialog();
+        assert.ok(detailDialog !== null);
+
+        deferList = true;
+        harness.shell.emit("core:sync:conflicts_changed", {});
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(deferredListCalls.length, 1);
+        const staleListBeforeResolve = deferredListCalls.shift();
+        deferList = false;
+
+        detailDialog.bodyHost
+            .querySelector('[data-block-choice="remote"][data-block-id="blk001"]')
+            .click();
+        detailDialog.bodyHost
+            .querySelector('[data-conflict-action="sync-apply-block-choices"]')
+            .click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(pill.textContent, "Sync");
+
+        staleListBeforeResolve.resolve([conflictA]);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            pill.textContent,
+            "Sync",
+            "stale listSyncConflicts resolving after resolution must not resurrect resolved conflict"
+        );
+
+        // 4. Stale getSyncStatus (syncInProgress: false) resolving after core:sync:started must not clobber syncInProgress: true.
+        deferStatus = true;
+        harness.shell.emit("core:config:changed", {
+            event: { keys: ["sync_mode"], scope: { kind: "module", name: "sync" } },
+        });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        assert.equal(deferredStatusCalls.length, 1);
+        const staleStatus = deferredStatusCalls.shift();
+        deferStatus = false;
+
+        harness.shell.emit("core:sync:started", {});
+        assert.equal(pill.dataset.syncTone, "syncing");
+        assert.equal(pill.textContent, "Syncing...");
+
+        staleStatus.resolve({ ...harness.state.status, syncInProgress: false });
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(
+            pill.dataset.syncTone,
+            "syncing",
+            "stale getSyncStatus resolving after core:sync:started must not clobber syncInProgress: true"
+        );
+
+        unmountTopBar();
+    } finally {
+        activated.dispose();
+        abortController.abort();
+    }
+});
+
+test("app-sync save completes and clears busy even when core:config:changed triggers mid-save", async () => {
+    const abortController = new AbortController();
+    /** @type {((value: any) => void) | null} */
+    let resolveSave = null;
+    const harness = createAppSyncHarness();
+    harness.transport.configureWebdavSync = async (request) => {
+        harness.shell.emit("core:config:changed", {
+            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        });
+        return new Promise((resolve) => {
+            resolveSave = resolve;
+        }).then(() => ({
+            ...harness.state.config,
+            url: request.url,
+        }));
+    };
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    try {
+        const container = harness.documentObject.createElement("div");
+        const unmount = harness.getSettingsRegistration().mount(container, {});
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        const urlInput = container.querySelector('[data-sync-field="url"]');
+        const saveButton = container.querySelector('[data-sync-action="save-config"]');
+        assert.ok(urlInput !== null && saveButton !== null);
+        urlInput.value = "https://updated.example.com/dav";
+        urlInput.dispatchEvent({ type: "input" });
+        saveButton.click();
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        assert.equal(saveButton.disabled, true, "save button should be busy while save is in flight");
+        assert.ok(typeof resolveSave === "function");
+        resolveSave(null);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        assert.equal(
+            saveButton.disabled,
+            false,
+            "save button must re-enable after save completes even when core:config:changed fired mid-save"
+        );
+        assert.equal(
+            urlInput.value,
+            "https://updated.example.com/dav",
+            "saved URL must be applied cleanly after mid-save config event"
+        );
+        assert.ok(
+            harness.notifications.some((entry) => entry.message.includes("Saved WebDAV sync settings")),
+            "success toast must fire after save completes"
+        );
+        unmount();
+    } finally {
+        activated.dispose();
+        abortController.abort();
+    }
+});

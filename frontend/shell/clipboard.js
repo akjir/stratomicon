@@ -280,6 +280,30 @@ export function createShellClipboardController(deps) {
         return activeItem;
     };
 
+    const enqueueOsWrite = (task) => {
+        const chained =
+            inFlightOsWritePromise === null
+                ? new Promise((resolve, reject) => {
+                      try {
+                          Promise.resolve(task()).then(resolve, reject);
+                      } catch (error) {
+                          reject(error);
+                      }
+                  })
+                : inFlightOsWritePromise.then(task, task);
+        const tail = chained.then(
+            () => {},
+            () => {}
+        );
+        inFlightOsWritePromise = tail;
+        void tail.finally(() => {
+            if (inFlightOsWritePromise === tail) {
+                inFlightOsWritePromise = null;
+            }
+        });
+        return chained;
+    };
+
     /**
      * Writes a typed item to the Shell clipboard and synchronizes its plain-text projection to the OS.
      * @param {unknown} rawSpec Clipboard write specification.
@@ -316,7 +340,10 @@ export function createShellClipboardController(deps) {
         const osFiles = shouldSyncToOs ? item.toOsFiles() : null;
         const osText = shouldSyncToOs ? item.toOsText() : null;
         const transport = getTransport();
-        const osWriteTask = (async () => {
+        await enqueueOsWrite(async () => {
+            if (isDisposed() || mutationSeq !== writeSeq || activeItem !== item) {
+                return;
+            }
             let wroteToOs = false;
             if (osFiles !== null && osFiles.length > 0) {
                 wroteToOs = await writeClipboardFilesWithFallback(osFiles, {
@@ -363,15 +390,7 @@ export function createShellClipboardController(deps) {
                     lastSyncedOsFingerprint = fp.fingerprint;
                 }
             }
-        })();
-        inFlightOsWritePromise = osWriteTask;
-        try {
-            await osWriteTask;
-        } finally {
-            if (inFlightOsWritePromise === osWriteTask) {
-                inFlightOsWritePromise = null;
-            }
-        }
+        });
         return item.toInfo();
     };
 
@@ -388,63 +407,76 @@ export function createShellClipboardController(deps) {
         mutationSeq += 1;
         const writeSeq = mutationSeq;
         const transport = getTransport();
-        const wrote = await writeClipboardTextWithFallback(text, {
-            documentObject,
-            globalObject,
-            isDisposed,
-            transport,
+        return enqueueOsWrite(async () => {
+            if (isDisposed()) {
+                return false;
+            }
+            if (mutationSeq !== writeSeq) {
+                return true;
+            }
+            const wrote = await writeClipboardTextWithFallback(text, {
+                documentObject,
+                globalObject,
+                isDisposed,
+                transport,
+            });
+            if (!wrote || isDisposed()) {
+                return false;
+            }
+            if (mutationSeq !== writeSeq) {
+                return true;
+            }
+            if (text.length === 0) {
+                activeItem = null;
+                pendingOsInfo = null;
+                pendingOsFingerprint = null;
+                const fp = await readClipboardFingerprintWithFallback({
+                    isDisposed,
+                    transport,
+                });
+                if (!isDisposed() && mutationSeq === writeSeq && fp !== null) {
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                }
+                nextRevision();
+                emitChanged();
+                return true;
+            }
+            const rev = nextRevision();
+            const built = createClipboardItemFromSpec(
+                {
+                    effect: "copy",
+                    payload: text,
+                    syncToOs: false,
+                    types: ["text/plain"],
+                },
+                {
+                    id: `clip-${rev}`,
+                    revision: rev,
+                    sourcePluginId: writerContext?.sourcePluginId ?? null,
+                    sourceWindowId: writerContext?.sourceWindowId ?? null,
+                    vaultEpoch: getVaultEpoch(),
+                }
+            );
+            if (built.ok && built.value !== null && mutationSeq === writeSeq) {
+                activeItem = built.value;
+                pendingOsInfo = null;
+                pendingOsFingerprint = null;
+                const fp = await readClipboardFingerprintWithFallback({
+                    isDisposed,
+                    transport,
+                });
+                if (
+                    !isDisposed() &&
+                    mutationSeq === writeSeq &&
+                    activeItem === built.value &&
+                    fp !== null
+                ) {
+                    lastSyncedOsFingerprint = fp.fingerprint;
+                }
+                emitChanged();
+            }
+            return true;
         });
-        if (!wrote || isDisposed()) {
-            return false;
-        }
-        if (mutationSeq !== writeSeq) {
-            return true;
-        }
-        if (text.length === 0) {
-            activeItem = null;
-            pendingOsInfo = null;
-            pendingOsFingerprint = null;
-            const fp = await readClipboardFingerprintWithFallback({
-                isDisposed,
-                transport,
-            });
-            if (!isDisposed() && mutationSeq === writeSeq && fp !== null) {
-                lastSyncedOsFingerprint = fp.fingerprint;
-            }
-            nextRevision();
-            emitChanged();
-            return true;
-        }
-        const rev = nextRevision();
-        const built = createClipboardItemFromSpec(
-            {
-                effect: "copy",
-                payload: text,
-                syncToOs: false,
-                types: ["text/plain"],
-            },
-            {
-                id: `clip-${rev}`,
-                revision: rev,
-                sourcePluginId: writerContext?.sourcePluginId ?? null,
-                sourceWindowId: writerContext?.sourceWindowId ?? null,
-                vaultEpoch: getVaultEpoch(),
-            }
-        );
-        if (built.ok && built.value !== null && mutationSeq === writeSeq) {
-            activeItem = built.value;
-            pendingOsInfo = null;
-            pendingOsFingerprint = null;
-            const fp = await readClipboardFingerprintWithFallback({
-                isDisposed,
-                transport,
-            });
-            if (!isDisposed() && mutationSeq === writeSeq && activeItem === built.value && fp !== null) {
-                lastSyncedOsFingerprint = fp.fingerprint;
-            }
-            emitChanged();
-        }
-        return true;
     };
 
     /**
@@ -467,6 +499,17 @@ export function createShellClipboardController(deps) {
         activeItem = null;
         pendingOsInfo = null;
         pendingOsFingerprint = null;
+        nextRevision();
+        emitChanged();
+        return true;
+    };
+
+    const clearVaultScoped = () => {
+        if (activeItem === null || !activeItem.isVaultScoped()) {
+            return false;
+        }
+        mutationSeq += 1;
+        activeItem = null;
         nextRevision();
         emitChanged();
         return true;
@@ -554,12 +597,23 @@ export function createShellClipboardController(deps) {
         };
     };
 
-    const executeAction = async (actionId, surfaceContext = {}) => {
+    /**
+     * @param {string} actionId
+     * @param {Record<string, any>} [surfaceContext]
+     * @param {{ callerIsCore?: boolean, callerPluginId?: string | null } | null} [callerOptions]
+     */
+    const executeAction = async (actionId, surfaceContext = {}, callerOptions = null) => {
         if (isDisposed() || typeof actionId !== "string") {
             return normalizeClipboardPasteResult(false, "copy");
         }
         const action = registeredActions.get(actionId);
         if (!action) {
+            return normalizeClipboardPasteResult(false, "copy");
+        }
+        const callerIsCore = callerOptions?.callerIsCore !== false;
+        const callerPluginId =
+            typeof callerOptions?.callerPluginId === "string" ? callerOptions.callerPluginId : null;
+        if (!callerIsCore && (callerPluginId === null || action.pluginId !== callerPluginId)) {
             return normalizeClipboardPasteResult(false, "copy");
         }
         const payload = await read(action.pluginId);
@@ -579,9 +633,10 @@ export function createShellClipboardController(deps) {
         if (cutLockId !== null) {
             activeCutConsumptionIds.add(cutLockId);
         }
-        const deliveredSurfaceContext = action.isCore
-            ? surfaceContext
-            : sanitizeExternalSurfaceContext(surfaceContext);
+        const deliveredSurfaceContext =
+            action.isCore && callerIsCore
+                ? surfaceContext
+                : sanitizeExternalSurfaceContext(surfaceContext);
         try {
             const rawResult = await runWithTimeout(
                 () => action.run(payload, deliveredSurfaceContext),
@@ -602,7 +657,11 @@ export function createShellClipboardController(deps) {
         }
     };
 
-    const resolvePasteMenuSync = (surfaceContext = {}) => {
+    /**
+     * @param {Record<string, any>} [surfaceContext]
+     * @param {{ callerIsCore?: boolean, callerPluginId?: string | null } | null} [callerOptions]
+     */
+    const resolvePasteMenuSync = (surfaceContext = {}, callerOptions = null) => {
         if (isDisposed()) {
             return Object.freeze([]);
         }
@@ -610,14 +669,25 @@ export function createShellClipboardController(deps) {
         if (!info.hasContent) {
             return Object.freeze([]);
         }
+        const callerIsCore = callerOptions?.callerIsCore !== false;
+        const callerPluginId =
+            typeof callerOptions?.callerPluginId === "string" ? callerOptions.callerPluginId : null;
+        const effectiveSurfaceContext = callerIsCore
+            ? surfaceContext
+            : sanitizeExternalSurfaceContext(surfaceContext);
         const surface =
-            typeof surfaceContext?.surface === "string" ? surfaceContext.surface.trim() : "global";
-        const extraAccepts = Array.isArray(surfaceContext?.accepts)
-            ? normalizeTransferTypes(surfaceContext.accepts)
+            typeof effectiveSurfaceContext?.surface === "string"
+                ? effectiveSurfaceContext.surface.trim()
+                : "global";
+        const extraAccepts = Array.isArray(effectiveSurfaceContext?.accepts)
+            ? normalizeTransferTypes(effectiveSurfaceContext.accepts)
             : null;
 
         const matching = [];
         for (const action of registeredActions.values()) {
+            if (!callerIsCore && (callerPluginId === null || action.pluginId !== callerPluginId)) {
+                continue;
+            }
             const surfaceMatches =
                 action.surfaces.includes(surface) || action.surfaces.includes("global");
             if (!surfaceMatches) {
@@ -656,18 +726,22 @@ export function createShellClipboardController(deps) {
                     icon: action.icon,
                     label: action.label,
                     priority: action.priority,
-                    run: () => executeAction(action.actionId, surfaceContext),
+                    run: () => executeAction(action.actionId, effectiveSurfaceContext, callerOptions),
                 })
             )
         );
     };
 
-    const resolvePasteMenu = async (surfaceContext = {}) => {
+    /**
+     * @param {Record<string, any>} [surfaceContext]
+     * @param {{ callerIsCore?: boolean, callerPluginId?: string | null } | null} [callerOptions]
+     */
+    const resolvePasteMenu = async (surfaceContext = {}, callerOptions = null) => {
         if (isDisposed()) {
             return Object.freeze([]);
         }
         await syncFromOs();
-        return resolvePasteMenuSync(surfaceContext);
+        return resolvePasteMenuSync(surfaceContext, callerOptions);
     };
 
     const registerClipboardTarget = (windowId, pluginId, spec) => {
@@ -739,14 +813,21 @@ export function createShellClipboardController(deps) {
         if (!focusedWindowId) {
             return false;
         }
+        const startEpoch = getVaultEpoch();
         const targets = getOrderedWindowTargets(focusedWindowId);
         for (const target of targets) {
+            if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                return false;
+            }
             const handler = mode === "cut" ? target.onCut : target.onCopy;
             if (typeof handler !== "function") {
                 continue;
             }
             try {
                 const spec = await runWithTimeout(() => handler(), actionTimeoutMs);
+                if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                    return false;
+                }
                 if (spec === null || spec === undefined || spec === false) {
                     continue;
                 }
@@ -762,6 +843,9 @@ export function createShellClipboardController(deps) {
                         sourcePluginId: target.pluginId || null,
                         sourceWindowId: focusedWindowId,
                     });
+                    if (isDisposed() || getVaultEpoch() !== startEpoch) {
+                        return false;
+                    }
                     if (written !== null) {
                         return true;
                     }
@@ -773,7 +857,11 @@ export function createShellClipboardController(deps) {
         return false;
     };
 
-    const dispatchPasteToFocusedWindow = async (surfaceContext = {}) => {
+    /**
+     * @param {Record<string, any>} [surfaceContext]
+     * @param {{ callerIsCore?: boolean, callerPluginId?: string | null } | null} [callerOptions]
+     */
+    const dispatchPasteToFocusedWindow = async (surfaceContext = {}, callerOptions = null) => {
         if (isDisposed()) {
             return normalizeClipboardPasteResult(false, "copy");
         }
@@ -781,13 +869,22 @@ export function createShellClipboardController(deps) {
         if (!focusedWindowId) {
             return normalizeClipboardPasteResult(false, "copy");
         }
+        const callerIsCore = callerOptions?.callerIsCore !== false;
+        const callerPluginId =
+            typeof callerOptions?.callerPluginId === "string" ? callerOptions.callerPluginId : null;
+        const deliveredSurfaceContext = callerIsCore
+            ? surfaceContext
+            : sanitizeExternalSurfaceContext(surfaceContext);
         const info = await syncFromOs();
-        if (!info.hasContent) {
+        if (!info.hasContent || isDisposed()) {
             return normalizeClipboardPasteResult(false, "copy");
         }
         const targets = getOrderedWindowTargets(focusedWindowId);
         for (const target of targets) {
             if (typeof target.onPaste !== "function") {
+                continue;
+            }
+            if (!callerIsCore && (callerPluginId === null || target.pluginId !== callerPluginId)) {
                 continue;
             }
             if (target.accepts.length > 0 && !hasMatchingTransferType(target.accepts, info.types)) {
@@ -797,7 +894,7 @@ export function createShellClipboardController(deps) {
             if (typeof probeFn === "function") {
                 try {
                     const accepted = await runWithTimeout(
-                        () => probeFn(info, surfaceContext),
+                        () => probeFn(info, deliveredSurfaceContext),
                         probeTimeoutMs
                     );
                     if (!accepted) {
@@ -821,7 +918,7 @@ export function createShellClipboardController(deps) {
             const pasteFn = target.onPaste;
             try {
                 const rawResult = await runWithTimeout(
-                    () => pasteFn(payload, surfaceContext),
+                    () => pasteFn(payload, deliveredSurfaceContext),
                     actionTimeoutMs
                 );
                 const normalized = normalizeClipboardPasteResult(rawResult, payload.effect);
@@ -896,6 +993,7 @@ export function createShellClipboardController(deps) {
 
     return Object.freeze({
         clear,
+        clearVaultScoped,
         consumeCut,
         dispatchCopyToFocusedWindow,
         dispatchPasteToFocusedWindow,

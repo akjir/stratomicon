@@ -40,7 +40,7 @@ struct IncrementalPartition<'a> {
 }
 
 /// Bulk-populates a fresh staging `SQLite` database (opened with tables only, zero secondary
-/// indexes) in one transaction, then creates all 29 secondary B-tree indexes and runs `ANALYZE`.
+/// indexes) in one transaction, then creates all 30 secondary B-tree indexes and runs `ANALYZE`.
 pub(super) fn rebuild_staging_bulk_from_vault_directory(
     connection: &mut Connection,
     vault_root: &Path,
@@ -76,7 +76,7 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
 
-    // Build all 29 secondary B-tree indexes in optimal bulk-sorted passes after rows are loaded.
+    // Build all 30 secondary B-tree indexes in optimal bulk-sorted passes after rows are loaded.
     connection
         .execute_batch(INDEX_SECONDARY_INDEXES_SQL)
         .map_err(wrap_sqlite_error)?;

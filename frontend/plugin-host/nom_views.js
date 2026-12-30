@@ -207,7 +207,8 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             hostOptions.transport,
             mountAbortController.signal,
             hostOptions.onShellEvent,
-            hostOptions.clipboard ?? null
+            hostOptions.clipboard ?? null,
+            globalObject
         );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
@@ -327,6 +328,7 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * @param {AbortSignal} signal Per-mount abort signal aborted before element teardown.
  * @param {MountNomPluginElementOptions["onShellEvent"]} [onShellEvent] Optional Shell event bus subscriber.
  * @param {Readonly<Partial<ShellClipboardApi>> | null} [clipboard] Optional plugin-scoped clipboard API.
+ * @param {StratomiconGlobalObject} [globalObject] Optional runtime global scope for thumbnail observers/fetch.
  * @returns {Omit<NomPluginContext, "nom">}
  */
 function buildBasePluginContext(
@@ -334,7 +336,8 @@ function buildBasePluginContext(
     transport,
     signal,
     onShellEvent = undefined,
-    clipboard = null
+    clipboard = null,
+    globalObject = globalThis
 ) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
@@ -381,7 +384,10 @@ function buildBasePluginContext(
             );
         },
         signal,
-        thumbnails: createScopedPluginThumbnailsApi(transport, match.plugin),
+        thumbnails: createScopedPluginThumbnailsApi(transport, match.plugin, {
+            globalObject,
+            signal,
+        }),
         transport: scopedTransport,
         ui: STRATOMICON_UI,
     };

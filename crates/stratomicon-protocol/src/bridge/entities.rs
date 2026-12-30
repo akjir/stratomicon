@@ -3,9 +3,12 @@
 
 //! Entity-blind `.nom` CRUD, schema introspection, folder lifecycle, and indexing on [`CoreBridge`].
 
+use std::io::Error as IoError;
+
 use stratomicon_core::{
-    CoreApi, CoreReadSession, DeleteBlockRequest, EntityFilter, LinkGraphRequest,
-    RemoveEntityFieldRequest,
+    BuiltIndexRebuild, CoreApi, CoreError, CoreReadSession, DeleteBlockRequest, EntityFilter,
+    IndexHealthSnapshot, IndexHealthStatus, IndexRepairAction, IndexRepairReport, IndexStats,
+    LinkGraphRequest, PreparedIndexRebuild, RemoveEntityFieldRequest,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -394,37 +397,56 @@ impl CoreBridge {
     pub fn rebuild_index(&self) -> Result<IndexStatsDto, CoreBridgeError> {
         let _rebuild_guard = self.lock_index_rebuild();
         let prepared = self.mutate_core("begin_index_rebuild", CoreApi::begin_index_rebuild)?;
-        let vault_epoch = prepared.vault_epoch();
-        let rebuild_id = prepared.rebuild_id();
-        let built = match prepared.build_staging() {
-            Ok(built) => built,
-            Err(error) => {
-                let _ = self.mutate_core("fail_index_rebuild", |api| {
-                    api.fail_index_rebuild_for_token(vault_epoch, rebuild_id, &error);
-                    Ok(())
-                });
-                return Err(CoreBridgeError::Core(error));
-            }
-        };
-        self.mutate_core("commit_index_rebuild", |api| {
-            api.commit_index_rebuild(built)
-        })
-        .map(IndexStatsDto::from)
+        let (stats, _health) =
+            self.execute_prepared_index_rebuild(prepared, PreparedIndexRebuild::build_staging)?;
+        Ok(IndexStatsDto::from(stats))
     }
 
     /// Repairs pending dirty `SQLite` index paths (single-file/prefix repair) or escalates to a full
-    /// atomic staging rebuild (`force_rebuild = true` always performs a full rebuild).
+    /// atomic staging rebuild off the [`CoreApi`] writer lock (`force_rebuild = true` always performs
+    /// an off-lock full rebuild).
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when no vault is open or repair and fallback rebuild both fail.
+    /// Returns [`CoreBridgeError`] when no vault is open, the vault switches mid-flight, or repair
+    /// and fallback rebuild both fail.
     pub fn repair_index(
         &self,
         force_rebuild: bool,
     ) -> Result<IndexRepairReportDto, CoreBridgeError> {
         let _rebuild_guard = self.lock_index_rebuild();
-        self.mutate_core("repair_index", |api| api.repair_index(force_rebuild))
-            .map(IndexRepairReportDto::from)
+        let plan = self.mutate_core("repair_index", |api| {
+            let needs_off_lock_rebuild = if force_rebuild {
+                true
+            } else {
+                let health = api.get_index_health()?;
+                matches!(
+                    health.status,
+                    IndexHealthStatus::Degraded | IndexHealthStatus::Rebuilding
+                ) || health.full_rebuild_required
+            };
+            if needs_off_lock_rebuild {
+                api.begin_index_rebuild()
+                    .map(IndexRepairPlan::OffLockRebuild)
+            } else {
+                api.repair_index(false).map(IndexRepairPlan::Completed)
+            }
+        })?;
+        match plan {
+            IndexRepairPlan::Completed(report) => Ok(IndexRepairReportDto::from(report)),
+            IndexRepairPlan::OffLockRebuild(prepared) => {
+                let (stats, health) = self.execute_prepared_index_rebuild(
+                    prepared,
+                    PreparedIndexRebuild::build_staging,
+                )?;
+                Ok(IndexRepairReportDto::from(IndexRepairReport {
+                    action: IndexRepairAction::FullRebuild,
+                    health,
+                    repaired_paths: Vec::new(),
+                    stats,
+                }))
+            }
+        }
     }
 
     /// Removes one direct entity field enforcing `expected_revision` OCC and Layer 2 rulesets.
@@ -579,5 +601,172 @@ impl CoreBridge {
             |core| core.validate_raw_nom(relative_path, raw_source),
         )
         .map(RawNomValidationDto::from)
+    }
+
+    /// Runs a prepared off-lock staging rebuild guarded by [`ActiveIndexRebuildGuard`] so panics
+    /// or build failures always clear `in_flight_rebuilds` and update index health cleanly.
+    fn execute_prepared_index_rebuild<F>(
+        &self,
+        prepared: PreparedIndexRebuild,
+        build_staging: F,
+    ) -> Result<(IndexStats, IndexHealthSnapshot), CoreBridgeError>
+    where
+        F: FnOnce(PreparedIndexRebuild) -> Result<BuiltIndexRebuild, CoreError>,
+    {
+        let vault_epoch = prepared.vault_epoch();
+        let rebuild_id = prepared.rebuild_id();
+        let mut guard = ActiveIndexRebuildGuard::new(self, vault_epoch, rebuild_id);
+        let built = match build_staging(prepared) {
+            Ok(built) => built,
+            Err(error) => {
+                let _ = self.mutate_core("fail_index_rebuild", |api| {
+                    api.fail_index_rebuild_for_token(vault_epoch, rebuild_id, &error);
+                    Ok(())
+                });
+                guard.disarm();
+                return Err(CoreBridgeError::Core(error));
+            }
+        };
+        let commit_result = self.mutate_core("commit_index_rebuild", |api| {
+            let stats = api.commit_index_rebuild(built)?;
+            let health = api.get_index_health()?;
+            Ok((stats, health))
+        });
+        guard.disarm();
+        commit_result
+    }
+}
+
+/// RAII cleanup guard ensuring an off-lock index rebuild panic unwind clears `in_flight_rebuilds`
+/// and transitions index health cleanly instead of stranding the vault in `Rebuilding`.
+struct ActiveIndexRebuildGuard<'a> {
+    armed: bool,
+    bridge: &'a CoreBridge,
+    rebuild_id: Option<u64>,
+    vault_epoch: u64,
+}
+
+impl<'a> ActiveIndexRebuildGuard<'a> {
+    const fn new(bridge: &'a CoreBridge, vault_epoch: u64, rebuild_id: Option<u64>) -> Self {
+        Self {
+            armed: true,
+            bridge,
+            rebuild_id,
+            vault_epoch,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveIndexRebuildGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let error = CoreError::IndexFailure(Box::new(IoError::other(
+            "Index rebuild aborted unexpectedly.",
+        )));
+        let _ = self.bridge.mutate_core("abort_index_rebuild", |api| {
+            api.fail_index_rebuild_for_token(self.vault_epoch, self.rebuild_id, &error);
+            Ok(())
+        });
+    }
+}
+
+/// Dispatch decision computed under one short [`CoreApi`] write lock inside [`CoreBridge::repair_index`].
+enum IndexRepairPlan {
+    Completed(IndexRepairReport),
+    OffLockRebuild(PreparedIndexRebuild),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_core::{MutationSource, RuntimeMode};
+
+    use super::*;
+
+    static ENTITIES_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_entities_test_vault(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = ENTITIES_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-bridge-entities-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn rebuild_index_panic_unwind_releases_rebuilding_state_and_allows_repair_recovery() {
+        let vault_dir = unique_entities_test_vault("rebuild-panic-unwind");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        let _ = bridge
+            .create_entity(CreateEntityRequestDto {
+                attributes: BTreeMap::new(),
+                blocks: Vec::new(),
+                directive: "note".to_owned(),
+                fields: Vec::new(),
+                relative_path: Some("Alpha.nom".to_owned()),
+                title: "Alpha".to_owned(),
+            })
+            .expect("create Alpha");
+
+        let prepared = bridge
+            .mutate_core("begin_index_rebuild", CoreApi::begin_index_rebuild)
+            .expect("begin index rebuild");
+        assert_eq!(
+            bridge
+                .get_index_health()
+                .expect("health while rebuilding")
+                .status,
+            "rebuilding"
+        );
+
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = bridge.execute_prepared_index_rebuild(prepared, |_| {
+                panic::resume_unwind(Box::new("simulated off-lock index staging panic"))
+            });
+        }));
+        assert!(caught.is_err(), "simulated staging panic must unwind");
+
+        let health_after = bridge
+            .get_index_health()
+            .expect("health after staging panic");
+        assert_eq!(
+            health_after.status, "degraded",
+            "RAII guard must clear in_flight_rebuilds and mark index degraded instead of stranding Rebuilding"
+        );
+
+        let report = bridge
+            .repair_index(false)
+            .expect("repair_index(false) must escalate off-lock and recover cleanly");
+        assert_eq!(report.action, "full_rebuild");
+        assert_eq!(report.health.status, "current");
+        assert_eq!(report.stats.entity_count, 1);
+
+        let rebuilt = bridge
+            .rebuild_index()
+            .expect("subsequent rebuild_index must succeed");
+        assert_eq!(rebuilt.entity_count, 1);
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

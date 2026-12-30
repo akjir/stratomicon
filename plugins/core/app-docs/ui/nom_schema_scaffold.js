@@ -130,6 +130,27 @@ export function findBlockRule(schema, entityDirective, blockDirective) {
 }
 
 /**
+ * Resolves the highest-precedence `BlockRule` matching `blockDirective` inside `entity`,
+ * resolving `target_entity` block rules for `template` authoring entities via
+ * `findBlockRulesForEntityNode`.
+ * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
+ * @param {NomEntity | null | undefined} entity Active root entity AST node.
+ * @param {string} blockDirective Target Top-Level `<block_directive>`.
+ * @returns {BlockRule | null}
+ */
+export function findBlockRuleForEntityNode(schema, entity, blockDirective) {
+    if (!schema || !entity?.directive || !blockDirective) {
+        return null;
+    }
+    for (const rule of findBlockRulesForEntityNode(schema, entity)) {
+        if (rule.directive === blockDirective) {
+            return rule;
+        }
+    }
+    return null;
+}
+
+/**
  * Returns every compiled `BlockRule` permitted inside `entityDirective`, obeying `blocksMode`
  * and `allowBlocks` when an `EntityRule` exists, deduplicated by `directive` (explicit > wildcard).
  * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.

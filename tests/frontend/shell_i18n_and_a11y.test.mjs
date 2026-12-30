@@ -98,7 +98,7 @@ test("i18n normalizes locales, translates en/en-GB/de with safe interpolation, a
     // Linear interpolation handles repeated tokens, missing params, and avoids double-interpolation or prototype leaks.
     assert.equal(
         translateUi("en", "vault.switchVaultCurrent", { name: "Notes {version}" }),
-        "Switch vault (Current: Notes {version})"
+        "Switch vault (current: Notes {version})"
     );
     assert.equal(
         translateUi("en", "vault.version", Object.create({ version: "9.9.9" })),
@@ -1118,4 +1118,79 @@ test("Settings controller initializes window hover focus checkbox off by default
     } finally {
         controller.dispose();
     }
+});
+
+test("regression: HTTP SSE reconnectNow() aborts stalled fetch without stale finally clobbering new attempt or double-scheduling", async (t) => {
+    const abortedSignals = [];
+    let attempt = 0;
+    const transitions = [];
+
+    const unsubscribe = subscribeHttpCoreEvents({
+        baseUrl: "http://127.0.0.1:3847",
+        fetchFunction: (_url, init) => {
+            attempt += 1;
+            const currentAttempt = attempt;
+            if (currentAttempt === 1) {
+                // Attempt 1 stalls indefinitely before headers arrive (connectionState !== "connected").
+                return new Promise((_resolve, reject) => {
+                    init.signal?.addEventListener(
+                        "abort",
+                        () => {
+                            abortedSignals.push(1);
+                            // Reject asynchronously on a later tick so attempt 2 is already active when attempt 1's finally runs.
+                            setTimeout(() => reject(new Error("aborted attempt 1")), 5);
+                        },
+                        { once: true }
+                    );
+                });
+            }
+            // Attempt 2 succeeds immediately and stays open until disposed.
+            return Promise.resolve({
+                body: {
+                    getReader() {
+                        return {
+                            async cancel() {},
+                            async read() {
+                                return new Promise((resolve) => {
+                                    init.signal?.addEventListener(
+                                        "abort",
+                                        () => {
+                                            abortedSignals.push(currentAttempt);
+                                            resolve({ done: true, value: undefined });
+                                        },
+                                        { once: true }
+                                    );
+                                });
+                            },
+                        };
+                    },
+                },
+                ok: true,
+            });
+        },
+        handler() {},
+        options: {
+            onConnectionStateChange(nextState) {
+                transitions.push(nextState);
+            },
+            retryDelayMs: 5,
+        },
+    });
+    t.after(() => unsubscribe());
+
+    await flushMicrotasks();
+    assert.equal(attempt, 1);
+
+    // Call reconnectNow() while attempt 1 is still stalled -> must abort attempt 1 and immediately open attempt 2!
+    unsubscribe.reconnectNow();
+    await new Promise((resolve) => setTimeout(resolve, 35));
+
+    assert.deepEqual(abortedSignals, [1], "reconnectNow() must abort stalled attempt 1");
+    assert.equal(attempt, 2, "stale attempt 1 finally must NOT double-schedule attempt 3");
+    assert.deepEqual(transitions, ["connected"], "new attempt 2 must stay connected without stale finally clobber");
+
+    // Dispose must cleanly abort attempt 2 (proving stale attempt 1 did not clear state.abortController).
+    unsubscribe();
+    assert.deepEqual(abortedSignals, [1, 2], "dispose() must still hold and abort attempt 2's controller");
+    assert.deepEqual(transitions, ["connected", "disconnected"]);
 });

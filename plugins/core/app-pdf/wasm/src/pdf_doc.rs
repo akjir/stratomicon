@@ -24,6 +24,9 @@ pub(crate) const PDF_HEADER_SEARCH_WINDOW: usize = 1024;
 /// Leading bytes inspected for `%PDF-x.y` and optional `/Linearized` header dictionary.
 const HEADER_PROBE_BYTES: usize = 4096;
 
+/// Initial window read when inspecting a top-level indirect object header (`4 KiB`).
+const INITIAL_OBJECT_HEADER_READ_BYTES: usize = 4 * 1024;
+
 /// Maximum object dictionary bytes read when inspecting a top-level indirect object header.
 const MAX_OBJECT_HEADER_READ_BYTES: usize = 128 * 1024;
 
@@ -47,6 +50,8 @@ const TAIL_SEARCH_WINDOW: usize = 32 * 1024;
 pub(crate) enum XrefEntry {
     /// Object compressed inside an `/ObjStm` stream (`stream_obj_num`, `index_in_stream`).
     Compressed { index: u32, obj_stm_num: u32 },
+    /// Freed or deleted object recorded by classic `f` or xref-stream type `0` (blocks `/Prev` resurrection).
+    Free,
     /// Uncompressed top-level indirect object located at `offset`.
     InUse { offset: usize },
 }
@@ -88,6 +93,7 @@ pub(crate) struct PdfDocument<F>
 where
     F: FnMut(usize, &mut [u8]) -> Option<usize>,
 {
+    active_loads: BTreeSet<u32>,
     pub(crate) all_pages_node_ids: BTreeSet<u32>,
     pub(crate) catalog_dict: Option<PdfValue>,
     pub(crate) catalog_obj_num: Option<u32>,
@@ -98,12 +104,29 @@ where
     pub(crate) is_encrypted: bool,
     pub(crate) is_linearized: bool,
     pub(crate) linearized_page_count: Option<usize>,
+    loading_obj_stms: BTreeSet<u32>,
     obj_stm_cache: BTreeMap<u32, UnpackedObjStm>,
     pub(crate) pages: Vec<ResolvedPageEntry>,
     pub(crate) pdf_version: Option<String>,
     pub(crate) reader: CachedPdfReader<F>,
     total_inflated_bytes: usize,
     pub(crate) xref: BTreeMap<u32, XrefEntry>,
+}
+
+/// Result of parsing a top-level indirect object header within a bounded read window.
+enum TopLevelHeaderParse {
+    /// Definite header failure or object-number mismatch (no larger window will succeed).
+    Invalid,
+    /// Window ended before `endobj` or `stream\r\n`/`stream\n` could be confirmed.
+    NeedLargerWindow,
+    /// Complete stream object header and stream payload offset relative to the object start.
+    Stream {
+        dict: PdfValue,
+        obj_num: u32,
+        stream_rel: usize,
+    },
+    /// Complete non-stream indirect object value.
+    Value(PdfValue),
 }
 
 /// Cached decompressed `/Type /ObjStm` stream and its parsed `(obj_num, rel_offset)` index.
@@ -132,6 +155,7 @@ where
     /// Loads header, tail, cross-reference tables/streams, `/Catalog`, `/Pages`, and `/Info`.
     pub(crate) fn load(total_size: usize, read_slice: F) -> Result<Self, PdfLoadError> {
         let mut doc = Self {
+            active_loads: BTreeSet::new(),
             all_pages_node_ids: BTreeSet::new(),
             catalog_dict: None,
             catalog_obj_num: None,
@@ -142,6 +166,7 @@ where
             is_encrypted: false,
             is_linearized: false,
             linearized_page_count: None,
+            loading_obj_stms: BTreeSet::new(),
             obj_stm_cache: BTreeMap::new(),
             pages: Vec::new(),
             pdf_version: None,
@@ -216,7 +241,8 @@ where
         Ok(doc)
     }
 
-    /// Loads indirect object `obj_num` (either top-level or unpacked from an `/ObjStm`).
+    /// Loads indirect object `obj_num` (either top-level or unpacked from an `/ObjStm`),
+    /// guarding against cyclic indirect `/Length` and self-referential `/ObjStm` graphs.
     pub(crate) fn load_object(
         &mut self,
         obj_num: u32,
@@ -224,12 +250,18 @@ where
         let Some(&entry) = self.xref.get(&obj_num) else {
             return Ok(None);
         };
-        match entry {
+        if !self.active_loads.insert(obj_num) {
+            return Ok(None);
+        }
+        let result = match entry {
+            XrefEntry::Free => Ok(None),
             XrefEntry::InUse { offset } => self.load_top_level_object(offset, Some(obj_num)),
             XrefEntry::Compressed { index, obj_stm_num } => {
                 self.load_compressed_object(obj_stm_num, obj_num, index)
             }
-        }
+        };
+        self.active_loads.remove(&obj_num);
+        result
     }
 
     /// Resolves `value` through one indirect reference hop if it is a [`PdfValue::Ref`].
@@ -358,7 +390,8 @@ where
         Ok(())
     }
 
-    /// Loads an object stored inside a compressed `/Type /ObjStm` stream.
+    /// Loads an object stored inside a compressed `/Type /ObjStm` stream while guarding against
+    /// recursive or self-referential `/ObjStm` cycles.
     fn load_compressed_object(
         &mut self,
         obj_stm_num: u32,
@@ -366,64 +399,15 @@ where
         hint_index: u32,
     ) -> Result<Option<LoadedObject>, PdfLoadError> {
         if !self.obj_stm_cache.contains_key(&obj_stm_num) {
-            let Some(&XrefEntry::InUse { offset }) = self.xref.get(&obj_stm_num) else {
-                return Ok(None);
-            };
-            let Some(LoadedObject::Stream {
-                dict,
-                stream_length,
-                stream_offset,
-            }) = self.load_top_level_object(offset, Some(obj_stm_num))?
-            else {
-                return Ok(None);
-            };
-            let Some(count) = dict
-                .dict_get("N")
-                .and_then(PdfValue::as_i64)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return Ok(None);
-            };
-            let Some(first) = dict
-                .dict_get("First")
-                .and_then(PdfValue::as_i64)
-                .and_then(|value| usize::try_from(value).ok())
-            else {
-                return Ok(None);
-            };
-            let Some(decoded_bytes) =
-                self.decode_metadata_stream(&dict, stream_offset, stream_length)?
-            else {
-                return Ok(None);
-            };
-            if first > decoded_bytes.len() || count > MAX_XREF_OBJECTS {
+            if !self.loading_obj_stms.insert(obj_stm_num) {
                 return Ok(None);
             }
-            let mut header_parser = PdfParser::new(&decoded_bytes[..first], 0);
-            let mut entries = Vec::with_capacity(count.min(1024));
-            for _ in 0..count {
-                let Some(entry_obj_num) = header_parser
-                    .parse_non_negative_int()
-                    .and_then(|value| u32::try_from(value).ok())
-                else {
-                    break;
-                };
-                let Some(rel_offset) = header_parser
-                    .parse_non_negative_int()
-                    .and_then(|value| usize::try_from(value).ok())
-                else {
-                    break;
-                };
-                entries.push((entry_obj_num, rel_offset));
-            }
-            self.obj_stm_cache.insert(
-                obj_stm_num,
-                UnpackedObjStm {
-                    bytes: decoded_bytes,
-                    entries,
-                    first,
-                },
-            );
+            let unpacked_result = self.unpack_obj_stm(obj_stm_num);
+            self.loading_obj_stms.remove(&obj_stm_num);
+            let Some(unpacked) = unpacked_result? else {
+                return Ok(None);
+            };
+            self.obj_stm_cache.insert(obj_stm_num, unpacked);
         }
 
         let Some(unpacked) = self.obj_stm_cache.get(&obj_stm_num) else {
@@ -452,55 +436,122 @@ where
         Ok(parser.parse_value().map(LoadedObject::Value))
     }
 
-    /// Loads one top-level indirect object at `offset`, resolving stream span when present.
+    /// Loads one top-level indirect object at `offset`, starting with a `4 KiB` header window and
+    /// escalating to [`MAX_OBJECT_HEADER_READ_BYTES`] only when parsing fails or `stream` starts
+    /// past the initial window.
     fn load_top_level_object(
         &mut self,
         offset: usize,
         expected_obj_num: Option<u32>,
     ) -> Result<Option<LoadedObject>, PdfLoadError> {
-        if offset >= self.reader.total_size() {
+        let total_size = self.reader.total_size();
+        if offset >= total_size {
             return Ok(None);
         }
-        let window = self
-            .reader
-            .read_range(offset, MAX_OBJECT_HEADER_READ_BYTES)?;
-        let mut parser = PdfParser::new(&window, 0);
-        let Some((parsed_obj_num, _)) = parser.parse_indirect_object_header() else {
-            return Ok(None);
-        };
-        if expected_obj_num.is_some_and(|expected| parsed_obj_num != expected) {
-            return Ok(None);
-        }
-        let Some(value) = parser.parse_value() else {
-            return Ok(None);
-        };
-        parser.skip_ws_and_comments();
-        let post_value = parser.offset();
-        if window.get(post_value..post_value + 6) == Some(b"stream")
-            && window
-                .get(post_value + 6)
-                .is_some_and(|&next| matches!(next, b'\r' | b'\n'))
-        {
-            let mut stream_rel = post_value + 6;
-            if window.get(stream_rel) == Some(&b'\r') {
-                stream_rel += 1;
-                if window.get(stream_rel) == Some(&b'\n') {
-                    stream_rel += 1;
-                }
-            } else if window.get(stream_rel) == Some(&b'\n') {
-                stream_rel += 1;
+        let remaining = total_size - offset;
+        let initial_len = remaining.min(INITIAL_OBJECT_HEADER_READ_BYTES);
+        let initial_window = self.reader.read_range(offset, initial_len)?;
+        let has_more_bytes = remaining > initial_len && initial_len < MAX_OBJECT_HEADER_READ_BYTES;
+
+        let parsed = match parse_top_level_object_header(
+            &initial_window,
+            expected_obj_num,
+            has_more_bytes,
+        ) {
+            TopLevelHeaderParse::NeedLargerWindow => {
+                let expanded_len = remaining.min(MAX_OBJECT_HEADER_READ_BYTES);
+                let expanded_window = self.reader.read_range(offset, expanded_len)?;
+                parse_top_level_object_header(&expanded_window, expected_obj_num, false)
             }
-            let stream_offset = offset.saturating_add(stream_rel);
-            let Some(stream_length) = self.resolve_stream_length(&value, stream_offset)? else {
-                return Ok(None);
-            };
-            return Ok(Some(LoadedObject::Stream {
-                dict: value,
-                stream_length,
-                stream_offset,
-            }));
+            other => other,
+        };
+
+        match parsed {
+            TopLevelHeaderParse::Invalid | TopLevelHeaderParse::NeedLargerWindow => Ok(None),
+            TopLevelHeaderParse::Value(value) => Ok(Some(LoadedObject::Value(value))),
+            TopLevelHeaderParse::Stream {
+                dict,
+                obj_num,
+                stream_rel,
+            } => {
+                let stream_offset = offset.saturating_add(stream_rel);
+                let track_in_top_level = expected_obj_num.is_none();
+                if track_in_top_level && !self.active_loads.insert(obj_num) {
+                    return Ok(None);
+                }
+                let resolved_length = self.resolve_stream_length(&dict, stream_offset);
+                if track_in_top_level {
+                    self.active_loads.remove(&obj_num);
+                }
+                let Some(stream_length) = resolved_length? else {
+                    return Ok(None);
+                };
+                Ok(Some(LoadedObject::Stream {
+                    dict,
+                    stream_length,
+                    stream_offset,
+                }))
+            }
         }
-        Ok(Some(LoadedObject::Value(value)))
+    }
+
+    /// Loads, decodes, and indexes one uncompressed top-level `/Type /ObjStm` stream object.
+    fn unpack_obj_stm(&mut self, obj_stm_num: u32) -> Result<Option<UnpackedObjStm>, PdfLoadError> {
+        if !matches!(self.xref.get(&obj_stm_num), Some(XrefEntry::InUse { .. })) {
+            return Ok(None);
+        }
+        let Some(LoadedObject::Stream {
+            dict,
+            stream_length,
+            stream_offset,
+        }) = self.load_object(obj_stm_num)?
+        else {
+            return Ok(None);
+        };
+        let Some(count) = dict
+            .dict_get("N")
+            .and_then(PdfValue::as_i64)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(first) = dict
+            .dict_get("First")
+            .and_then(PdfValue::as_i64)
+            .and_then(|value| usize::try_from(value).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(decoded_bytes) =
+            self.decode_metadata_stream(&dict, stream_offset, stream_length)?
+        else {
+            return Ok(None);
+        };
+        if first > decoded_bytes.len() || count > MAX_XREF_OBJECTS {
+            return Ok(None);
+        }
+        let mut header_parser = PdfParser::new(&decoded_bytes[..first], 0);
+        let mut entries = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            let Some(entry_obj_num) = header_parser
+                .parse_non_negative_int()
+                .and_then(|value| u32::try_from(value).ok())
+            else {
+                break;
+            };
+            let Some(rel_offset) = header_parser
+                .parse_non_negative_int()
+                .and_then(|value| usize::try_from(value).ok())
+            else {
+                break;
+            };
+            entries.push((entry_obj_num, rel_offset));
+        }
+        Ok(Some(UnpackedObjStm {
+            bytes: decoded_bytes,
+            entries,
+            first,
+        }))
     }
 
     /// Walks classic `xref` tables and `/Type /XRef` streams across `/Prev` and `/XRefStm`.
@@ -601,11 +652,16 @@ where
                 if matches!(flag, Some(b'n' | b'f')) {
                     let next_offset = parser.offset() + 1;
                     parser = PdfParser::new(&bytes, next_offset);
-                    if flag == Some(b'n') && self.xref.len() < MAX_XREF_OBJECTS {
+                    if self.xref.len() < MAX_XREF_OBJECTS {
                         let obj_num = start_obj.saturating_add(offset_index);
-                        self.xref.entry(obj_num).or_insert(XrefEntry::InUse {
-                            offset: entry_offset,
-                        });
+                        let entry = if flag == Some(b'n') {
+                            XrefEntry::InUse {
+                                offset: entry_offset,
+                            }
+                        } else {
+                            XrefEntry::Free
+                        };
+                        self.xref.entry(obj_num).or_insert(entry);
                     }
                 } else {
                     return Ok((None, None));
@@ -698,6 +754,9 @@ where
 
                 let obj_num = start_obj.saturating_add(idx);
                 match entry_type {
+                    0 => {
+                        self.xref.entry(obj_num).or_insert(XrefEntry::Free);
+                    }
                     1 => {
                         if let Ok(offset) = usize::try_from(field1) {
                             self.xref
@@ -932,6 +991,63 @@ pub(crate) fn normalize_rotation(raw: i64) -> u16 {
     }
 }
 
+/// Parses one top-level indirect object header within `window`, requesting a larger window when
+/// `has_more_bytes` is true and parsing fails or `stream`/`endobj` is not yet confirmed.
+fn parse_top_level_object_header(
+    window: &[u8],
+    expected_obj_num: Option<u32>,
+    has_more_bytes: bool,
+) -> TopLevelHeaderParse {
+    let mut parser = PdfParser::new(window, 0);
+    let Some((parsed_obj_num, _)) = parser.parse_indirect_object_header() else {
+        return if has_more_bytes {
+            TopLevelHeaderParse::NeedLargerWindow
+        } else {
+            TopLevelHeaderParse::Invalid
+        };
+    };
+    if expected_obj_num.is_some_and(|expected| parsed_obj_num != expected) {
+        return TopLevelHeaderParse::Invalid;
+    }
+    let Some(value) = parser.parse_value() else {
+        return if has_more_bytes {
+            TopLevelHeaderParse::NeedLargerWindow
+        } else {
+            TopLevelHeaderParse::Invalid
+        };
+    };
+    parser.skip_ws_and_comments();
+    let post_value = parser.offset();
+    if window.get(post_value..post_value + 6) == Some(b"stream") {
+        if has_more_bytes && post_value + 8 > window.len() {
+            return TopLevelHeaderParse::NeedLargerWindow;
+        }
+        if window
+            .get(post_value + 6)
+            .is_some_and(|&next| matches!(next, b'\r' | b'\n'))
+        {
+            let mut stream_rel = post_value + 6;
+            if window.get(stream_rel) == Some(&b'\r') {
+                stream_rel += 1;
+                if window.get(stream_rel) == Some(&b'\n') {
+                    stream_rel += 1;
+                }
+            } else if window.get(stream_rel) == Some(&b'\n') {
+                stream_rel += 1;
+            }
+            return TopLevelHeaderParse::Stream {
+                dict: value,
+                obj_num: parsed_obj_num,
+                stream_rel,
+            };
+        }
+    }
+    if has_more_bytes && window.get(post_value..post_value + 6) != Some(b"endobj") {
+        return TopLevelHeaderParse::NeedLargerWindow;
+    }
+    TopLevelHeaderParse::Value(value)
+}
+
 /// Parses an ASCII `major.minor` PDF version triplet (for example `"1.7"` or `"2.0"`).
 fn parse_version_str(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -1013,4 +1129,330 @@ fn resolve_single_filter_name(dict: &PdfValue) -> FilterSpec {
 #[must_use]
 pub(crate) const fn is_token_boundary(byte: u8) -> bool {
     is_pdf_delimiter_or_whitespace(byte)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_doc_from_bytes(
+        bytes: &[u8],
+    ) -> PdfDocument<impl FnMut(usize, &mut [u8]) -> Option<usize> + '_> {
+        PdfDocument::load(bytes.len(), |offset, destination| {
+            let slice = bytes.get(offset..)?;
+            let count = slice.len().min(destination.len());
+            destination[..count].copy_from_slice(&slice[..count]);
+            Some(count)
+        })
+        .expect("PdfDocument::load must not fail on in-memory buffer")
+    }
+
+    fn build_classic_xref_pdf(objects: &[(u32, &[u8])], root: u32, info: Option<u32>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let max_obj = objects.iter().map(|(id, _)| *id).max().unwrap_or(0);
+        let mut offsets = vec![None; usize::try_from(max_obj + 1).expect("fits usize")];
+        for &(obj_num, body) in objects {
+            offsets[usize::try_from(obj_num).expect("fits usize")] = Some(out.len());
+            out.extend_from_slice(body);
+        }
+        let xref_offset = out.len();
+        let size = max_obj + 1;
+        out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+        for (index, maybe_offset) in offsets.iter().enumerate() {
+            if let Some(offset) = maybe_offset {
+                out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+            } else if index == 0 {
+                out.extend_from_slice(b"0000000000 65535 f \n");
+            } else {
+                out.extend_from_slice(b"0000000000 00000 f \n");
+            }
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {size} /Root {root} 0 R").as_bytes());
+        if let Some(info_num) = info {
+            out.extend_from_slice(format!(" /Info {info_num} 0 R").as_bytes());
+        }
+        out.extend_from_slice(format!(" >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn load_object_guards_direct_and_mutual_cyclic_indirect_stream_lengths() {
+        let pdf = build_classic_xref_pdf(
+            &[
+                (1, b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+                (
+                    2,
+                    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                ),
+                (
+                    3,
+                    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n",
+                ),
+                // Self-referential indirect /Length (4 -> 4).
+                (
+                    4,
+                    b"4 0 obj\n<< /Length 4 0 R >>\nstream\nABC\nendstream\nendobj\n",
+                ),
+                // Mutual indirect /Length cycle (5 -> 6 -> 5).
+                (
+                    5,
+                    b"5 0 obj\n<< /Length 6 0 R >>\nstream\nDEF\nendstream\nendobj\n",
+                ),
+                (
+                    6,
+                    b"6 0 obj\n<< /Length 5 0 R >>\nstream\nGHI\nendstream\nendobj\n",
+                ),
+            ],
+            1,
+            None,
+        );
+
+        let mut doc = load_doc_from_bytes(&pdf);
+        assert_eq!(doc.pages.len(), 1);
+        assert_eq!(
+            doc.load_object(4).expect("direct /Length cycle"),
+            None,
+            "self-referential /Length cycle must terminate cleanly with None"
+        );
+        assert_eq!(
+            doc.load_object(5).expect("mutual /Length cycle"),
+            None,
+            "mutual /Length cycle must terminate cleanly with None"
+        );
+        assert!(doc.active_loads.is_empty());
+
+        // Self-referential /Type /XRef stream whose /Length points to itself must also terminate.
+        let mut self_xref = b"%PDF-1.5\n".to_vec();
+        let xref_offset = self_xref.len();
+        self_xref.extend_from_slice(
+            b"10 0 obj\n<< /Type /XRef /Size 11 /W [1 2 1] /Length 10 0 R >>\nstream\n\x00\x00\x00\x00\nendstream\nendobj\n",
+        );
+        self_xref.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+        let xref_doc = load_doc_from_bytes(&self_xref);
+        assert!(xref_doc.active_loads.is_empty());
+    }
+
+    #[test]
+    fn load_compressed_object_guards_self_referential_obj_stm_cycles() {
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let obj1_offset = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2_offset = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+        // ObjStm 7 references object 9 for its /Length, while objects 8 and 9 are compressed in ObjStm 7.
+        let obj7_offset = pdf.len();
+        pdf.extend_from_slice(
+            b"7 0 obj\n<< /Type /ObjStm /N 2 /First 10 /Length 9 0 R >>\nstream\n8 0 9 2 \n1 2\nendstream\nendobj\n",
+        );
+
+        let xref_offset = pdf.len();
+        let mut xref_rows = Vec::new();
+        let push_row = |rows: &mut Vec<u8>, entry_type: u8, field1: usize, field2: u8| {
+            let field1_u16 = u16::try_from(field1).expect("offset fits u16");
+            rows.push(entry_type);
+            rows.extend_from_slice(&field1_u16.to_be_bytes());
+            rows.push(field2);
+        };
+        push_row(&mut xref_rows, 0, 0, 255); // 0
+        push_row(&mut xref_rows, 1, obj1_offset, 0); // 1
+        push_row(&mut xref_rows, 1, obj2_offset, 0); // 2
+        push_row(&mut xref_rows, 0, 0, 0); // 3
+        push_row(&mut xref_rows, 0, 0, 0); // 4
+        push_row(&mut xref_rows, 0, 0, 0); // 5
+        push_row(&mut xref_rows, 0, 0, 0); // 6
+        push_row(&mut xref_rows, 1, obj7_offset, 0); // 7: ObjStm
+        push_row(&mut xref_rows, 2, 7, 0); // 8: compressed in ObjStm 7
+        push_row(&mut xref_rows, 2, 7, 1); // 9: compressed in ObjStm 7 (and /Length of ObjStm 7)
+        push_row(&mut xref_rows, 1, xref_offset, 0); // 10: XRef stream
+
+        pdf.extend_from_slice(
+            format!(
+                "10 0 obj\n<< /Type /XRef /Size 11 /W [1 2 1] /Root 1 0 R /Length {} >>\nstream\n",
+                xref_rows.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&xref_rows);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+
+        let mut doc = load_doc_from_bytes(&pdf);
+        assert_eq!(
+            doc.load_object(8).expect("indirect ObjStm cycle"),
+            None,
+            "compressed object whose ObjStm /Length loops back into itself must return None"
+        );
+        assert_eq!(
+            doc.load_object(9).expect("direct ObjStm /Length cycle"),
+            None,
+            "compressed /Length object inside its own ObjStm must return None"
+        );
+        assert_eq!(
+            doc.load_object(7).expect("direct ObjStm load"),
+            None,
+            "loading self-referential ObjStm directly must return None"
+        );
+        assert!(doc.active_loads.is_empty());
+        assert!(doc.loading_obj_stms.is_empty());
+    }
+
+    #[test]
+    fn incremental_updates_do_not_resurrect_freed_objects_from_prev_classic_or_xref_stream() {
+        // 1. Classic incremental update freeing /Info object 4 via `f` entry.
+        let mut classic = build_classic_xref_pdf(
+            &[
+                (1, b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+                (
+                    2,
+                    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                ),
+                (
+                    3,
+                    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                ),
+                (
+                    4,
+                    b"4 0 obj\n<< /Title (Deleted Classic Secret) >>\nendobj\n",
+                ),
+            ],
+            1,
+            Some(4),
+        );
+        let first_xref_offset =
+            find_last_startxref(&classic).expect("first classic startxref must exist");
+        let second_xref_offset = classic.len();
+        classic.extend_from_slice(
+            format!(
+                concat!(
+                    "xref\n",
+                    "4 1\n",
+                    "0000000000 00001 f \n",
+                    "trailer\n",
+                    "<< /Size 5 /Root 1 0 R /Info 4 0 R /Prev {first_xref_offset} >>\n",
+                    "startxref\n",
+                    "{second_xref_offset}\n",
+                    "%%EOF\n"
+                ),
+                first_xref_offset = first_xref_offset,
+                second_xref_offset = second_xref_offset,
+            )
+            .as_bytes(),
+        );
+
+        let mut classic_doc = load_doc_from_bytes(&classic);
+        assert_eq!(classic_doc.xref.get(&4), Some(&XrefEntry::Free));
+        assert_eq!(classic_doc.load_object(4).expect("load freed obj"), None);
+        assert_eq!(
+            classic_doc.info_dict, None,
+            "freed classic /Info object must not be resurrected from /Prev"
+        );
+        assert_eq!(classic_doc.pages.len(), 1);
+
+        // 2. XRef-stream incremental update freeing /Info object 4 via entry type `0`.
+        let mut streamed = b"%PDF-1.5\n".to_vec();
+        let obj1_offset = streamed.len();
+        streamed.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let obj2_offset = streamed.len();
+        streamed.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let obj3_offset = streamed.len();
+        streamed.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        );
+        let obj4_offset = streamed.len();
+        streamed.extend_from_slice(b"4 0 obj\n<< /Title (Deleted Stream Secret) >>\nendobj\n");
+
+        let first_stream_xref = streamed.len();
+        let mut rows_v1 = Vec::new();
+        let push_row = |rows: &mut Vec<u8>, entry_type: u8, field1: usize, field2: u8| {
+            let field1_u16 = u16::try_from(field1).expect("offset fits u16");
+            rows.push(entry_type);
+            rows.extend_from_slice(&field1_u16.to_be_bytes());
+            rows.push(field2);
+        };
+        push_row(&mut rows_v1, 0, 0, 255); // 0
+        push_row(&mut rows_v1, 1, obj1_offset, 0); // 1
+        push_row(&mut rows_v1, 1, obj2_offset, 0); // 2
+        push_row(&mut rows_v1, 1, obj3_offset, 0); // 3
+        push_row(&mut rows_v1, 1, obj4_offset, 0); // 4: live in rev 1
+        push_row(&mut rows_v1, 1, first_stream_xref, 0); // 5: XRef v1
+        streamed.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XRef /Size 6 /W [1 2 1] /Root 1 0 R /Info 4 0 R /Length {} >>\nstream\n",
+                rows_v1.len()
+            )
+            .as_bytes(),
+        );
+        streamed.extend_from_slice(&rows_v1);
+        streamed.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{first_stream_xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let second_stream_xref = streamed.len();
+        let mut rows_v2 = Vec::new();
+        push_row(&mut rows_v2, 0, 0, 1); // 4: freed via type 0 in rev 2
+        push_row(&mut rows_v2, 1, second_stream_xref, 0); // 6: XRef v2
+        streamed.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /XRef /Size 7 /Index [4 1 6 1] /W [1 2 1] /Root 1 0 R /Info 4 0 R /Prev {first_stream_xref} /Length {} >>\nstream\n",
+                rows_v2.len()
+            )
+            .as_bytes(),
+        );
+        streamed.extend_from_slice(&rows_v2);
+        streamed.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{second_stream_xref}\n%%EOF\n").as_bytes(),
+        );
+
+        let mut streamed_doc = load_doc_from_bytes(&streamed);
+        assert_eq!(streamed_doc.xref.get(&4), Some(&XrefEntry::Free));
+        assert_eq!(
+            streamed_doc.load_object(4).expect("load freed stream obj"),
+            None
+        );
+        assert_eq!(
+            streamed_doc.info_dict, None,
+            "freed xref-stream /Info object must not be resurrected from /Prev"
+        );
+        assert_eq!(streamed_doc.pages.len(), 1);
+    }
+
+    #[test]
+    fn load_top_level_object_escalates_past_initial_4kib_window_for_large_stream_dict() {
+        let padding = "A".repeat(INITIAL_OBJECT_HEADER_READ_BYTES + 1_024);
+        let large_stream_obj = format!(
+            "4 0 obj\n<< /Custom ({padding}) /Length 5 >>\nstream\nHELLO\nendstream\nendobj\n"
+        );
+        let pdf = build_classic_xref_pdf(
+            &[
+                (1, b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"),
+                (
+                    2,
+                    b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+                ),
+                (
+                    3,
+                    b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+                ),
+                (4, large_stream_obj.as_bytes()),
+            ],
+            1,
+            None,
+        );
+
+        let mut doc = load_doc_from_bytes(&pdf);
+        let loaded = doc
+            .load_object(4)
+            .expect("large stream header load")
+            .expect("large stream object must parse after escalation");
+        assert!(matches!(
+            loaded,
+            LoadedObject::Stream {
+                stream_length: 5,
+                ..
+            }
+        ));
+    }
 }

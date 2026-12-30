@@ -20,6 +20,10 @@ use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BY
 use crate::error::PluginError;
 use crate::manifest::types::PluginOrigin;
 
+/// Maximum bounded retries when a concurrent atomic rename swaps a contained regular file
+/// between path verification and no-follow opening.
+pub(crate) const MAX_CONCURRENT_RENAME_OPEN_ATTEMPTS: usize = 64;
+
 /// Sleep duration in milliseconds after early yields during sustained concurrent rename contention.
 const CONCURRENT_RENAME_SLEEP_MS: u64 = 1;
 

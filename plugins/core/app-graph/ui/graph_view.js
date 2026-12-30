@@ -10,6 +10,7 @@
  */
 
 import { createGraphCanvasController } from "./graph_canvas.js";
+import { createGraphDataLoader } from "./graph_data_loader.js";
 import {
     focusFiltersSearchInput,
     renderFiltersAndGroupsDrawer,
@@ -30,7 +31,6 @@ import {
     buildGraphViewModel,
     clampGraphInt,
     clampLocalHops,
-    collectRequiredSelectFields,
     createColorGroupRule,
     createDefaultWindowState,
     createGroupPreset,
@@ -76,9 +76,7 @@ import {
 /** @typedef {import("./graph_toolbar.js").GraphToolbarElements} GraphToolbarElements */
 
 const CAMERA_SAVE_DEBOUNCE_MS = 220;
-const EVENT_REFRESH_DEBOUNCE_MS = 140;
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
-const SEARCH_SELECT_FIELDS_DEBOUNCE_MS = 180;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
@@ -91,6 +89,9 @@ const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
  *   canvasController: ReturnType<typeof createGraphCanvasController>,
  *   container: HTMLElement,
  *   degradedMessage: string | null,
+ *   dirtyWhileHidden: boolean,
+ *   dirtyWhileHiddenAutoFit: boolean,
+ *   dirtyWhileHiddenPreservePositions: boolean,
  *   disposePane: () => void,
  *   disposers: Array<() => void>,
  *   emptyOverlayElement: HTMLDivElement,
@@ -153,8 +154,6 @@ export function createGraphWorkspaceController(options) {
     /** @type {Readonly<GraphThemePalette>} */
     let activePalette = readGraphThemePalette(documentObject, globalObject, context.ui?.theme);
     let disposed = false;
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    let refreshTimerId = null;
 
     const scheduleTimeout = (callback, delayMs) => {
         if (typeof globalObject?.setTimeout === "function") {
@@ -174,13 +173,6 @@ export function createGraphWorkspaceController(options) {
         clearTimeout(timerId);
     };
 
-    const clearRefreshTimer = () => {
-        if (refreshTimerId !== null) {
-            cancelTimeout(refreshTimerId);
-            refreshTimerId = null;
-        }
-    };
-
     const clearPaneTimers = (pane) => {
         if (pane.hiddenTileTrimTimerId !== null) {
             cancelTimeout(pane.hiddenTileTrimTimerId);
@@ -190,20 +182,7 @@ export function createGraphWorkspaceController(options) {
             cancelTimeout(pane.cameraSaveTimerId);
             pane.cameraSaveTimerId = null;
         }
-        if (pane.searchRefetchTimerId !== null) {
-            cancelTimeout(pane.searchRefetchTimerId);
-            pane.searchRefetchTimerId = null;
-        }
-    };
-
-    const resolveEffectiveCenterId = (pane) => {
-        if (pane.state.mode !== "local") {
-            return null;
-        }
-        if (pane.state.followFocused) {
-            return activeEntity?.entityId ?? null;
-        }
-        return pane.state.pinnedCenterEntityId ?? activeEntity?.entityId ?? null;
+        dataLoader.cancelPaneSearchRefetch(pane);
     };
 
     const getPanePinnedCount = (pane) => Object.keys(pane.state.pinnedPositions).length;
@@ -958,60 +937,6 @@ export function createGraphWorkspaceController(options) {
         recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
     };
 
-    const syncAfterStateMutation = (pane, mutationOptions = null) => {
-        const requiredFieldsKey = collectRequiredSelectFields(pane.state).join(",");
-        const needsSelectFieldsRefetch =
-            pane.rawGraph !== null && requiredFieldsKey !== pane.lastRequestedSelectFieldsKey;
-        const needsOrphanRefetch =
-            pane.rawGraph !== null &&
-            pane.state.mode === "global" &&
-            pane.lastRequestedIncludeOrphans !== pane.state.showOrphans;
-        const needsMaxNodesRefetch =
-            pane.rawGraph !== null && pane.lastRequestedMaxNodes !== pane.state.maxNodes;
-        const needsDirectionRefetch =
-            pane.rawGraph !== null &&
-            pane.state.mode === "local" &&
-            pane.lastRequestedDirection !== pane.state.localDirection;
-
-        if (needsOrphanRefetch || needsMaxNodesRefetch || needsDirectionRefetch) {
-            if (pane.searchRefetchTimerId !== null) {
-                cancelTimeout(pane.searchRefetchTimerId);
-                pane.searchRefetchTimerId = null;
-            }
-            void refreshPaneGraph(pane, {
-                autoFit: needsDirectionRefetch,
-                preservePositions: !needsDirectionRefetch,
-            });
-            return;
-        }
-        if (needsSelectFieldsRefetch) {
-            if (mutationOptions?.debounceSelectFields === true) {
-                recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
-                if (pane.searchRefetchTimerId !== null) {
-                    cancelTimeout(pane.searchRefetchTimerId);
-                }
-                pane.searchRefetchTimerId = scheduleTimeout(() => {
-                    pane.searchRefetchTimerId = null;
-                    if (!disposed && openWindows.get(pane.windowId) === pane) {
-                        void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
-                    }
-                }, SEARCH_SELECT_FIELDS_DEBOUNCE_MS);
-                return;
-            }
-            if (pane.searchRefetchTimerId !== null) {
-                cancelTimeout(pane.searchRefetchTimerId);
-                pane.searchRefetchTimerId = null;
-            }
-            void refreshPaneGraph(pane, { autoFit: false, preservePositions: true });
-            return;
-        }
-        if (pane.searchRefetchTimerId !== null) {
-            cancelTimeout(pane.searchRefetchTimerId);
-            pane.searchRefetchTimerId = null;
-        }
-        recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
-    };
-
     const applyStatePatch = (pane, patch) => {
         if ("searchQuery" in patch || "searchMode" in patch) {
             pane.searchMatchCursor = -1;
@@ -1020,7 +945,7 @@ export function createGraphWorkspaceController(options) {
         onStateChanged();
         const isSearchOnlyPatch =
             "searchQuery" in patch && Object.keys(patch).length === 1;
-        syncAfterStateMutation(pane, { debounceSelectFields: isSearchOnlyPatch });
+        dataLoader.syncAfterStateMutation(pane, { debounceSelectFields: isSearchOnlyPatch });
     };
 
     const recomputeAndRenderPane = (pane, renderOptions) => {
@@ -1074,143 +999,27 @@ export function createGraphWorkspaceController(options) {
         syncInspectorDrawer(pane);
     };
 
-    const refreshPaneGraph = async (pane, refreshOptions = {}) => {
-        if (disposed || openWindows.get(pane.windowId) !== pane) {
-            return;
-        }
-        if (shell.getVaultSnapshot() === null || typeof transport?.getLinkGraph !== "function") {
-            pane.loadGeneration += 1;
-            pane.rawGraph = null;
-            pane.degradedMessage = null;
-            pane.loadErrorMessage = null;
-            pane.activeCenterEntityId = null;
-            recomputeAndRenderPane(pane, { autoFit: false, preservePositions: false });
-            return;
-        }
-
-        const centerEntityId = resolveEffectiveCenterId(pane);
-        pane.activeCenterEntityId = centerEntityId;
-        if (pane.state.mode === "local" && centerEntityId === null) {
-            pane.loadGeneration += 1;
-            pane.rawGraph = null;
-            pane.degradedMessage = null;
-            pane.loadErrorMessage = null;
-            recomputeAndRenderPane(pane, { autoFit: false, preservePositions: false });
-            return;
-        }
-
-        pane.loadGeneration += 1;
-        const requestGeneration = pane.loadGeneration;
-        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
-
-        const selectFields = collectRequiredSelectFields(pane.state);
-        const selectFieldsKey = selectFields.join(",");
-        const effectiveIncludeOrphans =
-            pane.state.mode === "local" ? true : Boolean(pane.state.showOrphans);
-        const effectiveMaxNodes = clampGraphInt(
-            pane.state.maxNodes,
-            MIN_MAX_NODES,
-            MAX_MAX_NODES,
-            getPreferences().maxNodes
-        );
-        const effectiveDirection =
-            pane.state.mode === "local"
-                ? normalizeLocalDirection(pane.state.localDirection, "both")
-                : null;
-
-        /** @type {LinkGraphRequest} */
-        const request =
-            pane.state.mode === "local"
-                ? {
-                      centerEntityId,
-                      direction: effectiveDirection,
-                      includeOrphans: true,
-                      maxHops: clampLocalHops(pane.state.localHops),
-                      maxNodes: effectiveMaxNodes,
-                      selectFields,
-                  }
-                : {
-                      includeOrphans: effectiveIncludeOrphans,
-                      maxNodes: effectiveMaxNodes,
-                      selectFields,
-                  };
-
-        try {
-            const snapshot = await transport.getLinkGraph(request);
-            if (
-                disposed ||
-                openWindows.get(pane.windowId) !== pane ||
-                pane.loadGeneration !== requestGeneration ||
-                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
-            ) {
-                return;
-            }
-            pane.rawGraph = snapshot;
-            pane.lastRequestedSelectFieldsKey = selectFieldsKey;
-            pane.lastRequestedIncludeOrphans = effectiveIncludeOrphans;
-            pane.lastRequestedMaxNodes = effectiveMaxNodes;
-            pane.lastRequestedDirection = effectiveDirection;
-            pane.loadErrorMessage = null;
-            pane.degradedMessage =
-                snapshot.indexStatus === "degraded" || snapshot.indexStatus === "rebuilding"
-                    ? "The search index is degraded. Rebuild the index to refresh graph data."
-                    : null;
-            recomputeAndRenderPane(pane, {
-                autoFit: Boolean(refreshOptions.autoFit),
-                preservePositions: refreshOptions.preservePositions !== false,
-            });
-            if (pane.history.current() === null) {
-                recordPaneHistory(pane);
-            }
-        } catch (error) {
-            if (
-                disposed ||
-                openWindows.get(pane.windowId) !== pane ||
-                pane.loadGeneration !== requestGeneration ||
-                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
-            ) {
-                return;
-            }
-            const errorCode = typeof error?.code === "string" ? error.code : "unknown";
-            if (errorCode === "index_degraded") {
-                pane.degradedMessage =
-                    "The search index is degraded or rebuilding. Rebuild the index to load the graph.";
-                pane.loadErrorMessage = null;
-            } else if (errorCode === "not_found" && pane.state.mode === "local") {
-                pane.rawGraph = null;
-                pane.degradedMessage = null;
-                pane.loadErrorMessage =
-                    "The centered document is no longer present in the active vault.";
-            } else {
-                pane.degradedMessage = null;
-                pane.loadErrorMessage =
-                    typeof error?.message === "string" && error.message.length > 0
-                        ? error.message
-                        : "Could not load graph data.";
-            }
-            void context.log?.warn?.("graph.load_failed", {
-                code: errorCode,
-                mode: pane.state.mode,
-            });
-            recomputeAndRenderPane(pane, { autoFit: false, preservePositions: true });
-        }
-    };
-
-    const refreshAllOpenWindows = (refreshOptions = {}) => {
-        for (const pane of openWindows.values()) {
-            void refreshPaneGraph(pane, refreshOptions);
-        }
-    };
-
-    const scheduleRefreshAll = () => {
-        clearRefreshTimer();
-        refreshTimerId = scheduleTimeout(() => {
-            refreshTimerId = null;
-            if (!disposed) {
-                refreshAllOpenWindows({ autoFit: false, preservePositions: true });
-            }
-        }, EVENT_REFRESH_DEBOUNCE_MS);
-    };
+    const dataLoader = createGraphDataLoader({
+        cancelTimeout,
+        getActiveEntity: () => activeEntity,
+        getPreferences,
+        isDisposed: () => disposed,
+        log: context.log,
+        onRecomputeAndRender: recomputeAndRenderPane,
+        onRecordInitialHistory: recordPaneHistory,
+        openWindows,
+        scheduleTimeout,
+        shell,
+        transport,
+    });
+    const {
+        clearRefreshTimer,
+        refreshAllOpenWindows,
+        refreshPaneGraph,
+        resolveEffectiveCenterId,
+        scheduleRefreshAll,
+        syncAfterStateMutation,
+    } = dataLoader;
 
     const bindToolbarEvents = (pane) => {
         const { disposers: paneDisposers, headerActions, toolbar } = pane;
@@ -1475,6 +1284,9 @@ export function createGraphWorkspaceController(options) {
             canvasController,
             container,
             degradedMessage: null,
+            dirtyWhileHidden: false,
+            dirtyWhileHiddenAutoFit: false,
+            dirtyWhileHiddenPreservePositions: true,
             disposePane,
             disposers: paneDisposers,
             emptyOverlayElement,
@@ -1621,6 +1433,8 @@ export function createGraphWorkspaceController(options) {
                         pane.canvasController.trimMemory({ releaseBackingStore: true });
                     }
                 }, HIDDEN_TILE_TRIM_DELAY_MS);
+            } else {
+                dataLoader.flushDirtyHiddenPane(pane);
             }
         });
 
@@ -1737,6 +1551,13 @@ export function createGraphWorkspaceController(options) {
                 }
                 pane.state.selectedNodeId = nextEntityId;
                 pane.pendingRestoredCamera = null;
+                if (pane.isTileHidden) {
+                    dataLoader.markPaneDirtyWhileHidden(pane, {
+                        autoFit: true,
+                        preservePositions: false,
+                    });
+                    continue;
+                }
                 void refreshPaneGraph(pane, { autoFit: true, preservePositions: false });
             }
         },
@@ -1765,10 +1586,12 @@ export function createGraphWorkspaceController(options) {
                 pane.rawGraph = null;
                 pane.degradedMessage = null;
                 pane.loadErrorMessage = null;
+                dataLoader.clearHiddenDirtyState(pane);
                 pane.activeCenterEntityId = null;
                 pane.activePath = null;
                 pane.pathStartNodeId = null;
                 pane.pathTargetNodeId = null;
+                pane.canvasController.setActivePath(null);
                 pane.history.clear();
                 pane.searchMatchCursor = -1;
                 pane.pendingRestoredCamera = null;
@@ -1800,6 +1623,8 @@ export function createGraphWorkspaceController(options) {
                 pane.activePath = null;
                 pane.pathStartNodeId = null;
                 pane.pathTargetNodeId = null;
+                pane.canvasController.setActivePath(null);
+                dataLoader.clearHiddenDirtyState(pane);
                 pane.history.clear();
                 pane.searchMatchCursor = -1;
                 pane.state = createDefaultWindowState(defaults);

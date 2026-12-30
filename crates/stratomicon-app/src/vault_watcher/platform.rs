@@ -7,15 +7,17 @@
 #[cfg(not(windows))]
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use stratomicon_core::{VaultWatchTarget, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS};
 use stratomicon_library::{encode_hex_lower, PathExclusionSet, Sha256};
+
+use crate::fs_open_flags::{apply_nofollow_nonblock_open_flags, is_symlink_or_reparse_point};
 
 /// Maximum file bytes hashed off-lock when verifying a self-echo revision against live disk bytes.
 pub(super) const MAX_ECHO_HASH_BYTES: u64 = 16 * 1024 * 1024;
@@ -27,9 +29,44 @@ pub(super) const MAX_SUBTREE_SCAN_DIRS: usize = 50_000;
 #[cfg(not(windows))]
 pub(super) const MAX_VAULT_WATCH_DIRS: usize = 8_192;
 
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+/// Classification of one Linux `inotify` watch attachment error.
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LinuxWatchErrorAction {
+    /// True when the error indicates incomplete watching that requires degraded focus catch-up.
+    pub(super) marks_degraded: bool,
+    /// True when the watch loop must stop immediately (global kernel `MaxFilesWatch` exhaustion).
+    pub(super) stop_loop: bool,
+}
+
+/// Classifies a single Linux `notify::Error` during selective directory watching.
+///
+/// Only [`notify::ErrorKind::MaxFilesWatch`] terminates the directory watch loop; transient
+/// `PathNotFound` entries are skipped silently without degrading the watcher, while single-entry
+/// permission or I/O errors mark the watcher degraded and allow remaining directories to attach.
+#[cfg(not(windows))]
+pub(super) fn classify_linux_watch_error(error: &notify::Error) -> LinuxWatchErrorAction {
+    match &error.kind {
+        notify::ErrorKind::MaxFilesWatch => LinuxWatchErrorAction {
+            marks_degraded: true,
+            stop_loop: true,
+        },
+        notify::ErrorKind::PathNotFound => LinuxWatchErrorAction {
+            marks_degraded: false,
+            stop_loop: false,
+        },
+        notify::ErrorKind::Io(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => {
+            LinuxWatchErrorAction {
+                marks_degraded: false,
+                stop_loop: false,
+            }
+        }
+        _ => LinuxWatchErrorAction {
+            marks_degraded: true,
+            stop_loop: false,
+        },
+    }
+}
 
 /// Scans `canonical_root` off-lock to collect all non-hidden, non-excluded, non-symlink directories
 /// for Linux selective non-recursive watching.
@@ -70,7 +107,7 @@ pub(super) fn collect_linux_watch_dirs(
             let Ok(meta) = fs::symlink_metadata(&child_abs) else {
                 continue;
             };
-            if is_symlink_or_reparse_point_local(&meta) || !meta.is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                 continue;
             }
             let child_rel = join_vault_relative(&current_rel, name_str);
@@ -123,7 +160,7 @@ pub(super) fn collect_known_folders_off_lock(
             let Ok(meta) = fs::symlink_metadata(&child_abs) else {
                 continue;
             };
-            if is_symlink_or_reparse_point_local(&meta) || !meta.is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                 continue;
             }
             let child_rel = join_vault_relative(&current_rel, name_str);
@@ -184,18 +221,26 @@ pub(super) fn configure_platform_watches(
         let (desired_dirs, known_folders, truncated) =
             collect_linux_watch_dirs(&target.canonical_root, &target.exclusions);
         let mut watched_dirs = BTreeMap::new();
-        let mut attach_failed = false;
+        let mut degraded = truncated;
         for (abs_dir, rel_folder) in desired_dirs {
-            if driver.watch(&abs_dir, RecursiveMode::NonRecursive).is_ok() {
-                watched_dirs.insert(abs_dir, rel_folder);
-            } else {
-                attach_failed = true;
-                break;
+            match driver.watch(&abs_dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched_dirs.insert(abs_dir, rel_folder);
+                }
+                Err(error) => {
+                    let action = classify_linux_watch_error(&error);
+                    if action.marks_degraded {
+                        degraded = true;
+                    }
+                    if action.stop_loop {
+                        break;
+                    }
+                }
             }
         }
         ConfiguredWatches {
             attached_count: watched_dirs.len(),
-            degraded: truncated || attach_failed,
+            degraded,
             known_folders,
             watched_dirs,
         }
@@ -203,22 +248,30 @@ pub(super) fn configure_platform_watches(
 }
 
 /// Computes `sha256:<64-hex>` for a contained regular non-symlink file beneath `canonical_root`
-/// up to [`MAX_ECHO_HASH_BYTES`], rejecting any symlink/reparse ancestor or escape outside root.
+/// up to [`MAX_ECHO_HASH_BYTES`], rejecting any symlink/reparse ancestor, special file, FIFO, or
+/// escape outside root without blocking.
 pub(super) fn hash_regular_file_if_bounded(
     canonical_root: &Path,
     relative_path: &str,
 ) -> Option<String> {
     let canonical_file = resolve_contained_regular_file_no_symlinks(canonical_root, relative_path)?;
     let meta = fs::symlink_metadata(&canonical_file).ok()?;
-    if is_symlink_or_reparse_point_local(&meta)
-        || !meta.is_file()
-        || meta.len() > MAX_ECHO_HASH_BYTES
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_ECHO_HASH_BYTES {
+        return None;
+    }
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    apply_nofollow_nonblock_open_flags(&mut open_options);
+    let file = open_options.open(&canonical_file).ok()?;
+    let post_meta = file.metadata().ok()?;
+    if is_symlink_or_reparse_point(&post_meta)
+        || !post_meta.is_file()
+        || post_meta.len() > MAX_ECHO_HASH_BYTES
     {
         return None;
     }
-    let file = File::open(&canonical_file).ok()?;
-    let post_meta = file.metadata().ok()?;
-    if !post_meta.is_file() || post_meta.len() > MAX_ECHO_HASH_BYTES {
+    #[cfg(unix)]
+    if meta.dev() != post_meta.dev() || meta.ino() != post_meta.ino() {
         return None;
     }
     let mut reader = file.take(MAX_ECHO_HASH_BYTES.saturating_add(1));
@@ -246,17 +299,25 @@ pub(super) fn has_contained_non_symlink_entry(canonical_root: &Path, relative_pa
     walk_non_symlink_path(canonical_root, relative_path).is_some()
 }
 
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-pub(super) fn is_symlink_or_reparse_point_local(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+/// Resolves a contained non-symlink directory under `canonical_root` after rejecting any
+/// symlink/reparse ancestor or escape/redirect inside or outside `canonical_root`.
+pub(super) fn resolve_contained_directory_no_symlinks(
+    canonical_root: &Path,
+    relative_folder: &str,
+) -> Option<PathBuf> {
+    let (candidate, leaf_meta) = walk_non_symlink_path(canonical_root, relative_folder)?;
+    if !leaf_meta.is_dir() {
+        return None;
     }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
+    let canonical_dir = fs::canonicalize(&candidate).ok()?;
+    if !canonical_matches_walked_relative(canonical_root, &canonical_dir, relative_folder) {
+        return None;
     }
+    let canonical_meta = fs::symlink_metadata(&canonical_dir).ok()?;
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.is_dir() {
+        return None;
+    }
+    Some(canonical_dir)
 }
 
 /// Walks a newly discovered directory subtree bounded by [`MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS`],
@@ -301,7 +362,7 @@ pub(super) fn scan_new_directory_subtree(
             let Ok(child_meta) = fs::symlink_metadata(&child_abs) else {
                 continue;
             };
-            if is_symlink_or_reparse_point_local(&child_meta) {
+            if is_symlink_or_reparse_point(&child_meta) {
                 continue;
             }
             let child_rel = join_vault_relative(&current_rel, name_str);
@@ -341,8 +402,42 @@ fn join_vault_relative(parent: &str, child: &str) -> String {
     joined
 }
 
+/// Verifies `canonical_target` stays strictly under `canonical_root` with the exact walked
+/// non-hidden relative segments (rejecting internal redirects to `.stratomicon` or excluded dirs).
+fn canonical_matches_walked_relative(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    relative_path: &str,
+) -> bool {
+    let Ok(stripped) = canonical_target.strip_prefix(canonical_root) else {
+        return false;
+    };
+    let mut actual_components = stripped.components();
+    for expected_segment in relative_path.split('/') {
+        let Some(Component::Normal(actual_os)) = actual_components.next() else {
+            return false;
+        };
+        let Some(actual_segment) = actual_os.to_str() else {
+            return false;
+        };
+        if actual_segment.is_empty() || actual_segment.starts_with('.') {
+            return false;
+        }
+        let matches = if cfg!(windows) {
+            actual_segment.eq_ignore_ascii_case(expected_segment)
+                || actual_segment.to_lowercase() == expected_segment.to_lowercase()
+        } else {
+            actual_segment == expected_segment
+        };
+        if !matches {
+            return false;
+        }
+    }
+    actual_components.next().is_none()
+}
+
 /// Resolves a contained regular file under `canonical_root` after rejecting any symlink/reparse
-/// ancestor or leaf and verifying post-canonical containment inside `canonical_root`.
+/// ancestor or leaf and verifying post-canonical containment at the exact walked relative path.
 fn resolve_contained_regular_file_no_symlinks(
     canonical_root: &Path,
     relative_path: &str,
@@ -352,7 +447,11 @@ fn resolve_contained_regular_file_no_symlinks(
         return None;
     }
     let canonical_file = fs::canonicalize(&candidate).ok()?;
-    if !canonical_file.starts_with(canonical_root) {
+    if !canonical_matches_walked_relative(canonical_root, &canonical_file, relative_path) {
+        return None;
+    }
+    let canonical_meta = fs::symlink_metadata(&canonical_file).ok()?;
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.is_file() {
         return None;
     }
     Some(canonical_file)
@@ -372,7 +471,7 @@ fn walk_non_symlink_path(
         }
         current.push(segment);
         let meta = fs::symlink_metadata(&current).ok()?;
-        if is_symlink_or_reparse_point_local(&meta) {
+        if is_symlink_or_reparse_point(&meta) {
             return None;
         }
         last_meta = Some(meta);
@@ -440,5 +539,68 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn classify_linux_watch_error_stops_only_on_max_files_watch_and_ignores_path_not_found() {
+        assert_eq!(
+            classify_linux_watch_error(&notify::Error::new(notify::ErrorKind::MaxFilesWatch)),
+            LinuxWatchErrorAction {
+                marks_degraded: true,
+                stop_loop: true,
+            }
+        );
+        assert_eq!(
+            classify_linux_watch_error(&notify::Error::new(notify::ErrorKind::PathNotFound)),
+            LinuxWatchErrorAction {
+                marks_degraded: false,
+                stop_loop: false,
+            }
+        );
+        assert_eq!(
+            classify_linux_watch_error(&notify::Error::io(std::io::Error::from(
+                std::io::ErrorKind::NotFound
+            ))),
+            LinuxWatchErrorAction {
+                marks_degraded: false,
+                stop_loop: false,
+            }
+        );
+        assert_eq!(
+            classify_linux_watch_error(&notify::Error::io(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            ))),
+            LinuxWatchErrorAction {
+                marks_degraded: true,
+                stop_loop: false,
+            }
+        );
+    }
+
+    #[test]
+    fn canonical_matches_walked_relative_rejects_internal_hidden_and_sibling_redirects() {
+        let root = Path::new("/tmp/vault-root");
+        assert!(canonical_matches_walked_relative(
+            root,
+            &root.join("Notes").join("Sub"),
+            "Notes/Sub",
+        ));
+        assert!(
+            !canonical_matches_walked_relative(
+                root,
+                &root.join(".stratomicon").join("history"),
+                "Notes/Sub",
+            ),
+            "internal redirect to hidden .stratomicon must be rejected"
+        );
+        assert!(
+            !canonical_matches_walked_relative(
+                root,
+                &root.join("Excluded").join("Sub"),
+                "Notes/Sub",
+            ),
+            "internal redirect to another vault folder must be rejected"
+        );
     }
 }

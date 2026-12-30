@@ -379,7 +379,7 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
         state.pendingActiveFileRefresh = false;
         state.pendingActiveLinksRefresh = false;
         state.pendingHydrateEntityIds?.clear();
-        void executeReactiveRefresh(
+        const refreshPromise = executeReactiveRefresh(
             runtime,
             controllers,
             shouldFullCatalogResync,
@@ -388,6 +388,15 @@ export function scheduleReactiveSync(runtime, controllers, syncOptions = {}) {
             shouldRefreshLinks,
             hydrateEntityIds
         );
+        if (shouldFullCatalogResync) {
+            state.indexRebuildSyncInFlight = refreshPromise;
+            void refreshPromise.finally(() => {
+                if (state.indexRebuildSyncInFlight === refreshPromise) {
+                    state.indexRebuildSyncInFlight = null;
+                }
+            });
+        }
+        void refreshPromise;
     }, REACTIVE_REFRESH_DEBOUNCE_MS);
 }
 

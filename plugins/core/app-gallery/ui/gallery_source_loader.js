@@ -34,6 +34,7 @@ export function clearGalleryThumbnailCache() {
 /**
  * Creates a leak-safe gallery card thumbnail loader backed by the central `context.thumbnails` API.
  * @param {{
+ *   canRestore?: (() => boolean) | null,
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
  *   onError?: (message: string, code?: string) => void,
@@ -46,6 +47,7 @@ export function clearGalleryThumbnailCache() {
  * }} options Loader configuration.
  */
 export function createManagedGalleryLoader(options) {
+    const canRestore = typeof options.canRestore === "function" ? options.canRestore : null;
     const globalObject = options.globalObject ?? globalThis;
     const imageElement = options.imageElement;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
@@ -202,8 +204,8 @@ export function createManagedGalleryLoader(options) {
             });
     };
 
-    const unload = () => {
-        if (disposed || trimmed) {
+    const trimMemory = () => {
+        if (disposed || trimmed || currentRelativePath.length === 0) {
             return;
         }
         trimmed = true;
@@ -212,8 +214,23 @@ export function createManagedGalleryLoader(options) {
         clearImageSrc();
     };
 
+    const unload = () => {
+        if (disposed) {
+            return;
+        }
+        trimmed = false;
+        currentRelativePath = "";
+        lastCacheBustToken = null;
+        generation += 1;
+        abortInFlight();
+        clearImageSrc();
+    };
+
     const restoreIfTrimmed = () => {
         if (disposed || !trimmed || currentRelativePath.length === 0) {
+            return;
+        }
+        if (canRestore !== null && !canRestore()) {
             return;
         }
         load(currentRelativePath, { cacheBustToken: lastCacheBustToken });
@@ -236,7 +253,7 @@ export function createManagedGalleryLoader(options) {
     const entry = {
         dispose,
         restoreIfTrimmed,
-        trimMemory: unload,
+        trimMemory,
     };
 
     ACTIVE_GALLERY_LOADERS.add(entry);
@@ -246,7 +263,7 @@ export function createManagedGalleryLoader(options) {
         dispose,
         load,
         restoreIfTrimmed,
-        trimMemory: unload,
+        trimMemory,
         unload,
     };
 }

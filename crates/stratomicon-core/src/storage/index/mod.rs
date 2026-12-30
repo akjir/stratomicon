@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal, entity-blind disposable `SQLite` index layer (`INDEX_SCHEMA_VERSION = 6`),
+//! Universal, entity-blind disposable `SQLite` index layer (`INDEX_SCHEMA_VERSION = 7`),
 //! encapsulated behind [`IndexService`] with separated read and write paths and off-lock
 //! staging rebuild handles.
 
@@ -30,8 +30,11 @@ pub use self::schema::{
 };
 pub use self::service::IndexRepairReport;
 
+pub(crate) use self::extract::prepare_entity_rows;
 pub(crate) use self::ledger::{sanitize_index_error, IndexHealthTracker, PendingCommitToken};
 pub(crate) use self::read_pool::{IndexReadPool, VaultReadCheckout};
-pub(crate) use self::schema::{encode_offset_cursor, resolve_pagination_offset};
+pub(crate) use self::schema::{
+    encode_offset_cursor, resolve_pagination_offset, PreparedEntityRows,
+};
 pub(crate) use self::service::{IndexService, StartupRecoveryOutcome};
 pub(crate) use self::store::{is_structural_sqlite_error, ReadOnlyVaultIndex};

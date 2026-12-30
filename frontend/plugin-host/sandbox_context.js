@@ -1109,10 +1109,33 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     /** @type {Set<string>} */
     const activeSandboxBlobUrls = new Set();
-    /** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+    /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
     const activeSandboxThumbnailBindings = new Set();
     /** @type {(() => void) | null} */
     let sandboxVisibilityCleanup = null;
+
+    const isSandboxThumbnailVisibleForRestore = (imageElement) => {
+        if (!imageElement || imageElement.isConnected === false) {
+            return false;
+        }
+        let current = /** @type {any} */ (imageElement);
+        while (current !== null && current !== undefined) {
+            const hasAttr = typeof current.getAttribute === "function";
+            if (
+                current.hidden ||
+                current.inert ||
+                (hasAttr &&
+                    (current.getAttribute("hidden") !== null ||
+                        current.getAttribute("inert") !== null ||
+                        current.getAttribute("aria-hidden") === "true")) ||
+                current.classList?.contains?.("is-hidden-tile")
+            ) {
+                return false;
+            }
+            current = current.parentNode ?? null;
+        }
+        return true;
+    };
 
     const ensureSandboxVisibilityListener = () => {
         if (
@@ -1126,6 +1149,9 @@ export function createSandboxPluginContext(runtimeDeps) {
                 return;
             }
             for (const entry of [...activeSandboxThumbnailBindings]) {
+                if (!entry.isRestorableOnVisibility()) {
+                    continue;
+                }
                 try {
                     entry.restoreIfTrimmed();
                 } catch {
@@ -1365,11 +1391,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             disconnectObserver();
             loadScheduled = true;
             const ObserverCtor = windowObject?.IntersectionObserver;
-            if (
-                currentOptions?.lazy !== false &&
-                typeof ObserverCtor === "function" &&
-                imageElement.isConnected !== false
-            ) {
+            if (currentOptions?.lazy !== false && typeof ObserverCtor === "function") {
                 const nextObserver = new ObserverCtor(
                     (entries) => {
                         if (disposed || trimmed || loadGeneration !== generation) {
@@ -1409,10 +1431,13 @@ export function createSandboxPluginContext(runtimeDeps) {
             imageElement.removeAttribute("src");
         };
 
-        /** @type {{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }} */
+        /** @type {{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }} */
         const registryEntry = {
             dispose() {
                 disposeBinding();
+            },
+            isRestorableOnVisibility() {
+                return isSandboxThumbnailVisibleForRestore(imageElement);
             },
             restoreIfTrimmed,
             trimMemory,

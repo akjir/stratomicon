@@ -121,9 +121,15 @@ export async function activate(context) {
             shell.on("core:folder:deleted", (event) =>
                 workspaceController.handleVaultFileEvent(event)
             ),
-            shell.on("core:index:rebuilt", () => void workspaceController.refreshVaultPdfs()),
-            shell.on("core:sync:completed", () => void workspaceController.refreshVaultPdfs()),
-            shell.on("core:resync", () => void workspaceController.refreshVaultPdfs()),
+            shell.on("core:index:rebuilt", () =>
+                void workspaceController.refreshVaultPdfs({ bustCache: true })
+            ),
+            shell.on("core:sync:completed", () =>
+                void workspaceController.refreshVaultPdfs({ bustCache: true })
+            ),
+            shell.on("core:resync", () =>
+                void workspaceController.refreshVaultPdfs({ bustCache: true })
+            ),
             shell.on("core:vault:opened", () => {
                 void workspaceController.refreshWasmAvailability();
                 void workspaceController.refreshVaultPdfs();

@@ -18,7 +18,12 @@ import {
     disposePluginRuntime,
     trimPluginMemory,
 } from "../../plugins/core/app-graph/ui/app-graph.js";
-import { selectVisibleLabels } from "../../plugins/core/app-graph/ui/graph_canvas.js";
+import {
+    createGraphCanvasController,
+    selectVisibleLabels,
+} from "../../plugins/core/app-graph/ui/graph_canvas.js";
+import { buildGraphViewModel, createDefaultWindowState } from "../../plugins/core/app-graph/ui/graph_model.js";
+import { readGraphThemePalette } from "../../plugins/core/app-graph/ui/graph_theme.js";
 import { createMockDocument, flushMicrotasks } from "./helpers/mock_dom.mjs";
 
 function makeFixtureGraph(centerEntityId = null, maxHops = null) {
@@ -1996,7 +2001,13 @@ test("app-graph 0.7.0-0.10.0 physics drawer, dynamic field refetch, local direct
     exportSvgItem.onSelect();
     await flushMicrotasks();
     assert.equal(blobCreates.includes("image/svg+xml;charset=utf-8"), true);
-    assert.equal(blobRevokes.length, blobCreates.length, "Blob URLs must be revoked immediately");
+    assert.equal(blobRevokes.length, 0, "Blob URL revocation must be deferred after anchor.click()");
+    flushScheduledTimers();
+    assert.equal(
+        blobRevokes.length,
+        blobCreates.length,
+        "Deferred Blob URL revocation timer must revoke created Blob URLs"
+    );
 
     // Export header action opens export format menu.
     const menusBeforeHeaderExport = harness.contextMenus.length;
@@ -2022,4 +2033,304 @@ test("app-graph 0.7.0-0.10.0 physics drawer, dynamic field refetch, local direct
     assert.equal(mounted.headerState.actions.length, 0);
     assert.equal(mounted.getClipboardTarget(), null);
     assert.equal(mounted.getDropTarget(), null);
+});
+
+test("app-graph clears activePath on null/vault-close/reset, defers hidden vault refreshes and warmup, focuses stage on pointerdown, cleans touch on lostpointercapture, and preserves colorByFieldInput focus", async (t) => {
+    const scheduledTimers = new Map();
+    let nextTimerId = 1;
+    const flushTimers = (delayFilter = null) => {
+        const entries = [...scheduledTimers.entries()];
+        for (const [id, entry] of entries) {
+            if (delayFilter === null || entry.delayMs === delayFilter) {
+                scheduledTimers.delete(id);
+                entry.callback();
+            }
+        }
+    };
+
+    const harness = createFakeGraphHarness();
+    harness.context.globalObject.setTimeout = (callback, delayMs = 0) => {
+        const id = nextTimerId;
+        nextTimerId += 1;
+        scheduledTimers.set(id, { callback, delayMs });
+        return id;
+    };
+    harness.context.globalObject.clearTimeout = (id) => {
+        scheduledTimers.delete(id);
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-wave3c-1");
+    await flushMicrotasks();
+
+    // 1. colorByFieldHost lives outside dynamicHost and preserves focused colorByFieldInput across re-renders.
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const dynamicHost = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-drawer-dynamic"
+    )[0];
+    const colorBySelect = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Color nodes by"
+    )[0];
+    assert.ok(dynamicHost !== undefined && colorBySelect !== undefined);
+    colorBySelect.value = "field";
+    colorBySelect.dispatchEvent({ type: "change" });
+
+    const colorFieldInputBefore = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Entity field name for coloring"
+    )[0];
+    assert.ok(colorFieldInputBefore !== undefined);
+    assert.equal(
+        findAllDescendants(dynamicHost, (element) => element === colorFieldInputBefore).length,
+        0,
+        "colorByFieldHost must remain outside dynamicHost"
+    );
+    harness.documentObject.activeElement = colorFieldInputBefore;
+    colorFieldInputBefore.value = "prio";
+
+    // Trigger background drawer re-render via search input change while colorByFieldInput is focused.
+    const searchInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Filter graph nodes"
+    )[0];
+    searchInput.value = "Alpha";
+    searchInput.dispatchEvent({ type: "input" });
+    const colorFieldInputAfter = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Entity field name for coloring"
+    )[0];
+    assert.ok(
+        colorFieldInputAfter === colorFieldInputBefore,
+        "colorByFieldInput DOM element must not be detached on drawer re-render"
+    );
+    assert.equal(
+        colorFieldInputAfter.value,
+        "prio",
+        "active typing inside colorByFieldInput must not be overwritten by drawer re-render"
+    );
+    harness.documentObject.activeElement = null;
+    searchInput.value = "";
+    searchInput.dispatchEvent({ type: "input" });
+
+    // 2. pointerdown focuses stage container with { preventScroll: true } and lostpointercapture cleans activeTouchPoints.
+    const stage = findAllDescendants(
+        mounted.container,
+        (element) => element.className.includes("app-graph-stage")
+    )[0];
+    const canvas = findAllDescendants(
+        mounted.container,
+        (element) => element.tagName === "CANVAS"
+    )[0];
+    assert.ok(stage !== undefined && canvas !== undefined);
+    const focusCalls = [];
+    stage.focus = (opts) => {
+        focusCalls.push(opts ?? null);
+    };
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        pointerId: 11,
+        pointerType: "mouse",
+        type: "pointerdown",
+    });
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 120,
+        clientY: 120,
+        pointerId: 11,
+        pointerType: "mouse",
+        type: "pointerup",
+    });
+    assert.deepEqual(
+        focusCalls,
+        [{ preventScroll: true }],
+        "pointerdown on canvas must focus stage container with preventScroll: true"
+    );
+
+    // Touch pinch followed by lostpointercapture must clean up pointerId so next single touch does not pinch-zoom.
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 100,
+        clientY: 100,
+        pointerId: 21,
+        pointerType: "touch",
+        type: "pointerdown",
+    });
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 200,
+        clientY: 100,
+        pointerId: 22,
+        pointerType: "touch",
+        type: "pointerdown",
+    });
+    canvas.dispatchEvent({ pointerId: 21, pointerType: "touch", type: "lostpointercapture" });
+    canvas.dispatchEvent({ pointerId: 22, pointerType: "touch", type: "lostpointercapture" });
+    const zoomBeforeSingleTouch = mounted.captureCloseState().camera?.zoom;
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 140,
+        clientY: 140,
+        pointerId: 23,
+        pointerType: "touch",
+        type: "pointerdown",
+    });
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 180,
+        clientY: 140,
+        pointerId: 23,
+        pointerType: "touch",
+        type: "pointermove",
+    });
+    canvas.dispatchEvent({
+        button: 0,
+        clientX: 180,
+        clientY: 140,
+        pointerId: 23,
+        pointerType: "touch",
+        type: "pointerup",
+    });
+    assert.equal(
+        mounted.captureCloseState().camera?.zoom,
+        zoomBeforeSingleTouch,
+        "lostpointercapture must remove stale touch points so subsequent single-finger pan does not pinch-zoom"
+    );
+
+    // 3. Vault events while hidden mark dirtyWhileHidden and defer getLinkGraph until tile becomes visible.
+    const requestsBeforeHidden = harness.graphRequests.length;
+    mounted.container.dispatchEvent({
+        detail: { visible: false },
+        type: "stratomicon:tile-visibility",
+    });
+    harness.emit("core:entity:updated", { seq: 5, vaultEpoch: 1 });
+    flushTimers(140);
+    await flushMicrotasks();
+    assert.equal(
+        harness.graphRequests.length,
+        requestsBeforeHidden,
+        "vault events while graph tile is hidden must defer getLinkGraph RPC"
+    );
+
+    mounted.container.dispatchEvent({
+        detail: { visible: true },
+        type: "stratomicon:tile-visibility",
+    });
+    await flushMicrotasks();
+    assert.equal(
+        harness.graphRequests.length,
+        requestsBeforeHidden + 1,
+        "restoring visible tile must flush deferred dirtyWhileHidden getLinkGraph RPC"
+    );
+
+    // 4. Direct graph_canvas tests: update({ activePath: null }) clears path, and hidden update skips settleLayoutSynchronously leaving layout.scratch === null.
+    const canvasStage = harness.documentObject.createElement("div");
+    const canvasCtrl = createGraphCanvasController({
+        container: canvasStage,
+        documentObject: harness.documentObject,
+        getPalette: () =>
+            readGraphThemePalette(harness.documentObject, harness.context.globalObject, "dark"),
+        globalObject: harness.context.globalObject,
+        onNodeContextMenu() {},
+        onOpenNode() {},
+        onSelectNode() {},
+    });
+    t.after(() => canvasCtrl.dispose());
+
+    const viewModel = buildGraphViewModel(makeFixtureGraph(), createDefaultWindowState());
+    const samplePath = {
+        edgeKeys: new Set(["4aLpHa0001->4sTuB00002"]),
+        hops: 1,
+        mode: "undirected",
+        nodeIds: ["4aLpHa0001", "4sTuB00002"],
+        nodeSet: new Set(["4aLpHa0001", "4sTuB00002"]),
+    };
+    canvasCtrl.update(viewModel, {
+        activePath: samplePath,
+        autoFit: true,
+        mode: "global",
+        preservePositions: false,
+        showArrows: false,
+        showLabels: true,
+    });
+    assert.equal(canvasCtrl.getExportSnapshot().activePath?.hops, 1);
+
+    canvasCtrl.update(viewModel, {
+        activePath: null,
+        autoFit: false,
+        mode: "global",
+        preservePositions: true,
+        showArrows: false,
+        showLabels: true,
+    });
+    assert.equal(
+        canvasCtrl.getExportSnapshot().activePath,
+        null,
+        "update({ activePath: null }) must clear activePath instead of keeping stale path"
+    );
+
+    canvasCtrl.setVisible(false);
+    canvasCtrl.trimMemory({ releaseBackingStore: true });
+    assert.equal(canvasCtrl.getLayoutState().scratch, null);
+
+    canvasCtrl.update(viewModel, {
+        activePath: null,
+        autoFit: true,
+        mode: "global",
+        preservePositions: false,
+        showArrows: false,
+        showLabels: true,
+    });
+    assert.equal(
+        canvasCtrl.getLayoutState().scratch,
+        null,
+        "hidden canvas update must skip settleLayoutSynchronously and keep layout.scratch trimmed"
+    );
+
+    // 5. handleVaultClosed and resetState clear activePath cleanly.
+    const inspectorRoot = mounted.drawers.right.get("inspector").container;
+    const alphaHub = findAllDescendants(
+        inspectorRoot,
+        (element) => element.className === "app-graph-neighbor-btn" && element.textContent.includes("Alpha")
+    )[0];
+    alphaHub?.dispatchEvent({ type: "click" });
+    const setStartBtn = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Set path start"
+    )[0];
+    setStartBtn?.dispatchEvent({ type: "click" });
+    const stubHub = findAllDescendants(
+        inspectorRoot,
+        (element) => element.className === "app-graph-neighbor-btn" && element.textContent.includes("Stub")
+    )[0];
+    stubHub?.dispatchEvent({ type: "click" });
+    const findPathBtn = findAllDescendants(
+        inspectorRoot,
+        (element) => element.tagName === "BUTTON" && element.textContent === "Find path to here"
+    )[0];
+    findPathBtn?.dispatchEvent({ type: "click" });
+    assert.ok(inspectorRoot.textContent.includes("Shortest undirected path"));
+
+    harness.emit("core:vault:closed", {});
+    assert.equal(
+        inspectorRoot.textContent.includes("Shortest undirected path"),
+        false,
+        "vault close must clear activePath"
+    );
+
+    harness.getRegisteredStateProvider().resetToDefault();
+    await flushMicrotasks();
+    assert.equal(
+        inspectorRoot.textContent.includes("Shortest undirected path"),
+        false,
+        "resetState must clear activePath"
+    );
 });

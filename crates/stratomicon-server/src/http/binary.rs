@@ -12,6 +12,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use stratomicon_library::http;
 use stratomicon_library::{
     encode_hex_lower, if_none_match_matches, is_valid_http_field_value, is_valid_strong_etag,
     sha256_bytes, trim_http_ows,
@@ -43,13 +44,15 @@ const MAX_RANGE_HEADER_BYTES: usize = 1024;
 /// Security header disabling MIME type sniffing on served vault and plugin assets.
 const NOSNIFF_HEADER: HeaderName = HeaderName::from_static("x-content-type-options");
 
-/// Controls whether active document MIME types receive [`ACTIVE_DOCUMENT_SANDBOX_CSP`].
+/// Controls active-document sandbox CSP and executable JavaScript MIME downgrading on binaries.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ActiveDocumentCspPolicy {
-    /// Omit the strict sandbox header (reserved for static `--frontend-dir` application assets).
-    Exempt,
-    /// Emit `Content-Security-Policy: sandbox; default-src 'none'` on active document MIME types.
-    Sandbox,
+pub(super) enum BinaryContentPolicy {
+    /// Plugin UI assets (`/api/plugins/*/assets/*`): sandbox active documents, preserve JavaScript modules.
+    PluginAsset,
+    /// Static `--frontend-dir` application assets: omit untrusted sandbox CSP and preserve MIME types.
+    StaticFrontendAsset,
+    /// Untrusted vault files (`/api/files/raw/*`): sandbox active documents and downgrade JavaScript MIME types.
+    UntrustedFile,
 }
 
 /// Parsed RFC 9110 Section 13.1.5 `If-Range` precondition state for strong-ETag resources.
@@ -68,9 +71,9 @@ pub(super) enum IfRangeHeader<'a> {
 struct PartialHeaderMetadata<'a> {
     content_length: &'a str,
     content_type: &'static str,
-    csp_policy: ActiveDocumentCspPolicy,
     end: u64,
     etag: &'a str,
+    policy: BinaryContentPolicy,
     start: u64,
     total_size: u64,
 }
@@ -93,7 +96,7 @@ pub(super) fn build_binary_response(
     if if_none_match_matches(raw_if_none_match.as_deref(), &etag) {
         return build_conditional_binary_response_with_policy(
             ConditionalBinaryResponse::NotModified { etag },
-            ActiveDocumentCspPolicy::Exempt,
+            BinaryContentPolicy::StaticFrontendAsset,
         );
     }
     if is_head {
@@ -105,7 +108,7 @@ pub(super) fn build_binary_response(
                 supports_ranges: false,
                 total_size,
             },
-            ActiveDocumentCspPolicy::Exempt,
+            BinaryContentPolicy::StaticFrontendAsset,
         );
     }
     build_conditional_binary_response_with_policy(
@@ -115,22 +118,23 @@ pub(super) fn build_binary_response(
             etag,
             supports_ranges: false,
         },
-        ActiveDocumentCspPolicy::Exempt,
+        BinaryContentPolicy::StaticFrontendAsset,
     )
 }
 
-/// Projects an off-lock [`ConditionalBinaryResponse`] into a `200`, `206`, `304`, or `416` HTTP
-/// response while always applying [`ACTIVE_DOCUMENT_SANDBOX_CSP`] to active document MIME types.
+/// Projects an off-lock untrusted vault file [`ConditionalBinaryResponse`] into a `200`, `206`,
+/// `304`, or `416` HTTP response, applying [`ACTIVE_DOCUMENT_SANDBOX_CSP`] to active documents and
+/// downgrading executable JavaScript MIME types to `text/plain; charset=utf-8`.
 #[must_use]
 pub(super) fn build_conditional_binary_response(outcome: ConditionalBinaryResponse) -> Response {
-    build_conditional_binary_response_with_policy(outcome, ActiveDocumentCspPolicy::Sandbox)
+    build_conditional_binary_response_with_policy(outcome, BinaryContentPolicy::UntrustedFile)
 }
 
-/// Projects an off-lock [`ConditionalBinaryResponse`] into an HTTP response under `csp_policy`.
+/// Projects an off-lock [`ConditionalBinaryResponse`] into an HTTP response under `policy`.
 #[must_use]
 pub(super) fn build_conditional_binary_response_with_policy(
     outcome: ConditionalBinaryResponse,
-    csp_policy: ActiveDocumentCspPolicy,
+    policy: BinaryContentPolicy,
 ) -> Response {
     match outcome {
         ConditionalBinaryResponse::NotModified { etag } => {
@@ -160,15 +164,16 @@ pub(super) fn build_conditional_binary_response_with_policy(
             total_size,
         } => {
             let content_length = body.len().to_string();
+            let effective_mime = effective_content_type(content_type, policy);
             let mut response = (StatusCode::PARTIAL_CONTENT, body).into_response();
             apply_partial_headers(
                 response.headers_mut(),
                 &PartialHeaderMetadata {
                     content_length: &content_length,
-                    content_type,
-                    csp_policy,
+                    content_type: effective_mime,
                     end,
                     etag: &etag,
+                    policy,
                     start,
                     total_size,
                 },
@@ -183,15 +188,16 @@ pub(super) fn build_conditional_binary_response_with_policy(
             total_size,
         } => {
             let content_length = end.saturating_sub(start).saturating_add(1).to_string();
+            let effective_mime = effective_content_type(content_type, policy);
             let mut response = StatusCode::PARTIAL_CONTENT.into_response();
             apply_partial_headers(
                 response.headers_mut(),
                 &PartialHeaderMetadata {
                     content_length: &content_length,
-                    content_type,
-                    csp_policy,
+                    content_type: effective_mime,
                     end,
                     etag: &etag,
+                    policy,
                     start,
                     total_size,
                 },
@@ -205,9 +211,10 @@ pub(super) fn build_conditional_binary_response_with_policy(
             total_size,
         } => {
             let content_length = total_size.to_string();
+            let effective_mime = effective_content_type(content_type, policy);
             let mut response = StatusCode::OK.into_response();
             let headers = response.headers_mut();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(effective_mime));
             headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             if let Ok(length_value) = HeaderValue::from_str(&content_length) {
@@ -219,7 +226,7 @@ pub(super) fn build_conditional_binary_response_with_policy(
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 headers.insert(ETAG, etag_value);
             }
-            maybe_insert_active_document_csp(headers, content_type, csp_policy);
+            maybe_insert_active_document_csp(headers, effective_mime, policy);
             response
         }
         ConditionalBinaryResponse::Full {
@@ -228,9 +235,10 @@ pub(super) fn build_conditional_binary_response_with_policy(
             etag,
             supports_ranges,
         } => {
+            let effective_mime = effective_content_type(content_type, policy);
             let mut response = (StatusCode::OK, body).into_response();
             let headers = response.headers_mut();
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(effective_mime));
             headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
             headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             if supports_ranges {
@@ -239,10 +247,17 @@ pub(super) fn build_conditional_binary_response_with_policy(
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 headers.insert(ETAG, etag_value);
             }
-            maybe_insert_active_document_csp(headers, content_type, csp_policy);
+            maybe_insert_active_document_csp(headers, effective_mime, policy);
             response
         }
     }
+}
+
+/// Projects an off-lock verified plugin asset [`ConditionalBinaryResponse`] into an HTTP response,
+/// applying [`ACTIVE_DOCUMENT_SANDBOX_CSP`] to active documents while preserving JavaScript modules.
+#[must_use]
+pub(super) fn build_plugin_asset_binary_response(outcome: ConditionalBinaryResponse) -> Response {
+    build_conditional_binary_response_with_policy(outcome, BinaryContentPolicy::PluginAsset)
 }
 
 /// Extracts and combines all `If-None-Match` header field lines per RFC 9110 Section 5.3 with
@@ -364,7 +379,17 @@ fn apply_partial_headers(headers: &mut HeaderMap, meta: &PartialHeaderMetadata<'
     if let Ok(etag_value) = HeaderValue::from_str(meta.etag) {
         headers.insert(ETAG, etag_value);
     }
-    maybe_insert_active_document_csp(headers, meta.content_type, meta.csp_policy);
+    maybe_insert_active_document_csp(headers, meta.content_type, meta.policy);
+}
+
+/// Resolves the emitted `Content-Type` under `policy`, downgrading executable JavaScript MIME
+/// types to `text/plain; charset=utf-8` for untrusted vault files only.
+fn effective_content_type(content_type: &'static str, policy: BinaryContentPolicy) -> &'static str {
+    if policy == BinaryContentPolicy::UntrustedFile {
+        http::safe_untrusted_file_mime(content_type)
+    } else {
+        content_type
+    }
 }
 
 /// Returns true when `content_type` carries an active document MIME type prefix before `;`.
@@ -375,14 +400,14 @@ fn is_active_document_mime(content_type: &str) -> bool {
         || essence.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
-/// Inserts `Content-Security-Policy: sandbox; default-src 'none'` when `csp_policy` is
-/// [`ActiveDocumentCspPolicy::Sandbox`] and `content_type` is an active document MIME type.
+/// Inserts `Content-Security-Policy: sandbox; default-src 'none'` when `policy` sandboxes
+/// active documents and `content_type` is an active document MIME type.
 fn maybe_insert_active_document_csp(
     headers: &mut HeaderMap,
     content_type: &str,
-    csp_policy: ActiveDocumentCspPolicy,
+    policy: BinaryContentPolicy,
 ) {
-    if csp_policy == ActiveDocumentCspPolicy::Sandbox && is_active_document_mime(content_type) {
+    if policy != BinaryContentPolicy::StaticFrontendAsset && is_active_document_mime(content_type) {
         headers.insert(
             CSP_HEADER,
             HeaderValue::from_static(ACTIVE_DOCUMENT_SANDBOX_CSP),
@@ -499,6 +524,94 @@ mod tests {
         assert_eq!(
             extract_if_range_header(&oversized_headers),
             IfRangeHeader::Invalid
+        );
+    }
+
+    #[test]
+    fn untrusted_binary_responses_downgrade_javascript_mimes_while_plugin_and_static_preserve() {
+        for js_mime in [
+            "text/javascript",
+            "text/javascript; charset=utf-8",
+            "application/javascript",
+            "application/ecmascript",
+        ] {
+            for outcome in [
+                ConditionalBinaryResponse::Full {
+                    body: b"console.log(1);".to_vec(),
+                    content_type: js_mime,
+                    etag: "\"abc\"".to_owned(),
+                    supports_ranges: true,
+                },
+                ConditionalBinaryResponse::Head {
+                    content_type: js_mime,
+                    etag: "\"abc\"".to_owned(),
+                    supports_ranges: true,
+                    total_size: 15,
+                },
+                ConditionalBinaryResponse::Partial {
+                    body: b"console".to_vec(),
+                    content_type: js_mime,
+                    end: 6,
+                    etag: "\"abc\"".to_owned(),
+                    start: 0,
+                    total_size: 15,
+                },
+                ConditionalBinaryResponse::PartialHead {
+                    content_type: js_mime,
+                    end: 6,
+                    etag: "\"abc\"".to_owned(),
+                    start: 0,
+                    total_size: 15,
+                },
+            ] {
+                let untrusted = build_conditional_binary_response(outcome);
+                assert_eq!(
+                    untrusted
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("text/plain; charset=utf-8"),
+                    "untrusted route must downgrade `{js_mime}` to text/plain"
+                );
+                assert_eq!(
+                    untrusted
+                        .headers()
+                        .get(&NOSNIFF_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("nosniff")
+                );
+            }
+
+            let plugin_response =
+                build_plugin_asset_binary_response(ConditionalBinaryResponse::Full {
+                    body: b"export default 1;".to_vec(),
+                    content_type: js_mime,
+                    etag: "\"abc\"".to_owned(),
+                    supports_ranges: true,
+                });
+            assert_eq!(
+                plugin_response
+                    .headers()
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(js_mime),
+                "plugin asset route must preserve `{js_mime}`"
+            );
+        }
+
+        let static_response = build_binary_response(
+            &HeaderMap::new(),
+            b"export const ok = true;".to_vec(),
+            "text/javascript; charset=utf-8",
+            false,
+        );
+        assert_eq!(
+            static_response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/javascript; charset=utf-8"),
+            "static frontend asset must preserve text/javascript"
         );
     }
 }

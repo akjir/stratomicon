@@ -3,12 +3,10 @@
 
 //! Vault file routing, file handler preferences, raw-text, binary, and sync-rule IPC commands.
 
-use std::fs::{self, Metadata, OpenOptions};
-use std::io::{Error as IoError, ErrorKind, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
 use std::path::Prefix;
 use std::path::{Component, Path};
@@ -20,51 +18,13 @@ use tauri::State;
 
 use crate::commands;
 use crate::dto::VaultFileFilterDto;
+use crate::fs_open_flags::{
+    apply_nofollow_nonblock_open_flags, is_symlink_open_error, is_symlink_or_reparse_point,
+};
 use crate::ipc::{AppState, IpcError};
 
 /// Maximum permitted byte length for a host OS source path passed to `plugin_import_vault_file`.
 const MAX_EXTERNAL_IMPORT_PATH_BYTES: usize = 4_096;
-
-/// Linux/Android `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-const UNIX_ERRNO_ELOOP: i32 = 40;
-
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "arm", target_arch = "aarch64")
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
-
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64")
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
-
-/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
-#[cfg(all(
-    unix,
-    not(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "x86_64"
-        )
-    ))
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
-
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
-#[cfg(windows)]
-const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Handles the `copy_vault_file` IPC command for both `.nom` and non-`.nom` files.
 #[tauri::command]
@@ -585,32 +545,6 @@ fn is_forbidden_windows_import_segment(segment: &str) -> bool {
         })
 }
 
-/// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
-fn is_symlink_open_error(error: &IoError) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 /// Reads an existing absolute regular non-symlink host OS file up to `max_bytes` for Core plugin import.
 fn read_bounded_external_import_file(
     raw_source_path: &str,
@@ -638,12 +572,7 @@ fn read_bounded_external_import_file(
 
     let mut open_options = OpenOptions::new();
     open_options.read(true);
-    #[cfg(unix)]
-    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
-        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
-    }
-    #[cfg(windows)]
-    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    apply_nofollow_nonblock_open_flags(&mut open_options);
 
     let file = match open_options.open(path) {
         Ok(handle) => handle,

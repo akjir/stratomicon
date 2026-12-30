@@ -192,6 +192,11 @@ body.tile-is-resizing-column {
     color: var(--text);
 }
 
+.tile-ws-pill:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .tile-ws-pill[data-occupied="true"] {
     color: var(--text);
     background: var(--surface-alt);
@@ -251,6 +256,11 @@ body.tile-is-resizing-column {
     background: var(--surface-hover);
     border-color: var(--accent);
     color: var(--text);
+}
+
+.tile-ws-add-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 /* Passive Active Window Title & Top Bar Controls */
@@ -456,6 +466,11 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     color: var(--text);
 }
 
+.tile-os-ctrl-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .tile-os-ctrl-close:hover:not(:disabled) {
     background: var(--danger-soft);
     color: var(--danger);
@@ -530,6 +545,11 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 .tile-ribbon-btn:hover {
     background: var(--surface-hover);
     color: var(--text);
+}
+
+.tile-ribbon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
 }
 
 .tile-ribbon-switcher-btn {

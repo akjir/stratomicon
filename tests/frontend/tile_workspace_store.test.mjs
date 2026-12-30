@@ -8,6 +8,7 @@ import test from "node:test";
 
 import { createContextMenu } from "../../frontend/shared/context_menu.js";
 import { reconcileElementChildren } from "../../frontend/shared/dom.js";
+import { ICON_DEFINITIONS, createShellIcon } from "../../frontend/shared/icons.js";
 import { createExternalFileDropHandler } from "../../frontend/shell/chrome_bindings.js";
 import { createShellOverlayController } from "../../frontend/shell/overlays.js";
 import {
@@ -6289,4 +6290,284 @@ test("fast switcher opens anchored beside ribbon trigger on click and centered o
     assert.equal(backdrop.dataset.placement, "centered");
     assert.equal(dialog.style.left, "");
     assert.equal(dialog.style.top, "");
+});
+
+test("regression: drawer resize avoids clientWidth reflow, applyGeometry clamps bottom drawer height on height-only shrink, and layout preset undo restores evicted close states", (t) => {
+    const documentObject = createMockDocument();
+    const record = {
+        badge: null,
+        dirty: false,
+        drawerState: createDefaultDrawerState({
+            bottomHeightPx: 280,
+            bottomOpen: true,
+            leftOpen: true,
+            leftWidthPx: 260,
+        }),
+        icon: "documents",
+        launchParams: null,
+        pluginId: "mock-notes",
+        restoredState: null,
+        subtitle: "",
+        title: "Notes",
+        typeId: "mock-notes:doc",
+        windowId: "win-drawer-perf",
+        workspaceId: 1,
+    };
+
+    const shell = createWindowShell({
+        callbacks: {
+            onClose() {},
+            onDrawerStateChange() {},
+            onFocus() {},
+            onOpenActionMenu() {},
+            onStartDrawerResize() {},
+            onStartWindowDrag() {},
+            onToggleMaximize() {},
+            onUpdateMeta() {},
+        },
+        documentObject,
+        record,
+    });
+    t.after(() => shell.dispose());
+    documentObject.body.appendChild(shell.root);
+
+    shell.windowShellApi.registerDrawerView("left", { id: "files", mount() {}, title: "Files" });
+    shell.windowShellApi.registerDrawerView("left", { id: "tags", mount() {}, title: "Tags" });
+    shell.windowShellApi.registerDrawerView("bottom", { id: "out", mount() {}, title: "Output" });
+    shell.windowShellApi.registerDrawerView("bottom", { id: "diag", mount() {}, title: "Diagnostics" });
+
+    shell.applyGeometry({ height: 600, width: 900, x: 0, y: 0 }, { headerMode: "pinned", isMaximized: false });
+    assert.equal(shell.root.style.getPropertyValue("--tile-bottom-drawer-height"), "280px");
+
+    // 1. Instrument clientWidth getters on both left and bottom drawer tab bars: setDrawerWidthLive must NOT read them!
+    let tabClientWidthReads = 0;
+    for (const tabBar of shell.root.querySelectorAll(".tile-drawer-tabs")) {
+        Object.defineProperty(tabBar, "clientWidth", {
+            configurable: true,
+            get() {
+                tabClientWidthReads += 1;
+                return 220;
+            },
+        });
+    }
+    shell.setDrawerWidthLive("left", 180);
+    assert.equal(
+        tabClientWidthReads,
+        0,
+        "setDrawerWidthLive must avoid reading tabs.clientWidth for both side and bottom drawers"
+    );
+
+    // 2. Height-only shrink in applyGeometry clamps applied --tile-bottom-drawer-height while preserving drawerState.bottomHeightPx.
+    shell.applyGeometry({ height: 260, width: 900, x: 0, y: 0 }, { headerMode: "pinned", isMaximized: false });
+    assert.equal(
+        shell.root.style.getPropertyValue("--tile-bottom-drawer-height"),
+        "140px",
+        "bottom drawer CSS height must clamp to height - MIN_CENTER_SURFACE_HEIGHT_PX (260 - 120 = 140px)"
+    );
+    assert.equal(
+        shell.getDrawerState().bottomHeightPx,
+        280,
+        "drawerState.bottomHeightPx must be preserved across transient shrink"
+    );
+
+    // Re-expanding restores the full preserved bottom drawer height.
+    shell.applyGeometry({ height: 600, width: 900, x: 0, y: 0 }, { headerMode: "pinned", isMaximized: false });
+    assert.equal(shell.root.style.getPropertyValue("--tile-bottom-drawer-height"), "280px");
+
+    // 3. workspaceStore.getLayoutPresetEvictedWindowIds excludes reused singletons and applyLayoutPreset preserves capturedStates on undo.
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const winNotes = store.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    const winLogs = store.spawnWindow("mock-logs:viewer", { workspaceId: 1 });
+    assert.ok(winNotes && winLogs);
+    const saved = store.saveLayoutPreset("Logs Only", 1);
+    assert.ok(saved);
+
+    // Save a preset containing ONLY the singleton logs window on WS 2, then apply it to WS 1 (which has notes + logs).
+    const winBoardWs2 = store.spawnWindow("mock-board:kanban", { workspaceId: 2 });
+    assert.ok(winBoardWs2);
+    store.moveWindowToWorkspace(winLogs.windowId, 2);
+    store.closeWindow(winBoardWs2.windowId);
+    const logsPreset = store.saveLayoutPreset("Singleton Only", 2);
+    assert.ok(logsPreset);
+    store.moveWindowToWorkspace(winLogs.windowId, 1);
+
+    const evicted = store.getLayoutPresetEvictedWindowIds(logsPreset.id, 1);
+    assert.deepEqual(
+        evicted,
+        [winNotes.windowId],
+        "evicted window list must include non-singleton notes window and exclude reused singleton logs window"
+    );
+
+    const capturedStates = new Map([[winNotes.windowId, { scrollTop: 420 }]]);
+    assert.equal(store.applyLayoutPreset(logsPreset.id, 1, { capturedStates }), true);
+    assert.equal(store.getWindow(winNotes.windowId), null);
+    assert.equal(store.getWindow(winLogs.windowId) !== null, true);
+
+    assert.equal(store.undoLastLayoutAction(), true);
+    const restoredNotes = store.getWindow(winNotes.windowId);
+    assert.ok(restoredNotes !== null);
+    assert.deepEqual(
+        restoredNotes.restoredState,
+        { scrollTop: 420 },
+        "undo after applyLayoutPreset must restore evicted window's captured close state"
+    );
+});
+
+test("regression: fast_switcher command focus restore, context_menu chord/Tab/focus hardening, stage menu blur/resize/Tab/wsBtn nav, and path/link/info icons", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ innerHeight: 800, innerWidth: 1280 });
+
+    // 1. fast_switcher: command execution restores focus to previousFocusElement BEFORE onExecuteCommand runs.
+    const priorBtn = documentObject.createElement("button");
+    documentObject.body.appendChild(priorBtn);
+    priorBtn.focus();
+    assert.equal(documentObject.activeElement === priorBtn, true);
+
+    const store = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    let activeWasPriorDuringCommand = false;
+    const switcher = createFastSwitcher({
+        documentObject,
+        getCommands: () => [{ id: "shell:toggle-theme", title: "Toggle theme" }],
+        globalObject,
+        onCloseWindow() {},
+        onExecuteCommand() {
+            activeWasPriorDuringCommand = documentObject.activeElement === priorBtn;
+        },
+        onFocusWindow() {},
+        onMoveWindowToNextWorkspace() {},
+        onSpawnType() {},
+        store,
+    });
+    t.after(() => switcher.dispose());
+
+    switcher.open({ initialScope: "commands" });
+    const firstRow = documentObject.querySelector(".tile-switcher-row");
+    assert.ok(firstRow !== null);
+    firstRow.click();
+    assert.equal(
+        activeWasPriorDuringCommand,
+        true,
+        "command activation must restore focus to previousFocusElement before invoking onExecuteCommand"
+    );
+    assert.equal(documentObject.activeElement === priorBtn, true);
+
+    // 2. context_menu: rejects modified chords, stops propagation on handled keys, traps/dismisses on Tab, restores focus.
+    const menuTrigger = documentObject.createElement("button");
+    documentObject.body.appendChild(menuTrigger);
+    menuTrigger.focus();
+    const menu = createContextMenu({ documentObject, globalObject });
+    t.after(() => menu.dispose());
+
+    let downstreamKeyCalls = 0;
+    const downstreamListener = () => {
+        downstreamKeyCalls += 1;
+    };
+    documentObject.addEventListener("keydown", downstreamListener);
+    t.after(() => documentObject.removeEventListener("keydown", downstreamListener));
+
+    menu.open(100, 100, [
+        { label: "Alpha", onSelect() {} },
+        { label: "Beta", onSelect() {} },
+    ]);
+    assert.equal(menu.isOpen(), true);
+
+    // Modified chord (Ctrl+ArrowDown) must be ignored by context menu.
+    const ctrlDownEvent = documentObject.dispatchEvent({ ctrlKey: true, key: "ArrowDown", type: "keydown" });
+    assert.equal(ctrlDownEvent.defaultPrevented, false, "modified key chords must be ignored by context menu");
+
+    // Plain ArrowDown must prevent default AND stop propagation so downstream listeners do not run.
+    const callsBeforeArrow = downstreamKeyCalls;
+    const arrowDownEvent = documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    assert.equal(arrowDownEvent.defaultPrevented, true);
+    assert.equal(downstreamKeyCalls, callsBeforeArrow, "handled context_menu keys must stopImmediatePropagation");
+
+    // Tab dismisses menu, stops propagation, and restores focus to menuTrigger.
+    const tabEvent = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(tabEvent.defaultPrevented, true);
+    assert.equal(menu.isOpen(), false, "Tab must dismiss classic context menu");
+    assert.equal(documentObject.activeElement === menuTrigger, true, "Tab dismiss must restore previousActiveElement");
+
+    // 3. stage.js: closes activeActionMenu unconditionally on blur & resize, traps/dismisses on Tab,
+    //    and includes enabled wsBtn buttons in ArrowDown keyboard navigation.
+    const stageContainer = documentObject.createElement("div");
+    documentObject.body.appendChild(stageContainer);
+    const stageStore = createWorkspaceStore({ windowTypes: SAMPLE_TYPES });
+    const win1 = stageStore.spawnWindow("mock-notes:doc", { workspaceId: 1 });
+    assert.ok(win1);
+
+    const stage = createTilingStage({
+        container: stageContainer,
+        documentObject,
+        globalObject,
+        onFocusWindow() {},
+        onKeyboardResizeSplit() {},
+        onResetSplitRatio() {},
+        onSpawnType() {},
+        onStartDrawerResize() {},
+        onStartGutterResize() {},
+        onStartWindowDrag() {},
+        onWindowAction() {},
+        store: stageStore,
+    });
+    t.after(() => stage.dispose());
+    stage.reconcile(
+        { height: 700, width: 1000, x: 0, y: 0 },
+        { effectiveMode: "tiled", gapPx: 6, gutterHitPx: 10, headerMode: "pinned", outerGapPx: 6 }
+    );
+
+    const menuAnchor = stageContainer.querySelector(".tile-window-menu-btn");
+    assert.ok(menuAnchor !== null);
+    menuAnchor.getBoundingClientRect = () => ({ bottom: 40, height: 24, left: 200, right: 224, top: 16, width: 24 });
+
+    // Open menu -> cycle ArrowDown through all items -> verify enabled wsBtn buttons (WS 2..5) receive focus, disabled WS 1 does not.
+    menuAnchor.click();
+    assert.equal(stage.isActionMenuOpen(), true);
+    const visitedWsLabels = [];
+    for (let step = 0; step < 20; step += 1) {
+        const active = documentObject.activeElement;
+        if (active?.classList?.contains?.("tile-action-ws-btn")) {
+            visitedWsLabels.push(active.textContent);
+        }
+        documentObject.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+    }
+    for (const expectedWs of ["2", "3", "4", "5"]) {
+        assert.equal(
+            visitedWsLabels.includes(expectedWs),
+            true,
+            `enabled workspace button WS ${expectedWs} must be reachable via ArrowDown`
+        );
+    }
+    assert.equal(
+        visitedWsLabels.includes("1"),
+        false,
+        "disabled current-workspace button WS 1 must not be in activeActionMenuItems"
+    );
+
+    // Tab traps/dismisses action menu and restores focus to anchor.
+    const stageTab = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(stageTab.defaultPrevented, true);
+    assert.equal(stage.isActionMenuOpen(), false);
+    assert.equal(documentObject.activeElement === menuAnchor, true, "Tab must restore focus to window menu anchor");
+
+    // Unconditional close on window blur (even when activeElement is NOT an iframe) and resize.
+    menuAnchor.click();
+    assert.equal(stage.isActionMenuOpen(), true);
+    documentObject.activeElement = documentObject.body;
+    globalObject.dispatchEvent({ type: "blur" });
+    assert.equal(stage.isActionMenuOpen(), false, "window blur must unconditionally close activeActionMenu");
+
+    menuAnchor.click();
+    assert.equal(stage.isActionMenuOpen(), true);
+    globalObject.dispatchEvent({ type: "resize" });
+    assert.equal(stage.isActionMenuOpen(), false, "window resize must unconditionally close activeActionMenu");
+
+    // 4. icons.js: "path", "link", and "info" exist in ICON_DEFINITIONS and render distinct SVGs (not fallback "plug").
+    const plugShapes = ICON_DEFINITIONS.get("plug");
+    for (const iconName of ["path", "link", "info"]) {
+        assert.equal(ICON_DEFINITIONS.has(iconName), true, `ICON_DEFINITIONS must include "${iconName}"`);
+        assert.notDeepEqual(ICON_DEFINITIONS.get(iconName), plugShapes);
+        const svg = createShellIcon(documentObject, iconName);
+        assert.equal(svg.getAttribute("viewBox"), "0 0 24 24");
+        assert.equal(svg.childNodes.length >= 2, true);
+    }
 });

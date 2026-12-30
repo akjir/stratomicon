@@ -572,3 +572,147 @@ fn tier_b_file_previews_classify_expanded_media_document_model_and_font_mimes(
     }
     Ok(())
 }
+
+#[test]
+fn tier_b_previews_skip_hidden_entries_symlinks_and_filter_exclusions_including_nom_covers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_guard = TempDirGuard::create("thumb-preview-exclusions")?;
+    let vault_dir = vault_guard.path();
+    let outside_guard = TempDirGuard::create("thumb-preview-outside")?;
+    let outside_dir = outside_guard.path();
+    fs::write(outside_dir.join("external.txt"), "outside")?;
+
+    fs::create_dir_all(vault_dir.join("private"))?;
+    fs::create_dir_all(vault_dir.join("notes"))?;
+    fs::create_dir_all(vault_dir.join("notes/.hidden-dir"))?;
+    fs::write(
+        vault_dir.join("private/secret.png"),
+        sample_valid_png_2x2()?,
+    )?;
+    fs::write(vault_dir.join("notes/.dotfile"), "hidden")?;
+    fs::write(vault_dir.join("notes/visible.txt"), "hello")?;
+    fs::write(vault_dir.join("notes/secret.txt"), "excluded by glob")?;
+    fs::write(
+        vault_dir.join("notes/OnlyExcludedCover.nom"),
+        r#"NOM 1.0.0
+
+document 1cOvExCl01 2026-12-28T00:00:00Z {
+    app-images::image blk-1 2026-12-28T00:00:00Z {
+        src "private/secret.png"
+    }
+}
+"#,
+    )?;
+    fs::write(
+        vault_dir.join("notes/FallbackCover.nom"),
+        r#"NOM 1.0.0
+
+document 1cOvFbCk02 2026-12-28T00:00:00Z {
+    app-images::image blk-1 2026-12-28T00:00:00Z {
+        src "private/secret.png"
+    }
+    app-images::image blk-2 2026-12-28T00:00:00Z {
+        src "assets/public.png"
+    }
+}
+"#,
+    )?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            outside_dir.join("external.txt"),
+            vault_dir.join("notes/linked.txt"),
+        )?;
+        symlink(outside_dir, vault_dir.join("notes/linked-dir"))?;
+    }
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let config_guard = TempDirGuard::create("thumb-preview-excl-cfg")?;
+    core.configure_config_path(&config_guard.path().join("config.nom"))?;
+    core.open_vault(&vault_dir.to_string_lossy(), false)?;
+    core.set_config_option(
+        ConfigScope::module("core")?,
+        "excluded_paths",
+        ConfigValue::StringList(vec!["private/".to_owned(), "notes/secret.txt".to_owned()]),
+    )?;
+
+    // Vault root folder preview must skip `.stratomicon` and excluded `private/`.
+    let root_preview = core.inspect_vault_file_preview("", None)?;
+    assert_eq!(root_preview.kind, PreviewKind::Folder);
+    assert!(
+        !root_preview
+            .excerpt_lines
+            .iter()
+            .any(|name| name.starts_with('.') || name.starts_with("private")),
+        "root folder preview must skip hidden and excluded entries: {:?}",
+        root_preview.excerpt_lines
+    );
+
+    // Subfolder preview must skip dot-prefixed entries, symlinks, and excluded files.
+    let notes_preview = core.inspect_vault_file_preview("notes", None)?;
+    assert_eq!(notes_preview.kind, PreviewKind::Folder);
+    assert_eq!(
+        notes_preview.excerpt_lines,
+        vec![
+            "FallbackCover.nom".to_owned(),
+            "OnlyExcludedCover.nom".to_owned(),
+            "visible.txt".to_owned(),
+        ]
+    );
+
+    // `.nom` cover discovery must filter out excluded `private/secret.png`.
+    let only_excluded = core.inspect_vault_file_preview("notes/OnlyExcludedCover.nom", None)?;
+    assert_eq!(only_excluded.cover_relative_path, None);
+
+    let fallback = core.inspect_vault_file_preview("notes/FallbackCover.nom", None)?;
+    assert_eq!(
+        fallback.cover_relative_path.as_deref(),
+        Some("assets/public.png")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn prepared_vault_thumbnail_rejects_ancestor_swapped_to_external_symlink_before_execution(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::symlink;
+
+    let vault_guard = TempDirGuard::create("thumb-toctou-vault")?;
+    let vault_dir = vault_guard.path();
+    let outside_guard = TempDirGuard::create("thumb-toctou-outside")?;
+    let outside_dir = outside_guard.path();
+    let cache_guard = TempDirGuard::create("thumb-toctou-cache")?;
+
+    fs::create_dir_all(vault_dir.join("assets"))?;
+    fs::write(vault_dir.join("assets/pic.png"), sample_valid_png_2x2()?)?;
+    fs::write(outside_dir.join("pic.png"), sample_valid_png_2x2()?)?;
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
+    let fake_backend = Arc::new(FakeOsThumbnailBackend::new(
+        FakeBackendMode::ValidPngWithMetadata(sample_valid_png_2x2()?),
+    ));
+    core.set_os_thumbnail_backend(fake_backend.clone());
+    core.open_vault(&vault_dir.to_string_lossy(), false)?;
+
+    let job = core.prepare_vault_thumbnail("assets/pic.png", ThumbnailBucket::Sm, None)?;
+
+    // Swap `assets` directory with a symlink pointing outside the vault before off-lock execution.
+    fs::remove_dir_all(vault_dir.join("assets"))?;
+    symlink(outside_dir, vault_dir.join("assets"))?;
+
+    let outcome = core.thumbnail_runtime().execute_job(&job);
+    assert!(
+        matches!(outcome, Err(CoreError::InvalidRelativeVaultPath)),
+        "swapped ancestor symlink must fail closed with InvalidRelativeVaultPath, got {outcome:?}"
+    );
+    assert_eq!(
+        fake_backend.call_count(),
+        0,
+        "OS thumbnail backend must never be invoked when ancestor containment fails"
+    );
+    Ok(())
+}

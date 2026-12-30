@@ -696,3 +696,169 @@ fn parse_requested_auth_update(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use crate::config::{ConfigScope, ConfigValue};
+    use crate::runtime::RuntimeMode;
+    use crate::sync::credentials::DefaultSyncCredentialProvider;
+    use crate::sync::webdav_config::WebDavSyncMode;
+
+    use super::*;
+
+    static WEBDAV_API_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let seq = WEBDAV_API_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-webdav-api-{label}-{}-{seq}",
+            process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn clear_credentials_and_origin_change_suppress_env_credentials_without_leaking() {
+        let root = unique_temp_dir("env-suppression");
+        let vault_dir = root.join("vault");
+        let app_dir = root.join("app");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&app_dir).expect("create app dir");
+
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        core.set_sync_credential_provider(Arc::new(
+            DefaultSyncCredentialProvider::with_env_override_for_test(WebDavAuth::Bearer {
+                token: SecretString::new("env-leaked-secret").expect("valid secret"),
+            }),
+        ));
+        let _ = core
+            .configure_config_path(&app_dir.join("config.nom"))
+            .expect("configure config path");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+            .expect("open vault");
+
+        // Initial setup inherits env fallback credentials.
+        let initial = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-a.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure initial origin");
+        assert!(initial.has_credentials);
+
+        // 1. Explicit clear_credentials: true must suppress env fallback.
+        let cleared = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: true,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-a.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("clear credentials");
+        assert!(!cleared.has_credentials);
+        let remote_after_clear = core
+            .build_configured_webdav_remote()
+            .expect("build remote after clear");
+        let empty_tokens: &[String] = &[];
+        assert_eq!(remote_after_clear.redaction_tokens(), empty_tokens);
+
+        // 2. Storing explicit credentials lifts suppression, then switching origin via
+        //    configure_webdav_sync must suppress env fallback on the new origin.
+        let restored = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: Some("explicit-origin-a-token".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-a.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("store explicit credentials");
+        assert!(restored.has_credentials);
+
+        let switched = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-b.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("switch origin");
+        assert!(!switched.has_credentials);
+        let remote_after_switch = core
+            .build_configured_webdav_remote()
+            .expect("build remote after switch");
+        assert_eq!(remote_after_switch.redaction_tokens(), empty_tokens);
+
+        // 3. Re-store explicit token on origin-b, then switch origin via generic config option
+        //    (exercising clear_webdav_credentials_if_origin_changed) -> env secret must not leak.
+        let _ = core
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: String::new(),
+                bearer_token: Some("explicit-origin-b-token".to_owned()),
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://origin-b.example/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("store explicit token on origin-b");
+        let sync_scope = ConfigScope::module("sync").expect("sync scope");
+        let _ = core
+            .set_config_option(
+                sync_scope,
+                "webdav_url",
+                ConfigValue::String("https://origin-c.example/dav".to_owned()),
+            )
+            .expect("redirect webdav_url via set_config_option");
+        assert!(
+            !core
+                .get_webdav_sync_config()
+                .expect("config snapshot")
+                .has_credentials,
+            "origin change via set_config_option must suppress env credentials"
+        );
+        let remote_after_config_change = core
+            .build_configured_webdav_remote()
+            .expect("build remote after set_config_option");
+        assert_eq!(remote_after_config_change.redaction_tokens(), empty_tokens);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

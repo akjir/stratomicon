@@ -723,15 +723,24 @@ export function parseSearchQuery(rawSearchText, caseSensitive = false) {
         }
         let rawToken = "";
         if (source[index] === '"') {
+            const openQuoteIndex = index;
             index += 1;
-            const start = index;
-            while (index < source.length && source[index] !== '"') {
+            while (index < source.length) {
+                if (source[index] === "\\" && index + 1 < source.length) {
+                    index += 2;
+                    continue;
+                }
+                if (source[index] === '"') {
+                    index += 1;
+                    break;
+                }
                 index += 1;
             }
-            rawToken = source.slice(start, index);
-            if (index < source.length && source[index] === '"') {
-                index += 1;
-            }
+            const quotedSlice = source.slice(openQuoteIndex, index);
+            rawToken =
+                quotedSlice.length >= 2 && quotedSlice.endsWith('"')
+                    ? stripWrappingQuotes(quotedSlice)
+                    : quotedSlice.slice(1).replace(/\\(["\\])/g, "$1");
             if (rawToken.length > 0) {
                 tokens.push({
                     kind: "text",
@@ -746,10 +755,15 @@ export function parseSearchQuery(rawSearchText, caseSensitive = false) {
         while (index < source.length && !/\s/.test(source[index])) {
             if (source[index] === '"') {
                 index += 1;
-                while (index < source.length && source[index] !== '"') {
-                    index += 1;
-                }
-                if (index < source.length) {
+                while (index < source.length) {
+                    if (source[index] === "\\" && index + 1 < source.length) {
+                        index += 2;
+                        continue;
+                    }
+                    if (source[index] === '"') {
+                        index += 1;
+                        break;
+                    }
                     index += 1;
                 }
                 continue;

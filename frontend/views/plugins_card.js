@@ -56,6 +56,7 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
     card.tabIndex = 0;
     card.setAttribute("data-plugin-id", plugin.id);
     card.setAttribute("data-expanded", String(isExpanded));
+    card.setAttribute("aria-expanded", String(isExpanded));
     if (isExpanded) {
         card.classList.add("plugin-row-card-expanded");
     }
@@ -123,6 +124,7 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
     const toggleExpansion = () => {
         isExpanded = !isExpanded;
         card.setAttribute("data-expanded", String(isExpanded));
+        card.setAttribute("aria-expanded", String(isExpanded));
         card.classList.toggle("plugin-row-card-expanded", isExpanded);
         details.hidden = !isExpanded;
         if (isExpanded) {

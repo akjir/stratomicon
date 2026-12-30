@@ -14,9 +14,10 @@
  *   animated safe raster format (`GIF`, animated `WebP`, `APNG`; never `SVG`).
  */
 
+import { hasHiddenOrInertAncestor } from "../shared/dom.js";
 import { TransportError } from "../transport/errors.js";
 
-/** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+/** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, ownerDocument: Document | null, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
 const ACTIVE_THUMBNAIL_BINDINGS = new Set();
 
 const MAX_CACHE_BUST_TOKEN_CHARS = 128;
@@ -81,15 +82,77 @@ export function createScopedPluginPreviewsApi(rawTransport, plugin) {
  * Builds the frozen capability-scoped `context.thumbnails` API for Core plugins and host views.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
- * @param {{ globalObject?: StratomiconGlobalObject }} [options] Optional runtime globals.
+ * @param {{ globalObject?: StratomiconGlobalObject, signal?: AbortSignal | null }} [options] Optional runtime globals and lifecycle abort signal.
  * @returns {Readonly<PluginThumbnailsApi>}
  */
 export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = {}) {
     const pluginId = String(plugin?.id ?? "");
     const transportKind = rawTransport?.kind ?? "plugin";
     const globalObject = options.globalObject ?? globalThis;
-    /** @type {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
+    const lifecycleSignal = options.signal ?? null;
+    let contextDisposed = Boolean(lifecycleSignal?.aborted);
+    /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, ownerDocument: Document | null, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
     const scopedBindings = new Set();
+
+    const disposeAllScopedBindings = () => {
+        contextDisposed = true;
+        for (const entry of [...scopedBindings]) {
+            try {
+                entry.dispose();
+            } catch {
+                // Isolate individual image binding cleanup errors.
+            }
+        }
+        scopedBindings.clear();
+    };
+    if (
+        lifecycleSignal !== null &&
+        !contextDisposed &&
+        typeof lifecycleSignal.addEventListener === "function"
+    ) {
+        lifecycleSignal.addEventListener("abort", disposeAllScopedBindings, { once: true });
+    }
+
+    /**
+     * Composes an optional caller `AbortSignal` with the plugin-view `lifecycleSignal` so either
+     * cancellation aborts in-flight fetches without leaking listeners.
+     * @param {AbortSignal | null} primarySignal
+     * @param {AbortSignal | null} secondarySignal
+     * @returns {{ cleanup: () => void, signal: AbortSignal | null }}
+     */
+    const composeAbortSignals = (primarySignal, secondarySignal) => {
+        if (!primarySignal) {
+            return { cleanup() {}, signal: secondarySignal };
+        }
+        if (!secondarySignal || primarySignal === secondarySignal) {
+            return { cleanup() {}, signal: primarySignal };
+        }
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.any === "function") {
+            return {
+                cleanup() {},
+                signal: AbortSignal.any([primarySignal, secondarySignal]),
+            };
+        }
+        const linkedController = new AbortController();
+        const abortLinked = () => {
+            if (!linkedController.signal.aborted) {
+                linkedController.abort();
+            }
+        };
+        if (primarySignal.aborted || secondarySignal.aborted) {
+            abortLinked();
+            return { cleanup() {}, signal: linkedController.signal };
+        }
+        primarySignal.addEventListener("abort", abortLinked, { once: true });
+        secondarySignal.addEventListener("abort", abortLinked, { once: true });
+        return {
+            cleanup() {
+                primarySignal.removeEventListener("abort", abortLinked);
+                secondarySignal.removeEventListener("abort", abortLinked);
+            },
+            signal: linkedController.signal,
+        };
+    };
 
     /**
      * Resolves a single vault or system thumbnail with strict error propagation.
@@ -100,36 +163,58 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
         const target = normalizeTarget(requestOptions?.target, transportKind);
         const size = normalizeBucketSize(requestOptions?.size, transportKind);
         const preserveAnimation = Boolean(requestOptions?.preserveAnimation);
-        const signal = requestOptions?.signal ?? null;
+        const requestSignal = requestOptions?.signal ?? null;
         const cacheBustToken = normalizeCacheBustToken(requestOptions?.cacheBustToken);
-        throwIfAborted(signal, transportKind);
+        throwIfAborted(lifecycleSignal, transportKind);
+        throwIfAborted(requestSignal, transportKind);
 
-        if (target.kind === "system") {
-            requireSystemFsReadPermission(plugin, transportKind);
-            return resolveSystemThumbnailForHost(rawTransport, {
+        const composed = composeAbortSignals(requestSignal, lifecycleSignal);
+        try {
+            if (target.kind === "system") {
+                requireSystemFsReadPermission(plugin, transportKind);
+                const resolvedSystem = await resolveSystemThumbnailForHost(rawTransport, {
+                    cacheBustToken,
+                    globalObject,
+                    path: target.path,
+                    plugin,
+                    pluginId,
+                    preserveAnimation,
+                    signal: composed.signal,
+                    size,
+                    transportKind,
+                });
+                if (lifecycleSignal?.aborted || requestSignal?.aborted) {
+                    if (resolvedSystem.status === "ready") {
+                        resolvedSystem.release?.();
+                    }
+                    throwIfAborted(lifecycleSignal, transportKind);
+                    throwIfAborted(requestSignal, transportKind);
+                }
+                return resolvedSystem;
+            }
+
+            requirePluginPermission(plugin, "file:read", transportKind);
+            const resolvedVault = await resolveVaultThumbnailForHost(rawTransport, {
                 cacheBustToken,
                 globalObject,
-                path: target.path,
-                plugin,
                 pluginId,
                 preserveAnimation,
-                signal,
+                relativePath: target.relativePath,
+                signal: composed.signal,
                 size,
                 transportKind,
             });
+            if (lifecycleSignal?.aborted || requestSignal?.aborted) {
+                if (resolvedVault.status === "ready") {
+                    resolvedVault.release?.();
+                }
+                throwIfAborted(lifecycleSignal, transportKind);
+                throwIfAborted(requestSignal, transportKind);
+            }
+            return resolvedVault;
+        } finally {
+            composed.cleanup();
         }
-
-        requirePluginPermission(plugin, "file:read", transportKind);
-        return resolveVaultThumbnailForHost(rawTransport, {
-            cacheBustToken,
-            globalObject,
-            pluginId,
-            preserveAnimation,
-            relativePath: target.relativePath,
-            signal,
-            size,
-            transportKind,
-        });
     };
 
     /**
@@ -139,14 +224,32 @@ export function createScopedPluginThumbnailsApi(rawTransport, plugin, options = 
      * @param {ThumbnailBindImageOptions} bindOptions Binding parameters and callbacks.
      * @returns {ThumbnailImageBinding}
      */
-    const bindImage = (imageElement, bindOptions) =>
-        createThumbnailImageBinding(imageElement, bindOptions, request, globalObject, scopedBindings);
+    const bindImage = (imageElement, bindOptions) => {
+        if (contextDisposed || lifecycleSignal?.aborted) {
+            return {
+                dispose() {},
+                reload() {},
+                restoreIfTrimmed() {},
+                trimMemory() {},
+            };
+        }
+        return createThumbnailImageBinding(
+            imageElement,
+            bindOptions,
+            request,
+            globalObject,
+            scopedBindings
+        );
+    };
 
     /**
      * Trims all active managed thumbnail `<img>` bindings created through this plugin context
      * and revokes their owned Blob URLs without affecting sibling plugin contexts.
      */
     const trimMemory = () => {
+        if (contextDisposed) {
+            return;
+        }
         for (const entry of [...scopedBindings]) {
             try {
                 entry.trimMemory();
@@ -292,7 +395,7 @@ function createImageUrlFromBase64(bytesBase64, contentType, globalObject) {
  * @param {ThumbnailBindImageOptions} initialOptions Initial binding options.
  * @param {(options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>} requestThumbnail Request executor.
  * @param {StratomiconGlobalObject} globalObject Runtime globals.
- * @param {Set<{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }>} scopedBindings Per-context active binding set.
+ * @param {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, ownerDocument: Document | null, restoreIfTrimmed: () => void, trimMemory: () => void }>} scopedBindings Per-context active binding set.
  * @returns {ThumbnailImageBinding}
  */
 function createThumbnailImageBinding(
@@ -440,7 +543,7 @@ function createThumbnailImageBinding(
         const ObserverCtor = /** @type {typeof IntersectionObserver | undefined} */ (
             globalObject?.IntersectionObserver
         );
-        if (useLazy && typeof ObserverCtor === "function" && imageElement.isConnected !== false) {
+        if (useLazy && typeof ObserverCtor === "function") {
             intersectionObserver = new ObserverCtor(
                 (entries) => {
                     if (disposed || trimmed || loadGeneration !== generation) {
@@ -460,11 +563,15 @@ function createThumbnailImageBinding(
         void runLoad(loadGeneration);
     };
 
-    /** @type {{ dispose: () => void, restoreIfTrimmed: () => void, trimMemory: () => void }} */
+    /** @type {{ dispose: () => void, isRestorableOnVisibility: () => boolean, ownerDocument: Document | null, restoreIfTrimmed: () => void, trimMemory: () => void }} */
     const registryEntry = {
         dispose() {
             binding.dispose();
         },
+        isRestorableOnVisibility() {
+            return isThumbnailElementVisibleForRestore(imageElement);
+        },
+        ownerDocument,
         restoreIfTrimmed() {
             if (disposed || !trimmed) {
                 return;
@@ -1183,6 +1290,9 @@ function acquireVisibilityListener(documentObject) {
     const onVisibilityChange = () => {
         if (documentObject.visibilityState === "visible") {
             for (const entry of [...ACTIVE_THUMBNAIL_BINDINGS]) {
+                if (entry.ownerDocument !== documentObject || !entry.isRestorableOnVisibility()) {
+                    continue;
+                }
                 try {
                     entry.restoreIfTrimmed();
                 } catch {
@@ -1198,6 +1308,29 @@ function acquireVisibilityListener(documentObject) {
         },
         count: 1,
     });
+}
+
+/**
+ * Returns true when `imageElement` is connected and not inside a hidden tile, `[hidden]`,
+ * `[inert]`, or `aria-hidden="true"` subtree.
+ * @param {HTMLImageElement | null | undefined} imageElement Target image element.
+ * @returns {boolean}
+ */
+function isThumbnailElementVisibleForRestore(imageElement) {
+    if (!imageElement || imageElement.isConnected === false || hasHiddenOrInertAncestor(imageElement)) {
+        return false;
+    }
+    let current = /** @type {any} */ (imageElement);
+    while (current !== null && current !== undefined) {
+        if (
+            typeof current.getAttribute === "function" &&
+            (current.getAttribute("hidden") !== null || current.getAttribute("inert") !== null)
+        ) {
+            return false;
+        }
+        current = current.parentNode ?? null;
+    }
+    return true;
 }
 
 /**

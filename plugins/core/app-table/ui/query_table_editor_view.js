@@ -21,6 +21,7 @@ import { VALID_ALIGNMENTS, normalizeAlignment } from "./table_model.js";
  * @typedef {import("./query_table_model.js").QueryColumnRenderer} QueryColumnRenderer
  * @typedef {import("./query_table_model.js").QueryTableSpec} QueryTableSpec
  * @typedef {import("./table_model.js").TableAlignment} TableAlignment
+ * @typedef {{ entryIndex?: number, field?: string }} QueryEditorFocusHint
  */
 
 /**
@@ -33,38 +34,146 @@ import { VALID_ALIGNMENTS, normalizeAlignment } from "./table_model.js";
  *   nom: Readonly<NomHandlerViewContext>,
  *   onSpecChange: (nextSpec: QueryTableSpec) => void,
  * }} options Builder options.
- * @returns {{ dispose: () => void, getFocusTarget: () => HTMLElement | null, setAvailableViews: (views: Array<{ id: string, label: string }>) => void, syncExternalSpec: (nextSpec: QueryTableSpec) => void }}
+ * @returns {{
+ *   dispose: () => void,
+ *   getFocusTarget: () => HTMLElement | null,
+ *   rerender: (focusHint?: QueryEditorFocusHint | null, nextNom?: Readonly<NomHandlerViewContext> | null) => void,
+ *   setAvailableViews: (views: Array<{ id: string, label: string }>) => void,
+ *   syncExternalSpec: (nextSpec: QueryTableSpec) => void,
+ * }}
  */
 export function mountQueryTableEditorView(container, options) {
-    const { documentObject, nom, onSpecChange } = options;
+    const { documentObject, onSpecChange } = options;
+    let activeNom = options.nom;
     let spec = cloneQuerySpec(options.initialSpec);
     let availableViews = Array.isArray(options.availableViews) ? [...options.availableViews] : [];
     let disposed = false;
+    let handledByHostRerender = false;
+    let suppressFocusOut = false;
     /** @type {HTMLElement | null} */
     let primaryFocusTarget = null;
+    /** @type {HTMLDivElement | null} */
+    let sourceGridElement = null;
+    /** @type {HTMLLabelElement | null} */
+    let viewSelectWrap = null;
+    /** @type {HTMLSelectElement | null} */
+    let viewSelectElement = null;
 
     const root = documentObject.createElement("div");
     root.className = "query-table-editor-root";
     root.setAttribute("data-query-table-editor", "true");
+    root.addEventListener(
+        "focusout",
+        (event) => {
+            if (suppressFocusOut) {
+                event.stopPropagation();
+            }
+        },
+        true
+    );
     root.addEventListener("keydown", (event) => {
         if (event.isComposing || event.keyCode === 229) {
             return;
         }
         if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
-            nom.onCommitInline?.();
+            activeNom.onCommitInline?.();
         }
     });
     container.replaceChildren(root);
 
-    const emitChange = (shouldRerender) => {
+    const runWithFocusGuard = (work) => {
+        suppressFocusOut = true;
+        try {
+            work();
+        } finally {
+            suppressFocusOut = false;
+        }
+    };
+
+    /**
+     * @param {boolean} shouldRerender
+     * @param {QueryEditorFocusHint | null} [focusHint]
+     */
+    const emitChange = (shouldRerender, focusHint = null) => {
         if (disposed) {
             return;
         }
         onSpecChange(cloneQuerySpec(spec));
-        if (shouldRerender) {
-            render();
+        if (!shouldRerender) {
+            return;
         }
+        if (typeof activeNom.onRerender === "function") {
+            handledByHostRerender = false;
+            activeNom.onRerender(focusHint);
+            if (handledByHostRerender) {
+                return;
+            }
+        }
+        render(focusHint, true);
+    };
+
+    const syncDeclarativeViewSlot = () => {
+        if (disposed || sourceGridElement === null) {
+            return;
+        }
+        const shouldShow = availableViews.length > 0 || spec.viewRef.length > 0;
+        if (!shouldShow) {
+            if (viewSelectWrap !== null && viewSelectWrap.parentNode === sourceGridElement) {
+                runWithFocusGuard(() => {
+                    const activeElement = documentObject.activeElement ?? null;
+                    if (activeElement !== null && viewSelectWrap?.contains(activeElement)) {
+                        primaryFocusTarget?.focus?.();
+                    }
+                    viewSelectWrap?.remove();
+                });
+                viewSelectWrap = null;
+                viewSelectElement = null;
+            }
+            return;
+        }
+
+        const viewOptions = [{ label: "None (custom inline query)", value: "" }];
+        for (const view of availableViews) {
+            viewOptions.push({ label: view.label, value: view.id });
+        }
+        if (
+            spec.viewRef.length > 0 &&
+            !viewOptions.some((option) => option.value === spec.viewRef)
+        ) {
+            viewOptions.push({ label: spec.viewRef, value: spec.viewRef });
+        }
+
+        if (
+            viewSelectWrap === null ||
+            viewSelectElement === null ||
+            viewSelectWrap.parentNode !== sourceGridElement
+        ) {
+            const viewSelect = buildLabeledSelect(documentObject, {
+                fieldKey: "view-ref",
+                label: "Declarative view",
+                onChange: (value) => {
+                    spec.viewRef = value;
+                    emitChange(true, { field: "view-ref" });
+                },
+                options: viewOptions,
+                value: spec.viewRef,
+            });
+            viewSelectWrap = viewSelect.wrap;
+            viewSelectElement = viewSelect.select;
+            sourceGridElement.appendChild(viewSelectWrap);
+            return;
+        }
+
+        const optionNodes = viewOptions.map((optionSpec) => {
+            const optionElement = documentObject.createElement("option");
+            optionElement.value = optionSpec.value;
+            optionElement.textContent = optionSpec.label;
+            optionElement.selected = optionSpec.value === spec.viewRef;
+            return optionElement;
+        });
+        viewSelectElement.replaceChildren(...optionNodes);
+        viewSelectElement.value = spec.viewRef;
     };
 
     const renderSourceSection = () => {
@@ -73,6 +182,7 @@ export function mountQueryTableEditorView(container, options) {
 
         const grid = documentObject.createElement("div");
         grid.className = "query-editor-source-grid";
+        sourceGridElement = grid;
 
         const captionField = buildLabeledInput(documentObject, {
             label: "Caption",
@@ -87,10 +197,11 @@ export function mountQueryTableEditorView(container, options) {
         grid.appendChild(captionField.wrap);
 
         const targetSelect = buildLabeledSelect(documentObject, {
+            fieldKey: "target",
             label: "Target",
             onChange: (value) => {
                 spec.target = value === "blocks" ? "blocks" : "entities";
-                emitChange(true);
+                emitChange(true, { field: "target" });
             },
             options: [
                 { label: "Entities", value: "entities" },
@@ -123,6 +234,7 @@ export function mountQueryTableEditorView(container, options) {
         grid.appendChild(pathPrefixField.wrap);
 
         const linksToWrap = buildLabeledInputWithSelfButton(documentObject, {
+            fieldKey: "links-to",
             label: "Links to",
             onInput: (value) => {
                 spec.linksTo = value.trim();
@@ -130,7 +242,7 @@ export function mountQueryTableEditorView(container, options) {
             },
             onSetSelf: () => {
                 spec.linksTo = spec.linksTo.toLowerCase() === "self" ? "" : "self";
-                emitChange(true);
+                emitChange(true, { field: "links-to-self" });
             },
             placeholder: "self or 10-char entity ID",
             value: spec.linksTo,
@@ -138,6 +250,7 @@ export function mountQueryTableEditorView(container, options) {
         grid.appendChild(linksToWrap);
 
         const linkedFromWrap = buildLabeledInputWithSelfButton(documentObject, {
+            fieldKey: "linked-from",
             label: "Linked from",
             onInput: (value) => {
                 spec.linkedFrom = value.trim();
@@ -145,7 +258,7 @@ export function mountQueryTableEditorView(container, options) {
             },
             onSetSelf: () => {
                 spec.linkedFrom = spec.linkedFrom.toLowerCase() === "self" ? "" : "self";
-                emitChange(true);
+                emitChange(true, { field: "linked-from-self" });
             },
             placeholder: "self or 10-char entity ID",
             value: spec.linkedFrom,
@@ -180,29 +293,7 @@ export function mountQueryTableEditorView(container, options) {
         });
         grid.appendChild(limitField.wrap);
 
-        if (availableViews.length > 0 || spec.viewRef.length > 0) {
-            const viewOptions = [{ label: "None (custom inline query)", value: "" }];
-            for (const view of availableViews) {
-                viewOptions.push({ label: view.label, value: view.id });
-            }
-            if (
-                spec.viewRef.length > 0 &&
-                !viewOptions.some((option) => option.value === spec.viewRef)
-            ) {
-                viewOptions.push({ label: spec.viewRef, value: spec.viewRef });
-            }
-            const viewSelect = buildLabeledSelect(documentObject, {
-                label: "Declarative view",
-                onChange: (value) => {
-                    spec.viewRef = value;
-                    emitChange(true);
-                },
-                options: viewOptions,
-                value: spec.viewRef,
-            });
-            grid.appendChild(viewSelect.wrap);
-        }
-
+        syncDeclarativeViewSlot();
         section.appendChild(grid);
         return section;
     };
@@ -217,14 +308,16 @@ export function mountQueryTableEditorView(container, options) {
             "+ Add filter",
             spec.filters.length >= MAX_QUERY_TABLE_FILTERS,
             () => {
+                const nextIndex = spec.filters.length;
                 spec.filters.push({
                     blockDirective: "properties",
                     field: "typ",
                     fieldRef: "properties.typ",
                     op: "eq",
+                    valueKinds: ["bare"],
                     values: [""],
                 });
-                emitChange(true);
+                emitChange(true, { entryIndex: nextIndex, field: "filter-field" });
             },
             "add-filter"
         );
@@ -232,8 +325,8 @@ export function mountQueryTableEditorView(container, options) {
 
         const list = documentObject.createElement("div");
         list.className = "query-editor-rows";
-        for (let idx = 0; idx < spec.filters.length; idx += 1) {
-            const filter = spec.filters[idx];
+        for (let index = 0; index < spec.filters.length; index += 1) {
+            const filter = spec.filters[index];
             const row = documentObject.createElement("div");
             row.className = "query-editor-row query-editor-filter-row";
 
@@ -241,12 +334,13 @@ export function mountQueryTableEditorView(container, options) {
             fieldInput.type = "text";
             fieldInput.className = "text-input query-editor-input";
             fieldInput.placeholder = "properties.sektor or field";
-            fieldInput.setAttribute("aria-label", `Filter ${idx + 1} field`);
+            fieldInput.setAttribute("aria-label", `Filter ${index + 1} field`);
+            fieldInput.setAttribute("data-query-filter-field", String(index));
             fieldInput.value = filter.fieldRef;
             fieldInput.addEventListener("input", () => {
                 const parsed = parseFieldReference(fieldInput.value);
-                spec.filters[idx] = {
-                    ...spec.filters[idx],
+                spec.filters[index] = {
+                    ...spec.filters[index],
                     blockDirective: parsed.blockDirective,
                     field: parsed.field,
                     fieldRef: fieldInput.value.trim(),
@@ -256,20 +350,21 @@ export function mountQueryTableEditorView(container, options) {
 
             const opSelect = documentObject.createElement("select");
             opSelect.className = "select-input query-editor-select";
-            opSelect.setAttribute("aria-label", `Filter ${idx + 1} operator`);
+            opSelect.setAttribute("aria-label", `Filter ${index + 1} operator`);
+            opSelect.setAttribute("data-query-filter-op", String(index));
             for (const op of QUERY_FILTER_OPERATORS) {
-                const opt = documentObject.createElement("option");
-                opt.value = op;
-                opt.textContent = op;
-                opt.selected = filter.op === op;
-                opSelect.appendChild(opt);
+                const optionElement = documentObject.createElement("option");
+                optionElement.value = op;
+                optionElement.textContent = op;
+                optionElement.selected = filter.op === op;
+                opSelect.appendChild(optionElement);
             }
             opSelect.addEventListener("change", () => {
-                spec.filters[idx] = {
-                    ...spec.filters[idx],
+                spec.filters[index] = {
+                    ...spec.filters[index],
                     op: /** @type {FieldFilterOp} */ (opSelect.value),
                 };
-                emitChange(true);
+                emitChange(true, { entryIndex: index, field: "filter-op" });
             });
 
             row.append(fieldInput, opSelect);
@@ -279,36 +374,57 @@ export function mountQueryTableEditorView(container, options) {
                 valueInput.type = "text";
                 valueInput.className = "text-input query-editor-input";
                 valueInput.placeholder = filter.op === "in" ? "Comma-separated values" : "Value";
-                valueInput.setAttribute("aria-label", `Filter ${idx + 1} value`);
+                valueInput.setAttribute("aria-label", `Filter ${index + 1} value`);
                 valueInput.value =
                     filter.op === "in" ? filter.values.join(", ") : (filter.values[0] ?? "");
                 valueInput.addEventListener("input", () => {
-                    spec.filters[idx] = {
-                        ...spec.filters[idx],
-                        values:
-                            filter.op === "in"
-                                ? valueInput.value
-                                      .split(",")
-                                      .map((part) => part.trim())
-                                      .filter((part) => part.length > 0)
-                                : [valueInput.value],
+                    const nextValues =
+                        filter.op === "in"
+                            ? valueInput.value
+                                  .split(",")
+                                  .map((part) => part.trim())
+                                  .filter((part) => part.length > 0)
+                            : [valueInput.value];
+                    const nextKinds =
+                        filter.op === "in"
+                            ? nextValues.map(() => /** @type {"bare" | "quoted"} */ ("bare"))
+                            : [
+                                  /** @type {"bare" | "quoted"} */ (
+                                      spec.filters[index].valueKinds?.[0] === "quoted"
+                                          ? "quoted"
+                                          : "bare"
+                                  ),
+                              ];
+                    spec.filters[index] = {
+                        ...spec.filters[index],
+                        valueKinds: nextKinds,
+                        values: nextValues,
                     };
                     emitChange(false);
                 });
                 row.appendChild(valueInput);
             }
 
-            const removeBtn = buildMiniButton(documentObject, "Remove", true, () => {
-                spec.filters.splice(idx, 1);
-                emitChange(true);
+            const removeButton = buildMiniButton(documentObject, "Remove", true, () => {
+                spec.filters.splice(index, 1);
+                emitChange(
+                    true,
+                    spec.filters.length > 0
+                        ? {
+                              entryIndex: Math.min(index, spec.filters.length - 1),
+                              field: "filter-field",
+                          }
+                        : { field: "add-filter" }
+                );
             });
-            row.appendChild(removeBtn);
+            row.appendChild(removeButton);
             list.appendChild(row);
         }
         if (spec.filters.length === 0) {
             const hint = documentObject.createElement("p");
             hint.className = "query-editor-empty-hint";
-            hint.textContent = "No field filters. Use block.field (for example properties.sektor) to filter block fields.";
+            hint.textContent =
+                "No field filters. Use block.field (for example properties.sektor) to filter block fields.";
             list.appendChild(hint);
         }
         section.appendChild(list);
@@ -325,6 +441,7 @@ export function mountQueryTableEditorView(container, options) {
             "+ Add column",
             spec.columns.length >= MAX_QUERY_TABLE_COLUMNS,
             () => {
+                const nextIndex = spec.columns.length;
                 spec.columns.push({
                     align: "left",
                     blockDirective: "properties",
@@ -334,7 +451,7 @@ export function mountQueryTableEditorView(container, options) {
                     renderer: "inline",
                     sortable: true,
                 });
-                emitChange(true);
+                emitChange(true, { entryIndex: nextIndex, field: "column-field" });
             },
             "add-column"
         );
@@ -342,8 +459,8 @@ export function mountQueryTableEditorView(container, options) {
 
         const list = documentObject.createElement("div");
         list.className = "query-editor-rows";
-        for (let idx = 0; idx < spec.columns.length; idx += 1) {
-            const column = spec.columns[idx];
+        for (let index = 0; index < spec.columns.length; index += 1) {
+            const column = spec.columns[index];
             const row = documentObject.createElement("div");
             row.className = "query-editor-row query-editor-column-row";
 
@@ -351,12 +468,13 @@ export function mountQueryTableEditorView(container, options) {
             fieldInput.type = "text";
             fieldInput.className = "text-input query-editor-input";
             fieldInput.placeholder = "title or properties.typ";
-            fieldInput.setAttribute("aria-label", `Column ${idx + 1} field`);
+            fieldInput.setAttribute("aria-label", `Column ${index + 1} field`);
+            fieldInput.setAttribute("data-query-column-field", String(index));
             fieldInput.value = column.fieldRef;
             fieldInput.addEventListener("input", () => {
                 const parsed = parseFieldReference(fieldInput.value);
-                spec.columns[idx] = {
-                    ...spec.columns[idx],
+                spec.columns[index] = {
+                    ...spec.columns[index],
                     blockDirective: parsed.blockDirective,
                     field: parsed.field,
                     fieldRef: fieldInput.value.trim(),
@@ -368,11 +486,11 @@ export function mountQueryTableEditorView(container, options) {
             labelInput.type = "text";
             labelInput.className = "text-input query-editor-input";
             labelInput.placeholder = "Header label";
-            labelInput.setAttribute("aria-label", `Column ${idx + 1} label`);
+            labelInput.setAttribute("aria-label", `Column ${index + 1} label`);
             labelInput.value = column.label;
             labelInput.addEventListener("input", () => {
-                spec.columns[idx] = {
-                    ...spec.columns[idx],
+                spec.columns[index] = {
+                    ...spec.columns[index],
                     label: labelInput.value,
                 };
                 emitChange(false);
@@ -380,17 +498,17 @@ export function mountQueryTableEditorView(container, options) {
 
             const alignSelect = documentObject.createElement("select");
             alignSelect.className = "select-input query-editor-select";
-            alignSelect.setAttribute("aria-label", `Column ${idx + 1} alignment`);
+            alignSelect.setAttribute("aria-label", `Column ${index + 1} alignment`);
             for (const alignValue of VALID_ALIGNMENTS) {
-                const opt = documentObject.createElement("option");
-                opt.value = alignValue;
-                opt.textContent = alignValue;
-                opt.selected = column.align === alignValue;
-                alignSelect.appendChild(opt);
+                const optionElement = documentObject.createElement("option");
+                optionElement.value = alignValue;
+                optionElement.textContent = alignValue;
+                optionElement.selected = column.align === alignValue;
+                alignSelect.appendChild(optionElement);
             }
             alignSelect.addEventListener("change", () => {
-                spec.columns[idx] = {
-                    ...spec.columns[idx],
+                spec.columns[index] = {
+                    ...spec.columns[index],
                     align: normalizeAlignment(alignSelect.value),
                 };
                 emitChange(false);
@@ -398,27 +516,35 @@ export function mountQueryTableEditorView(container, options) {
 
             const rendererSelect = documentObject.createElement("select");
             rendererSelect.className = "select-input query-editor-select";
-            rendererSelect.setAttribute("aria-label", `Column ${idx + 1} renderer`);
+            rendererSelect.setAttribute("aria-label", `Column ${index + 1} renderer`);
             for (const renderer of QUERY_RENDERERS) {
-                const opt = documentObject.createElement("option");
-                opt.value = renderer;
-                opt.textContent = renderer;
-                opt.selected = column.renderer === renderer;
-                rendererSelect.appendChild(opt);
+                const optionElement = documentObject.createElement("option");
+                optionElement.value = renderer;
+                optionElement.textContent = renderer;
+                optionElement.selected = column.renderer === renderer;
+                rendererSelect.appendChild(optionElement);
             }
             rendererSelect.addEventListener("change", () => {
-                spec.columns[idx] = {
-                    ...spec.columns[idx],
+                spec.columns[index] = {
+                    ...spec.columns[index],
                     renderer: /** @type {QueryColumnRenderer} */ (rendererSelect.value),
                 };
                 emitChange(false);
             });
 
-            const removeBtn = buildMiniButton(documentObject, "Remove", true, () => {
-                spec.columns.splice(idx, 1);
-                emitChange(true);
+            const removeButton = buildMiniButton(documentObject, "Remove", true, () => {
+                spec.columns.splice(index, 1);
+                emitChange(
+                    true,
+                    spec.columns.length > 0
+                        ? {
+                              entryIndex: Math.min(index, spec.columns.length - 1),
+                              field: "column-field",
+                          }
+                        : { field: "add-column" }
+                );
             });
-            row.append(fieldInput, labelInput, alignSelect, rendererSelect, removeBtn);
+            row.append(fieldInput, labelInput, alignSelect, rendererSelect, removeButton);
             list.appendChild(row);
         }
         section.appendChild(list);
@@ -435,13 +561,14 @@ export function mountQueryTableEditorView(container, options) {
             "+ Add sort",
             spec.sorts.length >= MAX_QUERY_TABLE_SORTS,
             () => {
+                const nextIndex = spec.sorts.length;
                 spec.sorts.push({
                     blockDirective: null,
                     direction: "asc",
                     field: "title",
                     fieldRef: "title",
                 });
-                emitChange(true);
+                emitChange(true, { entryIndex: nextIndex, field: "sort-field" });
             },
             "add-sort"
         );
@@ -449,8 +576,8 @@ export function mountQueryTableEditorView(container, options) {
 
         const list = documentObject.createElement("div");
         list.className = "query-editor-rows";
-        for (let idx = 0; idx < spec.sorts.length; idx += 1) {
-            const sortClause = spec.sorts[idx];
+        for (let index = 0; index < spec.sorts.length; index += 1) {
+            const sortClause = spec.sorts[index];
             const row = documentObject.createElement("div");
             row.className = "query-editor-row query-editor-sort-row";
 
@@ -458,12 +585,13 @@ export function mountQueryTableEditorView(container, options) {
             fieldInput.type = "text";
             fieldInput.className = "text-input query-editor-input";
             fieldInput.placeholder = "title, modified, or properties.system";
-            fieldInput.setAttribute("aria-label", `Sort ${idx + 1} field`);
+            fieldInput.setAttribute("aria-label", `Sort ${index + 1} field`);
+            fieldInput.setAttribute("data-query-sort-field", String(index));
             fieldInput.value = sortClause.fieldRef;
             fieldInput.addEventListener("input", () => {
                 const parsed = parseFieldReference(fieldInput.value);
-                spec.sorts[idx] = {
-                    ...spec.sorts[idx],
+                spec.sorts[index] = {
+                    ...spec.sorts[index],
                     blockDirective: parsed.blockDirective,
                     field: parsed.field,
                     fieldRef: fieldInput.value.trim(),
@@ -471,67 +599,101 @@ export function mountQueryTableEditorView(container, options) {
                 emitChange(false);
             });
 
-            const dirSelect = documentObject.createElement("select");
-            dirSelect.className = "select-input query-editor-select";
-            dirSelect.setAttribute("aria-label", `Sort ${idx + 1} direction`);
+            const directionSelect = documentObject.createElement("select");
+            directionSelect.className = "select-input query-editor-select";
+            directionSelect.setAttribute("aria-label", `Sort ${index + 1} direction`);
             for (const [value, label] of [
                 ["asc", "Ascending"],
                 ["desc", "Descending"],
             ]) {
-                const opt = documentObject.createElement("option");
-                opt.value = value;
-                opt.textContent = label;
-                opt.selected = sortClause.direction === value;
-                dirSelect.appendChild(opt);
+                const optionElement = documentObject.createElement("option");
+                optionElement.value = value;
+                optionElement.textContent = label;
+                optionElement.selected = sortClause.direction === value;
+                directionSelect.appendChild(optionElement);
             }
-            dirSelect.addEventListener("change", () => {
-                spec.sorts[idx] = {
-                    ...spec.sorts[idx],
-                    direction: dirSelect.value === "desc" ? "desc" : "asc",
+            directionSelect.addEventListener("change", () => {
+                spec.sorts[index] = {
+                    ...spec.sorts[index],
+                    direction: directionSelect.value === "desc" ? "desc" : "asc",
                 };
                 emitChange(false);
             });
 
-            const removeBtn = buildMiniButton(documentObject, "Remove", true, () => {
-                spec.sorts.splice(idx, 1);
-                emitChange(true);
+            const removeButton = buildMiniButton(documentObject, "Remove", true, () => {
+                spec.sorts.splice(index, 1);
+                emitChange(
+                    true,
+                    spec.sorts.length > 0
+                        ? {
+                              entryIndex: Math.min(index, spec.sorts.length - 1),
+                              field: "sort-field",
+                          }
+                        : { field: "add-sort" }
+                );
             });
-            row.append(fieldInput, dirSelect, removeBtn);
+            row.append(fieldInput, directionSelect, removeButton);
             list.appendChild(row);
         }
         section.appendChild(list);
         return section;
     };
 
-    const render = () => {
+    /**
+     * @param {QueryEditorFocusHint | null} [focusHint]
+     * @param {boolean} [shouldRestoreFocus]
+     */
+    const render = (focusHint = null, shouldRestoreFocus = false) => {
         if (disposed) {
             return;
         }
-        root.replaceChildren(
-            renderSourceSection(),
-            renderFiltersSection(),
-            renderColumnsSection(),
-            renderSortSection()
-        );
-        nom.onRegisterFocusTarget?.(primaryFocusTarget);
+        runWithFocusGuard(() => {
+            sourceGridElement = null;
+            viewSelectWrap = null;
+            viewSelectElement = null;
+            root.replaceChildren(
+                renderSourceSection(),
+                renderFiltersSection(),
+                renderColumnsSection(),
+                renderSortSection()
+            );
+            const focusTarget = resolveEditorFocusTarget(root, focusHint, primaryFocusTarget);
+            activeNom.onRegisterFocusTarget?.(focusTarget);
+            if (shouldRestoreFocus && focusTarget !== null) {
+                focusTarget.focus?.();
+            }
+        });
     };
 
-    render();
+    render(null, false);
 
     return {
         dispose() {
             disposed = true;
             primaryFocusTarget = null;
+            sourceGridElement = null;
+            viewSelectWrap = null;
+            viewSelectElement = null;
         },
         getFocusTarget() {
             return primaryFocusTarget;
+        },
+        rerender(focusHint = null, nextNom = null) {
+            if (disposed) {
+                return;
+            }
+            if (nextNom !== null) {
+                activeNom = nextNom;
+            }
+            handledByHostRerender = true;
+            render(focusHint, true);
         },
         setAvailableViews(views) {
             if (disposed) {
                 return;
             }
             availableViews = Array.isArray(views) ? [...views] : [];
-            render();
+            syncDeclarativeViewSlot();
         },
         syncExternalSpec(nextSpec) {
             if (disposed) {
@@ -569,7 +731,7 @@ function buildLabeledInput(documentObject, spec) {
 /**
  * Builds a labeled link input paired with a one-click `This doc` (`self`) toggle button.
  * @param {Document} documentObject DOM document factory.
- * @param {{ label: string, onInput: (value: string) => void, onSetSelf: () => void, placeholder: string, value: string }} spec Field config.
+ * @param {{ fieldKey: string, label: string, onInput: (value: string) => void, onSetSelf: () => void, placeholder: string, value: string }} spec Field config.
  * @returns {HTMLDivElement}
  */
 function buildLabeledInputWithSelfButton(documentObject, spec) {
@@ -586,25 +748,29 @@ function buildLabeledInputWithSelfButton(documentObject, spec) {
     input.className = "text-input query-editor-input";
     input.placeholder = spec.placeholder;
     input.setAttribute("aria-label", spec.label);
+    input.setAttribute("data-query-field", spec.fieldKey);
     input.value = spec.value;
     input.addEventListener("input", () => spec.onInput(input.value));
 
-    const selfBtn = documentObject.createElement("button");
-    selfBtn.type = "button";
+    const selfButton = documentObject.createElement("button");
+    selfButton.type = "button";
     const isSelf = spec.value.trim().toLowerCase() === "self";
-    selfBtn.className = isSelf ? "btn btn-xs btn-ghost table-editor-btn is-active" : "btn btn-xs btn-ghost table-editor-btn";
-    selfBtn.textContent = "This doc";
-    selfBtn.title = "Filter relative to this document (self)";
-    selfBtn.addEventListener("mousedown", (event) => {
+    selfButton.className = isSelf
+        ? "btn btn-xs btn-ghost table-editor-btn is-active"
+        : "btn btn-xs btn-ghost table-editor-btn";
+    selfButton.textContent = "This doc";
+    selfButton.title = "Filter relative to this document (self)";
+    selfButton.setAttribute("data-query-field", `${spec.fieldKey}-self`);
+    selfButton.addEventListener("mousedown", (event) => {
         event.preventDefault();
         event.stopPropagation();
     });
-    selfBtn.addEventListener("click", (event) => {
+    selfButton.addEventListener("click", (event) => {
         event.stopPropagation();
         spec.onSetSelf();
     });
 
-    row.append(input, selfBtn);
+    row.append(input, selfButton);
     wrap.append(title, row);
     return wrap;
 }
@@ -612,7 +778,7 @@ function buildLabeledInputWithSelfButton(documentObject, spec) {
 /**
  * Builds a labeled select element for the query builder source grid.
  * @param {Document} documentObject DOM document factory.
- * @param {{ label: string, onChange: (value: string) => void, options: Array<{ label: string, value: string }>, value: string }} spec Select config.
+ * @param {{ fieldKey?: string, label: string, onChange: (value: string) => void, options: Array<{ label: string, value: string }>, value: string }} spec Select config.
  * @returns {{ select: HTMLSelectElement, wrap: HTMLLabelElement }}
  */
 function buildLabeledSelect(documentObject, spec) {
@@ -623,13 +789,17 @@ function buildLabeledSelect(documentObject, spec) {
     title.textContent = spec.label;
     const select = documentObject.createElement("select");
     select.className = "select-input query-editor-select";
-    for (const optionSpec of spec.options) {
-        const opt = documentObject.createElement("option");
-        opt.value = optionSpec.value;
-        opt.textContent = optionSpec.label;
-        opt.selected = optionSpec.value === spec.value;
-        select.appendChild(opt);
+    if (spec.fieldKey) {
+        select.setAttribute("data-query-field", spec.fieldKey);
     }
+    for (const optionSpec of spec.options) {
+        const optionElement = documentObject.createElement("option");
+        optionElement.value = optionSpec.value;
+        optionElement.textContent = optionSpec.label;
+        optionElement.selected = optionSpec.value === spec.value;
+        select.appendChild(optionElement);
+    }
+    select.value = spec.value;
     select.addEventListener("change", () => spec.onChange(select.value));
     wrap.append(title, select);
     return { select, wrap };
@@ -644,19 +814,19 @@ function buildLabeledSelect(documentObject, spec) {
  * @returns {HTMLButtonElement}
  */
 function buildMiniButton(documentObject, label, isDanger, onClick) {
-    const btn = documentObject.createElement("button");
-    btn.type = "button";
-    btn.className = isDanger ? "btn btn-xs btn-ghost btn-ghost-danger" : "btn btn-xs btn-ghost";
-    btn.textContent = label;
-    btn.addEventListener("mousedown", (event) => {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = isDanger ? "btn btn-xs btn-ghost btn-ghost-danger" : "btn btn-xs btn-ghost";
+    button.textContent = label;
+    button.addEventListener("mousedown", (event) => {
         event.preventDefault();
         event.stopPropagation();
     });
-    btn.addEventListener("click", (event) => {
+    button.addEventListener("click", (event) => {
         event.stopPropagation();
         onClick();
     });
-    return btn;
+    return button;
 }
 
 /**
@@ -675,10 +845,10 @@ function buildSectionHeader(documentObject, title, addLabel, disabled, onAdd, ac
     const heading = documentObject.createElement("span");
     heading.className = "query-editor-section-title";
     heading.textContent = title;
-    const addBtn = buildMiniButton(documentObject, addLabel, false, onAdd);
-    addBtn.disabled = disabled;
-    addBtn.setAttribute("data-query-action", actionName);
-    header.append(heading, addBtn);
+    const addButton = buildMiniButton(documentObject, addLabel, false, onAdd);
+    addButton.disabled = disabled;
+    addButton.setAttribute("data-query-action", actionName);
+    header.append(heading, addButton);
     return header;
 }
 
@@ -691,8 +861,74 @@ function cloneQuerySpec(source) {
     return {
         ...source,
         columns: source.columns.map((column) => ({ ...column })),
-        filters: source.filters.map((filter) => ({ ...filter, values: [...filter.values] })),
+        filters: source.filters.map((filter) => ({
+            ...filter,
+            ...(Array.isArray(filter.valueKinds) ? { valueKinds: [...filter.valueKinds] } : {}),
+            values: [...filter.values],
+        })),
         sorts: source.sorts.map((sort) => ({ ...sort })),
         unknownMembers: [...source.unknownMembers],
     };
+}
+
+/**
+ * Resolves the post-rerender focus target inside `rootElement` from `focusHint` with fallback.
+ * @param {HTMLElement} rootElement Mounted editor root.
+ * @param {QueryEditorFocusHint | null} focusHint Target focus hint.
+ * @param {HTMLElement | null} fallbackElement Default focusable control.
+ * @returns {HTMLElement | null}
+ */
+function resolveEditorFocusTarget(rootElement, focusHint, fallbackElement) {
+    if (!focusHint || typeof focusHint.field !== "string") {
+        return fallbackElement;
+    }
+    const entryIndex = Number.isInteger(focusHint.entryIndex) ? focusHint.entryIndex : 0;
+    /** @type {string | null} */
+    let selector = null;
+    switch (focusHint.field) {
+        case "target":
+            selector = 'select[data-query-field="target"]';
+            break;
+        case "view-ref":
+            selector = 'select[data-query-field="view-ref"]';
+            break;
+        case "links-to-self":
+            selector = 'button[data-query-field="links-to-self"]';
+            break;
+        case "linked-from-self":
+            selector = 'button[data-query-field="linked-from-self"]';
+            break;
+        case "filter-field":
+            selector = `[data-query-filter-field="${entryIndex}"]`;
+            break;
+        case "filter-op":
+            selector = `[data-query-filter-op="${entryIndex}"]`;
+            break;
+        case "add-filter":
+            selector = 'button[data-query-action="add-filter"]';
+            break;
+        case "column-field":
+            selector = `[data-query-column-field="${entryIndex}"]`;
+            break;
+        case "add-column":
+            selector = 'button[data-query-action="add-column"]';
+            break;
+        case "sort-field":
+            selector = `[data-query-sort-field="${entryIndex}"]`;
+            break;
+        case "add-sort":
+            selector = 'button[data-query-action="add-sort"]';
+            break;
+        default:
+            break;
+    }
+    if (selector !== null) {
+        const candidate = /** @type {HTMLButtonElement | HTMLInputElement | HTMLSelectElement | null} */ (
+            rootElement.querySelector(selector)
+        );
+        if (candidate !== null && !candidate.disabled) {
+            return candidate;
+        }
+    }
+    return fallbackElement;
 }

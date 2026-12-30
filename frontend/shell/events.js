@@ -53,6 +53,7 @@ const MAX_ENTITY_HYDRATION_PAGES = 1_250;
  *   openingVaultOpenedEpoch?: number | null,
  *   openingVaultRpcPending?: boolean,
  *   openingVaultToken?: symbol | null,
+ *   vaultSnapshotEpoch?: number | null,
  *   vaultTransitionGeneration?: number,
  * }} ShellEventHostState
  */
@@ -170,6 +171,7 @@ export function createShellEventController(options) {
         pluginManager.unloadExternalUiPlugins();
         pluginManager.trimLazyPluginRuntimes?.();
         state.vaultSnapshot = null;
+        runtimeState.vaultSnapshotEpoch = null;
         state.windowActiveEntities?.clear();
         if (state.activeEntity !== null) {
             state.activeEntity = null;
@@ -205,8 +207,12 @@ export function createShellEventController(options) {
     const hydrateOpenVaultSnapshot = (vaultPath, stats, existingGeneration = null) =>
         hydrateVaultSnapshot(runtimeContext, vaultPath, stats, existingGeneration);
 
-    const handleExternalVaultOpened = (envelope) =>
-        reconcileExternalVaultOpened(runtimeContext, envelope);
+    /**
+     * @param {CoreEventEnvelope} envelope
+     * @param {number} [previousVaultEpoch]
+     */
+    const handleExternalVaultOpened = (envelope, previousVaultEpoch) =>
+        reconcileExternalVaultOpened(runtimeContext, envelope, previousVaultEpoch);
 
     const handleExternalConfigChanged = (envelope) =>
         reconcileExternalConfigChanged(runtimeContext, envelope);
@@ -429,8 +435,15 @@ export function createShellEventController(options) {
             return;
         }
         const eventType = envelope.event.type;
+        const isLocalOpeningVaultEvent =
+            state.openingVaultPath !== null &&
+            ((eventType === "vault_opened" &&
+                isSameVaultPath(envelope.event?.vaultPath, state.openingVaultPath)) ||
+                eventType === "vault_closed");
         const isVaultLifecycleReset =
-            eventType === "vault_opened" || eventType === "vault_closed";
+            eventType === "vault_closed" ||
+            (eventType === "vault_opened" &&
+                (state.vaultSnapshot === null || isLocalOpeningVaultEvent));
         let hasSequenceGap = false;
         if (eventType !== "resync_required" && Number.isFinite(envelope.seq) && envelope.seq > 0) {
             if (envelope.seq <= state.lastCoreEventSeq) {
@@ -460,6 +473,7 @@ export function createShellEventController(options) {
             void handleCoreResync(envelope);
             return;
         }
+        const previousVaultEpoch = state.activeVaultEpoch;
         if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.activeVaultEpoch) {
             state.activeVaultEpoch = envelope.vaultEpoch;
         }
@@ -498,7 +512,7 @@ export function createShellEventController(options) {
             if (topic) {
                 emit(topic, envelope);
             }
-            void handleExternalVaultOpened(envelope);
+            void handleExternalVaultOpened(envelope, previousVaultEpoch);
             return;
         }
         if (eventType === "vault_registry_changed") {
@@ -913,6 +927,7 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
         return null;
     }
     state.vaultSnapshot = hydratedSnapshot;
+    runtimeState.vaultSnapshotEpoch = state.activeVaultEpoch;
     if (typeof state.transport.getConfig === "function") {
         try {
             const capturedWriteState = readConfigWriteState(context);
@@ -1177,6 +1192,24 @@ async function reconcileCoreResync(context, envelope) {
             ) {
                 applyConfigSnapshotToShell(config, { capturedWriteState });
                 emit("config:changed", config);
+            }
+        }
+        if (typeof state.transport.getContextMenus === "function") {
+            try {
+                const capturedContextMenusGeneration = context.getConfigFetchGeneration?.();
+                const contextMenusSnapshot = await state.transport.getContextMenus();
+                if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
+                    return;
+                }
+                if (
+                    typeof context.getConfigFetchGeneration !== "function" ||
+                    context.getConfigFetchGeneration() === capturedContextMenusGeneration
+                ) {
+                    state.customContextMenus = contextMenusSnapshot?.config ?? null;
+                    settingsController.setCustomContextMenus?.(state.customContextMenus);
+                }
+            } catch {
+                // Keep existing context menus on transient resync refresh failure.
             }
         }
         await refreshWindowState();
@@ -1461,9 +1494,10 @@ async function reconcileExternalPluginsChanged(context, envelope) {
  * Reconciles plugins, vaults, and optional snapshot hydration on an external `vault_opened` event.
  * @param {Record<string, any>} context Event runtime context.
  * @param {CoreEventEnvelope} envelope Vault opened event envelope.
+ * @param {number} [previousVaultEpoch] Optional pre-event active vault epoch.
  * @returns {Promise<void>}
  */
-async function reconcileExternalVaultOpened(context, envelope) {
+async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoch) {
     const {
         getPluginsFetchGeneration,
         nextPluginsFetchGeneration,
@@ -1482,10 +1516,27 @@ async function reconcileExternalVaultOpened(context, envelope) {
     if (openedPath !== null && isSameVaultPath(state.openingVaultPath, openedPath)) {
         return;
     }
+    const baselineEpoch =
+        typeof previousVaultEpoch === "number" && Number.isFinite(previousVaultEpoch)
+            ? previousVaultEpoch
+            : typeof runtimeState.vaultSnapshotEpoch === "number" &&
+                Number.isFinite(runtimeState.vaultSnapshotEpoch)
+              ? runtimeState.vaultSnapshotEpoch
+              : state.activeVaultEpoch;
+    if (Number.isFinite(envelope.vaultEpoch) && envelope.vaultEpoch > state.activeVaultEpoch) {
+        state.activeVaultEpoch = envelope.vaultEpoch;
+    }
+    const isHigherEpochReopen =
+        openedPath !== null &&
+        state.vaultSnapshot !== null &&
+        isSameVaultPath(state.vaultSnapshot.vaultPath, openedPath) &&
+        !isSameVaultPath(state.openingVaultPath, openedPath) &&
+        Number.isFinite(envelope.vaultEpoch) &&
+        envelope.vaultEpoch > baselineEpoch;
     const alreadyTracked =
         openedPath === null ||
         isSameVaultPath(state.openingVaultPath, openedPath) ||
-        isSameVaultPath(state.vaultSnapshot?.vaultPath, openedPath);
+        (!isHigherEpochReopen && isSameVaultPath(state.vaultSnapshot?.vaultPath, openedPath));
     const transitionGeneration = alreadyTracked
         ? (runtimeState.vaultTransitionGeneration ?? 0)
         : advanceVaultTransitionGeneration(runtimeState);
@@ -1496,7 +1547,7 @@ async function reconcileExternalVaultOpened(context, envelope) {
     if (
         !alreadyTracked &&
         state.vaultSnapshot !== null &&
-        !isSameVaultPath(state.vaultSnapshot.vaultPath, openedPath)
+        (isHigherEpochReopen || !isSameVaultPath(state.vaultSnapshot.vaultPath, openedPath))
     ) {
         pluginManager.unloadExternalUiPlugins();
     }
@@ -1546,7 +1597,7 @@ async function reconcileExternalVaultOpened(context, envelope) {
     if (
         openedPath === null ||
         isSameVaultPath(state.openingVaultPath, openedPath) ||
-        isSameVaultPath(state.vaultSnapshot?.vaultPath, openedPath)
+        (!isHigherEpochReopen && isSameVaultPath(state.vaultSnapshot?.vaultPath, openedPath))
     ) {
         return;
     }

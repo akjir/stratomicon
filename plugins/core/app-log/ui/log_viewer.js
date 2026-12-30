@@ -44,6 +44,7 @@ import {
     scrollRowIndexIntoView,
 } from "./log_virtual_console.js";
 
+const BLOB_REVOKE_DELAY_MS = 1000;
 const SEARCH_DEBOUNCE_LINE_THRESHOLD = 200;
 const SEARCH_DEBOUNCE_MS = 100;
 
@@ -60,10 +61,20 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   caseSensitive: boolean,
  *   detailElements: LogDetailElements | null,
  *   diagnosticsElements: LogDiagnosticsElements | null,
+ *   dirtyWhileHidden: boolean,
  *   filterElements: LogFilterElements | null,
  *   filteredLines: Array<LogLineEntry>,
  *   hasCustomPluginSelection: boolean,
+ *   isTileHidden: boolean,
  *   knownPluginIds: Set<string>,
+ *   lastDiagnosticsSignature: {
+ *     indexHealth: IndexHealthSnapshot | null,
+ *     lineCount: number,
+ *     lockTelemetry: LockTelemetrySnapshot | null,
+ *     retainedFileCount: number,
+ *     revealSupported: boolean,
+ *     revision: number | null,
+ *   } | null,
  *   lastFilesSignature: string,
  *   lastHeaderBadgeText: string | null,
  *   lastHeaderBadgeTone: "error" | "warn" | null,
@@ -117,6 +128,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   onStateChanged?: () => void,
  *   onUnmounted: () => void,
  *   onUpdateCaptureLevel?: (level: string) => Promise<void> | void,
+ *   onVisibilityChanged?: (visible: boolean) => void,
  *   shell: Readonly<ShellPluginApi>,
  * }} options Controller dependencies.
  */
@@ -126,7 +138,10 @@ export function createLogViewerController(options) {
         ...createInitialFilterState(),
         detailElements: null,
         diagnosticsElements: null,
+        dirtyWhileHidden: false,
         filterElements: null,
+        isTileHidden: false,
+        lastDiagnosticsSignature: null,
         lastFilesSignature: "",
         lastHeaderBadgeText: null,
         lastHeaderBadgeTone: null,
@@ -357,14 +372,41 @@ export function createLogViewerController(options) {
         if (!diag) {
             return;
         }
+        const snapshot = options.getSnapshot();
+        const indexHealth = options.getIndexHealth?.() ?? null;
+        const lockTelemetry = options.getLockTelemetry?.() ?? null;
+        const retainedFileCount = (options.getRetainedFiles?.() ?? []).length;
+        const revealSupported = Boolean(options.isRevealSupported?.());
+        const revision = snapshot?.revision ?? null;
+        const lineCount = snapshot?.lines?.length ?? 0;
+        const previous = viewerState.lastDiagnosticsSignature;
+        if (
+            previous !== null &&
+            previous.revision === revision &&
+            previous.lineCount === lineCount &&
+            previous.indexHealth === indexHealth &&
+            previous.lockTelemetry === lockTelemetry &&
+            previous.retainedFileCount === retainedFileCount &&
+            previous.revealSupported === revealSupported
+        ) {
+            return;
+        }
+        viewerState.lastDiagnosticsSignature = {
+            indexHealth,
+            lineCount,
+            lockTelemetry,
+            retainedFileCount,
+            revealSupported,
+            revision,
+        };
         renderLogDiagnosticsDrawer(options.documentObject, diag, {
-            indexHealth: options.getIndexHealth?.() ?? null,
-            lockTelemetry: options.getLockTelemetry?.() ?? null,
+            indexHealth,
+            lockTelemetry,
             onFilterEvent: (eventName) => applyFilterByEvent(eventName),
             onFilterSource: (sourceLabel) => applyFilterBySource(sourceLabel, false),
-            retainedFileCount: (options.getRetainedFiles?.() ?? []).length,
-            revealSupported: Boolean(options.isRevealSupported?.()),
-            snapshot: options.getSnapshot(),
+            retainedFileCount,
+            revealSupported,
+            snapshot,
         });
     };
 
@@ -473,7 +515,7 @@ export function createLogViewerController(options) {
         if (!fieldKey || !fieldValue) {
             return;
         }
-        const escapedValue = /\s/.test(fieldValue)
+        const escapedValue = /[\s"\\]/.test(fieldValue)
             ? `"${fieldValue.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
             : fieldValue;
         viewerState.searchText = `${fieldKey}=${escapedValue}`;
@@ -506,6 +548,11 @@ export function createLogViewerController(options) {
         if (!surface) {
             return;
         }
+        if (viewerState.isTileHidden) {
+            viewerState.dirtyWhileHidden = true;
+            return;
+        }
+        viewerState.dirtyWhileHidden = false;
         syncPreferencesFromRuntime();
         const snapshot = options.getSnapshot();
         const selectedFileName = options.getSelectedFileName?.() ?? null;
@@ -625,6 +672,9 @@ export function createLogViewerController(options) {
         viewerState.surfaceElements = surface;
         viewerState.windowShell = windowShell;
         viewerState.viewportMounted = true;
+        viewerState.isTileHidden = false;
+        viewerState.dirtyWhileHidden = false;
+        viewerState.lastDiagnosticsSignature = null;
         viewerState.lastFilesSignature = "";
         viewerState.lastHeaderBadgeText = null;
         viewerState.lastHeaderBadgeTone = null;
@@ -818,9 +868,31 @@ export function createLogViewerController(options) {
             });
         });
 
+        registerDomListener(disposers, container, "stratomicon:tile-visibility", (event) => {
+            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
+                ?.visible;
+            if (typeof visible !== "boolean") {
+                return;
+            }
+            const nextHidden = !visible;
+            if (nextHidden === viewerState.isTileHidden) {
+                return;
+            }
+            viewerState.isTileHidden = nextHidden;
+            options.onVisibilityChanged?.(visible);
+            if (visible && viewerState.dirtyWhileHidden) {
+                viewerState.dirtyWhileHidden = false;
+                render();
+            }
+        });
+
         if (typeof options.globalObject?.ResizeObserver === "function") {
             const resizeObserver = new options.globalObject.ResizeObserver(() => {
-                if (viewerState.viewportMounted && viewerState.filteredLines.length > 0) {
+                if (
+                    viewerState.viewportMounted &&
+                    !viewerState.isTileHidden &&
+                    viewerState.filteredLines.length > 0
+                ) {
                     renderConsoleLines(
                         options.documentObject,
                         surface.consoleBody,
@@ -851,6 +923,7 @@ export function createLogViewerController(options) {
                         disposers: filterDisposers,
                         elements: filters,
                         flushSearchDebounce,
+                        getSnapshot: options.getSnapshot,
                         globalObject: options.globalObject,
                         notifyStateChanged,
                         render,
@@ -942,6 +1015,7 @@ export function createLogViewerController(options) {
                     const diag = buildLogDiagnosticsDrawerDom(options.documentObject);
                     drawerContainer.replaceChildren(diag.root);
                     viewerState.diagnosticsElements = diag;
+                    viewerState.lastDiagnosticsSignature = null;
                     registerDomListener(diagDisposers, diag.revealFolderButton, "click", () => {
                         void options.onRevealLogsDirectory?.();
                     });
@@ -962,6 +1036,7 @@ export function createLogViewerController(options) {
                     return () => {
                         disposeListenerList(diagDisposers);
                         viewerState.diagnosticsElements = null;
+                        viewerState.lastDiagnosticsSignature = null;
                     };
                 },
                 onActivate: () => {
@@ -986,6 +1061,8 @@ export function createLogViewerController(options) {
             viewerState.pillAbortController = null;
             options.onUnmounted();
             viewerState.viewportMounted = false;
+            viewerState.isTileHidden = false;
+            viewerState.dirtyWhileHidden = false;
             viewerState.surfaceElements = null;
             viewerState.filterElements = null;
             viewerState.detailElements = null;
@@ -994,6 +1071,7 @@ export function createLogViewerController(options) {
             viewerState.filteredLines = [];
             viewerState.selectedEntry = null;
             viewerState.selectedLineKey = null;
+            viewerState.lastDiagnosticsSignature = null;
             viewerState.lastFilesSignature = "";
             viewerState.lastHeaderBadgeText = null;
             viewerState.lastHeaderBadgeTone = null;
@@ -1006,18 +1084,31 @@ export function createLogViewerController(options) {
         };
     };
 
+    const trimHiddenSurface = () => {
+        if (!viewerState.viewportMounted || !viewerState.isTileHidden) {
+            return;
+        }
+        viewerState.filteredLines = [];
+        viewerState.lastVirtualRange = null;
+        viewerState.lastDiagnosticsSignature = null;
+        viewerState.dirtyWhileHidden = true;
+        viewerState.surfaceElements?.consoleBody?.replaceChildren();
+    };
+
     return {
         applyFilterState,
         clearSelection,
         copyDiagnosticReport,
         getFilterState: () => captureLogFilterState(viewerState),
         isMounted: () => viewerState.viewportMounted,
+        isVisible: () => viewerState.viewportMounted && !viewerState.isTileHidden,
         mount,
         registerPluginIds: (pluginIds) => registerKnownPluginIds(viewerState, pluginIds),
         render,
         resetFilterState,
         setQuickErrorFilter,
         syncDiagnostics: syncDiagnosticsDrawer,
+        trimHiddenSurface,
     };
 }
 
@@ -1027,6 +1118,7 @@ function bindViewerFilterListeners(params) {
         disposers,
         elements,
         flushSearchDebounce,
+        getSnapshot,
         globalObject,
         notifyStateChanged,
         render,
@@ -1056,7 +1148,8 @@ function bindViewerFilterListeners(params) {
     registerDomListener(disposers, elements.searchInput, "input", () => {
         viewerState.searchText = elements.searchInput.value ?? "";
         clearSearchDebounce();
-        const shouldDebounce = viewerState.filteredLines.length > SEARCH_DEBOUNCE_LINE_THRESHOLD;
+        const totalSnapshotLines = getSnapshot()?.lines?.length ?? 0;
+        const shouldDebounce = totalSnapshotLines > SEARCH_DEBOUNCE_LINE_THRESHOLD;
         if (!shouldDebounce) {
             render();
             notifyStateChanged();
@@ -1283,7 +1376,29 @@ function downloadOrCopyExport(options, viewerState, content, fileName, mimeType,
             anchor.href = blobUrl;
             anchor.download = fileName;
             anchor.click?.();
-            urlApi.revokeObjectURL(blobUrl);
+            const revokeBlobUrl = () => {
+                try {
+                    urlApi.revokeObjectURL(blobUrl);
+                } catch {
+                    // Ignore already-revoked URLs or torn-down globals.
+                }
+            };
+            if (typeof options.globalObject?.setTimeout === "function") {
+                options.globalObject.setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS);
+            } else if (typeof setTimeout === "function") {
+                const timerId = /** @type {{ unref?: () => void } | number} */ (
+                    /** @type {unknown} */ (setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS))
+                );
+                if (
+                    typeof timerId === "object" &&
+                    timerId !== null &&
+                    typeof timerId.unref === "function"
+                ) {
+                    timerId.unref();
+                }
+            } else {
+                revokeBlobUrl();
+            }
             options.shell.notify(`Exported ${fileName}.`, "success");
             return;
         } catch {

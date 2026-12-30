@@ -20,6 +20,9 @@ pub const MAX_PATH_EXCLUSION_PATTERN_BYTES: usize = 512;
 /// Maximum number of path exclusion patterns permitted in one configuration list.
 pub const MAX_PATH_EXCLUSION_PATTERNS: usize = 64;
 
+/// Stack-allocated DP row capacity in `glob_match_bytes` (zero heap allocations up to 256 bytes).
+const GLOB_STACK_ROW_LEN: usize = 257;
+
 /// Domain tag separating vault path exclusion fingerprints from other SHA-256 digests.
 const PATH_EXCLUSIONS_HASH_DOMAIN: &[u8] = b"stratomicon.vault-exclusions.v1";
 
@@ -55,7 +58,7 @@ impl PathExclusionSet {
         let mut fingerprint_keys = BTreeSet::new();
 
         for raw_pattern in patterns {
-            if let Some((canonical, rule)) = compile_exclusion_rule(raw_pattern) {
+            if let Some((canonical, rule)) = compile_exclusion_rule(raw_pattern, case_insensitive) {
                 if fingerprint_keys.insert(canonical.clone()) {
                     canonical_patterns.push(canonical);
                     rules.push(rule);
@@ -126,12 +129,13 @@ impl PathExclusionSet {
         if normalized.is_empty() {
             return false;
         }
-        if self.matches_single_target(&normalized, is_dir) {
+        let folded = fold_path_case_cow(&normalized, self.case_insensitive);
+        if self.matches_single_target(&folded, is_dir) {
             return true;
         }
-        for (byte_index, byte) in normalized.as_bytes().iter().enumerate() {
+        for (byte_index, byte) in folded.as_bytes().iter().enumerate() {
             if *byte == b'/' {
-                if let Some(ancestor) = normalized.get(..byte_index) {
+                if let Some(ancestor) = folded.get(..byte_index) {
                     if !ancestor.is_empty() && self.matches_single_target(ancestor, true) {
                         return true;
                     }
@@ -147,10 +151,10 @@ impl PathExclusionSet {
         &self.patterns
     }
 
-    /// Evaluates every compiled rule against a single normalized target path and directory flag.
-    fn matches_single_target(&self, normalized_path: &str, is_dir: bool) -> bool {
+    /// Evaluates every compiled rule against a single normalized, case-folded target path.
+    fn matches_single_target(&self, folded_path: &str, is_dir: bool) -> bool {
         for rule in &self.rules {
-            if rule.matches(normalized_path, is_dir, self.case_insensitive) {
+            if rule.matches(folded_path, is_dir) {
                 return true;
             }
         }
@@ -181,25 +185,23 @@ enum CompiledExclusionRule {
 }
 
 impl CompiledExclusionRule {
-    /// Returns true when `normalized_path` satisfies this compiled rule.
-    fn matches(&self, normalized_path: &str, is_dir: bool, case_insensitive: bool) -> bool {
+    /// Returns true when already-folded `folded_path` satisfies this compiled rule.
+    fn matches(&self, folded_path: &str, is_dir: bool) -> bool {
         match self {
             Self::LiteralAny(literal) => {
-                eq_path_str(normalized_path, literal, case_insensitive)
-                    || starts_with_dir_prefix(normalized_path, literal, case_insensitive)
+                folded_path == literal || starts_with_dir_prefix(folded_path, literal)
             }
             Self::LiteralDir(prefix) => {
-                (is_dir && eq_path_str(normalized_path, prefix, case_insensitive))
-                    || starts_with_dir_prefix(normalized_path, prefix, case_insensitive)
+                (is_dir && folded_path == prefix) || starts_with_dir_prefix(folded_path, prefix)
             }
             Self::GlobDir {
                 descendant_pattern,
                 directory_pattern,
             } => {
-                (is_dir && glob_match_str(directory_pattern, normalized_path, case_insensitive))
-                    || glob_match_str(descendant_pattern, normalized_path, case_insensitive)
+                (is_dir && glob_match_bytes(directory_pattern.as_bytes(), folded_path.as_bytes()))
+                    || glob_match_bytes(descendant_pattern.as_bytes(), folded_path.as_bytes())
             }
-            Self::GlobAny(pattern) => glob_match_str(pattern, normalized_path, case_insensitive),
+            Self::GlobAny(pattern) => glob_match_bytes(pattern.as_bytes(), folded_path.as_bytes()),
         }
     }
 }
@@ -211,7 +213,7 @@ pub const fn default_path_case_insensitive() -> bool {
 }
 
 /// Evaluates whether a vault-relative file path matches any pattern in `excluded_paths` using
-/// case-sensitive matching (used by local version history retention rules).
+/// the requested case sensitivity (used by local version history retention rules).
 #[must_use]
 pub fn is_path_excluded_by_patterns(
     relative_path: &str,
@@ -226,17 +228,18 @@ pub fn is_path_excluded_by_patterns(
     if normalized.is_empty() {
         return false;
     }
+    let folded = fold_path_case_cow(&normalized, case_insensitive);
     for raw_pattern in excluded_paths {
-        let Some((_, rule)) = compile_exclusion_rule(raw_pattern) else {
+        let Some((_, rule)) = compile_exclusion_rule(raw_pattern, case_insensitive) else {
             continue;
         };
-        if rule.matches(&normalized, is_dir, case_insensitive) {
+        if rule.matches(&folded, is_dir) {
             return true;
         }
-        for (byte_index, byte) in normalized.as_bytes().iter().enumerate() {
+        for (byte_index, byte) in folded.as_bytes().iter().enumerate() {
             if *byte == b'/' {
-                if let Some(ancestor) = normalized.get(..byte_index) {
-                    if !ancestor.is_empty() && rule.matches(ancestor, true, case_insensitive) {
+                if let Some(ancestor) = folded.get(..byte_index) {
+                    if !ancestor.is_empty() && rule.matches(ancestor, true) {
                         return true;
                     }
                 }
@@ -271,8 +274,12 @@ pub fn is_valid_path_exclusion_pattern(pattern: &str) -> bool {
     !normalized.trim_matches('/').is_empty()
 }
 
-/// Compiles one raw pattern into `(canonical_pattern, CompiledExclusionRule)`.
-fn compile_exclusion_rule(raw_pattern: &str) -> Option<(String, CompiledExclusionRule)> {
+/// Compiles one raw pattern into `(canonical_pattern, CompiledExclusionRule)`, pre-lowercasing
+/// the compiled matcher body when `case_insensitive` is enabled while preserving `canonical_pattern`.
+fn compile_exclusion_rule(
+    raw_pattern: &str,
+    case_insensitive: bool,
+) -> Option<(String, CompiledExclusionRule)> {
     let trimmed = raw_pattern.trim();
     if trimmed.is_empty() {
         return None;
@@ -291,50 +298,71 @@ fn compile_exclusion_rule(raw_pattern: &str) -> Option<(String, CompiledExclusio
     } else {
         body.clone()
     };
+    let match_body = if case_insensitive {
+        body.to_lowercase()
+    } else {
+        body
+    };
     let rule = match (has_glob, has_trailing_slash) {
         (true, true) => {
-            let mut descendant_pattern = String::with_capacity(body.len() + 3);
-            descendant_pattern.push_str(&body);
+            let mut descendant_pattern = String::with_capacity(match_body.len() + 3);
+            descendant_pattern.push_str(&match_body);
             descendant_pattern.push_str("/**");
             CompiledExclusionRule::GlobDir {
                 descendant_pattern,
-                directory_pattern: body,
+                directory_pattern: match_body,
             }
         }
-        (true, false) => CompiledExclusionRule::GlobAny(body),
-        (false, true) => CompiledExclusionRule::LiteralDir(body),
-        (false, false) => CompiledExclusionRule::LiteralAny(body),
+        (true, false) => CompiledExclusionRule::GlobAny(match_body),
+        (false, true) => CompiledExclusionRule::LiteralDir(match_body),
+        (false, false) => CompiledExclusionRule::LiteralAny(match_body),
     };
     Some((canonical, rule))
 }
 
-/// Compares two path strings with optional case-insensitivity (zero allocations on ASCII paths).
-fn eq_path_str(left: &str, right: &str, case_insensitive: bool) -> bool {
+/// Folds `normalized` to lowercase once when `case_insensitive` is true (zero allocations when
+/// `case_insensitive` is false or `normalized` is already lowercase ASCII).
+fn fold_path_case_cow(normalized: &str, case_insensitive: bool) -> Cow<'_, str> {
     if !case_insensitive {
-        return left == right;
+        return Cow::Borrowed(normalized);
     }
-    if left.is_ascii() && right.is_ascii() {
-        return left.eq_ignore_ascii_case(right);
+    if normalized.is_ascii() {
+        if normalized.as_bytes().iter().any(u8::is_ascii_uppercase) {
+            return Cow::Owned(normalized.to_ascii_lowercase());
+        }
+        return Cow::Borrowed(normalized);
     }
-    left.to_lowercase() == right.to_lowercase()
+    Cow::Owned(normalized.to_lowercase())
 }
 
-/// Evaluates deterministic `O(P * T)` glob matching over UTF-8 path strings with optional case folding.
-fn glob_match_str(pattern: &str, text: &str, case_insensitive: bool) -> bool {
-    if !case_insensitive || (pattern.is_ascii() && text.is_ascii()) {
-        return glob_match_bytes(pattern.as_bytes(), text.as_bytes(), case_insensitive);
+/// Deterministic `O(P * T)` dynamic-programming glob matcher (`*` non-slash, `**` any, `?` non-slash)
+/// using stack-backed `[bool; 257]` scratch rows and spilling to `Vec` only when `text.len() > 256`.
+fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
+    let row_len = text.len() + 1;
+    if row_len <= GLOB_STACK_ROW_LEN {
+        let mut prev_stack = [false; GLOB_STACK_ROW_LEN];
+        let mut curr_stack = [false; GLOB_STACK_ROW_LEN];
+        return glob_match_bytes_with_rows(
+            pattern,
+            text,
+            &mut prev_stack[..row_len],
+            &mut curr_stack[..row_len],
+        );
     }
-    let lowered_pattern = pattern.to_lowercase();
-    let lowered_text = text.to_lowercase();
-    glob_match_bytes(lowered_pattern.as_bytes(), lowered_text.as_bytes(), false)
+    let mut prev_heap = vec![false; row_len];
+    let mut curr_heap = vec![false; row_len];
+    glob_match_bytes_with_rows(pattern, text, &mut prev_heap, &mut curr_heap)
 }
 
-/// Deterministic `O(P * T)` dynamic-programming glob matcher (`*` non-slash, `**` any, `?` non-slash).
-fn glob_match_bytes(pattern: &[u8], text: &[u8], ascii_case_insensitive: bool) -> bool {
+/// Core `O(P * T)` DP glob matcher over caller-provided scratch rows of length `text.len() + 1`.
+fn glob_match_bytes_with_rows<'a>(
+    pattern: &[u8],
+    text: &[u8],
+    mut prev_row: &'a mut [bool],
+    mut curr_row: &'a mut [bool],
+) -> bool {
     let pattern_len = pattern.len();
     let text_len = text.len();
-    let mut prev_row = vec![false; text_len + 1];
-    let mut curr_row = vec![false; text_len + 1];
     prev_row[0] = true;
 
     let mut pattern_index = 0;
@@ -385,13 +413,7 @@ fn glob_match_bytes(pattern: &[u8], text: &[u8], ascii_case_insensitive: bool) -
         } else {
             let expected = pattern[pattern_index];
             for text_index in 1..=text_len {
-                let candidate = text[text_index - 1];
-                let matches_byte = if ascii_case_insensitive {
-                    candidate.eq_ignore_ascii_case(&expected)
-                } else {
-                    candidate == expected
-                };
-                if matches_byte && prev_row[text_index - 1] {
+                if text[text_index - 1] == expected && prev_row[text_index - 1] {
                     curr_row[text_index] = true;
                 }
             }
@@ -412,37 +434,18 @@ fn normalize_relative_path_cow(raw: &str) -> Cow<'_, str> {
     Cow::Owned(normalize_relative_path_owned(trimmed))
 }
 
-/// Normalizes backslashes to `/` and strips leading/trailing `/` characters.
+/// Normalizes backslashes to `/` and strips leading/trailing `/` characters in `O(L)` time.
 fn normalize_relative_path_owned(raw: &str) -> String {
-    let mut normalized = raw.trim().replace('\\', "/");
-    while normalized.starts_with('/') {
-        normalized.remove(0);
+    let trimmed = raw.trim();
+    if !trimmed.contains('\\') {
+        return trimmed.trim_matches('/').to_owned();
     }
-    while normalized.ends_with('/') {
-        normalized.pop();
-    }
-    normalized
+    trimmed.replace('\\', "/").trim_matches('/').to_owned()
 }
 
-/// Returns true when `path` resides strictly underneath `dir_prefix` (`"<dir_prefix>/..."`).
-fn starts_with_dir_prefix(path: &str, dir_prefix: &str, case_insensitive: bool) -> bool {
-    if !case_insensitive {
-        return path
-            .strip_prefix(dir_prefix)
-            .is_some_and(|remainder| remainder.starts_with('/'));
-    }
-    if path.is_ascii() && dir_prefix.is_ascii() {
-        let prefix_len = dir_prefix.len();
-        return path.len() > prefix_len
-            && path.as_bytes().get(prefix_len) == Some(&b'/')
-            && path
-                .get(..prefix_len)
-                .is_some_and(|head| head.eq_ignore_ascii_case(dir_prefix));
-    }
-    let lowered_path = path.to_lowercase();
-    let lowered_prefix = dir_prefix.to_lowercase();
-    lowered_path
-        .strip_prefix(&lowered_prefix)
+/// Returns true when already-folded `path` resides strictly underneath `dir_prefix` (`"<dir_prefix>/..."`).
+fn starts_with_dir_prefix(path: &str, dir_prefix: &str) -> bool {
+    path.strip_prefix(dir_prefix)
         .is_some_and(|remainder| remainder.starts_with('/'))
 }
 
@@ -596,5 +599,81 @@ mod tests {
                 "expected invalid pattern `{invalid:?}`"
             );
         }
+    }
+
+    #[test]
+    fn long_leading_slashes_deep_multi_glob_paths_and_non_ascii_case_folding_match_accurately() {
+        // 1. Long leading/trailing slashes normalize in O(L) without quadratic shifting.
+        let slash_prefix = "/".repeat(10_000);
+        let backslash_prefix = "\\".repeat(10_000);
+        let slash_rules = PathExclusionSet::new_with_case_sensitivity(
+            &[
+                format!("{slash_prefix}Agents/"),
+                format!("{backslash_prefix}Notizen\\"),
+            ],
+            false,
+        );
+        assert_eq!(slash_rules.patterns(), &["Agents/", "Notizen/"]);
+        assert!(slash_rules.is_file_excluded(&format!("{slash_prefix}Agents/system.nom")));
+        assert!(slash_rules.is_file_excluded(&format!("{backslash_prefix}Notizen\\plan.nom")));
+        assert!(!slash_rules.is_file_excluded(&format!("{slash_prefix}Public/ok.nom")));
+
+        // 2. Deep multi-glob paths exercising both stack-backed (<= 256 B) and heap-spilled (> 256 B) DP rows.
+        let deep_rules = PathExclusionSet::new_with_case_sensitivity(
+            &[
+                "**/archive/**/secret-??/*.nom".to_owned(),
+                format!("**/deep/{}/*.nom", "segment/".repeat(36).trim_matches('/')),
+            ],
+            false,
+        );
+        let short_deep_path = "a/b/archive/c/d/secret-01/note.nom";
+        assert!(short_deep_path.len() < GLOB_STACK_ROW_LEN);
+        assert!(deep_rules.is_file_excluded(short_deep_path));
+        assert!(!deep_rules.is_file_excluded("a/b/archive/c/d/secret-001/note.nom"));
+
+        let long_prefix = "level/".repeat(48);
+        let long_deep_path = format!("{long_prefix}archive/sub/dir/secret-99/report.nom");
+        assert!(long_deep_path.len() > GLOB_STACK_ROW_LEN);
+        assert!(deep_rules.is_file_excluded(&long_deep_path));
+        assert!(!deep_rules.is_file_excluded(&format!(
+            "{long_prefix}archive/sub/dir/public-99/report.nom"
+        )));
+
+        let long_pattern_match = format!(
+            "root/deep/{}/leaf.nom",
+            "segment/".repeat(36).trim_matches('/')
+        );
+        assert!(long_pattern_match.len() > GLOB_STACK_ROW_LEN);
+        assert!(deep_rules.is_file_excluded(&long_pattern_match));
+
+        // 3. Non-ASCII case-insensitive matching across PathExclusionSet and is_path_excluded_by_patterns.
+        let unicode_patterns = vec![
+            "Übersicht/**/Änderung-?.NOM".to_owned(),
+            "Öffentlich/".to_owned(),
+        ];
+        let insensitive_rules =
+            PathExclusionSet::new_with_case_sensitivity(&unicode_patterns, true);
+        let sensitive_rules = PathExclusionSet::new_with_case_sensitivity(&unicode_patterns, false);
+        assert_eq!(insensitive_rules.patterns(), unicode_patterns.as_slice());
+
+        assert!(insensitive_rules.is_file_excluded("übersicht/2026/sub/änderung-1.nom"));
+        assert!(insensitive_rules.is_file_excluded("ÜBERSICHT/ÄNDERUNG-a.nom"));
+        assert!(insensitive_rules.is_dir_excluded("öffentlich"));
+        assert!(insensitive_rules.is_file_excluded("ÖFFENTLICH/doc.nom"));
+        assert!(!sensitive_rules.is_file_excluded("übersicht/2026/sub/änderung-1.nom"));
+        assert!(!sensitive_rules.is_file_excluded("öffentlich/doc.nom"));
+
+        assert!(is_path_excluded_by_patterns(
+            "übersicht/2026/änderung-2.nom",
+            &unicode_patterns,
+            false,
+            true,
+        ));
+        assert!(!is_path_excluded_by_patterns(
+            "übersicht/2026/änderung-2.nom",
+            &unicode_patterns,
+            false,
+            false,
+        ));
     }
 }

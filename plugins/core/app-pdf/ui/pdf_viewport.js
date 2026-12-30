@@ -48,6 +48,7 @@ import { createPdfToolkitController } from "./pdf_toolkit_panel.js";
 /**
  * Mounts an interactive PDF viewport inside `container` and returns a live controller.
  * @param {{
+ *   canRestore?: (() => boolean) | null,
  *   container: HTMLElement,
  *   documentObject?: Document,
  *   externalOpenSupported?: boolean,
@@ -312,6 +313,7 @@ export function createPdfViewportController(options) {
     };
 
     const loader = createManagedPdfLoader({
+        canRestore: options.canRestore ?? null,
         documentObject,
         globalObject,
         onError: (message) => {
@@ -555,7 +557,10 @@ export function createPdfViewportController(options) {
                 disposed ||
                 options.signal?.aborted ||
                 capturedGeneration !== inspectionGeneration ||
-                currentFile.relativePath !== capturedPath
+                currentFile.relativePath !== capturedPath ||
+                (capturedEpoch !== null &&
+                    typeof options.getVaultEpoch === "function" &&
+                    (options.getVaultEpoch() ?? null) !== capturedEpoch)
             ) {
                 return;
             }

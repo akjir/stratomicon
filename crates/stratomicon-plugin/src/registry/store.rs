@@ -66,13 +66,6 @@ impl PluginRegistry {
         dispatch::active_file_handler_extensions(&self.plugins, &self.policy)
     }
 
-    /// Atomically replaces all [`PluginOrigin::External`] entries with previously staged winners,
-    /// failing closed without mutating the registry if any staged entry violates origin isolation,
-    /// collides with retained or excluded Core plugins, or exceeds [`MAX_REGISTERED_PLUGINS`].
-    pub fn apply_staged_external_plugins(&mut self, staged: StagedExternalPlugins) {
-        let _ = self.try_apply_staged_external_plugins(staged);
-    }
-
     /// Returns all declared and currently approved desktop host permissions for `plugin_id`.
     ///
     /// # Errors

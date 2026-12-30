@@ -347,6 +347,8 @@
                         id="settings-tab-appearance"
                         type="button"
                         role="tab"
+                        tabindex="0"
+                        aria-controls="settings-pane-appearance"
                         data-settings-tab="appearance"
                         aria-selected="true"
                         data-i18n="settings.tab.appearance"
@@ -356,6 +358,8 @@
                         id="settings-tab-context-menu"
                         type="button"
                         role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-context-menu"
                         data-settings-tab="context_menu"
                         aria-selected="false"
                         data-i18n="settings.tab.contextMenu"
@@ -365,6 +369,8 @@
                         id="settings-tab-file-handling"
                         type="button"
                         role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-file-handling"
                         data-settings-tab="file_handling"
                         aria-selected="false"
                         data-i18n="settings.tab.fileHandling"
@@ -374,6 +380,8 @@
                         id="settings-tab-server"
                         type="button"
                         role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-server"
                         data-settings-tab="server"
                         aria-selected="false"
                         data-i18n="settings.tab.server"
@@ -383,6 +391,8 @@
                         id="settings-tab-plugins"
                         type="button"
                         role="tab"
+                        tabindex="-1"
+                        aria-controls="settings-pane-plugins"
                         data-settings-tab="plugins"
                         aria-selected="false"
                         data-i18n="settings.tab.plugins"
@@ -402,7 +412,7 @@
                 </header>
 
                 <div class="settings-body">
-                    <div class="settings-pane" id="settings-pane-appearance">
+                    <div class="settings-pane" id="settings-pane-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance">
                         <div class="settings-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-theme-select" data-i18n="settings.appearance.colorTheme">Color theme</label>
@@ -505,11 +515,11 @@
                         </div>
                     </div>
 
-                    <div class="settings-pane" id="settings-pane-context-menu" hidden>
+                    <div class="settings-pane" id="settings-pane-context-menu" role="tabpanel" aria-labelledby="settings-tab-context-menu" hidden>
                         <div class="settings-row" id="settings-context-menu-mode-row">
                             <div class="settings-row-info">
                                 <label class="settings-label" for="settings-context-menu-mode-select" data-i18n="settings.appearance.contextMenuMode">Context menu style</label>
-                                <p class="muted-note" data-i18n="settings.appearance.contextMenuModeDesc">Use the classic list menu, replace right-click with the radial pie menu (Shift+Right-Click opens classic), or activate a custom radial menu via a dedicated trigger.</p>
+                                <p class="muted-note" data-i18n="settings.appearance.contextMenuModeDesc">Use the classic list menu, replace right-click with the radial pie menu (Shift + Right-click opens classic), or activate a custom radial menu via a dedicated trigger.</p>
                             </div>
                             <select id="settings-context-menu-mode-select" class="select-input settings-select" aria-label="Context menu style" data-i18n-aria-label="settings.appearance.contextMenuMode">
                                 <option value="classic" data-i18n="settings.appearance.contextMenuClassic">Classic list</option>
@@ -551,11 +561,11 @@
                         <div id="settings-radial-menu-editor-root"></div>
                     </div>
 
-                    <div class="settings-pane" id="settings-pane-file-handling" hidden>
+                    <div class="settings-pane" id="settings-pane-file-handling" role="tabpanel" aria-labelledby="settings-tab-file-handling" hidden>
                         <div class="file-handling-list-scroll" id="file-handling-list-container"></div>
                     </div>
 
-                    <div class="settings-pane" id="settings-pane-server" hidden>
+                    <div class="settings-pane" id="settings-pane-server" role="tabpanel" aria-labelledby="settings-tab-server" hidden>
                         <p class="muted-note" id="server-unavailable-note" data-i18n="settings.server.unavailableNote">Local API and MCP server controls are only available on Windows and Linux desktop.</p>
                         <div class="server-controls-section" id="server-controls-section" hidden>
                             <div class="server-controls-header">
@@ -590,7 +600,7 @@
                         </div>
                     </div>
 
-                    <div class="settings-pane" id="settings-pane-plugins" hidden>
+                    <div class="settings-pane" id="settings-pane-plugins" role="tabpanel" aria-labelledby="settings-tab-plugins" hidden>
                         <div class="plugins-list-scroll" id="plugins-list-container"></div>
                     </div>
 

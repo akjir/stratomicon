@@ -18,8 +18,10 @@ import {
     applyVaultFileMovedCatalogDelta,
     commitCatalogDeltaUi,
 } from "./catalog_store.js";
+import { clearCutDimmingState } from "./clipboard_actions.js";
 import {
     detachPaneFromDocument,
+    getPanesForDocument,
     reconcileDocumentDirtyFromPanes,
 } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
@@ -28,6 +30,9 @@ import {
     clearReactiveRefreshTimer,
     hideExternalChangeBanner,
     isPaneDirty,
+    refreshActiveEntityLinks,
+    reloadActiveEntityFromDisk,
+    reloadActiveVaultFileFromDisk,
     scheduleReactiveSync,
     syncMovedActiveEntityTitle,
 } from "./external_conflict_sync.js";
@@ -146,8 +151,8 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:index:health_changed", (envelope) => {
             handleCoreIndexHealthChanged(runtime, controllers, envelope);
         }),
-        shell.on("core:index:rebuilt", () => {
-            handleCoreIndexRebuilt(runtime, controllers);
+        shell.on("core:index:rebuilt", (envelope) => {
+            handleCoreIndexRebuilt(runtime, controllers, envelope);
         }),
         shell.on("app-sync:conflict-resolved", (payload) => {
             void controllers.conflict?.handleSyncConflictResolved?.(payload);
@@ -211,9 +216,12 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     }
     autocomplete.close();
     controllers.explorer.closeQuickSwitcher();
+    clearCutDimmingState(runtime);
     state.vaultGeneration += 1;
     runtime.documentStore?.resetForVaultGeneration(state.vaultGeneration);
     state.catalogResyncQueued = false;
+    state.indexRebuildSyncInFlight = null;
+    state.lastHandledRebuildSeq = 0;
     state.lastIndexHealthStatus = null;
     state.lastObservedEventSeq = 0;
     state.pendingDefaultOpen = false;
@@ -989,11 +997,26 @@ function handleCoreIndexHealthChanged(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a `core:index:rebuilt` envelope by scheduling a coalesced full catalog resync.
+ * Handles a `core:index:rebuilt` envelope by scheduling a coalesced full catalog resync,
+ * deduplicating duplicate event sequences and skipping redundant resyncs while an index rebuild
+ * resync triggered by `index:rebuilt` is already running.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} [envelope] Optional Core event envelope.
  */
-function handleCoreIndexRebuilt(runtime, controllers) {
+function handleCoreIndexRebuilt(runtime, controllers, envelope = null) {
+    const { state } = runtime;
+    const eventSeq =
+        Number.isFinite(envelope?.seq) && envelope.seq > 0 ? /** @type {number} */ (envelope.seq) : null;
+    if (eventSeq !== null && eventSeq === state.lastHandledRebuildSeq) {
+        return;
+    }
+    if (eventSeq !== null) {
+        state.lastHandledRebuildSeq = eventSeq;
+    }
+    if (state.indexRebuildSyncInFlight !== null && state.indexRebuildSyncInFlight !== undefined) {
+        return;
+    }
     controllers.hoverPreview?.clearCache?.();
     const visiblePanes = runtime.getVisiblePanes();
     scheduleReactiveSync(runtime, controllers, {
@@ -1035,34 +1058,75 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
 }
 
 /**
- * Handles a shell `index:rebuilt` event by refreshing the catalog while preserving dirty panes.
+ * Handles a shell `index:rebuilt` event by coalescing with any pending or in-flight
+ * `core:index:rebuilt` resync so one rebuild performs at most one catalog reload and one
+ * clean-pane reload while preserving dirty panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {{ snapshot?: VaultSnapshot | null } | null | undefined} [payload] Optional shell event payload.
  * @returns {Promise<void>}
  */
-async function handleIndexRebuiltEvent(runtime, controllers, payload) {
+function handleIndexRebuiltEvent(runtime, controllers, payload) {
+    const { state } = runtime;
     controllers.hoverPreview?.clearCache?.();
-    const capturedGeneration = runtime.state.vaultGeneration;
-    await controllers.save.refreshCatalogAndStats(payload?.snapshot ?? null);
-    if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
-        return;
+    if (state.indexRebuildSyncInFlight !== null && state.indexRebuildSyncInFlight !== undefined) {
+        return state.indexRebuildSyncInFlight;
     }
-    for (const pane of runtime.getVisiblePanes()) {
-        if (isPaneDirty(controllers, pane)) {
-            continue;
+    const hadPendingLinks = Boolean(state.pendingActiveLinksRefresh);
+    clearReactiveRefreshTimer(runtime);
+    const capturedGeneration = state.vaultGeneration;
+
+    const runRebuildSync = async () => {
+        await controllers.save.refreshCatalogAndStats(payload?.snapshot ?? null);
+        if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+            return;
         }
-        if (
-            pane.activeDetail !== null ||
-            pane.activeInvalidNom !== null ||
-            pane.activeVaultFile !== null
-        ) {
-            await controllers.navigation.loadActiveViewFromBackend(pane.paneId, false);
-            if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
-                return;
+        const reloadedDocs = new Set();
+        let reloadedAnyEntity = false;
+        for (const pane of runtime.getVisiblePanes()) {
+            const doc = pane.document ?? null;
+            if (doc !== null) {
+                if (reloadedDocs.has(doc)) {
+                    continue;
+                }
+                if (getPanesForDocument(runtime, doc).some((candidate) => isPaneDirty(controllers, candidate))) {
+                    continue;
+                }
+                reloadedDocs.add(doc);
+            } else if (isPaneDirty(controllers, pane)) {
+                continue;
+            }
+            if (pane.activeDetail !== null || pane.activeInvalidNom !== null) {
+                reloadedAnyEntity = true;
+                await reloadActiveEntityFromDisk(runtime, controllers, {
+                    force: false,
+                    paneId: pane.paneId,
+                });
+                if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                    return;
+                }
+            } else if (pane.activeVaultFile !== null) {
+                await reloadActiveVaultFileFromDisk(runtime, controllers, {
+                    force: false,
+                    paneId: pane.paneId,
+                });
+                if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
+                    return;
+                }
             }
         }
-    }
+        if (hadPendingLinks && !reloadedAnyEntity && !runtime.disposed && state.vaultGeneration === capturedGeneration) {
+            await refreshActiveEntityLinks(runtime, controllers);
+        }
+    };
+
+    const syncPromise = runRebuildSync().finally(() => {
+        if (state.indexRebuildSyncInFlight === syncPromise) {
+            state.indexRebuildSyncInFlight = null;
+        }
+    });
+    state.indexRebuildSyncInFlight = syncPromise;
+    return syncPromise;
 }
 
 /**

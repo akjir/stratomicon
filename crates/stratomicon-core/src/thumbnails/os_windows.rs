@@ -7,6 +7,8 @@
 #[cfg(target_os = "windows")]
 use std::env;
 #[cfg(target_os = "windows")]
+use std::fs;
+#[cfg(target_os = "windows")]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -25,13 +27,15 @@ use serde_json::{json, Value as JsonValue};
 use stratomicon_library::sanitize_single_line_label;
 
 use crate::error::CoreError;
+#[cfg(target_os = "windows")]
+use crate::fs_util::is_symlink_or_reparse_point;
 
 #[cfg(target_os = "windows")]
 use super::os_backend::OsThumbnailBackend;
+use super::types::OsThumbnailOutcome;
 #[cfg(target_os = "windows")]
 use super::types::{
-    OsThumbnailOutcome, OsThumbnailRequest, THUMBNAIL_JOB_TIMEOUT_SECS,
-    THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
+    OsThumbnailRequest, THUMBNAIL_JOB_TIMEOUT_SECS, THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
 };
 
 /// Maximum sanitized detail bytes retained from a Windows worker error reply.
@@ -188,6 +192,8 @@ while ($true) {
 /// Parsed response line emitted by the Windows STA thumbnail worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WindowsWorkerReply {
+    /// Worker reported an operational COM or runtime error.
+    Failed { detail: String, id: u64 },
     /// Worker extracted and saved a PNG thumbnail.
     Ok {
         height: Option<u32>,
@@ -196,8 +202,15 @@ pub(crate) enum WindowsWorkerReply {
     },
     /// Windows Shell reported no thumbnail handler exists for this file type (`WTS_E_*`).
     Unsupported { id: u64 },
-    /// Worker reported an operational COM or runtime error.
-    Failed { detail: String },
+}
+
+/// State transition decision returned after validating a raw Windows STA worker reply line.
+#[derive(Debug)]
+pub(crate) enum WindowsWorkerReplyAction {
+    /// Keep the warm worker alive and return this outcome.
+    KeepWorker(Result<OsThumbnailOutcome, CoreError>),
+    /// Terminate and discard the warm worker before returning this error.
+    ResetWorker(CoreError),
 }
 
 /// Active warm Windows PowerShell STA child process with dedicated stdout reader channel.
@@ -335,35 +348,15 @@ impl OsThumbnailBackend for WindowsOsThumbnailBackend {
             }
         };
 
-        match parse_windows_worker_reply(&raw_line)? {
-            WindowsWorkerReply::Ok { id, .. } if id == request_id => {
-                if !request.output_path.is_file() {
-                    return Err(CoreError::ThumbnailInvalidOutput);
-                }
-                Ok(OsThumbnailOutcome::Generated {
-                    provider_id: "os:windows:shell".to_owned(),
-                    source_height: None,
-                    source_width: None,
-                })
-            }
-            WindowsWorkerReply::Ok { .. } => {
-                if let Some(desynced) = guard.take() {
-                    desynced.terminate();
-                }
-                Err(CoreError::ThumbnailOsBackendFailed {
-                    detail: "Windows thumbnail worker returned mismatched request ID".into(),
-                })
-            }
-            WindowsWorkerReply::Unsupported { id } if id == request_id => {
-                Ok(OsThumbnailOutcome::Unsupported)
-            }
-            WindowsWorkerReply::Unsupported { .. } => Err(CoreError::ThumbnailOsBackendFailed {
-                detail: "Windows thumbnail worker returned mismatched unsupported ID".into(),
-            }),
-            WindowsWorkerReply::Failed { detail } => {
-                Err(CoreError::ThumbnailOsBackendFailed { detail })
-            }
-        }
+        let output_exists = fs::symlink_metadata(&request.output_path)
+            .is_ok_and(|meta| !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file());
+        apply_windows_worker_reply(
+            &mut guard,
+            &raw_line,
+            request_id,
+            output_exists,
+            WarmWindowsWorker::terminate,
+        )
     }
 
     fn shutdown(&self) {
@@ -371,6 +364,75 @@ impl OsThumbnailBackend for WindowsOsThumbnailBackend {
             if let Some(worker) = guard.take() {
                 worker.terminate();
             }
+        }
+    }
+}
+
+/// Applies reply validation to a warm worker slot, terminating and clearing it on any parse
+/// error or `id != request_id` mismatch across every reply variant.
+pub(crate) fn apply_windows_worker_reply<W>(
+    slot: &mut Option<W>,
+    raw_line: &str,
+    request_id: u64,
+    output_exists: bool,
+    terminate: impl FnOnce(W),
+) -> Result<OsThumbnailOutcome, CoreError> {
+    match evaluate_windows_worker_reply(raw_line, request_id, output_exists) {
+        WindowsWorkerReplyAction::KeepWorker(result) => result,
+        WindowsWorkerReplyAction::ResetWorker(error) => {
+            if let Some(broken) = slot.take() {
+                terminate(broken);
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Validates one raw stdout line from the warm Windows STA worker against `request_id` and
+/// `output_exists`, deciding whether the worker stays warm or must be terminated and cleared.
+#[must_use]
+pub(crate) fn evaluate_windows_worker_reply(
+    raw_line: &str,
+    request_id: u64,
+    output_exists: bool,
+) -> WindowsWorkerReplyAction {
+    let reply = match parse_windows_worker_reply(raw_line) {
+        Ok(parsed) => parsed,
+        Err(error) => return WindowsWorkerReplyAction::ResetWorker(error),
+    };
+    match reply {
+        WindowsWorkerReply::Ok { id, .. } if id == request_id => {
+            if !output_exists {
+                return WindowsWorkerReplyAction::KeepWorker(Err(
+                    CoreError::ThumbnailInvalidOutput,
+                ));
+            }
+            WindowsWorkerReplyAction::KeepWorker(Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:windows:shell".to_owned(),
+                source_height: None,
+                source_width: None,
+            }))
+        }
+        WindowsWorkerReply::Ok { .. } => {
+            WindowsWorkerReplyAction::ResetWorker(CoreError::ThumbnailOsBackendFailed {
+                detail: "Windows thumbnail worker returned mismatched request ID".into(),
+            })
+        }
+        WindowsWorkerReply::Unsupported { id } if id == request_id => {
+            WindowsWorkerReplyAction::KeepWorker(Ok(OsThumbnailOutcome::Unsupported))
+        }
+        WindowsWorkerReply::Unsupported { .. } => {
+            WindowsWorkerReplyAction::ResetWorker(CoreError::ThumbnailOsBackendFailed {
+                detail: "Windows thumbnail worker returned mismatched unsupported ID".into(),
+            })
+        }
+        WindowsWorkerReply::Failed { detail, id } if id == request_id => {
+            WindowsWorkerReplyAction::KeepWorker(Err(CoreError::ThumbnailOsBackendFailed {
+                detail,
+            }))
+        }
+        WindowsWorkerReply::Failed { detail, .. } => {
+            WindowsWorkerReplyAction::ResetWorker(CoreError::ThumbnailOsBackendFailed { detail })
         }
     }
 }
@@ -433,6 +495,7 @@ pub(crate) fn parse_windows_worker_reply(raw_line: &str) -> Result<WindowsWorker
                 &format!("IShellItemImageFactory failed with HRESULT {hresult}"),
                 MAX_WINDOWS_ERROR_BYTES,
             ),
+            id,
         });
     }
     let raw_error = value
@@ -441,6 +504,7 @@ pub(crate) fn parse_windows_worker_reply(raw_line: &str) -> Result<WindowsWorker
         .unwrap_or("unknown Windows thumbnail worker error");
     Ok(WindowsWorkerReply::Failed {
         detail: sanitize_single_line_label(raw_error, MAX_WINDOWS_ERROR_BYTES),
+        id,
     })
 }
 
@@ -591,8 +655,131 @@ mod tests {
         assert!(matches!(
             parse_windows_worker_reply(r#"{"id":7,"ok":false,"hresult":"0x80070005"}"#)
                 .expect("access denied failure"),
-            WindowsWorkerReply::Failed { .. }
+            WindowsWorkerReply::Failed { id: 7, .. }
         ));
         assert!(parse_windows_worker_reply("not-json").is_err());
+    }
+
+    #[test]
+    fn windows_worker_reply_transition_terminates_worker_on_parse_error_and_any_id_mismatch() {
+        let mut slot = Some("warm-worker");
+        let mut terminated = false;
+        let ok_result = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":5,"ok":true,"width":64,"height":64}"#,
+            5,
+            true,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            ok_result,
+            Ok(OsThumbnailOutcome::Generated { .. })
+        ));
+        assert!(slot.is_some());
+        assert!(!terminated);
+
+        let missing_output = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":5,"ok":true,"width":64,"height":64}"#,
+            5,
+            false,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            missing_output,
+            Err(CoreError::ThumbnailInvalidOutput)
+        ));
+        assert!(slot.is_some());
+        assert!(!terminated);
+
+        let matching_unsupported = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":6,"ok":false,"hresult":"0x8004B200"}"#,
+            6,
+            false,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            matching_unsupported,
+            Ok(OsThumbnailOutcome::Unsupported)
+        ));
+        assert!(slot.is_some());
+        assert!(!terminated);
+
+        let matching_failed = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":7,"ok":false,"hresult":"0x80070005"}"#,
+            7,
+            false,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            matching_failed,
+            Err(CoreError::ThumbnailOsBackendFailed { .. })
+        ));
+        assert!(slot.is_some());
+        assert!(!terminated);
+
+        // Malformed JSON must terminate and clear the warm worker.
+        let parse_err = apply_windows_worker_reply(&mut slot, "not-json", 8, true, |_| {
+            terminated = true;
+        });
+        assert!(matches!(
+            parse_err,
+            Err(CoreError::ThumbnailOsBackendFailed { .. })
+        ));
+        assert!(slot.is_none());
+        assert!(terminated);
+
+        // Mismatched Ok ID must terminate and clear.
+        slot = Some("warm-worker");
+        terminated = false;
+        let ok_mismatch = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":8,"ok":true,"width":64,"height":64}"#,
+            9,
+            true,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            ok_mismatch,
+            Err(CoreError::ThumbnailOsBackendFailed { .. })
+        ));
+        assert!(slot.is_none());
+        assert!(terminated);
+
+        // Mismatched Unsupported ID must terminate and clear.
+        slot = Some("warm-worker");
+        terminated = false;
+        let unsupported_mismatch = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":8,"ok":false,"hresult":"0x8004B200"}"#,
+            9,
+            false,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            unsupported_mismatch,
+            Err(CoreError::ThumbnailOsBackendFailed { .. })
+        ));
+        assert!(slot.is_none());
+        assert!(terminated);
+
+        // Mismatched Failed ID (including id=0 uncaught worker exception) must terminate and clear.
+        slot = Some("warm-worker");
+        terminated = false;
+        let failed_mismatch = apply_windows_worker_reply(
+            &mut slot,
+            r#"{"id":0,"ok":false,"error":"unexpected script exception"}"#,
+            9,
+            false,
+            |_| terminated = true,
+        );
+        assert!(matches!(
+            failed_mismatch,
+            Err(CoreError::ThumbnailOsBackendFailed { .. })
+        ));
+        assert!(slot.is_none());
+        assert!(terminated);
     }
 }

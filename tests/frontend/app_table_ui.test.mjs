@@ -11,6 +11,7 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -21,12 +22,16 @@ import {
     disposePluginRuntime,
     registerNomComponents,
 } from "../../plugins/core/app-table/ui/app-table.js";
+import { mountQueryTableEditorView } from "../../plugins/core/app-table/ui/query_table_editor_view.js";
+import { createStarterQueryTableSpec } from "../../plugins/core/app-table/ui/query_table_model.js";
 import {
     createMockDocument,
     createMockGlobalObject,
     flushMicrotasks,
 } from "./helpers/mock_dom.mjs";
 import { createSafeTestTimers } from "./helpers/shell_harness.mjs";
+
+const APP_TABLE_CSS_URL = new URL("../../plugins/core/app-table/ui/app-table.css", import.meta.url);
 
 function makeMockRenderInline(documentObject, onNavigateEntity) {
     return (input) => {
@@ -484,4 +489,809 @@ test("StratomiconQueryTableBlock queries properties.* block fields, resolves sel
     // Abort signal cleanly disposes all event listeners.
     bundle.abortController.abort();
     assert.equal(eventHandlers.get("core:entity:updated")?.size ?? 0, 0);
+});
+
+/**
+ * Installs a browser-like `.block-card` edit shell that mimics `display_block_frame.js`
+ * (`focusout` commit detection, `isRerenderingBlock` guard, and `Escape` cancel handling)
+ * and dispatches detach-induced `focusout` whenever `replaceChildren` detaches `activeElement`.
+ * @param {object} documentObject Mock document.
+ * @returns {{
+ *   bodySlot: object,
+ *   card: object,
+ *   getCancelCount: () => number,
+ *   getCommitCount: () => number,
+ *   installDetachFocusOutHook: (container: object) => void,
+ *   setRerendering: (active: boolean) => void,
+ *   triggerFocusOutCheck: (sourceElement: object | null) => void,
+ * }}
+ */
+function createBlockCardFocusHarness(documentObject) {
+    let commitCount = 0;
+    let cancelCount = 0;
+    let isRerendering = false;
+
+    const card = documentObject.createElement("section");
+    card.className = "block-card block-card-editing";
+    const bodySlot = documentObject.createElement("div");
+    bodySlot.className = "block-card-body-slot";
+    card.appendChild(bodySlot);
+    documentObject.body.appendChild(card);
+
+    card.addEventListener("focusout", (event) => {
+        if (isRerendering) {
+            return;
+        }
+        const related = event.relatedTarget ?? null;
+        if (related !== null && card.contains(related)) {
+            return;
+        }
+        const active = documentObject.activeElement ?? null;
+        if (active !== null && active !== event.target && card.contains(active)) {
+            return;
+        }
+        commitCount += 1;
+    });
+
+    card.addEventListener("keydown", (event) => {
+        if (!event.defaultPrevented && event.key === "Escape") {
+            event.preventDefault();
+            cancelCount += 1;
+        }
+    });
+
+    const installDetachFocusOutHook = (container) => {
+        const originalReplaceChildren = container.replaceChildren.bind(container);
+        container.replaceChildren = (...nodes) => {
+            const focused = documentObject.activeElement ?? null;
+            const willDetachFocused =
+                focused !== null && focused !== container && container.contains(focused);
+            if (willDetachFocused) {
+                documentObject.activeElement = documentObject.body;
+                focused.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+            }
+            return originalReplaceChildren(...nodes);
+        };
+    };
+
+    const triggerFocusOutCheck = (sourceElement) => {
+        const target = sourceElement ?? card;
+        target.dispatchEvent({ bubbles: true, relatedTarget: null, type: "focusout" });
+    };
+
+    return {
+        bodySlot,
+        card,
+        getCancelCount: () => cancelCount,
+        getCommitCount: () => commitCount,
+        installDetachFocusOutHook,
+        setRerendering: (active) => {
+            isRerendering = Boolean(active);
+        },
+        triggerFocusOutCheck,
+    };
+}
+
+test("query_table_editor_view keeps focus inside .block-card with zero premature onCommitInline during setAvailableViews and structural mutations", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    const harness = createBlockCardFocusHarness(documentObject);
+
+    let latestSpec = createStarterQueryTableSpec();
+    let rerenderCount = 0;
+    const editorHost = documentObject.createElement("div");
+    harness.bodySlot.appendChild(editorHost);
+
+    /** @type {ReturnType<typeof mountQueryTableEditorView> | null} */
+    let editorHandle = null;
+    const nom = {
+        globalObject,
+        isEditing: true,
+        onCommitInline: () => {},
+        onRegisterFocusTarget: () => {},
+        onRerender: (focusHint) => {
+            rerenderCount += 1;
+            harness.setRerendering(true);
+            try {
+                editorHandle?.rerender?.(focusHint ?? null);
+            } finally {
+                harness.setRerendering(false);
+            }
+        },
+        readOnly: false,
+        vaultEpoch: 1,
+    };
+
+    editorHandle = mountQueryTableEditorView(editorHost, {
+        documentObject,
+        initialSpec: latestSpec,
+        nom,
+        onSpecChange: (nextSpec) => {
+            latestSpec = nextSpec;
+        },
+    });
+    t.after(() => editorHandle?.dispose());
+
+    const root = editorHost.querySelector(".query-table-editor-root");
+    assert.ok(root !== null, "query editor root must mount");
+    harness.installDetachFocusOutHook(root);
+
+    const captionInput = editorHandle.getFocusTarget();
+    assert.ok(captionInput !== null, "caption input must be initial focus target");
+    captionInput.focus();
+    assert.ok(documentObject.activeElement === captionInput, "caption input must be active");
+
+    // Async setAvailableViews must patch only the declarative-view select slot without detaching captionInput.
+    editorHandle.setAvailableViews([
+        { id: "task-tracker:open-tasks", label: "Open tasks (Task tracker)" },
+        { id: "task-tracker:blocked", label: "Blocked (Task tracker)" },
+    ]);
+    assert.ok(
+        documentObject.activeElement === captionInput,
+        "setAvailableViews must preserve the exact focused caption input node"
+    );
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "focus must remain inside .block-card after setAvailableViews"
+    );
+    assert.equal(harness.getCommitCount(), 0, "setAvailableViews must not trigger premature commit");
+
+    // Subsequent setAvailableViews updates options on the existing select in place without detaching.
+    const initialViewSelect = root.querySelector('select[data-query-field="view-ref"]');
+    assert.ok(initialViewSelect !== null, "declarative view select must exist after setAvailableViews");
+    initialViewSelect.focus();
+    editorHandle.setAvailableViews([
+        { id: "task-tracker:open-tasks", label: "Open tasks (Task tracker)" },
+    ]);
+    assert.ok(
+        root.querySelector('select[data-query-field="view-ref"]') === initialViewSelect,
+        "setAvailableViews must patch the existing declarative-view select element in place"
+    );
+    assert.ok(
+        documentObject.activeElement === initialViewSelect,
+        "focused declarative-view select must stay focused across setAvailableViews"
+    );
+    assert.equal(harness.getCommitCount(), 0, "in-place setAvailableViews must not trigger commit");
+
+    // Structural mutation: Target select -> blocks.
+    const targetSelect = root.querySelector('select[data-query-field="target"]');
+    assert.ok(targetSelect !== null, "target select must have data-query-field='target'");
+    targetSelect.focus();
+    targetSelect.value = "blocks";
+    targetSelect.dispatchEvent({ type: "change" });
+    harness.triggerFocusOutCheck(targetSelect);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "Target change must keep focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "Target change must not commit prematurely");
+
+    // Structural mutation: Declarative view select.
+    const viewSelect = root.querySelector('select[data-query-field="view-ref"]');
+    assert.ok(viewSelect !== null, "declarative view select must exist after Target change");
+    viewSelect.focus();
+    viewSelect.value = "task-tracker:open-tasks";
+    viewSelect.dispatchEvent({ type: "change" });
+    harness.triggerFocusOutCheck(viewSelect);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "Declarative view change must keep focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "Declarative view change must not commit prematurely");
+
+    // Structural mutation: This doc button.
+    const selfBtn = root.querySelector('button[data-query-field="links-to-self"]');
+    assert.ok(selfBtn !== null, "Links to 'This doc' button must exist");
+    selfBtn.focus();
+    selfBtn.click();
+    harness.triggerFocusOutCheck(selfBtn);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "This doc toggle must keep focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "This doc toggle must not commit prematurely");
+
+    // Structural mutation: + Add filter -> Filter op -> Remove filter.
+    const addFilterBtn = root.querySelector('button[data-query-action="add-filter"]');
+    assert.ok(addFilterBtn !== null);
+    addFilterBtn.focus();
+    addFilterBtn.click();
+    harness.triggerFocusOutCheck(addFilterBtn);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "+ Add filter must restore focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "+ Add filter must not commit prematurely");
+
+    const filterOpSelect = root.querySelector(".query-editor-filter-row select");
+    assert.ok(filterOpSelect !== null);
+    filterOpSelect.focus();
+    filterOpSelect.value = "exists";
+    filterOpSelect.dispatchEvent({ type: "change" });
+    harness.triggerFocusOutCheck(filterOpSelect);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "Filter op change must keep focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "Filter op change must not commit prematurely");
+
+    const removeFilterBtn = root.querySelector(".query-editor-filter-row button");
+    assert.ok(removeFilterBtn !== null);
+    removeFilterBtn.focus();
+    removeFilterBtn.click();
+    harness.triggerFocusOutCheck(removeFilterBtn);
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "Remove filter must restore focus inside .block-card"
+    );
+    assert.equal(harness.getCommitCount(), 0, "Remove filter must not commit prematurely");
+
+    // Structural mutations: + Add column / Remove column, + Add sort / Remove sort.
+    const addColumnBtn = root.querySelector('button[data-query-action="add-column"]');
+    assert.ok(addColumnBtn !== null);
+    addColumnBtn.focus();
+    addColumnBtn.click();
+    harness.triggerFocusOutCheck(addColumnBtn);
+    assert.ok(harness.card.contains(documentObject.activeElement));
+    const removeColumnBtn = root.querySelector(".query-editor-column-row button");
+    assert.ok(removeColumnBtn !== null);
+    removeColumnBtn.focus();
+    removeColumnBtn.click();
+    harness.triggerFocusOutCheck(removeColumnBtn);
+    assert.ok(harness.card.contains(documentObject.activeElement));
+
+    const addSortBtn = root.querySelector('button[data-query-action="add-sort"]');
+    assert.ok(addSortBtn !== null);
+    addSortBtn.focus();
+    addSortBtn.click();
+    harness.triggerFocusOutCheck(addSortBtn);
+    assert.ok(harness.card.contains(documentObject.activeElement));
+    const removeSortBtn = root.querySelector(".query-editor-sort-row button");
+    assert.ok(removeSortBtn !== null);
+    removeSortBtn.focus();
+    removeSortBtn.click();
+    harness.triggerFocusOutCheck(removeSortBtn);
+    assert.ok(harness.card.contains(documentObject.activeElement));
+
+    assert.equal(harness.getCommitCount(), 0, "no structural mutation may cause premature onCommitInline");
+    assert.ok(rerenderCount >= 1, "structural mutations must coordinate with nom.onRerender");
+    assert.equal(latestSpec.linksTo, "self");
+
+    // Also verify standalone mount (without nom.onRerender) blocks detach-induced focusout cleanly.
+    const standaloneHarness = createBlockCardFocusHarness(documentObject);
+    const standaloneHost = documentObject.createElement("div");
+    standaloneHarness.bodySlot.appendChild(standaloneHost);
+    const standaloneHandle = mountQueryTableEditorView(standaloneHost, {
+        documentObject,
+        initialSpec: createStarterQueryTableSpec(),
+        nom: {
+            globalObject,
+            isEditing: true,
+            onCommitInline: () => {},
+            onRegisterFocusTarget: () => {},
+            readOnly: false,
+            vaultEpoch: 1,
+        },
+        onSpecChange: () => {},
+    });
+    t.after(() => standaloneHandle.dispose());
+    const standaloneRoot = standaloneHost.querySelector(".query-table-editor-root");
+    assert.ok(standaloneRoot !== null);
+    standaloneHarness.installDetachFocusOutHook(standaloneRoot);
+    const standaloneAddFilter = standaloneRoot.querySelector('button[data-query-action="add-filter"]');
+    assert.ok(standaloneAddFilter !== null);
+    standaloneAddFilter.focus();
+    standaloneAddFilter.click();
+    standaloneHarness.triggerFocusOutCheck(standaloneAddFilter);
+    assert.ok(
+        standaloneHarness.card.contains(documentObject.activeElement),
+        "standalone query editor must keep focus inside .block-card without nom.onRerender"
+    );
+    assert.equal(standaloneHarness.getCommitCount(), 0);
+});
+
+test("StratomiconTableBlock grip menus and paste drawer preserve focus inside .block-card, render outside .table-editor-scroll, and close on Escape without canceling block edit", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject({ innerHeight: 600, innerWidth: 800 });
+    registerNomComponents(globalObject);
+    const harness = createBlockCardFocusHarness(documentObject);
+
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const element = new TableCtor();
+    element.ownerDocument = documentObject;
+    harness.bodySlot.appendChild(element);
+    t.after(() => disposePluginRuntime());
+
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            isEditing: true,
+        },
+    });
+    element.setPluginContext(bundle.context);
+
+    const root = element.querySelector(".table-editor-root");
+    const scrollWrap = element.querySelector(".table-editor-scroll");
+    assert.ok(root !== null && scrollWrap !== null);
+    harness.installDetachFocusOutHook(root);
+
+    // Column grip menu opens outside .table-editor-scroll, focuses first enabled item, and Escape closes only the menu.
+    const colGrip = element.querySelector('button[data-col-grip="0"]');
+    assert.ok(colGrip !== null);
+    colGrip.setBoundingRect({ bottom: 120, height: 18, left: 60, right: 82, top: 102, width: 22 });
+    colGrip.click();
+
+    const colMenu = element.querySelector('[data-table-menu="col-0"]');
+    const liveScrollAfterColOpen = element.querySelector(".table-editor-scroll");
+    assert.ok(colMenu !== null, "column grip menu must open");
+    assert.ok(liveScrollAfterColOpen !== null);
+    assert.equal(
+        liveScrollAfterColOpen.contains(colMenu),
+        false,
+        "column grip menu must render outside .table-editor-scroll to prevent clipping"
+    );
+    assert.equal(colMenu.style.position, "fixed", "grip menu must be fixed-positioned");
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "opening column grip menu must keep focus inside .block-card"
+    );
+    assert.ok(
+        colMenu.contains(documentObject.activeElement),
+        "opening column grip menu must focus the first enabled menu item"
+    );
+    assert.equal(harness.getCommitCount(), 0, "opening column grip menu must not commit block");
+
+    documentObject.activeElement.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
+    assert.ok(
+        element.querySelector('[data-table-menu="col-0"]') === null,
+        "Escape must close open column grip menu"
+    );
+    assert.equal(harness.getCancelCount(), 0, "Escape closing grip menu must not cancel block edit");
+    assert.ok(
+        harness.card.contains(documentObject.activeElement),
+        "Escape closing grip menu must keep focus inside .block-card"
+    );
+
+    // Row grip menu opens outside .table-editor-scroll, focuses first enabled item, and Escape closes only the menu.
+    const rowGrip = element.querySelector('button[data-row-grip="0"]');
+    assert.ok(rowGrip !== null);
+    rowGrip.setBoundingRect({ bottom: 160, height: 18, left: 12, right: 34, top: 142, width: 22 });
+    rowGrip.click();
+
+    const rowMenu = element.querySelector('[data-table-menu="row-0"]');
+    const liveScrollAfterRowOpen = element.querySelector(".table-editor-scroll");
+    assert.ok(rowMenu !== null, "row grip menu must open");
+    assert.ok(liveScrollAfterRowOpen !== null);
+    assert.equal(
+        liveScrollAfterRowOpen.contains(rowMenu),
+        false,
+        "row grip menu must render outside .table-editor-scroll"
+    );
+    assert.ok(
+        rowMenu.contains(documentObject.activeElement),
+        "opening row grip menu must focus first enabled item"
+    );
+    assert.equal(harness.getCommitCount(), 0, "opening row grip menu must not commit block");
+
+    documentObject.activeElement.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
+    assert.ok(element.querySelector('[data-table-menu="row-0"]') === null);
+    assert.equal(harness.getCancelCount(), 0, "Escape closing row grip menu must not cancel block edit");
+    assert.ok(harness.card.contains(documentObject.activeElement));
+
+    // Paste Markdown drawer focuses textarea inside .block-card and Escape closes only the drawer.
+    const pasteBtn = element.querySelector('button[data-table-action="toggle-paste"]');
+    assert.ok(pasteBtn !== null);
+    pasteBtn.click();
+
+    const pasteTextarea = element.querySelector(".table-editor-paste-textarea");
+    assert.ok(pasteTextarea !== null, "paste Markdown drawer must open");
+    assert.ok(
+        documentObject.activeElement === pasteTextarea,
+        "opening paste drawer must synchronously focus paste textarea"
+    );
+    assert.ok(harness.card.contains(documentObject.activeElement));
+    assert.equal(harness.getCommitCount(), 0, "opening paste drawer must not commit block");
+
+    pasteTextarea.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
+    assert.ok(
+        element.querySelector(".table-editor-paste-textarea") === null,
+        "Escape must close paste drawer"
+    );
+    assert.equal(harness.getCancelCount(), 0, "Escape closing paste drawer must not cancel block edit");
+    assert.ok(harness.card.contains(documentObject.activeElement));
+
+    // Pressing Escape when neither menu nor drawer is open bubbles to .block-card and cancels block edit.
+    documentObject.activeElement.dispatchEvent({ bubbles: true, key: "Escape", type: "keydown" });
+    assert.equal(harness.getCancelCount(), 1, "Escape with no open overlay must cancel block edit");
+    assert.equal(harness.getCommitCount(), 0);
+});
+
+test("StratomiconTableBlock switchActiveCell fast path preserves non-active td DOM node identity across Tab and Arrow navigation", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const element = new TableCtor();
+    element.ownerDocument = documentObject;
+    documentObject.body.appendChild(element);
+    t.after(() => disposePluginRuntime());
+
+    const tableBlock = {
+        children: [
+            {
+                arguments: [
+                    { kind: "quoted", value: "A" },
+                    { kind: "quoted", value: "B" },
+                    { kind: "quoted", value: "C" },
+                ],
+                kind: "field",
+                name: "header",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "left" },
+                    { kind: "bare", value: "center" },
+                    { kind: "bare", value: "right" },
+                ],
+                kind: "field",
+                name: "align",
+            },
+            {
+                arguments: [
+                    { kind: "quoted", value: "r0c0" },
+                    { kind: "quoted", value: "r0c1" },
+                    { kind: "quoted", value: "r0c2" },
+                ],
+                kind: "field",
+                name: "row",
+            },
+            {
+                arguments: [
+                    { kind: "quoted", value: "r1c0" },
+                    { kind: "quoted", value: "r1c1" },
+                    { kind: "quoted", value: "r1c2" },
+                ],
+                kind: "field",
+                name: "row",
+            },
+        ],
+        directive: APP_TABLE_BLOCK_DIRECTIVE,
+        id: "tblNav",
+        modified: "2026-12-27T00:00:00Z",
+    };
+
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: tableBlock,
+            focusHint: { col: 0, row: 0, section: "body" },
+            isEditing: true,
+        },
+    });
+    element.setPluginContext(bundle.context);
+
+    const initialTds = element.querySelectorAll("tbody td.table-editor-cell");
+    assert.equal(initialTds.length, 6, "3x2 body grid must render 6 td cells");
+    const untouchedCellRow1Col2 = initialTds[5];
+    const untouchedCellRow1Col0 = initialTds[3];
+
+    // Tab moves from (0,0) -> (0,1); toolbar alignment updates to center and untouched <td> references stay identical.
+    let activeInput = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(activeInput !== null);
+    activeInput.dispatchEvent({ key: "Tab", type: "keydown" });
+
+    const afterTabTds = element.querySelectorAll("tbody td.table-editor-cell");
+    assert.ok(
+        afterTabTds[5] === untouchedCellRow1Col2,
+        "non-active td reference must stay identical across Tab navigation"
+    );
+    assert.ok(
+        afterTabTds[3] === untouchedCellRow1Col0,
+        "second non-active td reference must stay identical across Tab navigation"
+    );
+    assert.equal(
+        element.querySelector('button[data-table-align="center"]')?.classList.contains("is-active"),
+        true,
+        "toolbar alignment indicator must update for column 1"
+    );
+
+    // ArrowRight at end of text moves (0,1) -> (0,2); alignment updates to right.
+    activeInput = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(activeInput !== null);
+    activeInput.selectionStart = activeInput.value.length;
+    activeInput.selectionEnd = activeInput.value.length;
+    activeInput.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+
+    const afterArrowRightTds = element.querySelectorAll("tbody td.table-editor-cell");
+    assert.ok(
+        afterArrowRightTds[3] === untouchedCellRow1Col0,
+        "non-active td reference must stay identical across ArrowRight navigation"
+    );
+    assert.equal(
+        element.querySelector('button[data-table-align="right"]')?.classList.contains("is-active"),
+        true,
+        "toolbar alignment indicator must update for column 2"
+    );
+
+    // ArrowDown moves (0,2) -> (1,2) while keeping (1,0) identical.
+    activeInput = element.querySelector("textarea[data-table-cell-input]");
+    assert.ok(activeInput !== null);
+    activeInput.dispatchEvent({ key: "ArrowDown", type: "keydown" });
+
+    const afterArrowDownTds = element.querySelectorAll("tbody td.table-editor-cell");
+    assert.ok(
+        afterArrowDownTds[3] === untouchedCellRow1Col0,
+        "non-active td reference must stay identical across ArrowDown navigation"
+    );
+    assert.equal(
+        element.querySelector("textarea[data-table-cell-input]")?.value,
+        "r1c2",
+        "ArrowDown must activate cell (1,2)"
+    );
+});
+
+test("app-table.css defines explicit :focus-visible accent outlines for interactive table and query controls", () => {
+    const cssText = readFileSync(APP_TABLE_CSS_URL, "utf8");
+    const requiredSelectors = [
+        ".table-grip-menu-item:focus-visible",
+        ".query-table-sort-btn:focus-visible",
+        ".query-table-entity-link:focus-visible",
+        ".table-add-col-rail:focus-visible",
+        ".table-add-row-rail:focus-visible",
+    ];
+    for (const selector of requiredSelectors) {
+        assert.ok(
+            cssText.includes(selector),
+            `app-table.css must define explicit ${selector} rule`
+        );
+    }
+    assert.match(
+        cssText,
+        /\.table-grip-menu-item:focus-visible[\s\S]*?outline:\s*2px solid var\(--accent\);/,
+        ".table-grip-menu-item:focus-visible must apply accent outline"
+    );
+    assert.match(
+        cssText,
+        /\.query-table-sort-btn:focus-visible[\s\S]*?outline:\s*2px solid var\(--accent\);/,
+        ".query-table-sort-btn:focus-visible must apply accent outline"
+    );
+    assert.match(
+        cssText,
+        /\.query-table-entity-link:focus-visible[\s\S]*?outline:\s*2px solid var\(--accent\);/,
+        ".query-table-entity-link:focus-visible must apply accent outline"
+    );
+    assert.match(
+        cssText,
+        /\.table-add-col-rail:focus-visible[\s\S]*?outline:\s*2px solid var\(--accent\);/,
+        ".table-add-*-rail:focus-visible must apply accent outline"
+    );
+});
+
+test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes dirty edits on exit, skips mismatched directives, and falls back to page 1 on cursor error", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    const safeTimers = createSafeTestTimers(t);
+    globalObject.setTimeout = safeTimers.setTimeout;
+    globalObject.clearTimeout = safeTimers.clearTimeout;
+
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+    const element = new QueryCtor();
+    element.ownerDocument = documentObject;
+    t.after(() => disposePluginRuntime());
+
+    let listPluginsCalls = 0;
+    /** @type {Array<VaultQuery>} */
+    const executedQueries = [];
+    /** @type {Map<string, Set<Function>>} */
+    const eventHandlers = new Map();
+    let failCursorOnce = false;
+
+    const queryBlock = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "task-tracker:open-tasks" }], kind: "field", name: "view_ref" },
+            { arguments: [{ kind: "bare", value: "entities" }], kind: "field", name: "target" },
+            { arguments: [{ kind: "bare", value: "document" }], kind: "field", name: "entity_type" },
+        ],
+        directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+        id: "qryPerf",
+        modified: "2026-12-27T00:00:00Z",
+    };
+
+    const transport = {
+        async listPlugins() {
+            listPluginsCalls += 1;
+            return [
+                {
+                    active: true,
+                    declarativeViews: [
+                        {
+                            actions: [],
+                            columns: [
+                                { field: "title", label: "Title", renderer: "text", sortable: true },
+                            ],
+                            description: "",
+                            entityId: "7vIwTsk001",
+                            groupBy: null,
+                            groupOrder: [],
+                            icon: "grid",
+                            id: "open-tasks",
+                            order: 10,
+                            pageSize: 2,
+                            source: {
+                                blockType: null,
+                                entityType: "document",
+                                filters: [],
+                                pathPrefix: "",
+                                sorts: [],
+                                target: "entities",
+                            },
+                            title: "Open tasks",
+                            viewSpec: "0.1.0",
+                            viewType: "table",
+                        },
+                    ],
+                    id: "task-tracker",
+                    name: "Task tracker",
+                },
+            ];
+        },
+        async queryVault(query) {
+            executedQueries.push(query);
+            if (failCursorOnce && query.pagination?.cursor === "offset:2") {
+                failCursorOnce = false;
+                const cursorError = new Error("Query pagination cursor offset is out of range.");
+                /** @type {any} */ (cursorError).code = "invalid_query";
+                /** @type {any} */ (cursorError).status = 400;
+                throw cursorError;
+            }
+            const isSecondPage = query.pagination?.cursor === "offset:2";
+            return {
+                hasMore: !isSecondPage,
+                indexStatus: "current",
+                items: [
+                    {
+                        blockCount: 1,
+                        blockFields: [],
+                        directive: "document",
+                        fields: [],
+                        hasMissingRequiredFields: false,
+                        hasValidationErrors: false,
+                        id: isSecondPage ? "4dOcPg0002" : "4dOcPg0001",
+                        incomingLinkCount: 0,
+                        kind: "entity",
+                        modified: "2026-12-27T00:00:00Z",
+                        outgoingLinkCount: 0,
+                        relativePath: isSecondPage ? "Page2.nom" : "Page1.nom",
+                        revision: "sha256:aa",
+                        titlePlain: isSecondPage ? "Page 2 Item" : "Page 1 Item",
+                        validationErrorCount: 0,
+                        validationStatus: "matched",
+                        validationWarningCount: 0,
+                    },
+                ],
+                limit: 2,
+                nextCursor: isSecondPage ? null : "offset:2",
+                nextOffset: isSecondPage ? null : 2,
+                offset: isSecondPage ? 2 : 0,
+                target: "entities",
+                totalCount: 3,
+            };
+        },
+    };
+
+    const emitBusEvent = (topic, payload) => {
+        for (const listener of eventHandlers.get(topic) ?? []) {
+            listener(payload);
+        }
+    };
+
+    const bundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: queryBlock,
+            isEditing: false,
+            vaultEpoch: 1,
+        },
+        onEvent: (topic, handler) => {
+            if (!eventHandlers.has(topic)) {
+                eventHandlers.set(topic, new Set());
+            }
+            eventHandlers.get(topic).add(handler);
+            return () => eventHandlers.get(topic)?.delete(handler);
+        },
+        transport,
+    });
+
+    element.setPluginContext(bundle.context);
+    await flushMicrotasks();
+
+    assert.equal(listPluginsCalls, 1, "initial view_ref query fetches plugins once");
+    assert.equal(executedQueries.length, 1);
+
+    // Manual refresh within the same vaultEpoch reuses cached listPlugins() result.
+    const refreshBtn = element.querySelector('button[data-query-action="refresh"]');
+    assert.ok(refreshBtn !== null);
+    refreshBtn.click();
+    await flushMicrotasks();
+    assert.equal(executedQueries.length, 2);
+    assert.equal(listPluginsCalls, 1, "cached listPlugins must avoid redundant fetches in same vaultEpoch");
+
+    // Emitting plugins:changed invalidates the plugin cache for subsequent refreshes.
+    emitBusEvent("plugins:changed", {});
+    refreshBtn.click();
+    await flushMicrotasks();
+    assert.equal(listPluginsCalls, 2, "plugins:changed must invalidate listPlugins cache");
+
+    // Advancing vaultEpoch must also fetch plugins fresh for the new epoch.
+    element.updateNomContext({ ...bundle.context.nom, vaultEpoch: 2 });
+    await flushMicrotasks();
+    assert.equal(listPluginsCalls, 3, "vaultEpoch change must invalidate listPlugins cache");
+
+    // Mismatched directive on core:entity:updated must be ignored when static entityType is set and no link filters exist.
+    const countBeforeIgnored = executedQueries.length;
+    emitBusEvent("core:entity:updated", { event: { entityDirective: "task" } });
+    emitBusEvent("core:entity:updated", { directive: "note" });
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        countBeforeIgnored,
+        "core:entity:updated with mismatched directive must not trigger queryVault"
+    );
+
+    // Payload without directive MUST still trigger refresh so updates are never missed.
+    emitBusEvent("core:entity:updated", {});
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        countBeforeIgnored + 1,
+        "core:entity:updated without directive must still refresh"
+    );
+
+    // Reactive event arriving while editing marks dirty and refreshes upon exiting Edit mode / Cancel.
+    element.updateNomContext({ ...bundle.context.nom, isEditing: true });
+    const countWhileEditing = executedQueries.length;
+    emitBusEvent("core:entity:updated", { event: { entityDirective: "document" } });
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await flushMicrotasks();
+    assert.equal(executedQueries.length, countWhileEditing, "must not query while editing");
+
+    element.updateNomContext({ ...bundle.context.nom, isEditing: false });
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries.length,
+        countWhileEditing + 1,
+        "exiting Edit mode after reactive event must trigger refresh"
+    );
+
+    // Navigate to page 2 (cursor = "offset:2"), then fail reactive refresh with cursor error -> retries page 1 cleanly.
+    const nextBtn = element.querySelector('button[data-query-action="next-page"]');
+    assert.ok(nextBtn !== null);
+    nextBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+        executedQueries[executedQueries.length - 1].pagination?.cursor,
+        "offset:2",
+        "next page must send continuation cursor"
+    );
+
+    failCursorOnce = true;
+    emitBusEvent("core:entity:updated", { event: { entityDirective: "document" } });
+    await new Promise((resolve) => safeTimers.setTimeout(resolve, 220));
+    await flushMicrotasks();
+
+    assert.equal(
+        executedQueries[executedQueries.length - 1].pagination?.cursor,
+        undefined,
+        "cursor-invalid error must clear cursor and retry page 1"
+    );
+    assert.ok(
+        element.querySelector(".query-table-notice-error") === null,
+        "successful page 1 retry must clear error state"
+    );
+    assert.equal(
+        element.querySelector(".query-table-entity-link")?.textContent,
+        "Page 1 Item",
+        "page 1 retry must render page 1 results"
+    );
 });

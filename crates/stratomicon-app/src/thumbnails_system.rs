@@ -10,26 +10,31 @@
 #[cfg(not(target_os = "android"))]
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "android"))]
-use std::fs;
+use std::fs::{self, File, Metadata};
 #[cfg(not(target_os = "android"))]
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(not(target_os = "android"))]
 use std::path::PathBuf;
 #[cfg(not(target_os = "android"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(not(target_os = "android"))]
+use std::thread;
 
 use serde::Serialize;
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
     build_folder_preview, build_regular_file_preview, encode_base64, if_none_match_matches,
-    CoreError, PluginPermission, PreparedThumbnailJob, ThumbnailArtifact, ThumbnailBucket,
+    CoreApi, CoreError, PluginPermission, PreparedThumbnailJob, ThumbnailArtifact, ThumbnailBucket,
     ThumbnailDomain, ThumbnailResolution, VaultContainmentCheck,
 };
 #[cfg(not(target_os = "android"))]
-use stratomicon_library::{encode_hex_lower, generate_base62_id, mime_type_for_path, sha256_bytes};
+use stratomicon_library::{
+    encode_hex_lower, generate_base62_id, inspect_image_header, mime_type_for_path, sha256_bytes,
+    ImageHeaderInfo, Sha256,
+};
 #[cfg(not(target_os = "android"))]
 use stratomicon_protocol::{parse_thumbnail_bucket, CoreBridge};
-use stratomicon_protocol::{ConditionalThumbnailResponse, FilePreviewDto, ThumbnailResolutionDto};
+use stratomicon_protocol::{FilePreviewDto, ThumbnailResolutionDto};
 
 use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
@@ -42,6 +47,14 @@ use crate::system_fs::grants::{
 /// Maximum live desktop system-file thumbnail capability grants retained concurrently (LRU).
 #[cfg(not(target_os = "android"))]
 pub(crate) const MAX_SYSTEM_THUMB_GRANTS: usize = 512;
+
+/// Leading bytes buffered during streaming animated-source hashing for natural header inspection.
+#[cfg(not(target_os = "android"))]
+const ANIMATED_HEADER_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Canonical provider identifier reported for bounded native animated raster passthroughs.
+#[cfg(not(target_os = "android"))]
+const ANIMATED_PASSTHROUGH_PROVIDER_ID: &str = "os:animated:passthrough";
 
 /// Maximum animated source raster bytes served directly over `stratomicon-plugin://thumb/system/<token>` (`16 MiB`).
 #[cfg(not(target_os = "android"))]
@@ -127,10 +140,77 @@ pub(crate) struct SystemThumbnailGrant {
     pub(crate) vault_epoch: u64,
 }
 
+/// Conditional response returned by [`read_system_thumbnail_grant_conditional`] supporting
+/// bodyless `HEAD` probes without buffering up to 16 MiB of animated passthrough payloads.
+#[cfg(not(target_os = "android"))]
+pub(crate) enum SystemThumbnailProtocolResponse {
+    /// Bodyless `200 OK` metadata response for `HEAD` probes (`Content-Length` preserved).
+    Head {
+        animated: bool,
+        cache_hit: bool,
+        content_length: u64,
+        content_type: &'static str,
+        etag: String,
+        height: u32,
+        provider_id: String,
+        source_height: Option<u32>,
+        source_width: Option<u32>,
+        width: u32,
+    },
+    /// Client `If-None-Match` validator matched the strong `ETag` (`304 Not Modified`).
+    NotModified { etag: String },
+    /// Validated PNG thumbnail or bounded animated passthrough payload (`200 OK`).
+    Ready(ThumbnailArtifact),
+    /// Neither active plugin providers nor the OS backend support thumbnails for this MIME type.
+    Unsupported { animated: bool },
+}
+
 /// Bounded in-memory LRU registry mapping Base62 capability tokens to [`SystemThumbnailGrant`].
 pub(crate) struct SystemThumbnailGrantRegistry {
     #[cfg(not(target_os = "android"))]
+    reconcile_state: Mutex<ThumbnailGrantReconcileState>,
+    #[cfg(not(target_os = "android"))]
     state: Mutex<ThumbnailGrantStore>,
+}
+
+/// Coalesced background reconciliation state preventing unbounded spawns on `PluginsChanged` bursts.
+#[cfg(not(target_os = "android"))]
+struct ThumbnailGrantReconcileState {
+    active: bool,
+    pending_core: Option<Arc<Mutex<CoreApi>>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl ThumbnailGrantReconcileState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            pending_core: None,
+        }
+    }
+
+    fn enqueue(&mut self, core: Arc<Mutex<CoreApi>>) -> (bool, Option<Arc<Mutex<CoreApi>>>) {
+        let replaced = self.pending_core.replace(core);
+        if self.active {
+            (false, replaced)
+        } else {
+            self.active = true;
+            (true, replaced)
+        }
+    }
+
+    fn next_step(&mut self) -> Option<Arc<Mutex<CoreApi>>> {
+        let next = self.pending_core.take();
+        if next.is_none() {
+            self.active = false;
+        }
+        next
+    }
+
+    fn reset_after_spawn_failure(&mut self) -> Option<Arc<Mutex<CoreApi>>> {
+        self.active = false;
+        self.pending_core.take()
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -151,11 +231,29 @@ impl SystemThumbnailGrantRegistry {
     pub(crate) fn new() -> Self {
         Self {
             #[cfg(not(target_os = "android"))]
+            reconcile_state: Mutex::new(ThumbnailGrantReconcileState::new()),
+            #[cfg(not(target_os = "android"))]
             state: Mutex::new(ThumbnailGrantStore {
                 entries: BTreeMap::new(),
                 next_access_seq: 1,
             }),
         }
+    }
+
+    /// Returns true when at least one system thumbnail capability grant is currently live.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub(crate) fn has_active_grants(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|store| !store.entries.is_empty())
+    }
+
+    /// Returns the number of currently live system thumbnail capability grants (tests).
+    #[cfg(all(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.state.lock().map_or(0, |store| store.entries.len())
     }
 
     /// Looks up a live grant by token, updating its LRU timestamp without holding locks across I/O.
@@ -260,6 +358,45 @@ impl SystemThumbnailGrantRegistry {
             .lock()
             .is_ok_and(|mut store| store.entries.remove(token).is_some())
     }
+
+    /// Schedules an off-lock plugin permission and active-state reconciliation for live thumbnail grants.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn schedule_plugin_revocation_check(self: &Arc<Self>, core: Arc<Mutex<CoreApi>>) {
+        if !self.has_active_grants() {
+            return;
+        }
+        let (should_spawn, replaced_core) = {
+            let Ok(mut reconcile) = self.reconcile_state.lock() else {
+                return;
+            };
+            reconcile.enqueue(core)
+        };
+        drop(replaced_core);
+        if !should_spawn {
+            return;
+        }
+        let weak_registry = Arc::downgrade(self);
+        if thread::Builder::new()
+            .name("stratomicon-thumb-grant-reconcile".to_owned())
+            .spawn(move || run_thumbnail_grant_revocation_reconciler(&weak_registry))
+            .is_err()
+        {
+            let dropped_core = self
+                .reconcile_state
+                .lock()
+                .ok()
+                .and_then(|mut reconcile| reconcile.reset_after_spawn_failure());
+            drop(dropped_core);
+        }
+    }
+}
+
+/// Streaming metadata and strong `ETag` computed over a verified animated source without buffering.
+#[cfg(not(target_os = "android"))]
+struct StreamedAnimatedSourceSummary {
+    byte_len: u64,
+    etag: String,
+    header: Option<ImageHeaderInfo>,
 }
 
 /// Outcome of validating a desktop path against `system_fs:read`, regular-file safety, and vault containment.
@@ -341,26 +478,39 @@ pub(crate) fn plugin_get_system_thumbnail(
                         && is_safe_animated_passthrough_mime(&mime_type)
                         && size_bytes <= MAX_RPC_ANIMATED_PASSTHROUGH_BYTES
                     {
-                        let animated_bytes = read_pinned_animated_bytes(
+                        let (file, metadata) = open_verified_pinned_regular_file(
                             &canonical_path,
                             #[cfg(unix)]
                             device,
                             #[cfg(unix)]
                             inode,
+                        )?;
+                        let animated_bytes = read_verified_animated_bytes(
+                            file,
+                            &metadata,
                             MAX_RPC_ANIMATED_PASSTHROUGH_BYTES,
                         )?;
                         let etag = strong_etag_for_bytes(&animated_bytes);
+                        let header = inspect_image_header(&animated_bytes);
                         return Ok(ThumbnailResolutionDto::Ready {
                             animated: true,
                             bytes_base64: encode_base64(&animated_bytes),
-                            cache_hit: artifact.cache_hit,
+                            cache_hit: false,
                             content_type: content_type.to_owned(),
                             etag,
-                            height: artifact.source_height.unwrap_or(artifact.height),
-                            provider_id: artifact.provider_id,
-                            source_height: artifact.source_height,
-                            source_width: artifact.source_width,
-                            width: artifact.source_width.unwrap_or(artifact.width),
+                            height: header
+                                .map(|info| info.height)
+                                .or(artifact.source_height)
+                                .unwrap_or(artifact.height),
+                            provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
+                            source_height: header
+                                .map(|info| info.height)
+                                .or(artifact.source_height),
+                            source_width: header.map(|info| info.width).or(artifact.source_width),
+                            width: header
+                                .map(|info| info.width)
+                                .or(artifact.source_width)
+                                .unwrap_or(artifact.width),
                         });
                     }
                     Ok(ThumbnailResolutionDto::from_artifact(artifact))
@@ -441,6 +591,22 @@ pub(crate) fn plugin_resolve_system_thumbnail_token(
                         && artifact.animated
                         && is_safe_animated_passthrough_mime(&mime_type)
                         && size_bytes <= MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES;
+                    let animated_summary = if stream_animated {
+                        let (mut file, metadata) = open_verified_pinned_regular_file(
+                            &canonical_path,
+                            #[cfg(unix)]
+                            device,
+                            #[cfg(unix)]
+                            inode,
+                        )?;
+                        Some(stream_hash_verified_animated_file(
+                            &mut file,
+                            &metadata,
+                            MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
+                        )?)
+                    } else {
+                        None
+                    };
                     let served_content_type = if stream_animated {
                         content_type
                     } else {
@@ -465,25 +631,45 @@ pub(crate) fn plugin_resolve_system_thumbnail_token(
                         let _ = grants.revoke_token(&token);
                         return Err(error);
                     }
+                    if let Some(summary) = animated_summary {
+                        return Ok(ResolvedSystemThumbnailTokenDto::Ready {
+                            animated: true,
+                            cache_hit: false,
+                            content_type: served_content_type.to_owned(),
+                            etag: summary.etag,
+                            height: summary
+                                .header
+                                .map(|info| info.height)
+                                .or(artifact.source_height)
+                                .unwrap_or(artifact.height),
+                            provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
+                            source_height: summary
+                                .header
+                                .map(|info| info.height)
+                                .or(artifact.source_height),
+                            source_width: summary
+                                .header
+                                .map(|info| info.width)
+                                .or(artifact.source_width),
+                            token,
+                            width: summary
+                                .header
+                                .map(|info| info.width)
+                                .or(artifact.source_width)
+                                .unwrap_or(artifact.width),
+                        });
+                    }
                     Ok(ResolvedSystemThumbnailTokenDto::Ready {
                         animated: artifact.animated,
                         cache_hit: artifact.cache_hit,
                         content_type: served_content_type.to_owned(),
                         etag: artifact.etag,
-                        height: if stream_animated {
-                            artifact.source_height.unwrap_or(artifact.height)
-                        } else {
-                            artifact.height
-                        },
+                        height: artifact.height,
                         provider_id: artifact.provider_id,
                         source_height: artifact.source_height,
                         source_width: artifact.source_width,
                         token,
-                        width: if stream_animated {
-                            artifact.source_width.unwrap_or(artifact.width)
-                        } else {
-                            artifact.width
-                        },
+                        width: artifact.width,
                     })
                 }
                 ThumbnailResolution::Unsupported {
@@ -515,8 +701,9 @@ pub(crate) fn plugin_resolve_system_thumbnail_token(
     Err(IpcError::SystemFsUnavailable)
 }
 
-/// Reads conditional bytes for `stratomicon-plugin://thumb/system/<token>`, verifying caller
-/// `system_fs:read`, `vault_epoch`, and pinned Unix `(device, inode)` identity.
+/// Reads conditional bytes or bodyless `HEAD` metadata for `stratomicon-plugin://thumb/system/<token>`,
+/// verifying caller `system_fs:read`, `vault_epoch`, and pinned Unix `(device, inode)` identity
+/// while reusing one verified `(File, Metadata)` handle without buffering up to 16 MiB on `HEAD`.
 ///
 /// # Errors
 ///
@@ -528,7 +715,8 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
     grants: &SystemThumbnailGrantRegistry,
     token: &str,
     if_none_match: Option<&str>,
-) -> Result<ConditionalThumbnailResponse, IpcError> {
+    is_head: bool,
+) -> Result<SystemThumbnailProtocolResponse, IpcError> {
     let grant = grants.lookup(token)?;
     if let Err(error) =
         verify_caller_postcondition(bridge, &grant.caller_plugin_id, grant.vault_epoch)
@@ -537,34 +725,61 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
         return Err(error);
     }
 
-    // Re-open with O_NOFOLLOW and verify pinned (dev, ino) before serving cache or animated bytes.
-    let opened = open_verified_pinned_regular_file(
+    // Re-open with O_NOFOLLOW and verify pinned (dev, ino) once, reusing the verified handle below.
+    let (mut file, metadata) = match open_verified_pinned_regular_file(
         &grant.canonical_path,
         #[cfg(unix)]
         grant.device,
         #[cfg(unix)]
         grant.inode,
-    );
-    if let Err(error) = opened {
-        let _ = grants.revoke_token(token);
-        return Err(error);
-    }
+    ) {
+        Ok(opened) => opened,
+        Err(error) => {
+            let _ = grants.revoke_token(token);
+            return Err(error);
+        }
+    };
 
     if grant.preserve_animation_source {
-        let bytes = read_pinned_animated_bytes(
-            &grant.canonical_path,
-            #[cfg(unix)]
-            grant.device,
-            #[cfg(unix)]
-            grant.inode,
-            MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
-        )?;
-        let etag = strong_etag_for_bytes(&bytes);
-        if if_none_match_matches(if_none_match, &etag) {
-            return Ok(ConditionalThumbnailResponse::NotModified { etag });
+        if is_head {
+            let summary = stream_hash_verified_animated_file(
+                &mut file,
+                &metadata,
+                MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
+            )?;
+            if if_none_match_matches(if_none_match, &summary.etag) {
+                return Ok(SystemThumbnailProtocolResponse::NotModified { etag: summary.etag });
+            }
+            return Ok(SystemThumbnailProtocolResponse::Head {
+                animated: true,
+                cache_hit: false,
+                content_length: summary.byte_len,
+                content_type: grant.content_type,
+                etag: summary.etag,
+                height: summary.header.map_or(0, |info| info.height),
+                provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
+                source_height: summary.header.map(|info| info.height),
+                source_width: summary.header.map(|info| info.width),
+                width: summary.header.map_or(0, |info| info.width),
+            });
         }
-        let header = stratomicon_library::inspect_image_header(&bytes);
-        return Ok(ConditionalThumbnailResponse::Ready(ThumbnailArtifact {
+        if if_none_match.is_some() {
+            let summary = stream_hash_verified_animated_file(
+                &mut file,
+                &metadata,
+                MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES,
+            )?;
+            if if_none_match_matches(if_none_match, &summary.etag) {
+                return Ok(SystemThumbnailProtocolResponse::NotModified { etag: summary.etag });
+            }
+            file.seek(SeekFrom::Start(0))
+                .map_err(|_| IpcError::SystemFsOperationFailed)?;
+        }
+        let bytes =
+            read_verified_animated_bytes(file, &metadata, MAX_DIRECT_ANIMATED_PASSTHROUGH_BYTES)?;
+        let etag = strong_etag_for_bytes(&bytes);
+        let header = inspect_image_header(&bytes);
+        return Ok(SystemThumbnailProtocolResponse::Ready(ThumbnailArtifact {
             animated: true,
             bytes,
             cache_hit: false,
@@ -572,13 +787,14 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
             content_type: grant.content_type,
             etag,
             height: header.map_or(0, |info| info.height),
-            provider_id: "os:animated:passthrough".to_owned(),
+            provider_id: ANIMATED_PASSTHROUGH_PROVIDER_ID.to_owned(),
             source_height: header.map(|info| info.height),
             source_width: header.map(|info| info.width),
             width: header.map_or(0, |info| info.width),
         }));
     }
 
+    drop((file, metadata));
     match execute_system_thumbnail_job(
         bridge,
         &grant.canonical_path,
@@ -589,45 +805,40 @@ pub(crate) fn read_system_thumbnail_grant_conditional(
     )? {
         ThumbnailResolution::Ready(artifact) => {
             if if_none_match_matches(if_none_match, &artifact.etag) {
-                Ok(ConditionalThumbnailResponse::NotModified {
+                Ok(SystemThumbnailProtocolResponse::NotModified {
                     etag: artifact.etag,
                 })
+            } else if is_head {
+                Ok(SystemThumbnailProtocolResponse::Head {
+                    animated: artifact.animated,
+                    cache_hit: artifact.cache_hit,
+                    content_length: u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX),
+                    content_type: artifact.content_type,
+                    etag: artifact.etag,
+                    height: artifact.height,
+                    provider_id: artifact.provider_id,
+                    source_height: artifact.source_height,
+                    source_width: artifact.source_width,
+                    width: artifact.width,
+                })
             } else {
-                Ok(ConditionalThumbnailResponse::Ready(artifact))
+                Ok(SystemThumbnailProtocolResponse::Ready(artifact))
             }
         }
-        ThumbnailResolution::Unsupported {
-            animated,
-            mime_type,
-        } => Ok(ConditionalThumbnailResponse::Unsupported {
-            animated,
-            mime_type,
-        }),
+        ThumbnailResolution::Unsupported { animated, .. } => {
+            Ok(SystemThumbnailProtocolResponse::Unsupported { animated })
+        }
     }
 }
 
-/// Mobile stub rejecting system thumbnail protocol reads on Android.
-///
-/// # Errors
-///
-/// Always returns [`IpcError::SystemFsUnavailable`].
-#[cfg(target_os = "android")]
-pub(crate) fn read_system_thumbnail_grant_conditional(
-    _bridge: &stratomicon_protocol::CoreBridge,
-    _grants: &SystemThumbnailGrantRegistry,
-    _token: &str,
-    _if_none_match: Option<&str>,
-) -> Result<ConditionalThumbnailResponse, IpcError> {
-    Err(IpcError::SystemFsUnavailable)
-}
-
 /// Builds a pure-data Tier B [`FilePreviewDto`] for a validated desktop regular file or folder,
-/// enforcing approved `system_fs:read`, symlink rejection, and vault exclusion boundaries.
+/// enforcing approved `system_fs:read`, symlink rejection, `vault_epoch` stability, and vault
+/// exclusion / `file:read` boundaries both before and after canonicalization.
 ///
 /// # Errors
 ///
-/// Returns [`IpcError`] on permission denial, invalid/excluded/symlinked path, Android
-/// unavailability, or read failure.
+/// Returns [`IpcError`] on permission denial, invalid/excluded/symlinked path, stale epoch,
+/// Android unavailability, or read failure.
 #[cfg(not(target_os = "android"))]
 pub(crate) fn plugin_inspect_system_file_preview(
     bridge: &CoreBridge,
@@ -635,9 +846,10 @@ pub(crate) fn plugin_inspect_system_file_preview(
     raw_path: &str,
 ) -> Result<FilePreviewDto, IpcError> {
     let validated_path = validate_open_system_path(raw_path)?;
-    {
+    let expected_epoch = {
         let core = bridge.lock_core()?;
         core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        let epoch = core.vault_epoch();
         match core.inspect_system_path_in_vault(&validated_path) {
             Ok(VaultContainmentCheck::VaultFile { relative_path }) => {
                 return Ok(FilePreviewDto::from(
@@ -650,11 +862,11 @@ pub(crate) fn plugin_inspect_system_file_preview(
             Ok(VaultContainmentCheck::UnsafeVaultSymlink) => {
                 return Err(IpcError::SystemFsInvalidPath);
             }
-            Ok(VaultContainmentCheck::OutsideVault) => {}
+            Ok(VaultContainmentCheck::OutsideVault) => epoch,
             Err(CoreError::FileNotFound) => return Err(IpcError::SystemFsNotFound),
             Err(error) => return Err(IpcError::from(error)),
         }
-    }
+    };
 
     let link_metadata = fs::symlink_metadata(&validated_path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -669,7 +881,14 @@ pub(crate) fn plugin_inspect_system_file_preview(
 
     if link_metadata.is_dir() {
         let canonical_dir = verify_non_symlink_directory(&validated_path)?;
-        check_outside_vault_canonical(bridge, plugin_id, &canonical_dir)?;
+        if let Some(vault_preview) = recheck_canonical_system_preview_target(
+            bridge,
+            plugin_id,
+            &canonical_dir,
+            expected_epoch,
+        )? {
+            return Ok(vault_preview);
+        }
         let folder_name = validated_path
             .file_name()
             .and_then(|segment| segment.to_str())
@@ -680,7 +899,14 @@ pub(crate) fn plugin_inspect_system_file_preview(
     }
 
     let meta = open_and_sample_system_file(&validated_path)?;
-    check_outside_vault_canonical(bridge, plugin_id, &meta.canonical_path)?;
+    if let Some(vault_preview) = recheck_canonical_system_preview_target(
+        bridge,
+        plugin_id,
+        &meta.canonical_path,
+        expected_epoch,
+    )? {
+        return Ok(vault_preview);
+    }
     let mime_type = mime_type_for_path(&meta.file_name);
     let preview = build_regular_file_preview(&meta.canonical_path, &meta.file_name, mime_type)?;
     Ok(FilePreviewDto::from(preview))
@@ -700,23 +926,77 @@ pub(crate) fn plugin_inspect_system_file_preview(
     Err(IpcError::SystemFsUnavailable)
 }
 
-/// Verifies canonical `path` did not resolve into an excluded or internal vault location via symlink swap.
+/// Re-verifies `vault_epoch`, caller `system_fs:read`, and vault containment for a canonicalized
+/// preview target, delegating any discovered in-vault path to `core.inspect_vault_file_preview`
+/// so vault `file:read` permissions and `core.excluded_paths` rules cannot be bypassed.
 #[cfg(not(target_os = "android"))]
-fn check_outside_vault_canonical(
+fn recheck_canonical_system_preview_target(
     bridge: &CoreBridge,
     plugin_id: &str,
     canonical_path: &std::path::Path,
-) -> Result<(), IpcError> {
+    expected_epoch: u64,
+) -> Result<Option<FilePreviewDto>, IpcError> {
     let core = bridge.lock_core()?;
+    if core.vault_epoch() != expected_epoch {
+        return Err(IpcError::Core(CoreError::StaleVaultEpoch));
+    }
     core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
     match core.inspect_system_path_in_vault(canonical_path) {
+        Ok(VaultContainmentCheck::VaultFile { relative_path }) => Ok(Some(FilePreviewDto::from(
+            core.inspect_vault_file_preview(&relative_path, Some(plugin_id))?,
+        ))),
         Ok(VaultContainmentCheck::InternalOrExcluded) => {
             Err(IpcError::Core(CoreError::PathExcluded))
         }
         Ok(VaultContainmentCheck::UnsafeVaultSymlink) => Err(IpcError::SystemFsInvalidPath),
-        Ok(VaultContainmentCheck::OutsideVault | VaultContainmentCheck::VaultFile { .. }) => Ok(()),
+        Ok(VaultContainmentCheck::OutsideVault) => Ok(None),
         Err(CoreError::FileNotFound) => Err(IpcError::SystemFsNotFound),
         Err(error) => Err(IpcError::from(error)),
+    }
+}
+
+/// Reconciles live system thumbnail grants against `core` under the strict `core -> state` order.
+#[cfg(not(target_os = "android"))]
+fn reconcile_active_thumbnail_grants(
+    core: &Arc<Mutex<CoreApi>>,
+    registry: &SystemThumbnailGrantRegistry,
+) {
+    if !registry.has_active_grants() {
+        return;
+    }
+    let Ok(core_guard) = core.lock() else {
+        return;
+    };
+    let Ok(mut store) = registry.state.lock() else {
+        return;
+    };
+    store.entries.retain(|_, entry| {
+        core_guard
+            .require_plugin_host_permission(
+                &entry.grant.caller_plugin_id,
+                PluginPermission::SystemFsRead,
+            )
+            .is_ok()
+    });
+}
+
+/// Drains coalesced thumbnail grant revocation checks until no further signals are pending.
+#[cfg(not(target_os = "android"))]
+fn run_thumbnail_grant_revocation_reconciler(weak_registry: &Weak<SystemThumbnailGrantRegistry>) {
+    loop {
+        let Some(registry) = weak_registry.upgrade() else {
+            return;
+        };
+        let next_core = {
+            let Ok(mut reconcile) = registry.reconcile_state.lock() else {
+                return;
+            };
+            reconcile.next_step()
+        };
+        let Some(core_handle) = next_core else {
+            return;
+        };
+        reconcile_active_thumbnail_grants(&core_handle, &registry);
     }
 }
 
@@ -818,21 +1098,13 @@ fn prepare_verified_system_file_target(
     })
 }
 
-/// Reads bounded bytes from a verified pinned regular file for native animation passthrough.
+/// Reads bounded bytes from an already-verified pinned regular file handle for animated passthrough.
 #[cfg(not(target_os = "android"))]
-fn read_pinned_animated_bytes(
-    canonical_path: &std::path::Path,
-    #[cfg(unix)] expected_device: u64,
-    #[cfg(unix)] expected_inode: u64,
+fn read_verified_animated_bytes(
+    file: File,
+    metadata: &Metadata,
     max_bytes: u64,
 ) -> Result<Vec<u8>, IpcError> {
-    let (file, metadata) = open_verified_pinned_regular_file(
-        canonical_path,
-        #[cfg(unix)]
-        expected_device,
-        #[cfg(unix)]
-        expected_inode,
-    )?;
     let declared_len = metadata.len();
     if declared_len > max_bytes {
         return Err(IpcError::Core(CoreError::ThumbnailTooLarge {
@@ -854,11 +1126,72 @@ fn read_pinned_animated_bytes(
     Ok(bytes)
 }
 
+/// Stream-hashes an already-verified pinned animated source file using a small fixed scratch
+/// buffer and bounded header sample without allocating up to 16 MiB on token mints or `HEAD` probes.
+#[cfg(not(target_os = "android"))]
+fn stream_hash_verified_animated_file(
+    file: &mut File,
+    metadata: &Metadata,
+    max_bytes: u64,
+) -> Result<StreamedAnimatedSourceSummary, IpcError> {
+    let declared_len = metadata.len();
+    if declared_len > max_bytes {
+        return Err(IpcError::Core(CoreError::ThumbnailTooLarge {
+            length: usize::try_from(declared_len).unwrap_or(usize::MAX),
+            max_length: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+        }));
+    }
+    let mut reader = file.by_ref().take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut header_sample = Vec::with_capacity(
+        usize::try_from(declared_len)
+            .unwrap_or(ANIMATED_HEADER_SAMPLE_BYTES)
+            .min(ANIMATED_HEADER_SAMPLE_BYTES),
+    );
+    let mut buffer = [0_u8; 8 * 1024];
+    let mut total_bytes = 0_u64;
+    loop {
+        let read_count = reader
+            .read(&mut buffer)
+            .map_err(|_| IpcError::SystemFsOperationFailed)?;
+        if read_count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(read_count).unwrap_or(u64::MAX));
+        if total_bytes > max_bytes {
+            return Err(IpcError::Core(CoreError::ThumbnailTooLarge {
+                length: usize::try_from(total_bytes).unwrap_or(usize::MAX),
+                max_length: usize::try_from(max_bytes).unwrap_or(usize::MAX),
+            }));
+        }
+        let chunk = &buffer[..read_count];
+        hasher.update(chunk);
+        let remaining_sample = ANIMATED_HEADER_SAMPLE_BYTES.saturating_sub(header_sample.len());
+        if remaining_sample > 0 {
+            header_sample.extend_from_slice(&chunk[..read_count.min(remaining_sample)]);
+        }
+    }
+    let digest = hasher.finalize();
+    let etag = strong_etag_for_digest(&digest);
+    let header = inspect_image_header(&header_sample);
+    Ok(StreamedAnimatedSourceSummary {
+        byte_len: total_bytes,
+        etag,
+        header,
+    })
+}
+
 /// Computes a strong quoted 128-bit SHA-256 `ETag` validator for direct animated passthrough bytes.
 #[cfg(not(target_os = "android"))]
 fn strong_etag_for_bytes(bytes: &[u8]) -> String {
     let digest = sha256_bytes(bytes);
-    let prefix = digest.get(..16).unwrap_or(&digest);
+    strong_etag_for_digest(&digest)
+}
+
+/// Formats the canonical 128-bit strong quoted `ETag` from a finalized SHA-256 digest.
+#[cfg(not(target_os = "android"))]
+fn strong_etag_for_digest(digest: &[u8; 32]) -> String {
+    let prefix = digest.get(..16).unwrap_or(digest);
     format!("\"{}\"", encode_hex_lower(prefix))
 }
 
@@ -918,5 +1251,351 @@ mod tests {
             registry.lookup(&token),
             Err(IpcError::SystemFsNotFound)
         ));
+    }
+
+    #[test]
+    fn preview_canonical_recheck_enforces_vault_epoch_file_read_and_exclusions() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use stratomicon_core::{ConfigScope, ConfigValue, MutationSource, RuntimeMode};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-thumb-preview-recheck-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let vault = root.join("vault");
+        let plugin_no_vault_read = vault.join(".stratomicon").join("plugins").join("sys-only");
+        let plugin_with_vault_read = vault
+            .join(".stratomicon")
+            .join("plugins")
+            .join("sys-and-vault");
+        fs::create_dir_all(&plugin_no_vault_read).expect("create sys-only plugin dir");
+        fs::create_dir_all(&plugin_with_vault_read).expect("create sys-and-vault plugin dir");
+        fs::create_dir_all(vault.join("notes")).expect("create vault notes dir");
+        fs::create_dir_all(vault.join("secret")).expect("create excluded secret dir");
+        fs::write(
+            plugin_no_vault_read.join("plugin.nom"),
+            "NOM 1.0.0\n\nplugin 7sYsOnLy01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id sys-only\n    name \"Sys Only\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        )
+        .expect("write sys-only plugin.nom");
+        fs::write(
+            plugin_with_vault_read.join("plugin.nom"),
+            "NOM 1.0.0\n\nplugin 7sYsVaUl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id sys-and-vault\n    name \"Sys And Vault\"\n    version 0.1.0\n    origin external\n    permissions file:read system_fs:read\n}\n",
+        )
+        .expect("write sys-and-vault plugin.nom");
+        let vault_note = vault.join("notes").join("inside.txt");
+        let excluded_note = vault.join("secret").join("hidden.txt");
+        fs::write(&vault_note, "vault note text").expect("write vault note");
+        fs::write(&excluded_note, "excluded secret text").expect("write excluded note");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let _ = bridge
+            .configure_config_path(&root.join("config.nom"))
+            .expect("configure config");
+        let _ = bridge
+            .open_vault(vault.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            let _ = core
+                .set_config_option(
+                    ConfigScope::module("core").expect("core scope"),
+                    "excluded_paths",
+                    ConfigValue::StringList(vec!["secret/".to_owned()]),
+                )
+                .expect("exclude secret/");
+        }
+        let _ = bridge
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+        let _ = bridge
+            .set_plugin_host_permissions("sys-only", &["system_fs:read".to_owned()])
+            .expect("approve sys-only");
+        let _ = bridge
+            .set_plugin_host_permissions("sys-and-vault", &["system_fs:read".to_owned()])
+            .expect("approve sys-and-vault");
+
+        let current_epoch = bridge
+            .get_runtime_status()
+            .expect("runtime status")
+            .vault_epoch;
+        let canonical_vault_note = fs::canonicalize(&vault_note).expect("canonical vault note");
+        let canonical_excluded = fs::canonicalize(&excluded_note).expect("canonical excluded");
+
+        // 1. Stale vault_epoch must fail closed with StaleVaultEpoch.
+        assert!(matches!(
+            recheck_canonical_system_preview_target(
+                &bridge,
+                "sys-and-vault",
+                &canonical_vault_note,
+                current_epoch.saturating_add(1),
+            ),
+            Err(IpcError::Core(CoreError::StaleVaultEpoch))
+        ));
+
+        // 2. Canonical vault file for plugin lacking vault file:read must be rejected (no bypass).
+        let denied = recheck_canonical_system_preview_target(
+            &bridge,
+            "sys-only",
+            &canonical_vault_note,
+            current_epoch,
+        )
+        .expect_err("plugin without file:read must not bypass vault preview permission");
+        assert_eq!(denied.code(), "plugin_permission_denied");
+
+        // 3. Canonical excluded vault file must return PathExcluded.
+        assert!(matches!(
+            recheck_canonical_system_preview_target(
+                &bridge,
+                "sys-and-vault",
+                &canonical_excluded,
+                current_epoch,
+            ),
+            Err(IpcError::Core(CoreError::PathExcluded))
+        ));
+
+        // 4. Plugin holding both system_fs:read and file:read delegates cleanly to vault preview.
+        let delegated = recheck_canonical_system_preview_target(
+            &bridge,
+            "sys-and-vault",
+            &canonical_vault_note,
+            current_epoch,
+        )
+        .expect("delegated vault preview must succeed")
+        .expect("canonical in-vault path must delegate to vault preview");
+        assert_eq!(delegated.kind, "text");
+
+        #[cfg(unix)]
+        {
+            // End-to-end: symlinked parent directory aliasing the vault must not bypass file:read.
+            let vault_alias = root.join("vault-alias");
+            std::os::unix::fs::symlink(&vault, &vault_alias).expect("create vault alias symlink");
+            let aliased_note = vault_alias.join("notes").join("inside.txt");
+            let aliased_err = plugin_inspect_system_file_preview(
+                &bridge,
+                "sys-only",
+                aliased_note.to_str().expect("utf8 aliased path"),
+            )
+            .expect_err("aliased vault path must enforce vault file:read after canonicalization");
+            assert_eq!(aliased_err.code(), "plugin_permission_denied");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn animated_system_thumbnail_passthrough_matches_etag_provider_and_avoids_head_buffering() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use stratomicon_core::{
+            MutationSource, OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest, RuntimeMode,
+        };
+        use stratomicon_library::crc32_ieee;
+
+        struct FakePngOsBackend(Vec<u8>);
+
+        impl OsThumbnailBackend for FakePngOsBackend {
+            fn backend_name(&self) -> &'static str {
+                "os:test:animated"
+            }
+
+            fn generate_thumbnail(
+                &self,
+                request: &OsThumbnailRequest,
+            ) -> Result<OsThumbnailOutcome, CoreError> {
+                fs::write(&request.output_path, &self.0)?;
+                Ok(OsThumbnailOutcome::Generated {
+                    provider_id: "os:test:animated".to_owned(),
+                    source_height: Some(12),
+                    source_width: Some(16),
+                })
+            }
+        }
+
+        fn build_minimal_png_1x1() -> Vec<u8> {
+            fn push_chunk(target: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+                let len = u32::try_from(data.len()).unwrap_or(0);
+                target.extend_from_slice(&len.to_be_bytes());
+                let start = target.len();
+                target.extend_from_slice(&kind);
+                target.extend_from_slice(data);
+                let crc = crc32_ieee(&target[start..]);
+                target.extend_from_slice(&crc.to_be_bytes());
+            }
+            let mut png = Vec::with_capacity(96);
+            png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&1_u32.to_be_bytes());
+            ihdr.extend_from_slice(&1_u32.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            push_chunk(&mut png, *b"IHDR", &ihdr);
+            let raw = [0_u8, 255, 0, 0, 255];
+            let mut s1: u32 = 1;
+            let mut s2: u32 = 0;
+            for byte in raw {
+                s1 = (s1 + u32::from(byte)) % 65_521;
+                s2 = (s2 + s1) % 65_521;
+            }
+            let adler = (s2 << 16) | s1;
+            let mut zlib = Vec::with_capacity(16);
+            zlib.extend_from_slice(&[0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF]);
+            zlib.extend_from_slice(&raw);
+            zlib.extend_from_slice(&adler.to_be_bytes());
+            push_chunk(&mut png, *b"IDAT", &zlib);
+            push_chunk(&mut png, *b"IEND", &[]);
+            png
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let mut gif_bytes = Vec::new();
+        gif_bytes.extend_from_slice(b"GIF89a");
+        gif_bytes.extend_from_slice(&16_u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&12_u16.to_le_bytes());
+        gif_bytes.extend_from_slice(&[0x00, 0x00, 0x00]);
+        gif_bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 8, 0, 8, 0, 0, 2, 0]);
+        gif_bytes.extend_from_slice(&[0x2C, 0, 0, 0, 0, 8, 0, 8, 0, 0, 2, 0]);
+        gif_bytes.push(0x3B);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-thumb-anim-parity-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let vault = root.join("vault");
+        let outside = root.join("outside");
+        let plugin_dir = vault
+            .join(".stratomicon")
+            .join("plugins")
+            .join("files-host");
+        fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        fs::write(
+            plugin_dir.join("plugin.nom"),
+            "NOM 1.0.0\n\nplugin 7aNiMpAs01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        )
+        .expect("write plugin.nom");
+        let gif_path = outside.join("loop.gif");
+        fs::write(&gif_path, &gif_bytes).expect("write animated gif");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.configure_config_path(&root.join("config.nom"))
+                .expect("config path");
+            core.set_thumbnail_cache_dir(root.join("cache"));
+            core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(build_minimal_png_1x1())));
+            core.open_vault(vault.to_str().expect("utf8 vault"), false)
+                .expect("open vault");
+        }
+        let _ = bridge
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+        let _ = bridge
+            .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+            .expect("approve system_fs:read");
+
+        let grants = SystemThumbnailGrantRegistry::new();
+        let resolved = plugin_resolve_system_thumbnail_token(
+            &bridge,
+            &grants,
+            "files-host",
+            gif_path.to_str().expect("utf8 gif"),
+            "md",
+            true,
+        )
+        .expect("resolve animated token");
+
+        let (token, token_etag, token_provider) = match resolved {
+            ResolvedSystemThumbnailTokenDto::Ready {
+                animated,
+                cache_hit,
+                content_type,
+                etag,
+                height,
+                provider_id,
+                token,
+                width,
+                ..
+            } => {
+                assert!(animated);
+                assert!(!cache_hit);
+                assert_eq!(content_type, "image/gif");
+                assert_eq!(width, 16);
+                assert_eq!(height, 12);
+                (token, etag, provider_id)
+            }
+            other => {
+                let _ = fs::remove_dir_all(&root);
+                assert!(
+                    matches!(other, ResolvedSystemThumbnailTokenDto::Ready { .. }),
+                    "expected Ready token response, got {other:?}"
+                );
+                return;
+            }
+        };
+        assert_eq!(token_provider, ANIMATED_PASSTHROUGH_PROVIDER_ID);
+
+        // HEAD probe uses streaming hash and returns identical ETag + provider without buffering payload.
+        let head_outcome =
+            read_system_thumbnail_grant_conditional(&bridge, &grants, &token, None, true)
+                .expect("HEAD animated grant");
+        assert!(matches!(
+            head_outcome,
+            SystemThumbnailProtocolResponse::Head {
+                animated: true,
+                cache_hit: false,
+                content_length,
+                content_type: "image/gif",
+                ref etag,
+                height: 12,
+                ref provider_id,
+                width: 16,
+                ..
+            } if content_length == u64::try_from(gif_bytes.len()).unwrap_or(0)
+                && etag == &token_etag
+                && provider_id == &token_provider
+        ));
+
+        // Conditional GET with token_etag returns 304 NotModified without buffering.
+        let not_modified = read_system_thumbnail_grant_conditional(
+            &bridge,
+            &grants,
+            &token,
+            Some(&token_etag),
+            false,
+        )
+        .expect("304 animated grant");
+        assert!(matches!(
+            not_modified,
+            SystemThumbnailProtocolResponse::NotModified { ref etag } if etag == &token_etag
+        ));
+
+        // Unconditional GET returns full animated GIF bytes with identical ETag and provider_id.
+        let get_outcome =
+            read_system_thumbnail_grant_conditional(&bridge, &grants, &token, None, false)
+                .expect("GET animated grant");
+        assert!(matches!(
+            get_outcome,
+            SystemThumbnailProtocolResponse::Ready(ref artifact)
+                if artifact.animated
+                    && !artifact.cache_hit
+                    && artifact.content_type == "image/gif"
+                    && artifact.etag == token_etag
+                    && artifact.provider_id == token_provider
+                    && artifact.bytes == gif_bytes
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,6 +7,7 @@
  */
 
 import { createEmptyBookmarksStore } from "./bookmarks_model.js";
+import { clearCutDimmingState } from "./clipboard_actions.js";
 import { registerCoreEventHandlers } from "./core_event_handlers.js";
 import {
     clearReactiveRefreshTimer,
@@ -109,11 +110,14 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
         pane.searchTagFilter = "";
         pane.tagsFilter = "";
     }
+    clearCutDimmingState(runtime);
     state.vaultGeneration += 1;
     controllers.undo?.clearAll();
     const expectedGeneration = state.vaultGeneration;
     runtime.documentStore?.resetForVaultGeneration(expectedGeneration);
     state.catalogResyncQueued = false;
+    state.indexRebuildSyncInFlight = null;
+    state.lastHandledRebuildSeq = 0;
     state.lastIndexHealthStatus = snapshot.indexHealth?.status ?? "current";
     state.lastObservedEventSeq = 0;
     state.pendingDefaultOpen = false;

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" role="img" aria-labelledby="title desc">
   <title id="title">How .nom Works: Plain-Text Format, Layer 1 and Layer 2 Split, and Disposable Index</title>
-  <desc id="desc">Visual explanation of a canonical NOM Base 1.0.0 plain-text file, showing its four-level structure, strict separation between rule-blind Layer 1 syntax, active-plugin Layer 2 STRAT-RULESET semantics, the disposable SQLite v6 FTS5 index cache, and path-independent 10-character Base62 interlinks.</desc>
+  <desc id="desc">Visual explanation of a canonical NOM Base 1.0.0 plain-text file, showing its four-level structure, strict separation between rule-blind Layer 1 syntax, active-plugin Layer 2 STRAT-RULESET semantics, the disposable SQLite v7 FTS5 index cache, and path-independent 10-character Base62 interlinks.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -137,7 +137,7 @@
 
   <!-- Derived Disposable Cache -->
   <rect x="630" y="430" width="542" height="146" rx="8" class="layer-card-3" />
-  <text x="646" y="456" class="title-sm">3. Disposable Index Cache (SQLite v6 WAL + FTS5)</text>
+  <text x="646" y="456" class="title-sm">3. Disposable Index Cache (SQLite v7 WAL + FTS5)</text>
   <text x="646" y="474" class="mono-green">&lt;vault_root&gt;/.stratomicon/index.sqlite3</text>
   <line x1="646" y1="484" x2="1156" y2="484" stroke="#2c5345" />
   <text x="646" y="504" class="label-muted">• 7 rule-blind tables: entities, entity_fields, blocks, block_fields, links, diagnostics, FTS5 trigram.</text>

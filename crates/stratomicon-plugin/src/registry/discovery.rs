@@ -94,71 +94,12 @@ pub(crate) fn load_core_plugins_dir_verified(
     whitelist: &CorePluginWhitelist,
     excluded_ids: &[&str],
 ) -> Result<CorePluginLoadReport, PluginError> {
-    let Some(canonical_plugins_dir) = canonicalize_plugins_directory_if_present(directory)? else {
-        return Ok(CorePluginLoadReport::default());
-    };
-
-    let child_paths = collect_sorted_child_paths(&canonical_plugins_dir)?;
-    let existing_plugin_ids: BTreeSet<&str> = plugins.keys().map(String::as_str).collect();
-    let evaluated = evaluate_core_candidates_parallel(
-        &canonical_plugins_dir,
-        &child_paths,
-        whitelist,
-        &existing_plugin_ids,
-        excluded_ids,
-    );
-
-    let mut report = CorePluginLoadReport::default();
-    let mut pending_excluded_core_ids = BTreeSet::new();
-    let mut grouped: BTreeMap<String, Vec<VerifiedCoreCandidate>> = BTreeMap::new();
-
-    for outcome in evaluated {
-        match outcome {
-            CoreCandidateOutcome::Skipped => {}
-            CoreCandidateOutcome::Rejected(rejection) => report.rejected.push(rejection),
-            CoreCandidateOutcome::DuplicatePluginId => return Err(PluginError::DuplicatePluginId),
-            CoreCandidateOutcome::Excluded { plugin_id } => {
-                pending_excluded_core_ids.insert(plugin_id);
-            }
-            CoreCandidateOutcome::Verified {
-                candidate,
-                plugin_id,
-            } => {
-                grouped.entry(plugin_id).or_default().push(*candidate);
-            }
-        }
+    let (report, staged) =
+        stage_verified_core_plugins(plugins, directory, whitelist, excluded_ids, false)?;
+    excluded_core_ids.extend(staged.excluded_core_ids);
+    for (plugin_id, registered) in staged.entries {
+        plugins.insert(plugin_id, registered);
     }
-
-    let mut winners = Vec::with_capacity(grouped.len());
-    for (_, candidates) in grouped {
-        winners.push(select_winning_verified_core(candidates)?);
-    }
-
-    if plugins.len().saturating_add(winners.len()) > MAX_REGISTERED_PLUGINS {
-        return Err(PluginError::RegistryLimitExceeded {
-            max_plugins: MAX_REGISTERED_PLUGINS,
-        });
-    }
-
-    excluded_core_ids.extend(pending_excluded_core_ids);
-    for winner in winners {
-        let plugin_id = winner.discovered.manifest.id.clone();
-        report.loaded_ids.push(plugin_id.clone());
-        plugins.insert(
-            plugin_id,
-            RegisteredPlugin::new(RegisteredPluginInit {
-                declarative_view_diagnostics: winner.discovered.declarative_view_diagnostics,
-                declarative_views: winner.discovered.declarative_views,
-                hash_summary: Some(winner.hash_summary),
-                inline_wasm_bytes: None,
-                manifest: winner.discovered.manifest,
-                origin: PluginOrigin::Core,
-                package_source: winner.discovered.package_source,
-                whitelist_verified: true,
-            }),
-        );
-    }
-    report.loaded_ids.sort_unstable();
     Ok(report)
 }
 
@@ -400,131 +341,7 @@ pub(crate) fn prepare_core_plugins_reload_verified(
     whitelist: &CorePluginWhitelist,
     excluded_ids: &[&str],
 ) -> Result<(CorePluginLoadReport, StagedCorePlugins), PluginError> {
-    let Some(canonical_plugins_dir) = canonicalize_plugins_directory_if_present(directory)? else {
-        return Ok((
-            CorePluginLoadReport::default(),
-            StagedCorePlugins {
-                entries: Vec::new(),
-                excluded_core_ids: BTreeSet::new(),
-            },
-        ));
-    };
-
-    let child_paths = collect_sorted_child_paths(&canonical_plugins_dir)?;
-    let mut report = CorePluginLoadReport::default();
-    let mut pending_excluded_core_ids = BTreeSet::new();
-    let mut grouped: BTreeMap<String, Vec<VerifiedCoreCandidate>> = BTreeMap::new();
-
-    for path in child_paths {
-        let candidate_name = path_display_name(&path);
-        let raw = match read_raw_candidate_manifest(&canonical_plugins_dir, &path) {
-            Ok(Some(raw)) => raw,
-            Ok(None) => continue,
-            Err(error) => {
-                report
-                    .rejected
-                    .push(whitelist::rejected_core_plugin(&candidate_name, &error));
-                continue;
-            }
-        };
-
-        let hash_summary =
-            match whitelist::verify_core_candidate(&raw.manifest.id, whitelist, || {
-                raw.package_source.compute_sha256_summary()
-            }) {
-                Ok(summary) => summary,
-                Err(rejection) => {
-                    report.rejected.push(rejection);
-                    continue;
-                }
-            };
-
-        if !summary_matches_file(&hash_summary, PLUGIN_MANIFEST_FILE_NAME, raw.manifest_file) {
-            report.rejected.push(whitelist::rejected_core_plugin(
-                &raw.manifest.id,
-                &PluginError::CorePluginHashMismatch,
-            ));
-            continue;
-        }
-        if raw.manifest.origin != PluginOrigin::Core {
-            report.rejected.push(whitelist::rejected_core_plugin(
-                &raw.manifest.id,
-                &PluginError::OriginMismatch,
-            ));
-            continue;
-        }
-        if plugins
-            .get(&raw.manifest.id)
-            .is_some_and(|existing| existing.origin != PluginOrigin::Core)
-        {
-            return Err(PluginError::DuplicatePluginId);
-        }
-        if is_excluded_manifest(&raw.manifest, excluded_ids) {
-            pending_excluded_core_ids.insert(raw.manifest.id);
-            continue;
-        }
-
-        let plugin_id = raw.manifest.id.clone();
-        let discovered =
-            match finalize_candidate_assets(raw, Some((&hash_summary, PluginOrigin::Core))) {
-                Ok(discovered) => discovered,
-                Err(error) => {
-                    report
-                        .rejected
-                        .push(whitelist::rejected_core_plugin(&plugin_id, &error));
-                    continue;
-                }
-            };
-        grouped
-            .entry(plugin_id)
-            .or_default()
-            .push(VerifiedCoreCandidate {
-                discovered,
-                hash_summary,
-            });
-    }
-
-    let mut winners = Vec::with_capacity(grouped.len());
-    for (_, candidates) in grouped {
-        winners.push(select_winning_verified_core(candidates)?);
-    }
-
-    let retained_count = plugins
-        .values()
-        .filter(|plugin| plugin.origin != PluginOrigin::Core)
-        .count();
-    if retained_count.saturating_add(winners.len()) > MAX_REGISTERED_PLUGINS {
-        return Err(PluginError::RegistryLimitExceeded {
-            max_plugins: MAX_REGISTERED_PLUGINS,
-        });
-    }
-
-    let mut entries = Vec::with_capacity(winners.len());
-    for winner in winners {
-        let plugin_id = winner.discovered.manifest.id.clone();
-        report.loaded_ids.push(plugin_id.clone());
-        entries.push((
-            plugin_id,
-            RegisteredPlugin::new(RegisteredPluginInit {
-                declarative_view_diagnostics: winner.discovered.declarative_view_diagnostics,
-                declarative_views: winner.discovered.declarative_views,
-                hash_summary: Some(winner.hash_summary),
-                inline_wasm_bytes: None,
-                manifest: winner.discovered.manifest,
-                origin: PluginOrigin::Core,
-                package_source: winner.discovered.package_source,
-                whitelist_verified: true,
-            }),
-        ));
-    }
-    report.loaded_ids.sort_unstable();
-    Ok((
-        report,
-        StagedCorePlugins {
-            entries,
-            excluded_core_ids: pending_excluded_core_ids,
-        },
-    ))
+    stage_verified_core_plugins(plugins, directory, whitelist, excluded_ids, true)
 }
 
 /// Scans `directory` and stages validated external plugins without mutating `plugins`.
@@ -1056,6 +873,101 @@ fn select_winning_verified_core(
     best.ok_or(PluginError::PluginNotFound)
 }
 
+/// Scans `directory`, verifies Core plugin candidates in parallel against `whitelist`, resolves
+/// `SemVer` winners, checks capacity against retained plugins, and stages verified entries without
+/// mutating `plugins`.
+fn stage_verified_core_plugins(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    directory: &Path,
+    whitelist: &CorePluginWhitelist,
+    excluded_ids: &[&str],
+    replacing_core: bool,
+) -> Result<(CorePluginLoadReport, StagedCorePlugins), PluginError> {
+    let Some(canonical_plugins_dir) = canonicalize_plugins_directory_if_present(directory)? else {
+        return Ok((
+            CorePluginLoadReport::default(),
+            StagedCorePlugins {
+                entries: Vec::new(),
+                excluded_core_ids: BTreeSet::new(),
+            },
+        ));
+    };
+
+    let child_paths = collect_sorted_child_paths(&canonical_plugins_dir)?;
+    let existing_plugin_ids: BTreeSet<&str> = plugins
+        .iter()
+        .filter(|(_, plugin)| !replacing_core || plugin.origin != PluginOrigin::Core)
+        .map(|(plugin_id, _)| plugin_id.as_str())
+        .collect();
+    let evaluated = evaluate_core_candidates_parallel(
+        &canonical_plugins_dir,
+        &child_paths,
+        whitelist,
+        &existing_plugin_ids,
+        excluded_ids,
+    );
+
+    let mut report = CorePluginLoadReport::default();
+    let mut pending_excluded_core_ids = BTreeSet::new();
+    let mut grouped: BTreeMap<String, Vec<VerifiedCoreCandidate>> = BTreeMap::new();
+
+    for outcome in evaluated {
+        match outcome {
+            CoreCandidateOutcome::Skipped => {}
+            CoreCandidateOutcome::Rejected(rejection) => report.rejected.push(rejection),
+            CoreCandidateOutcome::DuplicatePluginId => return Err(PluginError::DuplicatePluginId),
+            CoreCandidateOutcome::Excluded { plugin_id } => {
+                pending_excluded_core_ids.insert(plugin_id);
+            }
+            CoreCandidateOutcome::Verified {
+                candidate,
+                plugin_id,
+            } => {
+                grouped.entry(plugin_id).or_default().push(*candidate);
+            }
+        }
+    }
+
+    let mut winners = Vec::with_capacity(grouped.len());
+    for (_, candidates) in grouped {
+        winners.push(select_winning_verified_core(candidates)?);
+    }
+
+    let retained_count = existing_plugin_ids.len();
+    if retained_count.saturating_add(winners.len()) > MAX_REGISTERED_PLUGINS {
+        return Err(PluginError::RegistryLimitExceeded {
+            max_plugins: MAX_REGISTERED_PLUGINS,
+        });
+    }
+
+    let mut entries = Vec::with_capacity(winners.len());
+    for winner in winners {
+        let plugin_id = winner.discovered.manifest.id.clone();
+        report.loaded_ids.push(plugin_id.clone());
+        entries.push((
+            plugin_id,
+            RegisteredPlugin::new(RegisteredPluginInit {
+                declarative_view_diagnostics: winner.discovered.declarative_view_diagnostics,
+                declarative_views: winner.discovered.declarative_views,
+                hash_summary: Some(winner.hash_summary),
+                inline_wasm_bytes: None,
+                manifest: winner.discovered.manifest,
+                origin: PluginOrigin::Core,
+                package_source: winner.discovered.package_source,
+                whitelist_verified: true,
+            }),
+        ));
+    }
+    report.loaded_ids.sort_unstable();
+    Ok((
+        report,
+        StagedCorePlugins {
+            entries,
+            excluded_core_ids: pending_excluded_core_ids,
+        },
+    ))
+}
+
 /// Returns true when `summary` recorded `relative_path` with a digest matching `expected_file`.
 fn summary_matches_file(
     summary: &PackageHashSummary,
@@ -1431,6 +1343,197 @@ mod tests {
             "rejected candidates must preserve deterministic sorted directory order"
         );
         assert_eq!(plugins.len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_and_prepare_reload_verified_share_parallel_behavior_and_origin_collision_rules() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use super::*;
+
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-discovery-parity-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let plugins_dir = root.join("plugins");
+        fs::create_dir_all(&plugins_dir).expect("mkdir plugins");
+
+        let mut whitelist = CorePluginWhitelist::new();
+        for (index, (plugin_id, required)) in [
+            ("alpha-core", true),
+            ("beta-core", false),
+            ("gamma-core", false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = plugins_dir.join(plugin_id);
+            fs::create_dir_all(dir.join("ui")).expect("mkdir plugin ui");
+            let manifest = format!(
+                concat!(
+                    "NOM 1.0.0\n\n",
+                    "plugin 4pArIt000{index} 2026-12-27T00:00:00Z {{\n",
+                    "    plugin_spec 0.4.0\n",
+                    "    id {plugin_id}\n",
+                    "    name \"Core {plugin_id}\"\n",
+                    "    version 0.2.0\n",
+                    "    description \"Verified parity fixture.\"\n",
+                    "    origin core\n",
+                    "    required {required}\n",
+                    "}}\n"
+                ),
+                index = index,
+                plugin_id = plugin_id,
+                required = required,
+            );
+            fs::write(dir.join("plugin.nom"), manifest).expect("write manifest");
+            fs::write(dir.join("ui/index.js"), b"export default {};\n").expect("write ui");
+            let source =
+                PluginPackageSource::Directory(fs::canonicalize(&dir).expect("canonical dir"));
+            let digest = source
+                .compute_sha256_summary()
+                .expect("hash core fixture")
+                .expect("directory summary")
+                .package_sha256;
+            whitelist
+                .insert((*plugin_id).to_owned(), digest)
+                .expect("insert whitelist");
+        }
+
+        // Add an unwhitelisted Core candidate to confirm rejected report parity.
+        let rogue_dir = plugins_dir.join("rogue-core");
+        fs::create_dir_all(&rogue_dir).expect("mkdir rogue");
+        fs::write(
+            rogue_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 4rOgUe0001 2026-12-27T00:00:00Z {\n",
+                "    plugin_spec 0.4.0\n",
+                "    id rogue-core\n",
+                "    name \"Rogue\"\n",
+                "    version 0.1.0\n",
+                "    description \"Unwhitelisted.\"\n",
+                "    origin core\n",
+                "    required false\n",
+                "}\n"
+            ),
+        )
+        .expect("write rogue manifest");
+
+        let excluded = &["beta-core"];
+        let mut loaded_plugins = BTreeMap::new();
+        let mut loaded_excluded = BTreeSet::new();
+        let load_report = load_core_plugins_dir_verified(
+            &mut loaded_plugins,
+            &mut loaded_excluded,
+            &plugins_dir,
+            &whitelist,
+            excluded,
+        )
+        .expect("initial verified load");
+
+        let (reload_report, staged) = prepare_core_plugins_reload_verified(
+            &BTreeMap::new(),
+            &plugins_dir,
+            &whitelist,
+            excluded,
+        )
+        .expect("empty-state verified reload prepare");
+
+        assert_eq!(load_report, reload_report);
+        assert_eq!(loaded_excluded, staged.excluded_core_ids);
+        let staged_ids: Vec<&str> = staged.entries.iter().map(|(id, _)| id.as_str()).collect();
+        let loaded_ids: Vec<&str> = loaded_plugins.keys().map(String::as_str).collect();
+        assert_eq!(loaded_ids, staged_ids);
+        assert_eq!(loaded_ids, vec!["alpha-core", "gamma-core"]);
+        assert!(loaded_excluded.contains("beta-core"));
+        assert_eq!(load_report.rejected.len(), 1);
+        assert_eq!(load_report.rejected[0].plugin_id, "rogue-core");
+
+        // Reloading over already-loaded Core plugins succeeds in prepare_core_plugins_reload_verified
+        // while load_core_plugins_dir_verified rejects duplicate Core IDs.
+        let (reloaded_report, reloaded_staged) = prepare_core_plugins_reload_verified(
+            &loaded_plugins,
+            &plugins_dir,
+            &whitelist,
+            excluded,
+        )
+        .expect("reload over existing Core plugins must succeed");
+        assert_eq!(reloaded_report, load_report);
+        assert_eq!(reloaded_staged.entries.len(), 2);
+
+        let mut duplicate_excluded = BTreeSet::new();
+        let duplicate_load = load_core_plugins_dir_verified(
+            &mut loaded_plugins,
+            &mut duplicate_excluded,
+            &plugins_dir,
+            &whitelist,
+            excluded,
+        );
+        assert!(
+            matches!(duplicate_load, Err(PluginError::DuplicatePluginId)),
+            "incremental load must reject existing Core plugin IDs"
+        );
+
+        // Colliding with an existing External plugin ID must fail in BOTH paths.
+        let (external_manifest, _) = parser::parse_plugin_manifest_with_version(concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 4eXtCoLl01 2026-12-27T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id alpha-core\n",
+            "    name \"External Collision\"\n",
+            "    version 0.1.0\n",
+            "    description \"External plugin colliding with Core ID.\"\n",
+            "    origin external\n",
+            "}\n"
+        ))
+        .expect("parse external manifest");
+        let mut with_external = BTreeMap::new();
+        with_external.insert(
+            "alpha-core".to_owned(),
+            RegisteredPlugin::new(RegisteredPluginInit {
+                declarative_view_diagnostics: Vec::new(),
+                declarative_views: Vec::new(),
+                hash_summary: None,
+                inline_wasm_bytes: None,
+                manifest: external_manifest,
+                origin: PluginOrigin::External,
+                package_source: PluginPackageSource::Inline,
+                whitelist_verified: false,
+            }),
+        );
+
+        assert!(
+            matches!(
+                prepare_core_plugins_reload_verified(
+                    &with_external,
+                    &plugins_dir,
+                    &whitelist,
+                    excluded
+                ),
+                Err(PluginError::DuplicatePluginId)
+            ),
+            "verified reload must fail on collision with External plugin"
+        );
+        let mut external_excluded = BTreeSet::new();
+        assert!(
+            matches!(
+                load_core_plugins_dir_verified(
+                    &mut with_external,
+                    &mut external_excluded,
+                    &plugins_dir,
+                    &whitelist,
+                    excluded
+                ),
+                Err(PluginError::DuplicatePluginId)
+            ),
+            "verified load must fail on collision with External plugin"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

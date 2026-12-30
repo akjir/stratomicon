@@ -25,6 +25,9 @@ pub const MAX_THUMBNAIL_OUTPUT_EDGE_PX: u32 = 2048;
 /// Maximum number of PNG chunks scanned during validation or metadata extraction.
 pub const MAX_THUMBNAIL_PNG_CHUNKS: usize = 2048;
 
+/// Precomputed IEEE 802.3 CRC32 lookup table generated at compile time.
+const CRC32_IEEE_TABLE: [u32; 256] = build_crc32_ieee_table();
+
 /// Maximum leading byte span inspected when scanning GIF frames for animation detection.
 const MAX_GIF_ANIMATION_SCAN_BYTES: usize = 128 * 1024;
 
@@ -542,22 +545,39 @@ pub fn sanitize_png_thumbnail(
     })
 }
 
+/// Generates the 256-entry IEEE 802.3 CRC32 lookup table at compile time.
+const fn build_crc32_ieee_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut index: usize = 0;
+    let mut entry_value: u32 = 0;
+    while index < 256 {
+        let mut crc = entry_value;
+        let mut bit: u8 = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        table[index] = crc;
+        index += 1;
+        entry_value += 1;
+    }
+    table
+}
+
+/// Updates an IEEE 802.3 CRC32 accumulator over `bytes` using [`CRC32_IEEE_TABLE`].
+fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        let table_index = usize::from(crc.to_le_bytes()[0] ^ byte);
+        crc = (crc >> 8) ^ CRC32_IEEE_TABLE[table_index];
+    }
+    crc
+}
+
 /// Computes the IEEE CRC32 of a PNG chunk (`chunk_type || chunk_data`).
 fn crc32_png_chunk(chunk_type: [u8; 4], chunk_data: &[u8]) -> u32 {
     let running = crc32_ieee_update(0xFFFF_FFFF, &chunk_type);
     crc32_ieee_update(running, chunk_data) ^ 0xFFFF_FFFF
-}
-
-/// Updates an IEEE 802.3 CRC32 accumulator over `bytes` without lookup tables.
-fn crc32_ieee_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    crc
 }
 
 /// Inspects a GIF header and scans bounded blocks to detect multi-frame animations.
@@ -574,7 +594,19 @@ fn inspect_gif_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
     let mut cursor: usize = 13;
     if (packed & 0x80) != 0 {
         let color_table_entries = 1_usize << (usize::from(packed & 0x07) + 1);
-        cursor = cursor.checked_add(color_table_entries.checked_mul(3)?)?;
+        if let Some(next_cursor) = color_table_entries
+            .checked_mul(3)
+            .and_then(|size| cursor.checked_add(size))
+        {
+            cursor = next_cursor;
+        } else {
+            return Some(ImageHeaderInfo {
+                animated: false,
+                format: "gif",
+                height,
+                width,
+            });
+        }
     }
 
     let scan_limit = bytes.len().min(MAX_GIF_ANIMATION_SCAN_BYTES);
@@ -591,7 +623,9 @@ fn inspect_gif_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
                         width,
                     });
                 }
-                let descriptor_end = cursor.checked_add(10)?;
+                let Some(descriptor_end) = cursor.checked_add(10) else {
+                    break;
+                };
                 if descriptor_end > scan_limit {
                     break;
                 }
@@ -599,14 +633,33 @@ fn inspect_gif_header(bytes: &[u8]) -> Option<ImageHeaderInfo> {
                 cursor = descriptor_end;
                 if (local_packed & 0x80) != 0 {
                     let local_entries = 1_usize << (usize::from(local_packed & 0x07) + 1);
-                    cursor = cursor.checked_add(local_entries.checked_mul(3)?)?;
+                    let Some(after_table) = local_entries
+                        .checked_mul(3)
+                        .and_then(|size| cursor.checked_add(size))
+                    else {
+                        break;
+                    };
+                    cursor = after_table;
                 }
-                cursor = cursor.checked_add(1)?;
-                cursor = skip_gif_sub_blocks(bytes, cursor, scan_limit)?;
+                let Some(after_lzw_min) = cursor.checked_add(1) else {
+                    break;
+                };
+                let Some(after_sub_blocks) = skip_gif_sub_blocks(bytes, after_lzw_min, scan_limit)
+                else {
+                    break;
+                };
+                cursor = after_sub_blocks;
             }
             0x21 => {
-                cursor = cursor.checked_add(2)?;
-                cursor = skip_gif_sub_blocks(bytes, cursor, scan_limit)?;
+                let Some(after_ext_header) = cursor.checked_add(2) else {
+                    break;
+                };
+                let Some(after_ext_blocks) =
+                    skip_gif_sub_blocks(bytes, after_ext_header, scan_limit)
+                else {
+                    break;
+                };
+                cursor = after_ext_blocks;
             }
             _ => break,
         }
@@ -1065,5 +1118,106 @@ mod tests {
             Some("file:///tmp/my%20photo%20%231.png")
         );
         assert!(encode_posix_file_uri_bytes(b"relative/path.png").is_none());
+    }
+
+    #[test]
+    fn inspect_gif_header_returns_dimensions_when_truncated_or_single_frame_exceeds_scan_limit() {
+        // 1. Single-frame GIF whose LZW sub-blocks exceed MAX_GIF_ANIMATION_SCAN_BYTES (> 128 KiB).
+        let mut large_single_frame = Vec::with_capacity(MAX_GIF_ANIMATION_SCAN_BYTES + 4_096);
+        large_single_frame.extend_from_slice(b"GIF89a");
+        large_single_frame.extend_from_slice(&800_u16.to_le_bytes());
+        large_single_frame.extend_from_slice(&600_u16.to_le_bytes());
+        large_single_frame.extend_from_slice(&[0x00, 0x00, 0x00]);
+        large_single_frame.extend_from_slice(&[0x2C, 0, 0, 0, 0, 0x20, 0x03, 0x58, 0x02, 0x00, 8]);
+        while large_single_frame.len() < MAX_GIF_ANIMATION_SCAN_BYTES + 1_024 {
+            large_single_frame.push(0xFF);
+            large_single_frame.extend_from_slice(&[0xAB; 0xFF]);
+        }
+        large_single_frame.push(0x00);
+        large_single_frame.push(0x3B);
+
+        let large_info = inspect_image_header(&large_single_frame)
+            .expect("single-frame GIF > 128 KiB must still return header dimensions");
+        assert_eq!(
+            large_info,
+            ImageHeaderInfo {
+                animated: false,
+                format: "gif",
+                height: 600,
+                width: 800,
+            }
+        );
+
+        // 2. Prefix truncated at 64 KiB mid-sub-block must still return parsed dimensions.
+        let truncated_64kib = &large_single_frame[..64 * 1024];
+        let truncated_info = inspect_image_header(truncated_64kib)
+            .expect("GIF prefix truncated at 64 KiB must still return header dimensions");
+        assert_eq!(
+            truncated_info,
+            ImageHeaderInfo {
+                animated: false,
+                format: "gif",
+                height: 600,
+                width: 800,
+            }
+        );
+
+        // 3. Extension block truncated before its 0x00 terminator must also return header info.
+        let mut truncated_extension = Vec::new();
+        truncated_extension.extend_from_slice(b"GIF89a");
+        truncated_extension.extend_from_slice(&120_u16.to_le_bytes());
+        truncated_extension.extend_from_slice(&90_u16.to_le_bytes());
+        truncated_extension.extend_from_slice(&[0x00, 0x00, 0x00]);
+        truncated_extension.extend_from_slice(&[0x21, 0xFE, 0x80, 0x41, 0x42]);
+        let extension_info = inspect_image_header(&truncated_extension)
+            .expect("GIF with truncated extension must still return header dimensions");
+        assert_eq!(
+            extension_info,
+            ImageHeaderInfo {
+                animated: false,
+                format: "gif",
+                height: 90,
+                width: 120,
+            }
+        );
+    }
+
+    #[test]
+    fn crc32_ieee_table_matches_standard_vector_bit_reference_and_multi_chunk_updates() {
+        fn bit_reference_crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        }
+
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        assert_eq!(bit_reference_crc32(b"123456789"), 0xCBF4_3926);
+
+        let all_bytes: Vec<u8> = (0_u8..=255_u8).collect();
+        assert_eq!(crc32_ieee(&all_bytes), bit_reference_crc32(&all_bytes));
+
+        for split in [0_usize, 1, 3, 7, 16, 127, 255, 256] {
+            let running = crc32_ieee_update(0xFFFF_FFFF, &all_bytes[..split]);
+            let combined = crc32_ieee_update(running, &all_bytes[split..]) ^ 0xFFFF_FFFF;
+            assert_eq!(
+                combined,
+                crc32_ieee(&all_bytes),
+                "multi-chunk CRC32 must match single-shot at split {split}"
+            );
+        }
+
+        let chunk_type = *b"IDAT";
+        let payload = b"stratomicon-png-chunk-payload";
+        let mut concat = Vec::with_capacity(4 + payload.len());
+        concat.extend_from_slice(&chunk_type);
+        concat.extend_from_slice(payload);
+        assert_eq!(crc32_png_chunk(chunk_type, payload), crc32_ieee(&concat));
     }
 }

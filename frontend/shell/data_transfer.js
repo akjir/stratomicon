@@ -281,6 +281,7 @@ export function createShellDataTransferController(options) {
             session.externalSafetyListenersAttached = false;
             documentObject.removeEventListener("keydown", handleHostKeyDown, true);
             documentObject.removeEventListener("keyup", handleHostKeyUp, true);
+            globalObject.removeEventListener?.("blur", handleHostWindowBlur);
         }
     };
 
@@ -426,20 +427,17 @@ export function createShellDataTransferController(options) {
                     continue;
                 }
                 if (isThenable(rawResult)) {
-                    return Promise.resolve(rawResult).then(
-                        (resolved) => {
-                            const evaluation = normalizeDropEvaluation(
-                                resolved,
-                                session.spec.allowedEffects,
-                                offer.requestedEffect
-                            );
-                            if (evaluation.accepted) {
-                                return { evaluation, matchedTarget: target };
-                            }
-                            return runFromIndex(index + 1);
-                        },
-                        () => runFromIndex(index + 1)
-                    );
+                    return raceWithTimeout(rawResult, hoverProbeTimeoutMs, false).then((resolved) => {
+                        const evaluation = normalizeDropEvaluation(
+                            resolved,
+                            session.spec.allowedEffects,
+                            offer.requestedEffect
+                        );
+                        if (evaluation.accepted) {
+                            return { evaluation, matchedTarget: target };
+                        }
+                        return runFromIndex(index + 1);
+                    });
                 }
                 const evaluation = normalizeDropEvaluation(
                     rawResult,
@@ -726,106 +724,120 @@ export function createShellDataTransferController(options) {
         session.lastHostX = hostX;
         session.lastHostY = hostY;
         session.lastCtrlKey = Boolean(ctrlKey);
-        const requestedEffect = resolveRequestedTransferEffect(
-            session.spec.allowedEffects,
-            session.lastCtrlKey
-        );
-
-        const targetWindowId =
-            !isModalOpen() && getVaultEpoch() === session.vaultEpoch
-                ? (getTilingStage()?.resolveWindowAtPoint?.(
-                      hostX,
-                      hostY,
-                      () => readCachedStageRect(session),
-                      { fallbackToFocused: false }
-                  ) ?? null)
-                : null;
-
-        if (targetWindowId !== session.hoveredWindowId) {
-            leaveCurrentTarget(session);
-            session.hoveredWindowId = targetWindowId;
-        }
-
-        releaseSourceChromeAndListeners(session);
-        if (session.sourceKind === "core") {
-            armClickSuppression();
-        }
-
-        if (targetWindowId === null) {
-            settleSession(session, createRejectedTransferResult({ cancelled: false }));
-            return;
-        }
-
-        const evaluated = evaluateTargetWindow(
-            session,
-            targetWindowId,
-            hostX,
-            hostY,
-            requestedEffect
-        );
-        const { evaluation, matchedTarget, offer } = isThenable(evaluated)
-            ? await evaluated
-            : evaluated;
-        if (
-            disposed ||
-            session.settled ||
-            isModalOpen() ||
-            getVaultEpoch() !== session.vaultEpoch ||
-            !evaluation.accepted ||
-            offer === null
-        ) {
-            settleSession(session, createRejectedTransferResult({ cancelled: false }));
-            return;
-        }
-
-        const transfer = Object.freeze({
-            ...offer,
-            effect: evaluation.effect,
-            payload: session.spec.payload,
-        });
-        const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
-        targetShell?.setTransferDropState?.(null);
-
-        /** @type {unknown} */
-        let rawCommitResult = null;
-        const externalBridge = externalBridgesByWindowId.get(targetWindowId) ?? null;
-        if (externalBridge !== null) {
-            rawCommitResult = await externalBridge.requestDrop(
-                session.sessionId,
-                transfer,
-                dropCommitTimeoutMs
+        try {
+            const requestedEffect = resolveRequestedTransferEffect(
+                session.spec.allowedEffects,
+                session.lastCtrlKey
             );
-        } else if (matchedTarget !== null && typeof matchedTarget.onDrop === "function") {
-            try {
-                rawCommitResult = await matchedTarget.onDrop(transfer);
-            } catch {
-                rawCommitResult = { accepted: false, effect: "none" };
+
+            const targetWindowId =
+                !isModalOpen() && getVaultEpoch() === session.vaultEpoch
+                    ? (getTilingStage()?.resolveWindowAtPoint?.(
+                          hostX,
+                          hostY,
+                          () => readCachedStageRect(session),
+                          { fallbackToFocused: false }
+                      ) ?? null)
+                    : null;
+
+            if (targetWindowId !== session.hoveredWindowId) {
+                leaveCurrentTarget(session);
+                session.hoveredWindowId = targetWindowId;
             }
-        }
-        if (disposed || session.settled) {
-            return;
-        }
-        const normalizedCommit = normalizeDropCommitResult(
-            rawCommitResult,
-            session.spec.allowedEffects,
-            evaluation.effect
-        );
-        if (normalizedCommit.accepted) {
+
+            releaseSourceChromeAndListeners(session);
+            if (session.sourceKind === "core") {
+                armClickSuppression();
+            }
+
+            if (targetWindowId === null) {
+                settleSession(session, createRejectedTransferResult({ cancelled: false }));
+                return;
+            }
+
+            const evaluated = evaluateTargetWindow(
+                session,
+                targetWindowId,
+                hostX,
+                hostY,
+                requestedEffect
+            );
+            const { evaluation, matchedTarget, offer } = isThenable(evaluated)
+                ? await evaluated
+                : evaluated;
+            if (
+                disposed ||
+                session.settled ||
+                isModalOpen() ||
+                getVaultEpoch() !== session.vaultEpoch ||
+                !evaluation.accepted ||
+                offer === null
+            ) {
+                settleSession(session, createRejectedTransferResult({ cancelled: false }));
+                return;
+            }
+
+            const transfer = Object.freeze({
+                ...offer,
+                effect: evaluation.effect,
+                payload: session.spec.payload,
+            });
+            const targetShell = getTilingStage()?.getWindowShell?.(targetWindowId) ?? null;
+            targetShell?.setTransferDropState?.(null);
+
+            /** @type {unknown} */
+            let rawCommitResult = null;
+            const externalBridge = externalBridgesByWindowId.get(targetWindowId) ?? null;
+            if (externalBridge !== null) {
+                rawCommitResult = await externalBridge.requestDrop(
+                    session.sessionId,
+                    transfer,
+                    dropCommitTimeoutMs
+                );
+            } else if (matchedTarget !== null && typeof matchedTarget.onDrop === "function") {
+                try {
+                    const pendingDrop = matchedTarget.onDrop(transfer);
+                    rawCommitResult = isThenable(pendingDrop)
+                        ? await raceWithTimeout(pendingDrop, dropCommitTimeoutMs, {
+                              accepted: false,
+                              effect: "none",
+                          })
+                        : pendingDrop;
+                } catch {
+                    rawCommitResult = { accepted: false, effect: "none" };
+                }
+            }
+            if (disposed || session.settled) {
+                return;
+            }
+            const normalizedCommit = normalizeDropCommitResult(
+                rawCommitResult,
+                session.spec.allowedEffects,
+                evaluation.effect
+            );
+            if (normalizedCommit.accepted) {
+                settleSession(
+                    session,
+                    Object.freeze({
+                        accepted: true,
+                        cancelled: false,
+                        effect: normalizedCommit.effect,
+                        targetWindowId,
+                    })
+                );
+                return;
+            }
             settleSession(
                 session,
-                Object.freeze({
-                    accepted: true,
-                    cancelled: false,
-                    effect: normalizedCommit.effect,
-                    targetWindowId,
-                })
+                createRejectedTransferResult({ cancelled: false, targetWindowId: null })
             );
-            return;
+        } catch {
+            // Fail closed in finally so unexpected rejections never deadlock activeSession.
+        } finally {
+            if (!session.settled) {
+                settleSession(session, createRejectedTransferResult({ cancelled: false }));
+            }
         }
-        settleSession(
-            session,
-            createRejectedTransferResult({ cancelled: false, targetWindowId: null })
-        );
     };
 
     const scheduleCoreMove = (session, hostX, hostY, ctrlKey) => {
@@ -965,7 +977,7 @@ export function createShellDataTransferController(options) {
     };
 
     const handleHostWindowBlur = () => {
-        if (activeSession !== null && activeSession.sourceKind === "core") {
+        if (activeSession !== null) {
             cancelActiveSession();
         }
     };
@@ -1030,12 +1042,18 @@ export function createShellDataTransferController(options) {
                     sessionId: null,
                 };
             }
+            if (!Number.isFinite(payload?.clientX) || !Number.isFinite(payload?.clientY)) {
+                return {
+                    reason: "External drag requires finite clientX and clientY coordinates.",
+                    sessionId: null,
+                };
+            }
             const iframeElement = sourceBridge.getIframeElement();
             const iframeRect = readElementRect(iframeElement);
             const offsetLeft = iframeRect ? iframeRect.left : 0;
             const offsetTop = iframeRect ? iframeRect.top : 0;
-            const hostX = offsetLeft + Number(payload.clientX);
-            const hostY = offsetTop + Number(payload.clientY);
+            const hostX = offsetLeft + payload.clientX;
+            const hostY = offsetTop + payload.clientY;
 
             getDragController?.()?.cancel?.();
             getExternalFileDrop?.()?.clearHighlight?.();
@@ -1062,6 +1080,7 @@ export function createShellDataTransferController(options) {
             session.externalSafetyListenersAttached = true;
             documentObject.addEventListener("keydown", handleHostKeyDown, true);
             documentObject.addEventListener("keyup", handleHostKeyUp, true);
+            globalObject.addEventListener?.("blur", handleHostWindowBlur);
             evaluatePointerPosition(session, hostX, hostY, Boolean(payload.ctrlKey));
             return { sessionId: session.sessionId };
         },
@@ -1315,6 +1334,35 @@ function isThenable(value) {
         (typeof value === "object" || typeof value === "function") &&
         typeof (/** @type {{ then?: unknown }} */ (value)).then === "function"
     );
+}
+
+function raceWithTimeout(thenable, timeoutMs, timeoutFallback) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                resolve(timeoutFallback);
+            }
+        }, timeoutMs);
+        /** @type {{ unref?: () => void } | null} */ (timer)?.unref?.();
+        Promise.resolve(thenable).then(
+            (value) => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(value);
+                }
+            },
+            () => {
+                if (!settled) {
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(timeoutFallback);
+                }
+            }
+        );
+    });
 }
 
 function readElementRect(element) {

@@ -21,14 +21,16 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(not(target_os = "android"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "android"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(not(target_os = "android"))]
+use std::thread;
 #[cfg(not(target_os = "android"))]
 use std::time::UNIX_EPOCH;
 
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{
-    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreError, PluginPermission,
-    MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
+    if_none_match_matches, parse_single_byte_range, ByteRangeResult, CoreApi, CoreError,
+    PluginPermission, MAX_HTTP_RANGE_CHUNK_BYTES, MAX_VAULT_BINARY_BYTES,
 };
 #[cfg(not(target_os = "android"))]
 use stratomicon_library::{encode_base64, generate_base62_id, split_file_name_stem_extension};
@@ -134,7 +136,49 @@ struct SameFolderSiblingEntry {
 /// Bounded in-memory registry of single-file read-only system-file capability tokens.
 pub(super) struct SystemFileGrantRegistry {
     #[cfg(not(target_os = "android"))]
+    reconcile_state: Mutex<GrantReconcileState>,
+    #[cfg(not(target_os = "android"))]
     state: Mutex<GrantStore>,
+}
+
+/// Coalesced background reconciliation state preventing unbounded worker spawns on event bursts.
+#[cfg(not(target_os = "android"))]
+struct GrantReconcileState {
+    active: bool,
+    pending_core: Option<Arc<Mutex<CoreApi>>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl GrantReconcileState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            pending_core: None,
+        }
+    }
+
+    fn enqueue(&mut self, core: Arc<Mutex<CoreApi>>) -> (bool, Option<Arc<Mutex<CoreApi>>>) {
+        let replaced = self.pending_core.replace(core);
+        if self.active {
+            (false, replaced)
+        } else {
+            self.active = true;
+            (true, replaced)
+        }
+    }
+
+    fn next_step(&mut self) -> Option<Arc<Mutex<CoreApi>>> {
+        let next = self.pending_core.take();
+        if next.is_none() {
+            self.active = false;
+        }
+        next
+    }
+
+    fn reset_after_spawn_failure(&mut self) -> Option<Arc<Mutex<CoreApi>>> {
+        self.active = false;
+        self.pending_core.take()
+    }
 }
 
 /// Mutable backing map and LRU sequence counter guarded by [`SystemFileGrantRegistry`].
@@ -157,11 +201,22 @@ impl SystemFileGrantRegistry {
     pub(super) fn new() -> Self {
         Self {
             #[cfg(not(target_os = "android"))]
+            reconcile_state: Mutex::new(GrantReconcileState::new()),
+            #[cfg(not(target_os = "android"))]
             state: Mutex::new(GrantStore {
                 entries: BTreeMap::new(),
                 next_access_seq: 1,
             }),
         }
+    }
+
+    /// Returns true when at least one single-file capability grant is currently live.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub(super) fn has_active_grants(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|store| !store.entries.is_empty())
     }
 
     /// Looks up a live grant by token, updating its LRU timestamp without holding locks across I/O.
@@ -309,11 +364,86 @@ impl SystemFileGrantRegistry {
         }
     }
 
+    /// Schedules an off-lock plugin permission and active-state reconciliation for live grants.
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn schedule_plugin_revocation_check(self: &Arc<Self>, core: Arc<Mutex<CoreApi>>) {
+        if !self.has_active_grants() {
+            return;
+        }
+        let (should_spawn, replaced_core) = {
+            let Ok(mut reconcile) = self.reconcile_state.lock() else {
+                return;
+            };
+            reconcile.enqueue(core)
+        };
+        drop(replaced_core);
+        if !should_spawn {
+            return;
+        }
+        let weak_registry = Arc::downgrade(self);
+        if thread::Builder::new()
+            .name("stratomicon-sysfs-grant-reconcile".to_owned())
+            .spawn(move || run_grant_revocation_reconciler(&weak_registry))
+            .is_err()
+        {
+            let dropped_core = self
+                .reconcile_state
+                .lock()
+                .ok()
+                .and_then(|mut reconcile| reconcile.reset_after_spawn_failure());
+            drop(dropped_core);
+        }
+    }
+
     /// Returns the number of live grants currently stored (test helper).
     #[cfg(all(test, not(target_os = "android")))]
     #[must_use]
     pub(super) fn len(&self) -> usize {
         self.state.lock().map_or(0, |store| store.entries.len())
+    }
+}
+
+/// Reconciles live single-file grants against `core` under the strict `core -> state` lock order.
+#[cfg(not(target_os = "android"))]
+fn reconcile_active_grants(core: &Arc<Mutex<CoreApi>>, registry: &SystemFileGrantRegistry) {
+    if !registry.has_active_grants() {
+        return;
+    }
+    let Ok(core_guard) = core.lock() else {
+        return;
+    };
+    let Ok(mut store) = registry.state.lock() else {
+        return;
+    };
+    store.entries.retain(|_, entry| {
+        let caller_ok = core_guard
+            .require_plugin_host_permission(
+                &entry.grant.caller_plugin_id,
+                PluginPermission::SystemFsRead,
+            )
+            .is_ok();
+        let target_ok = core_guard.is_plugin_active(&entry.grant.target_plugin_id);
+        caller_ok && target_ok
+    });
+}
+
+/// Drains coalesced grant revocation checks until no further `PluginsChanged` signals are pending.
+#[cfg(not(target_os = "android"))]
+fn run_grant_revocation_reconciler(weak_registry: &Weak<SystemFileGrantRegistry>) {
+    loop {
+        let Some(registry) = weak_registry.upgrade() else {
+            return;
+        };
+        let next_core = {
+            let Ok(mut reconcile) = registry.reconcile_state.lock() else {
+                return;
+            };
+            reconcile.next_step()
+        };
+        let Some(core_handle) = next_core else {
+            return;
+        };
+        reconcile_active_grants(&core_handle, &registry);
     }
 }
 

@@ -532,6 +532,10 @@ export function createGalleryWorkspaceController(options) {
                         return cardLoader;
                     }
                     cardLoader = createManagedGalleryLoader({
+                        canRestore: () =>
+                            !pane.isTileHidden &&
+                            (pane.thumbnailObserver === null ||
+                                (cardLoader !== null && pane.intersectingLoaders.has(cardLoader))),
                         globalObject,
                         imageElement: built.image,
                         onError: (message, code) => {

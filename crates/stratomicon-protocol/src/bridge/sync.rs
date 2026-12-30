@@ -5,8 +5,9 @@
 //! and conflict inspection/resolution methods on [`CoreBridge`].
 
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, CoreApi, CoreError, LogLevel, LogSubsystem,
-    ResolveSyncConflictRequest, SyncCoreAccess, SyncEngine, SyncError, TestWebDavConnectionRequest,
+    ConfigureWebDavSyncRequest, CoreApi, CoreError, LogLevel, LogSubsystem, PreparedSyncRun,
+    ResolveSyncConflictRequest, SyncCoreAccess, SyncCycleSummary, SyncEngine, SyncError,
+    TestWebDavConnectionRequest, WebDavRemote,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -183,31 +184,90 @@ impl CoreBridge {
     pub fn trigger_sync(&self) -> Result<SyncCycleSummaryDto, CoreBridgeError> {
         let prepared =
             self.mutate_core("trigger_sync.prepare", |api| api.prepare_sync_run("manual"))?;
-        let engine = SyncEngine::new();
+        self.execute_prepared_sync_run(&prepared, |access, remote| {
+            let engine = SyncEngine::new();
+            engine.sync_once_with_access(access, remote)
+        })
+    }
+
+    /// Runs a prepared off-lock sync cycle guarded by [`ActiveSyncRunGuard`] so panics or errors
+    /// always release `sync_in_progress`.
+    fn execute_prepared_sync_run<F>(
+        &self,
+        prepared: &PreparedSyncRun,
+        run_engine: F,
+    ) -> Result<SyncCycleSummaryDto, CoreBridgeError>
+    where
+        F: FnOnce(&mut BridgeSyncAccess<'_>, &WebDavRemote) -> Result<SyncCycleSummary, SyncError>,
+    {
+        let mut guard = ActiveSyncRunGuard::new(self, prepared);
         let mut access = BridgeSyncAccess {
             bridge: self,
             poisoned: false,
             vault_epoch: prepared.vault_epoch(),
         };
-        match engine.sync_once_with_access(&mut access, prepared.remote()) {
+        let outcome = run_engine(&mut access, prepared.remote());
+        match outcome {
             Ok(summary) => {
-                self.mutate_core("trigger_sync.finish", |api| {
-                    api.commit_sync_run_success(&prepared, &summary)
-                })?;
+                let commit_result = self.mutate_core("trigger_sync.finish", |api| {
+                    api.commit_sync_run_success(prepared, &summary)
+                });
+                guard.disarm();
+                commit_result?;
                 Ok(SyncCycleSummaryDto::from(summary))
             }
             Err(sync_error) => {
                 if access.poisoned {
+                    guard.disarm();
                     return Err(CoreBridgeError::StateUnavailable);
                 }
                 let core_error = SyncError::into_core_error(sync_error);
-                self.mutate_core("trigger_sync.fail", |api| {
-                    api.commit_sync_run_failure(&prepared, &core_error);
+                let commit_result = self.mutate_core("trigger_sync.fail", |api| {
+                    api.commit_sync_run_failure(prepared, &core_error);
                     Ok(())
-                })?;
+                });
+                guard.disarm();
+                commit_result?;
                 Err(CoreBridgeError::Core(core_error))
             }
         }
+    }
+}
+
+/// RAII cleanup guard ensuring an off-lock [`CoreBridge::trigger_sync`] panic unwind resets
+/// `sync_in_progress` via [`CoreApi::commit_sync_run_failure`] instead of wedging the vault.
+struct ActiveSyncRunGuard<'a> {
+    armed: bool,
+    bridge: &'a CoreBridge,
+    prepared: &'a PreparedSyncRun,
+}
+
+impl<'a> ActiveSyncRunGuard<'a> {
+    const fn new(bridge: &'a CoreBridge, prepared: &'a PreparedSyncRun) -> Self {
+        Self {
+            armed: true,
+            bridge,
+            prepared,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveSyncRunGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let error = CoreError::SyncRemoteUnavailable {
+            detail: "Synchronization cycle aborted unexpectedly.".to_owned(),
+        };
+        let _ = self.bridge.mutate_core("trigger_sync.abort", |api| {
+            api.commit_sync_run_failure(self.prepared, &error);
+            Ok(())
+        });
     }
 }
 
@@ -240,5 +300,102 @@ impl SyncCoreAccess for BridgeSyncAccess<'_> {
                 Err(SyncError::Core(CoreError::VaultNotOpen))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_core::{MutationSource, RuntimeMode};
+
+    use crate::sync::WebDavSyncModeDto;
+
+    use super::*;
+
+    static SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_sync_test_vault(label: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let sequence = SYNC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "stratomicon-bridge-sync-{label}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn trigger_sync_panic_unwind_resets_sync_in_progress_via_raii_guard() {
+        let vault_dir = unique_sync_test_vault("panic-unwind");
+        fs::create_dir_all(&vault_dir).expect("create temp vault dir");
+
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        bridge
+            .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+            .expect("open vault");
+        bridge
+            .configure_webdav_sync(ConfigureWebDavSyncRequestDto {
+                allow_insecure_local_http: true,
+                base_path: String::new(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: None,
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncModeDto::Manual,
+                url: "http://127.0.0.1:1/dav".to_owned(),
+                username: String::new(),
+            })
+            .expect("configure webdav");
+
+        let prepared = bridge
+            .mutate_core("trigger_sync.prepare", |api| api.prepare_sync_run("manual"))
+            .expect("prepare sync run");
+        assert!(
+            bridge
+                .get_sync_status()
+                .expect("status while active")
+                .sync_in_progress
+        );
+
+        let caught = panic::catch_unwind(AssertUnwindSafe(|| {
+            let _ = bridge.execute_prepared_sync_run(&prepared, |_, _| {
+                panic::resume_unwind(Box::new("simulated off-lock sync panic"))
+            });
+        }));
+        assert!(caught.is_err(), "simulated panic must unwind");
+
+        let status_after = bridge.get_sync_status().expect("status after panic unwind");
+        assert!(
+            !status_after.sync_in_progress,
+            "RAII guard must reset sync_in_progress on panic unwind"
+        );
+        assert!(
+            status_after.last_error.is_some(),
+            "RAII guard must record terminal sync failure diagnostics"
+        );
+
+        let next_prepared = bridge
+            .mutate_core("trigger_sync.prepare_after_unwind", |api| {
+                api.prepare_sync_run("manual")
+            })
+            .expect("subsequent sync must not be wedged by SyncInProgress");
+        let _ = bridge.mutate_core("trigger_sync.cleanup", |api| {
+            api.commit_sync_run_failure(
+                &next_prepared,
+                &CoreError::SyncRemoteUnavailable {
+                    detail: "test cleanup".to_owned(),
+                },
+            );
+            Ok(())
+        });
+
+        let _ = bridge.close_vault();
+        let _ = fs::remove_dir_all(&vault_dir);
     }
 }

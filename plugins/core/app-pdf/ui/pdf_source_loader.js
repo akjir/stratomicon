@@ -38,6 +38,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  * Creates a leak-safe PDF source controller managing iframe URL resolution, Blob URL revocation,
  * `about:blank` teardown, `trimPluginMemory`, and automatic `visibilitychange` recovery.
  * @param {{
+ *   canRestore?: (() => boolean) | null,
  *   documentObject?: Document | null,
  *   globalObject?: StratomiconGlobalObject,
  *   onError?: (message: string) => void,
@@ -48,6 +49,7 @@ const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
  * }} options Controller dependencies.
  */
 export function createManagedPdfLoader(options) {
+    const canRestore = typeof options.canRestore === "function" ? options.canRestore : null;
     const globalObject = options.globalObject ?? globalThis;
     const ownerDocument = options.documentObject ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
@@ -104,7 +106,6 @@ export function createManagedPdfLoader(options) {
     const loadFromBase64Fallback = async (source, loadGeneration) => {
         try {
             let bytes = /** @type {Uint8Array<ArrayBuffer> | null} */ (null);
-            let mimeType = PDF_MIME_TYPE;
             if (source.kind === "system") {
                 const binaryFile =
                     typeof source.readBase64 === "function" ? await source.readBase64() : null;
@@ -112,11 +113,6 @@ export function createManagedPdfLoader(options) {
                     typeof binaryFile?.bytesBase64 === "string" ? binaryFile.bytesBase64 : null;
                 if (rawBase64 !== null && rawBase64.length > 0) {
                     bytes = decodeBase64ToBytes(rawBase64, globalObject);
-                }
-                if (typeof binaryFile?.mimeType === "string" && binaryFile.mimeType.length > 0) {
-                    mimeType = binaryFile.mimeType;
-                } else if (typeof source.mimeType === "string" && source.mimeType.length > 0) {
-                    mimeType = source.mimeType;
                 }
             } else {
                 bytes = await readVaultPdfBytes(
@@ -141,7 +137,7 @@ export function createManagedPdfLoader(options) {
                 return;
             }
             revokeActiveBlobUrl();
-            const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: mimeType });
+            const blob = new BlobCtor([/** @type {BlobPart} */ (bytes)], { type: PDF_MIME_TYPE });
             const blobUrl = createObjectURL(blob);
             if (disposed || trimmed || loadGeneration !== generation) {
                 if (typeof urlBridge?.revokeObjectURL === "function") {
@@ -230,6 +226,9 @@ export function createManagedPdfLoader(options) {
 
     const restoreIfTrimmed = () => {
         if (disposed || !trimmed || currentSource === null) {
+            return;
+        }
+        if (canRestore !== null && !canRestore()) {
             return;
         }
         const sourceToRestore =

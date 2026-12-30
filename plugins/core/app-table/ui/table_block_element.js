@@ -39,6 +39,8 @@ class TableBlockController {
     #expandedFreshBlock = false;
     /** @type {NomBlock | null} */
     #latestBlock = null;
+    /** @type {NomBlock | null} */
+    #mountedEditBlock = null;
     /** @type {(() => void) | null} */
     #signalAbortCleanup = null;
 
@@ -109,6 +111,7 @@ class TableBlockController {
         }
         this.#editingBlockId = null;
         this.#expandedFreshBlock = false;
+        this.#mountedEditBlock = null;
     }
 
     /**
@@ -129,7 +132,11 @@ class TableBlockController {
             nom.onRegisterCommitMode?.("ctrl-enter");
 
             if (this.#editorHandle !== null && this.#editingBlockId === block.id) {
-                this.#editorHandle.syncExternalModel(parseTableBlock(block));
+                if (block !== this.#mountedEditBlock) {
+                    this.#mountedEditBlock = block;
+                    this.#latestBlock = block;
+                    this.#editorHandle.syncExternalModel(parseTableBlock(block));
+                }
                 return;
             }
 
@@ -139,6 +146,7 @@ class TableBlockController {
                 (!Array.isArray(block.children) || block.children.length === 0);
             const initialModel = parseTableBlock(block, { expandFreshDefault: true });
             this.#editingBlockId = block.id;
+            this.#mountedEditBlock = block;
 
             if (isFreshEmpty && !this.#expandedFreshBlock) {
                 this.#expandedFreshBlock = true;

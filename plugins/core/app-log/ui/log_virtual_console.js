@@ -9,10 +9,16 @@
 import { formatLogTimestamp, parseLogEntry } from "./log_filter_model.js";
 
 const DEFAULT_VIRTUAL_VIEWPORT_PX = 600;
+const DEFAULT_WRAPPED_CHARS_PER_LINE = 96;
 const LOG_ROW_STRIDE_PX = 24;
+const MAX_ESTIMATED_WRAP_LINES = 8;
+const MAX_WRAPPED_WINDOW_ROWS = 120;
+const MIN_WRAPPED_CHARS_PER_LINE = 32;
 const SCROLL_END_PROXIMITY_PX = 24;
 const VIRTUAL_OVERSCAN_ROWS = 16;
 const VIRTUAL_WINDOW_THRESHOLD = 80;
+const WRAPPED_CHAR_WIDTH_PX = 7.5;
+const WRAPPED_CONTINUATION_LINE_PX = 18;
 
 /**
  * @typedef {{
@@ -138,9 +144,20 @@ export function handleConsoleScroll(
     const previousAutoFollow = consoleState.autoFollow;
     const virtualized = shouldVirtualizeConsole(consoleState);
     const verticalPadding = measureConsoleVerticalPadding(consoleBody, globalObject);
-    const totalHeight = virtualized
-        ? consoleState.filteredLines.length * LOG_ROW_STRIDE_PX + verticalPadding
-        : consoleBody.scrollHeight;
+    let totalHeight;
+    if (virtualized && consoleState.wrapLines) {
+        const measuredScrollHeight = Number(consoleBody.scrollHeight) || 0;
+        const estimatedHeight =
+            computeEstimatedWrappedTotalHeight(
+                consoleState.filteredLines,
+                resolveWrappedCharsPerLine(consoleBody)
+            ) + verticalPadding;
+        totalHeight = measuredScrollHeight > 0 ? measuredScrollHeight : estimatedHeight;
+    } else if (virtualized) {
+        totalHeight = consoleState.filteredLines.length * LOG_ROW_STRIDE_PX + verticalPadding;
+    } else {
+        totalHeight = consoleBody.scrollHeight;
+    }
     const viewportHeight = resolveConsoleViewportHeight(consoleBody);
     const distanceFromEnd = totalHeight - consoleBody.scrollTop - viewportHeight;
     consoleState.autoFollow = distanceFromEnd <= SCROLL_END_PROXIMITY_PX;
@@ -169,9 +186,9 @@ export function isVirtualizedLineCount(lineCount) {
 }
 
 /**
- * Renders filtered log rows into the console container using fixed-height row virtualization
- * at or above `VIRTUAL_WINDOW_THRESHOLD` rows (unless line wrapping is enabled) while preserving
- * auto-follow scroll without clamping.
+ * Renders filtered log rows into the console container using bounded row virtualization at or
+ * above `VIRTUAL_WINDOW_THRESHOLD` rows (both fixed-height and estimated-height wrapped modes)
+ * while preserving auto-follow scroll without clamping.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} consoleBody Scrollable console container.
  * @param {VirtualConsoleState} consoleState Console scroll and virtualization state.
@@ -205,11 +222,21 @@ export function renderConsoleLines(
         const verticalPadding = measureConsoleVerticalPadding(consoleBody, globalObject);
         if (consoleState.autoFollow) {
             const viewportHeight = resolveConsoleViewportHeight(consoleBody);
-            const targetScrollTop = computeVirtualScrollTarget(
-                filteredLines.length,
-                viewportHeight,
-                verticalPadding
-            );
+            const targetScrollTop = consoleState.wrapLines
+                ? Math.max(
+                      0,
+                      computeEstimatedWrappedTotalHeight(
+                          filteredLines,
+                          resolveWrappedCharsPerLine(consoleBody)
+                      ) +
+                          verticalPadding -
+                          viewportHeight
+                  )
+                : computeVirtualScrollTarget(
+                      filteredLines.length,
+                      viewportHeight,
+                      verticalPadding
+                  );
             renderVirtualizedConsoleWindow(
                 documentObject,
                 consoleBody,
@@ -218,7 +245,13 @@ export function renderConsoleLines(
                 targetScrollTop,
                 globalObject
             );
-            consoleBody.scrollTop = targetScrollTop;
+            const measuredBottom = Math.max(
+                0,
+                (Number(consoleBody.scrollHeight) || 0) - viewportHeight
+            );
+            consoleBody.scrollTop = consoleState.wrapLines
+                ? Math.max(targetScrollTop, measuredBottom)
+                : targetScrollTop;
         } else {
             renderVirtualizedConsoleWindow(
                 documentObject,
@@ -237,6 +270,7 @@ export function renderConsoleLines(
 
 /**
  * Renders only the visible slice + overscan of `consoleState.filteredLines` bounded by spacers.
+ * Supports both fixed-height single-line rows and estimated-height wrapped rows.
  * @param {Document} documentObject DOM factory.
  * @param {HTMLElement} consoleBody Scrollable console container.
  * @param {VirtualConsoleState} consoleState Console virtualization state.
@@ -260,32 +294,60 @@ export function renderVirtualizedConsoleWindow(
         explicitScrollTop !== null
             ? explicitScrollTop
             : Math.max(0, Number(consoleBody.scrollTop) || 0);
-    const range = computeVirtualWindowRange(totalCount, scrollTop, viewportHeight, verticalPadding);
+
+    let startIndex;
+    let endIndex;
+    let topSpacerPx;
+    let bottomSpacerPx;
+    if (consoleState.wrapLines) {
+        const wrappedWindow = computeWrappedWindowLayout(
+            lines,
+            scrollTop,
+            viewportHeight,
+            verticalPadding,
+            resolveWrappedCharsPerLine(consoleBody)
+        );
+        startIndex = wrappedWindow.startIndex;
+        endIndex = wrappedWindow.endIndex;
+        topSpacerPx = Math.round(wrappedWindow.topSpacerPx);
+        bottomSpacerPx = Math.round(wrappedWindow.bottomSpacerPx);
+    } else {
+        const range = computeVirtualWindowRange(
+            totalCount,
+            scrollTop,
+            viewportHeight,
+            verticalPadding
+        );
+        startIndex = range.startIndex;
+        endIndex = range.endIndex;
+        topSpacerPx = startIndex * LOG_ROW_STRIDE_PX;
+        bottomSpacerPx = (totalCount - endIndex) * LOG_ROW_STRIDE_PX;
+    }
 
     const previous = consoleState.lastVirtualRange;
     if (
         !forceRender &&
         previous !== null &&
-        previous.startIndex === range.startIndex &&
-        previous.endIndex === range.endIndex &&
-        previous.totalCount === range.totalCount
+        previous.startIndex === startIndex &&
+        previous.endIndex === endIndex &&
+        previous.totalCount === totalCount
     ) {
         return;
     }
-    consoleState.lastVirtualRange = range;
+    consoleState.lastVirtualRange = { endIndex, startIndex, totalCount };
 
     const nowMs = Date.now();
     const fragment = documentObject.createDocumentFragment();
-    if (range.startIndex > 0) {
-        fragment.appendChild(createSpacerElement(documentObject, range.startIndex));
+    if (topSpacerPx > 0) {
+        fragment.appendChild(createSpacerElement(documentObject, topSpacerPx));
     }
-    for (let index = range.startIndex; index < range.endIndex; index += 1) {
+    for (let index = startIndex; index < endIndex; index += 1) {
         fragment.appendChild(
             createLogRowElement(documentObject, lines[index], index, consoleState, nowMs)
         );
     }
-    if (range.endIndex < totalCount) {
-        fragment.appendChild(createSpacerElement(documentObject, totalCount - range.endIndex));
+    if (bottomSpacerPx > 0) {
+        fragment.appendChild(createSpacerElement(documentObject, bottomSpacerPx));
     }
     consoleBody.replaceChildren(fragment);
 }
@@ -323,11 +385,21 @@ export function scrollConsoleToBottom(
     if (shouldVirtualizeConsole(consoleState)) {
         const viewportHeight = resolveConsoleViewportHeight(consoleBody);
         const verticalPadding = measureConsoleVerticalPadding(consoleBody, globalObject);
-        const targetScrollTop = computeVirtualScrollTarget(
-            consoleState.filteredLines.length,
-            viewportHeight,
-            verticalPadding
-        );
+        const targetScrollTop = consoleState.wrapLines
+            ? Math.max(
+                  0,
+                  computeEstimatedWrappedTotalHeight(
+                      consoleState.filteredLines,
+                      resolveWrappedCharsPerLine(consoleBody)
+                  ) +
+                      verticalPadding -
+                      viewportHeight
+              )
+            : computeVirtualScrollTarget(
+                  consoleState.filteredLines.length,
+                  viewportHeight,
+                  verticalPadding
+              );
         renderVirtualizedConsoleWindow(
             documentObject,
             consoleBody,
@@ -336,7 +408,13 @@ export function scrollConsoleToBottom(
             targetScrollTop,
             globalObject
         );
-        consoleBody.scrollTop = targetScrollTop;
+        const measuredBottom = Math.max(
+            0,
+            (Number(consoleBody.scrollHeight) || 0) - viewportHeight
+        );
+        consoleBody.scrollTop = consoleState.wrapLines
+            ? Math.max(targetScrollTop, measuredBottom)
+            : targetScrollTop;
         return;
     }
     consoleBody.scrollTop = consoleBody.scrollHeight;
@@ -375,18 +453,38 @@ export function scrollRowIndexIntoView(
     if (shouldVirtualizeConsole(consoleState)) {
         const viewportHeight = resolveConsoleViewportHeight(consoleBody);
         const verticalPadding = measureConsoleVerticalPadding(consoleBody, globalObject);
-        const maxScrollTop = computeVirtualScrollTarget(
-            totalCount,
-            viewportHeight,
-            verticalPadding
-        );
-        const centeredTop = Math.max(
-            0,
-            Math.min(
-                maxScrollTop,
-                rowIndex * LOG_ROW_STRIDE_PX - Math.floor(viewportHeight / 2) + LOG_ROW_STRIDE_PX
-            )
-        );
+        let centeredTop;
+        if (consoleState.wrapLines) {
+            const wrappedLayout = computeWrappedWindowLayout(
+                consoleState.filteredLines,
+                0,
+                viewportHeight,
+                verticalPadding,
+                resolveWrappedCharsPerLine(consoleBody)
+            );
+            const rowTop = wrappedLayout.offsets[rowIndex];
+            const rowHeight = wrappedLayout.offsets[rowIndex + 1] - rowTop;
+            centeredTop = Math.max(
+                0,
+                Math.min(
+                    wrappedLayout.maxScrollTop,
+                    rowTop - Math.floor(viewportHeight / 2) + Math.round(rowHeight / 2)
+                )
+            );
+        } else {
+            const maxScrollTop = computeVirtualScrollTarget(
+                totalCount,
+                viewportHeight,
+                verticalPadding
+            );
+            centeredTop = Math.max(
+                0,
+                Math.min(
+                    maxScrollTop,
+                    rowIndex * LOG_ROW_STRIDE_PX - Math.floor(viewportHeight / 2) + LOG_ROW_STRIDE_PX
+                )
+            );
+        }
         renderVirtualizedConsoleWindow(
             documentObject,
             consoleBody,
@@ -476,16 +574,143 @@ function createLogRowElement(documentObject, entry, index, consoleState, nowMs) 
 }
 
 /**
+ * Computes total estimated height in pixels for a wrapped log buffer.
+ * @param {readonly LogLineEntry[]} lines Filtered log line entries.
+ * @param {number} charsPerLine Estimated character capacity per wrapped line.
+ * @returns {number}
+ */
+function computeEstimatedWrappedTotalHeight(lines, charsPerLine) {
+    let totalHeight = 0;
+    for (let index = 0; index < lines.length; index += 1) {
+        totalHeight += estimateWrappedRowHeight(lines[index], charsPerLine);
+    }
+    return totalHeight;
+}
+
+/**
+ * Computes bounded wrapped-row window offsets, spacer heights, and slice bounds using estimated
+ * per-line heights so large wrapped buffers cap rendered DOM nodes cleanly.
+ * @param {readonly LogLineEntry[]} lines Filtered log line entries.
+ * @param {number} scrollTop Current or target scrollTop in pixels.
+ * @param {number} viewportHeight Visible console viewport height in pixels.
+ * @param {number} verticalPaddingPx Measured vertical padding in pixels.
+ * @param {number} charsPerLine Estimated character capacity per wrapped line.
+ * @returns {{
+ *   bottomSpacerPx: number,
+ *   endIndex: number,
+ *   maxScrollTop: number,
+ *   offsets: Float64Array,
+ *   startIndex: number,
+ *   topSpacerPx: number,
+ * }}
+ */
+function computeWrappedWindowLayout(
+    lines,
+    scrollTop,
+    viewportHeight,
+    verticalPaddingPx,
+    charsPerLine
+) {
+    const totalCount = lines.length;
+    const offsets = new Float64Array(totalCount + 1);
+    for (let index = 0; index < totalCount; index += 1) {
+        offsets[index + 1] = offsets[index] + estimateWrappedRowHeight(lines[index], charsPerLine);
+    }
+    const totalContentHeight = offsets[totalCount];
+    const maxScrollTop = Math.max(0, totalContentHeight + verticalPaddingPx - viewportHeight);
+    const normalizedScrollTop = Number.isFinite(scrollTop) ? scrollTop : 0;
+    const effectiveScrollTop = Math.max(0, Math.min(normalizedScrollTop, maxScrollTop));
+    const firstVisible = findFirstRowAtOffset(offsets, totalCount, effectiveScrollTop);
+    const visibleBottom = effectiveScrollTop + viewportHeight;
+    let lastVisible = firstVisible;
+    while (lastVisible < totalCount && offsets[lastVisible] < visibleBottom) {
+        lastVisible += 1;
+    }
+    let startIndex = Math.max(0, firstVisible - VIRTUAL_OVERSCAN_ROWS);
+    let endIndex = Math.min(totalCount, lastVisible + VIRTUAL_OVERSCAN_ROWS);
+    if (endIndex - startIndex > MAX_WRAPPED_WINDOW_ROWS) {
+        if (effectiveScrollTop >= maxScrollTop - SCROLL_END_PROXIMITY_PX) {
+            startIndex = Math.max(0, endIndex - MAX_WRAPPED_WINDOW_ROWS);
+        } else {
+            endIndex = Math.min(totalCount, startIndex + MAX_WRAPPED_WINDOW_ROWS);
+        }
+    }
+    return {
+        bottomSpacerPx: Math.max(0, totalContentHeight - offsets[endIndex]),
+        endIndex,
+        maxScrollTop,
+        offsets,
+        startIndex,
+        topSpacerPx: offsets[startIndex],
+    };
+}
+
+/**
+ * Estimates wrapped height for one log entry based on its character length and viewport width.
+ * @param {LogLineEntry | null | undefined} entry Log line entry.
+ * @param {number} charsPerLine Estimated characters fitting on one wrapped row.
+ * @returns {number}
+ */
+function estimateWrappedRowHeight(entry, charsPerLine) {
+    const textLength = typeof entry?.text === "string" ? entry.text.length : 0;
+    const wrappedLines = Math.max(
+        1,
+        Math.min(MAX_ESTIMATED_WRAP_LINES, Math.ceil(Math.max(1, textLength) / charsPerLine))
+    );
+    return LOG_ROW_STRIDE_PX + (wrappedLines - 1) * WRAPPED_CONTINUATION_LINE_PX;
+}
+
+/**
+ * Binary-searches cumulative row offsets for the first row intersecting `targetOffset`.
+ * @param {Float64Array} offsets Monotonic prefix-sum row offsets of length `totalCount + 1`.
+ * @param {number} totalCount Number of rows.
+ * @param {number} targetOffset Target vertical pixel offset.
+ * @returns {number}
+ */
+function findFirstRowAtOffset(offsets, totalCount, targetOffset) {
+    if (totalCount <= 0 || targetOffset <= 0) {
+        return 0;
+    }
+    let low = 0;
+    let high = totalCount - 1;
+    while (low < high) {
+        const mid = (low + high) >>> 1;
+        if (offsets[mid + 1] <= targetOffset) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+/**
+ * Resolves estimated wrapped character capacity from `consoleBody.clientWidth`.
+ * @param {HTMLElement} consoleBody Scrollable console container.
+ * @returns {number}
+ */
+function resolveWrappedCharsPerLine(consoleBody) {
+    const measuredWidth = Number(consoleBody?.clientWidth);
+    if (Number.isFinite(measuredWidth) && measuredWidth > 0) {
+        return Math.max(
+            MIN_WRAPPED_CHARS_PER_LINE,
+            Math.floor((measuredWidth - 24) / WRAPPED_CHAR_WIDTH_PX)
+        );
+    }
+    return DEFAULT_WRAPPED_CHARS_PER_LINE;
+}
+
+/**
  * Creates a non-interactive spacer element preserving virtualized scroll height for omitted rows.
  * @param {Document} documentObject DOM factory.
- * @param {number} rowCount Number of omitted rows represented by this spacer.
+ * @param {number} heightPx Spacer height in pixels.
  * @returns {HTMLDivElement}
  */
-function createSpacerElement(documentObject, rowCount) {
+function createSpacerElement(documentObject, heightPx) {
     const spacer = documentObject.createElement("div");
     spacer.className = "log-console-spacer";
     spacer.setAttribute("aria-hidden", "true");
-    spacer.style.height = `${rowCount * LOG_ROW_STRIDE_PX}px`;
+    spacer.style.height = `${Math.max(0, Math.round(heightPx))}px`;
     return spacer;
 }
 
@@ -541,10 +766,10 @@ function renderPlainConsoleLines(documentObject, consoleBody, consoleState, filt
 }
 
 /**
- * Returns true when fixed-height virtualization should be active for the current console state.
+ * Returns true when bounded viewport virtualization should be active for the current console state.
  * @param {VirtualConsoleState} consoleState Active console state.
  * @returns {boolean}
  */
 function shouldVirtualizeConsole(consoleState) {
-    return !consoleState.wrapLines && isVirtualizedLineCount(consoleState.filteredLines.length);
+    return isVirtualizedLineCount(consoleState.filteredLines.length);
 }

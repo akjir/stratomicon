@@ -23,6 +23,13 @@ pub(super) const MAX_ECHO_RECORDS: usize = 256;
 /// Retention lifetime for self-originated non-`.nom`/folder echo suppression records (`1.5 s`).
 const SELF_ECHO_TTL: Duration = Duration::from_millis(1_500);
 
+/// Folder echo records applied during one worker tick so platform watches stay synchronized.
+pub(super) struct AppliedFolderEchoes {
+    pub(super) created: Vec<String>,
+    #[cfg(not(windows))]
+    pub(super) deleted: Vec<String>,
+}
+
 /// Drained snapshot of inbox signals processed by one worker loop iteration.
 pub(super) struct DrainedInbox {
     pub(super) echo_records: VecDeque<SelfEchoRecord>,
@@ -111,6 +118,7 @@ pub(super) struct SelfEchoRecord {
     pub(super) is_folder: bool,
     pub(super) relative_path: String,
     pub(super) revision: Option<String>,
+    pub(super) suppress_descendants: bool,
     pub(super) vault_epoch: u64,
 }
 
@@ -129,6 +137,7 @@ impl SelfEchoRecord {
             is_folder: false,
             relative_path: relative_path.to_owned(),
             revision,
+            suppress_descendants: false,
             vault_epoch,
         }
     }
@@ -146,6 +155,25 @@ impl SelfEchoRecord {
             is_folder: true,
             relative_path: relative_path.to_owned(),
             revision: None,
+            suppress_descendants: deleted,
+            vault_epoch,
+        }
+    }
+
+    /// Creates a subtree-wide folder self-echo record (used for in-app folder renames).
+    pub(super) fn folder_subtree(
+        vault_epoch: u64,
+        relative_path: &str,
+        deleted: bool,
+        now: Instant,
+    ) -> Self {
+        Self {
+            deleted,
+            expires_at: now + SELF_ECHO_TTL,
+            is_folder: true,
+            relative_path: relative_path.to_owned(),
+            revision: None,
+            suppress_descendants: true,
             vault_epoch,
         }
     }
@@ -242,9 +270,19 @@ impl WorkerState {
         }
     }
 
-    /// Appends drained self-echo records, pruning expired entries and updating `known_folders`.
-    pub(super) fn apply_echo_records(&mut self, incoming: VecDeque<SelfEchoRecord>, now: Instant) {
+    /// Appends drained self-echo records, pruning expired entries, updating `known_folders`, and
+    /// returning folder create/delete paths for immediate platform watch synchronization.
+    pub(super) fn apply_echo_records(
+        &mut self,
+        incoming: VecDeque<SelfEchoRecord>,
+        now: Instant,
+    ) -> AppliedFolderEchoes {
         self.prune_expired_echoes(now);
+        let mut applied = AppliedFolderEchoes {
+            created: Vec::new(),
+            #[cfg(not(windows))]
+            deleted: Vec::new(),
+        };
         for record in incoming {
             if record.is_folder
                 && self
@@ -256,8 +294,20 @@ impl WorkerState {
                     self.known_folders.retain(|entry| {
                         !is_same_or_descendant_folder(entry, &record.relative_path)
                     });
+                    #[cfg(not(windows))]
+                    applied.deleted.push(record.relative_path.clone());
                 } else {
+                    if record.suppress_descendants {
+                        // Prune synthetic scan entries queued if OS rename arrived before CoreEvent.
+                        self.pending.created_folders.retain(|entry| {
+                            !is_same_or_descendant_folder(entry, &record.relative_path)
+                        });
+                        self.pending.files.retain(|entry, _| {
+                            !is_same_or_descendant_folder(entry, &record.relative_path)
+                        });
+                    }
                     self.known_folders.insert(record.relative_path.clone());
+                    applied.created.push(record.relative_path.clone());
                 }
             }
             if self.echo_ring.len() >= MAX_ECHO_RECORDS {
@@ -265,6 +315,7 @@ impl WorkerState {
             }
             self.echo_ring.push_back(record);
         }
+        applied
     }
 
     /// Returns true when a file event matches a live self-echo record (and its revision if present).
@@ -276,6 +327,16 @@ impl WorkerState {
     ) -> bool {
         self.prune_expired_echoes(now);
         let exists_on_disk = has_contained_non_symlink_entry(&target.canonical_root, relative_path);
+        if !exists_on_disk
+            && self.echo_ring.iter().rev().any(|folder_entry| {
+                folder_entry.is_folder
+                    && folder_entry.deleted
+                    && folder_entry.vault_epoch == target.vault_epoch
+                    && is_same_or_descendant_folder(relative_path, &folder_entry.relative_path)
+            })
+        {
+            return true;
+        }
         let matched = self.echo_ring.iter().rev().find(|entry| {
             !entry.is_folder
                 && entry.vault_epoch == target.vault_epoch
@@ -310,7 +371,11 @@ impl WorkerState {
             entry.is_folder
                 && entry.vault_epoch == vault_epoch
                 && entry.deleted == deleted
-                && entry.relative_path == relative_folder
+                && if entry.suppress_descendants {
+                    is_same_or_descendant_folder(relative_folder, &entry.relative_path)
+                } else {
+                    entry.relative_path == relative_folder
+                }
         })
     }
 
@@ -416,8 +481,18 @@ impl WorkerState {
             };
         }
 
-        let created_folders: Vec<String> = drained.created_folders.into_iter().collect();
-        let deleted_folders: Vec<String> = drained.deleted_folders.into_iter().collect();
+        let created_folders: Vec<String> = drained
+            .created_folders
+            .into_iter()
+            .filter(|folder| {
+                !self.is_folder_echo_suppressed(target.vault_epoch, folder, false, now)
+            })
+            .collect();
+        let deleted_folders: Vec<String> = drained
+            .deleted_folders
+            .into_iter()
+            .filter(|folder| !self.is_folder_echo_suppressed(target.vault_epoch, folder, true, now))
+            .collect();
         let mut file_paths = Vec::with_capacity(drained.files.len());
         for (relative_path, flags) in drained.files {
             // Skip ephemeral external temp files created and removed within the same debounce window.

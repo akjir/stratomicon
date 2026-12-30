@@ -7,12 +7,14 @@
  * `thumbnails.max_source_file_mb`), and an immediate `Clear thumbnail cache` control.
  */
 
+const CACHE_LIMIT_INPUT_ID = "settings-thumbnails-max-cache-mb";
 const DEFAULT_MAX_CACHE_MB = 128;
 const DEFAULT_MAX_SOURCE_MB = 50;
 const MAX_CACHE_MB = 2048;
 const MAX_SOURCE_MB = 512;
 const MIN_CACHE_MB = 8;
 const MIN_SOURCE_MB = 1;
+const SOURCE_LIMIT_INPUT_ID = "settings-thumbnails-max-source-mb";
 
 /**
  * Creates a reusable safe-DOM `Thumbnails` section controller for `Settings -> File handling`.
@@ -65,8 +67,11 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
     cacheLimitRow.className = "thumbnail-settings-row";
     const cacheLimitLabel = documentObject.createElement("label");
     cacheLimitLabel.className = "thumbnail-settings-label";
+    cacheLimitLabel.htmlFor = CACHE_LIMIT_INPUT_ID;
+    cacheLimitLabel.setAttribute("for", CACHE_LIMIT_INPUT_ID);
     cacheLimitLabel.textContent = "Max cache size (MB)";
     const cacheLimitInput = documentObject.createElement("input");
+    cacheLimitInput.id = CACHE_LIMIT_INPUT_ID;
     cacheLimitInput.type = "number";
     cacheLimitInput.min = String(MIN_CACHE_MB);
     cacheLimitInput.max = String(MAX_CACHE_MB);
@@ -82,8 +87,11 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
     sourceLimitRow.className = "thumbnail-settings-row";
     const sourceLimitLabel = documentObject.createElement("label");
     sourceLimitLabel.className = "thumbnail-settings-label";
+    sourceLimitLabel.htmlFor = SOURCE_LIMIT_INPUT_ID;
+    sourceLimitLabel.setAttribute("for", SOURCE_LIMIT_INPUT_ID);
     sourceLimitLabel.textContent = "Max source file size (MB)";
     const sourceLimitInput = documentObject.createElement("input");
+    sourceLimitInput.id = SOURCE_LIMIT_INPUT_ID;
     sourceLimitInput.type = "number";
     sourceLimitInput.min = String(MIN_SOURCE_MB);
     sourceLimitInput.max = String(MAX_SOURCE_MB);

@@ -10,6 +10,7 @@
 import { formatLogError, normalizeViewerPreferences } from "./log_filter_model.js";
 import { normalizeLoggingConfig } from "./log_settings_view.js";
 
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 const LOG_REFRESH_DEBOUNCE_MS = 80;
 const POLL_INTERVAL_MS = 2000;
 
@@ -21,17 +22,21 @@ const POLL_INTERVAL_MS = 2000;
  * @typedef {{
  *   clearSelection?: () => void,
  *   isMounted: () => boolean,
+ *   isVisible?: () => boolean,
  *   registerPluginIds: (pluginIds: Iterable<string>) => void,
  *   render: () => void,
  *   syncDiagnostics?: () => void,
+ *   trimHiddenSurface?: () => void,
  * }} ViewerSyncHandle
  * @typedef {{
  *   alertCounts: LogAlertCounts,
  *   alertPillMounted: boolean,
  *   configRequestGeneration: number,
  *   diagnosticsRequestGeneration: number,
+ *   dirtyWhileHidden: boolean,
  *   disposed: boolean,
  *   filesRequestGeneration: number,
+ *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   historicalSnapshot: LogSnapshot | null,
  *   indexHealth: IndexHealthSnapshot | null,
  *   knownPlugins: Array<PluginDescriptor>,
@@ -48,6 +53,7 @@ const POLL_INTERVAL_MS = 2000;
  *   selectedFileName: string | null,
  *   snapshot: LogSnapshot | null,
  *   snapshotRequestGeneration: number,
+ *   viewerHidden: boolean,
  *   viewerPreferences: LogViewerPreferences,
  * }} AppLogRuntimeState
  * @typedef {{
@@ -90,8 +96,10 @@ export function createAppLogRuntime(options) {
             alertPillMounted: false,
             configRequestGeneration: 0,
             diagnosticsRequestGeneration: 0,
+            dirtyWhileHidden: false,
             disposed: false,
             filesRequestGeneration: 0,
+            hiddenTileTrimTimerId: null,
             historicalSnapshot: null,
             indexHealth: null,
             knownPlugins: [],
@@ -108,6 +116,7 @@ export function createAppLogRuntime(options) {
             selectedFileName: null,
             snapshot: null,
             snapshotRequestGeneration: 0,
+            viewerHidden: false,
             viewerPreferences: normalizeViewerPreferences(null),
         },
         transport: options.context.transport,
@@ -164,6 +173,9 @@ export function createAppLogRuntime(options) {
             handleUpdateViewerPreference(runtime, key, value, message),
         handleViewerMounted: () => {
             if (!isRuntimeDisposed(runtime)) {
+                clearHiddenTileTrimTimer(runtime);
+                runtime.state.viewerHidden = false;
+                runtime.state.dirtyWhileHidden = false;
                 ensureViewerPreferencesLoaded(runtime);
                 syncPluginsThenRefresh(runtime, true);
                 void loadRetainedFiles(runtime);
@@ -179,9 +191,13 @@ export function createAppLogRuntime(options) {
             void loadRetainedFiles(runtime);
         },
         handleViewerUnmounted: () => {
+            clearHiddenTileTrimTimer(runtime);
+            runtime.state.viewerHidden = false;
+            runtime.state.dirtyWhileHidden = false;
             clearLogRefreshTimer(runtime);
             stopPolling(runtime);
         },
+        handleViewerVisibilityChanged: (visible) => handleViewerVisibilityChanged(runtime, visible),
         isDisposed: () => isRuntimeDisposed(runtime),
         isLoggingEnabled: () => runtime.state.loggingEnabled,
         isRevealSupported: () => isRevealSupported(runtime),
@@ -218,6 +234,8 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
     runtime.state.loggingConfiguration.enabled = normalized;
 
     if (!normalized) {
+        clearHiddenTileTrimTimer(runtime);
+        runtime.state.dirtyWhileHidden = false;
         clearLogRefreshTimer(runtime);
         stopPolling(runtime);
         runtime.state.snapshotRequestGeneration += 1;
@@ -369,6 +387,15 @@ function bindAbortSignal(runtime, signal) {
     }
 }
 
+function clearHiddenTileTrimTimer(runtime) {
+    if (runtime.state.hiddenTileTrimTimerId === null) {
+        return;
+    }
+    const timerId = runtime.state.hiddenTileTrimTimerId;
+    runtime.state.hiddenTileTrimTimerId = null;
+    resolveTimerHost(runtime.globalObject, "clearTimeout").clearTimeout(timerId);
+}
+
 function clearLogRefreshTimer(runtime) {
     if (runtime.state.refreshTimerId === null) {
         return;
@@ -391,6 +418,7 @@ function disposeRuntime(runtime) {
     runtime.state.pendingSelfClearEvents = 0;
     runtime.abortCleanup?.();
     runtime.abortCleanup = null;
+    clearHiddenTileTrimTimer(runtime);
     clearLogRefreshTimer(runtime);
     stopPolling(runtime);
     for (const dispose of runtime.disposers) {
@@ -676,6 +704,50 @@ async function handleVaultOpened(runtime) {
         runtime.state.selectedFileName = null;
         runtime.state.historicalSnapshot = null;
         refreshIfViewerMounted(runtime, true);
+        void loadRetainedFiles(runtime);
+    }
+}
+
+function handleViewerVisibilityChanged(runtime, visible) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    clearHiddenTileTrimTimer(runtime);
+    runtime.state.viewerHidden = !visible;
+    if (!visible) {
+        clearLogRefreshTimer(runtime);
+        stopPolling(runtime);
+        runtime.state.hiddenTileTrimTimerId = resolveTimerHost(
+            runtime.globalObject,
+            "setTimeout"
+        ).setTimeout(() => {
+            runtime.state.hiddenTileTrimTimerId = null;
+            if (!isRuntimeDisposed(runtime) && runtime.state.viewerHidden) {
+                trimHiddenViewerMemory(runtime);
+            }
+        }, HIDDEN_TILE_TRIM_DELAY_MS);
+        return;
+    }
+    if (!runtime.state.loggingEnabled) {
+        return;
+    }
+    startPolling(runtime);
+    const needsRestore =
+        runtime.state.dirtyWhileHidden ||
+        (runtime.state.selectedFileName !== null
+            ? runtime.state.historicalSnapshot === null
+            : runtime.state.snapshot === null);
+    if (!needsRestore) {
+        return;
+    }
+    runtime.state.dirtyWhileHidden = false;
+    if (runtime.state.selectedFileName !== null) {
+        void handleSelectLogFile(runtime, runtime.state.selectedFileName);
+    } else {
+        void refreshSnapshot(runtime, {
+            forceFull: runtime.state.snapshot === null,
+            silent: true,
+        });
         void loadRetainedFiles(runtime);
     }
 }
@@ -1051,14 +1123,24 @@ function scheduleLogRefresh(runtime) {
         isRuntimeDisposed(runtime) ||
         !runtime.viewerController?.isMounted() ||
         !runtime.state.loggingEnabled ||
-        runtime.state.selectedFileName !== null ||
-        runtime.state.refreshTimerId !== null
+        runtime.state.selectedFileName !== null
     ) {
+        return;
+    }
+    if (runtime.state.viewerHidden) {
+        runtime.state.dirtyWhileHidden = true;
+        return;
+    }
+    if (runtime.state.refreshTimerId !== null) {
         return;
     }
     const callback = () => {
         runtime.state.refreshTimerId = null;
-        if (runtime.state.loggingEnabled && runtime.state.selectedFileName === null) {
+        if (
+            runtime.state.loggingEnabled &&
+            runtime.state.selectedFileName === null &&
+            !runtime.state.viewerHidden
+        ) {
             refreshIfViewerMounted(runtime, false);
         }
     };
@@ -1073,6 +1155,7 @@ function startPolling(runtime) {
     if (
         isRuntimeDisposed(runtime) ||
         !runtime.viewerController?.isMounted() ||
+        runtime.state.viewerHidden ||
         !runtime.state.loggingEnabled ||
         runtime.transport?.hasEventStream ||
         typeof runtime.globalObject.setInterval !== "function"
@@ -1080,7 +1163,7 @@ function startPolling(runtime) {
         return;
     }
     runtime.state.pollTimerId = runtime.globalObject.setInterval(() => {
-        if (isRuntimeDisposed(runtime)) {
+        if (isRuntimeDisposed(runtime) || runtime.state.viewerHidden) {
             stopPolling(runtime);
             return;
         }
@@ -1132,8 +1215,29 @@ function syncPluginsThenRefresh(runtime, silent) {
     );
 }
 
+function trimHiddenViewerMemory(runtime) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    clearLogRefreshTimer(runtime);
+    runtime.state.snapshotRequestGeneration += 1;
+    runtime.state.snapshot = null;
+    runtime.state.historicalSnapshot = null;
+    runtime.state.retainedFiles = [];
+    runtime.state.indexHealth = null;
+    runtime.state.lockTelemetry = null;
+    runtime.state.dirtyWhileHidden = true;
+    runtime.viewerController?.trimHiddenSurface?.();
+}
+
 function trimMemory(runtime) {
-    if (isRuntimeDisposed(runtime) || runtime.viewerController?.isMounted()) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    if (runtime.viewerController?.isMounted()) {
+        if (runtime.state.viewerHidden) {
+            trimHiddenViewerMemory(runtime);
+        }
         return;
     }
     runtime.state.snapshotRequestGeneration += 1;

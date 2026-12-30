@@ -163,6 +163,8 @@ export function createSettingsFileHandlingController(context) {
     const handleClearThumbnailCache = async () => {
         if (
             state.disposed ||
+            state.thumbnailCacheClearing ||
+            state.thumbnailLimitsSaving ||
             !state.transport ||
             typeof state.transport.clearThumbnailCache !== "function"
         ) {
@@ -204,6 +206,8 @@ export function createSettingsFileHandlingController(context) {
     const handleSaveThumbnailLimits = async ({ maxCacheMb, maxSourceFileMb }) => {
         if (
             state.disposed ||
+            state.thumbnailLimitsSaving ||
+            state.thumbnailCacheClearing ||
             !state.transport ||
             typeof state.transport.setConfigOption !== "function"
         ) {
@@ -215,11 +219,14 @@ export function createSettingsFileHandlingController(context) {
         try {
             const scope = { kind: "module", name: "thumbnails" };
             await state.transport.setConfigOption(scope, "max_cache_mb", maxCacheMb);
-            await state.transport.setConfigOption(scope, "max_source_file_mb", maxSourceFileMb);
             if (state.disposed) {
                 return;
             }
             state.thumbnailMaxCacheMb = maxCacheMb;
+            await state.transport.setConfigOption(scope, "max_source_file_mb", maxSourceFileMb);
+            if (state.disposed) {
+                return;
+            }
             state.thumbnailMaxSourceFileMb = maxSourceFileMb;
             if (typeof state.transport.getThumbnailCacheStats === "function") {
                 state.thumbnailStats = await state.transport
@@ -243,6 +250,7 @@ export function createSettingsFileHandlingController(context) {
     const handleSaveVaultExcludedPaths = async (patterns) => {
         if (
             state.disposed ||
+            state.vaultExcludedPathsSaving ||
             !state.hasActiveVault ||
             !state.transport ||
             typeof state.transport.setConfigOption !== "function"

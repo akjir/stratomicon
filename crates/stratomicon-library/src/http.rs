@@ -193,6 +193,20 @@ pub fn if_range_matches_strong(raw_header: &str, current_etag: &str) -> bool {
         && header_trimmed == current_trimmed
 }
 
+/// Returns true when `mime_type` identifies an executable JavaScript or `ECMAScript` media type
+/// (`text/javascript`, `application/javascript`, `application/x-javascript`, `text/ecmascript`,
+/// or `application/ecmascript`), matching ASCII case-insensitively while ignoring optional `;`
+/// parameters and surrounding whitespace.
+#[must_use]
+pub fn is_executable_javascript_mime(mime_type: &str) -> bool {
+    let essence = mime_type.split(';').next().map_or("", str::trim);
+    essence.eq_ignore_ascii_case("text/javascript")
+        || essence.eq_ignore_ascii_case("application/javascript")
+        || essence.eq_ignore_ascii_case("application/x-javascript")
+        || essence.eq_ignore_ascii_case("text/ecmascript")
+        || essence.eq_ignore_ascii_case("application/ecmascript")
+}
+
 /// Returns true when `raw_content_type` is an RFC 9110 `application/json` media type with
 /// optional valid parameters and, if a `charset` parameter is present, case-insensitive `utf-8`.
 #[must_use]
@@ -275,6 +289,17 @@ pub fn parse_single_byte_range(
     let max_end_for_chunk = start.saturating_add(max_span - 1);
     let end = unbounded_end.min(max_end_for_chunk).min(total_size - 1);
     ByteRangeResult::Satisfied { end, start }
+}
+
+/// Downgrades executable JavaScript or `ECMAScript` MIME types to `"text/plain; charset=utf-8"` so
+/// untrusted user files cannot execute as scripts, returning all other MIME types unchanged.
+#[must_use]
+pub fn safe_untrusted_file_mime(mime_type: &str) -> &str {
+    if is_executable_javascript_mime(mime_type) {
+        "text/plain; charset=utf-8"
+    } else {
+        mime_type
+    }
 }
 
 /// Trims leading and trailing RFC 9110 optional whitespace (`SP` `0x20` and `HTAB` `0x09`).
@@ -1116,6 +1141,57 @@ mod tests {
             assert!(
                 !accepts_json_media_type(&invalid_headers),
                 "expected rejection for Accept header containing forbidden RFC 9110 bytes: {invalid_headers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_javascript_mime_detection_and_safe_downgrade_cover_variants_and_params() {
+        for js_mime in [
+            "text/javascript",
+            "TEXT/JAVASCRIPT",
+            " \ttext/javascript ; charset=utf-8 ",
+            "application/javascript",
+            "Application/JavaScript; charset=UTF-8",
+            "application/x-javascript",
+            "APPLICATION/X-JAVASCRIPT; version=1.5",
+            "text/ecmascript",
+            "  Text/ECMAScript ; foo=bar",
+            "application/ecmascript",
+            "application/ecmascript;charset=utf-8",
+        ] {
+            assert!(
+                is_executable_javascript_mime(js_mime),
+                "expected executable JS MIME match for `{js_mime}`"
+            );
+            assert_eq!(
+                safe_untrusted_file_mime(js_mime),
+                "text/plain; charset=utf-8",
+                "expected safe downgrade for `{js_mime}`"
+            );
+        }
+
+        for non_js_mime in [
+            "",
+            "   ",
+            "; text/javascript",
+            "text/plain",
+            "text/plain; charset=utf-8",
+            "application/json",
+            "application/octet-stream",
+            "application/javascript+xml",
+            "text/javascript-extra",
+            "image/png",
+            "application/pdf",
+        ] {
+            assert!(
+                !is_executable_javascript_mime(non_js_mime),
+                "expected non-JS MIME for `{non_js_mime}`"
+            );
+            assert_eq!(
+                safe_untrusted_file_mime(non_js_mime),
+                non_js_mime,
+                "expected pass-through for `{non_js_mime}`"
             );
         }
     }

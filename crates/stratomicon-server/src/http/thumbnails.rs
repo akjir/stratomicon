@@ -11,7 +11,8 @@ use std::borrow::Cow;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    HeaderName, HeaderValue, ACCESS_CONTROL_EXPOSE_HEADERS, CACHE_CONTROL, CONTENT_LENGTH,
+    CONTENT_TYPE, ETAG,
 };
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -27,6 +28,9 @@ use crate::state::{run_blocking, ServerState};
 
 use super::binary;
 use super::middleware::{self, BoundedJson, RelativePathBody};
+
+/// Response headers exposed on `/api/thumbnails/vault/*` responses (metadata and strict error codes).
+const CORS_THUMBNAIL_EXPOSE_HEADERS: &str = "ETag, Accept-Ranges, Content-Range, Content-Length, X-Stratomicon-Error-Code, X-Stratomicon-Thumbnail-Animated, X-Stratomicon-Thumbnail-Width, X-Stratomicon-Thumbnail-Height, X-Stratomicon-Thumbnail-Source-Width, X-Stratomicon-Thumbnail-Source-Height, X-Stratomicon-Thumbnail-Provider, X-Stratomicon-Thumbnail-Cache-Hit";
 
 /// Header reporting structured wire error codes even on bodyless `HEAD` thumbnail probes.
 const ERROR_CODE_HEADER: HeaderName = HeaderName::from_static("x-stratomicon-error-code");
@@ -230,6 +234,10 @@ async fn handle_raw_vault_thumbnail(
         ConditionalThumbnailResponse::NotModified { etag } => {
             let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
             let response_headers = not_modified.headers_mut();
+            response_headers.insert(
+                ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(CORS_THUMBNAIL_EXPOSE_HEADERS),
+            );
             response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             if let Ok(etag_value) = HeaderValue::from_str(&etag) {
                 response_headers.insert(ETAG, etag_value);
@@ -254,6 +262,10 @@ fn build_thumbnail_error_response(error: ServerError, animated: Option<bool>) ->
     let error_code = error.code();
     let mut response = error.into_response();
     let headers = response.headers_mut();
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CORS_THUMBNAIL_EXPOSE_HEADERS),
+    );
     headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
     if let Ok(code_value) = HeaderValue::from_str(error_code) {
         headers.insert(ERROR_CODE_HEADER, code_value);
@@ -276,6 +288,10 @@ fn build_thumbnail_png_response(artifact: ThumbnailArtifact, is_head: bool) -> R
         (StatusCode::OK, Body::from(artifact.bytes)).into_response()
     };
     let headers = response.headers_mut();
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CORS_THUMBNAIL_EXPOSE_HEADERS),
+    );
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(artifact.content_type),

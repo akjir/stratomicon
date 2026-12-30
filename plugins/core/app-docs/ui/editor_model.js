@@ -28,6 +28,7 @@ import {
 export {
     buildRenamedRelativePath,
     extractTitleFromRelativePath,
+    sanitizeRestoredFileAgainstTombstones,
     validateDraftNomFile,
     validateEntityFilenameTitle,
 } from "./nom_draft_validation.js";

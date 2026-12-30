@@ -71,15 +71,36 @@ export function createVirtualList(documentObject, options) {
     /** @type {Array<T>} */
     let items = Array.isArray(safeOptions.items) ? [...safeOptions.items] : [];
     let disposed = false;
+    /** @type {number | null} */
+    let pendingScrollFrameId = null;
     let renderVersion = 1;
     let renderedVersion = 0;
+    let scrollFrameScheduled = false;
     let visibleStartIndex = 0;
     let visibleEndIndex = -1;
+    /** @type {Map<number, Node>} */
+    const renderedRowNodes = new Map();
     /** @type {ResizeObserver | null} */
     let resizeObserver = null;
 
+    const animationFrameHost = resolveAnimationFrameHost(documentObject);
     const localController = new AbortController();
     const externalSignal = isAbortSignalLike(safeOptions.signal) ? safeOptions.signal : null;
+
+    const cancelPendingScrollFrame = () => {
+        if (!scrollFrameScheduled) {
+            return;
+        }
+        scrollFrameScheduled = false;
+        const frameId = pendingScrollFrameId;
+        pendingScrollFrameId = null;
+        if (
+            frameId !== null &&
+            typeof animationFrameHost?.cancelAnimationFrame === "function"
+        ) {
+            animationFrameHost.cancelAnimationFrame(frameId);
+        }
+    };
 
     const readViewportHeight = () => {
         if (Number.isFinite(root.clientHeight) && root.clientHeight > 0) {
@@ -101,6 +122,7 @@ export function createVirtualList(documentObject, options) {
             if (!force && renderedVersion === renderVersion && visibleEndIndex === -1) {
                 return;
             }
+            renderedRowNodes.clear();
             visibleStartIndex = 0;
             visibleEndIndex = -1;
             renderedVersion = renderVersion;
@@ -131,6 +153,20 @@ export function createVirtualList(documentObject, options) {
             return;
         }
 
+        const fullRebuild = force || renderedVersion !== renderVersion;
+        if (fullRebuild) {
+            renderedRowNodes.clear();
+        } else {
+            for (const [cachedIndex, cachedNode] of [...renderedRowNodes.entries()]) {
+                if (cachedIndex < startIndex || cachedIndex > endIndex) {
+                    renderedRowNodes.delete(cachedIndex);
+                    if (cachedNode.parentNode === viewport) {
+                        viewport.removeChild(cachedNode);
+                    }
+                }
+            }
+        }
+
         visibleStartIndex = startIndex;
         visibleEndIndex = endIndex;
         renderedVersion = renderVersion;
@@ -142,20 +178,47 @@ export function createVirtualList(documentObject, options) {
         spacer.style.height = `${totalItems * itemHeight}px`;
         viewport.style.transform = `translateY(${startIndex * itemHeight}px)`;
 
-        const fragment = documentObject.createDocumentFragment();
+        /** @type {Array<Node>} */
+        const desiredNodes = [];
         if (renderItem !== null) {
             for (let index = startIndex; index <= endIndex; index += 1) {
+                const cachedNode = renderedRowNodes.get(index);
+                if (cachedNode !== undefined) {
+                    desiredNodes.push(cachedNode);
+                    continue;
+                }
                 const rowNode = renderItem(items[index], index);
                 if (rowNode && typeof rowNode === "object" && "nodeType" in rowNode) {
-                    fragment.appendChild(rowNode);
+                    renderedRowNodes.set(index, rowNode);
+                    desiredNodes.push(rowNode);
                 }
             }
         }
-        viewport.replaceChildren(fragment);
+        reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebuild);
     };
 
     const onScroll = () => {
-        renderWindow(false);
+        if (disposed || items.length === 0) {
+            return;
+        }
+        if (typeof animationFrameHost?.requestAnimationFrame !== "function") {
+            renderWindow(false);
+            return;
+        }
+        if (scrollFrameScheduled) {
+            return;
+        }
+        scrollFrameScheduled = true;
+        let ranSynchronously = false;
+        const frameId = animationFrameHost.requestAnimationFrame(() => {
+            ranSynchronously = true;
+            scrollFrameScheduled = false;
+            pendingScrollFrameId = null;
+            renderWindow(false);
+        });
+        if (!ranSynchronously && scrollFrameScheduled) {
+            pendingScrollFrameId = frameId ?? null;
+        }
     };
 
     const dispose = () => {
@@ -163,6 +226,7 @@ export function createVirtualList(documentObject, options) {
             return;
         }
         disposed = true;
+        cancelPendingScrollFrame();
         if (externalSignal !== null) {
             externalSignal.removeEventListener("abort", onExternalAbort);
         }
@@ -171,6 +235,7 @@ export function createVirtualList(documentObject, options) {
             resizeObserver = null;
         }
         localController.abort();
+        renderedRowNodes.clear();
         items = [];
         visibleStartIndex = 0;
         visibleEndIndex = -1;
@@ -206,6 +271,7 @@ export function createVirtualList(documentObject, options) {
             if (disposed) {
                 return;
             }
+            cancelPendingScrollFrame();
             renderVersion += 1;
             renderWindow(true);
         },
@@ -214,6 +280,7 @@ export function createVirtualList(documentObject, options) {
             if (disposed || items.length === 0 || !Number.isFinite(index)) {
                 return;
             }
+            cancelPendingScrollFrame();
             const safeIndex = clampNumber(Math.floor(index), 0, items.length - 1);
             const viewportHeight = readViewportHeight();
             const currentScrollTop =
@@ -242,6 +309,7 @@ export function createVirtualList(documentObject, options) {
             if (disposed) {
                 return;
             }
+            cancelPendingScrollFrame();
             items = Array.isArray(nextItems) ? [...nextItems] : [];
             const maxScrollTop =
                 items.length === 0
@@ -315,4 +383,57 @@ function isAbortSignalLike(signal) {
         typeof signal.addEventListener === "function" &&
         typeof signal.removeEventListener === "function"
     );
+}
+
+/**
+ * Reconciles `viewport`'s child nodes against `desiredNodes`, preserving surviving DOM nodes in
+ * place via `insertBefore` when available and batching full rebuilds with a `DocumentFragment`.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} viewport Virtual list items container.
+ * @param {Array<Node>} desiredNodes Ordered visible row nodes.
+ * @param {boolean} fullRebuild True when cache was cleared (`setItems`, `refresh`, or first render).
+ */
+function reconcileViewportRows(documentObject, viewport, desiredNodes, fullRebuild) {
+    if (fullRebuild || viewport.childNodes.length === 0 || typeof viewport.insertBefore !== "function") {
+        const fragment = documentObject.createDocumentFragment();
+        for (const node of desiredNodes) {
+            fragment.appendChild(node);
+        }
+        viewport.replaceChildren(fragment);
+        return;
+    }
+
+    /** @type {Set<Node>} */
+    const desiredSet = new Set(desiredNodes);
+    for (const existing of [...viewport.childNodes]) {
+        if (!desiredSet.has(existing)) {
+            viewport.removeChild(existing);
+        }
+    }
+    for (let index = 0; index < desiredNodes.length; index += 1) {
+        const desiredNode = desiredNodes[index];
+        const currentAtIndex = viewport.childNodes[index] ?? null;
+        if (currentAtIndex === desiredNode) {
+            continue;
+        }
+        viewport.insertBefore(desiredNode, currentAtIndex);
+    }
+}
+
+/**
+ * Resolves the animation-frame scheduler host (`documentObject.defaultView` or `globalThis`).
+ * @param {Document} documentObject DOM document factory.
+ * @returns {{ cancelAnimationFrame?: (id: number) => void, requestAnimationFrame?: (callback: FrameRequestCallback) => number } | null}
+ */
+function resolveAnimationFrameHost(documentObject) {
+    const viewObject = /** @type {{ cancelAnimationFrame?: (id: number) => void, requestAnimationFrame?: (callback: FrameRequestCallback) => number } | null} */ (
+        documentObject?.defaultView ?? null
+    );
+    if (typeof viewObject?.requestAnimationFrame === "function") {
+        return viewObject;
+    }
+    if (typeof globalThis?.requestAnimationFrame === "function") {
+        return globalThis;
+    }
+    return null;
 }

@@ -29,6 +29,7 @@ export async function activate(context) {
     const ui = context.ui;
 
     let disposed = false;
+    let statusGeneration = 0;
     /** @type {SyncStatus | null} */
     let currentStatus = null;
     /** @type {HTMLButtonElement | null} */
@@ -123,6 +124,8 @@ export async function activate(context) {
     });
 
     const refreshStatus = async () => {
+        statusGeneration += 1;
+        const requestGeneration = statusGeneration;
         if (disposed || typeof transport.getSyncStatus !== "function") {
             currentStatus = null;
             syncAllIndicators();
@@ -131,14 +134,22 @@ export async function activate(context) {
         const capturedEpoch = getVaultEpoch();
         try {
             const nextStatus = await transport.getSyncStatus();
-            if (disposed || getVaultEpoch() !== capturedEpoch) {
+            if (
+                disposed ||
+                getVaultEpoch() !== capturedEpoch ||
+                requestGeneration !== statusGeneration
+            ) {
                 return null;
             }
             currentStatus = nextStatus;
             syncAllIndicators();
             return nextStatus;
         } catch (error) {
-            if (!disposed && getVaultEpoch() === capturedEpoch) {
+            if (
+                !disposed &&
+                getVaultEpoch() === capturedEpoch &&
+                requestGeneration === statusGeneration
+            ) {
                 void context.log?.warn?.("sync.status_fetch_failed", {
                     reason: formatSyncError(error, "Sync status unavailable."),
                 });
@@ -158,6 +169,7 @@ export async function activate(context) {
             return null;
         }
         const capturedEpoch = getVaultEpoch();
+        statusGeneration += 1;
         if (currentStatus) {
             currentStatus = { ...currentStatus, syncInProgress: true };
             syncAllIndicators();
@@ -279,6 +291,7 @@ export async function activate(context) {
     };
 
     subscribeEvent("core:sync:started", () => {
+        statusGeneration += 1;
         if (currentStatus) {
             currentStatus = { ...currentStatus, syncInProgress: true };
             syncAllIndicators();
@@ -296,9 +309,12 @@ export async function activate(context) {
     subscribeEvent("core:sync:conflicts_changed", () => {
         void refreshAll();
     });
-    subscribeEvent("core:config:changed", () => {
+    subscribeEvent("core:config:changed", (envelope) => {
+        if (!isRelevantSyncConfigChangeEvent(envelope)) {
+            return;
+        }
         void refreshStatus();
-        void settingsController.refresh();
+        void settingsController.refresh({ background: true });
     });
     subscribeEvent("vault:opened", () => {
         conflictController.resetForVaultChange();
@@ -311,6 +327,7 @@ export async function activate(context) {
         void settingsController.refresh();
     });
     subscribeEvent("core:vault:closed", () => {
+        statusGeneration += 1;
         currentStatus = null;
         conflictController.resetForVaultChange();
         syncAllIndicators();
@@ -345,6 +362,7 @@ export async function activate(context) {
             return;
         }
         disposed = true;
+        statusGeneration += 1;
         conflictController.dispose();
         settingsController.dispose();
         while (disposers.length > 0) {
@@ -364,4 +382,25 @@ export async function activate(context) {
 
     await refreshAll();
     return { dispose };
+}
+
+/**
+ * Returns true when a `core:config:changed` event may affect WebDAV sync configuration.
+ * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped config-changed payload.
+ * @returns {boolean}
+ */
+function isRelevantSyncConfigChangeEvent(envelope) {
+    const payload =
+        envelope && typeof envelope === "object" && envelope.event ? envelope.event : envelope;
+    if (!payload || typeof payload !== "object") {
+        return true;
+    }
+    const scope = payload.scope;
+    if (!scope || typeof scope !== "object") {
+        return true;
+    }
+    if (scope.kind === "module" && scope.name === "sync") {
+        return true;
+    }
+    return Array.isArray(payload.keys) && payload.keys.length === 0;
 }

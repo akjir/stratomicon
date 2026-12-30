@@ -15,8 +15,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { mountPluginHostView } from "../../frontend/plugin-host/file_views.js";
 import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
 import { buildRpcMethodTable } from "../../frontend/plugin-host/iframe_rpc_methods.js";
+import { mountNomPluginElement } from "../../frontend/plugin-host/nom_views.js";
 import { createSandboxPluginContext } from "../../frontend/plugin-host/sandbox_context.js";
 import {
     createSandboxThumbnailRpcHandler,
@@ -324,6 +326,7 @@ test("context.thumbnails resolves vault HEAD probes, preserves animation, delega
 
     // 7. bindImage supports trimAllThumbnailBindings() and visibility restoration.
     const image = doc.createElement("img");
+    doc.body.appendChild(image);
     let loadedCount = 0;
     const binding = thumbnails.bindImage(image, {
         lazy: false,
@@ -637,6 +640,7 @@ test("context.thumbnails.trimMemory trims only the owning plugin context and res
 
     const imageA = doc.createElement("img");
     const imageB = doc.createElement("img");
+    doc.body.append(imageA, imageB);
     let loadedA = 0;
     let loadedB = 0;
     const bindingA = pluginAThumbnails.bindImage(imageA, {
@@ -807,6 +811,7 @@ test("sandboxed context.thumbnails forwards cacheBustToken, trims active binding
     directResult.release();
 
     const image = doc.createElement("img");
+    doc.body.appendChild(image);
     let loadedCount = 0;
     const binding = sandboxContext.thumbnails.bindImage(image, {
         cacheBustToken: "rev-1",
@@ -1083,4 +1088,625 @@ test("sandbox thumbnail RPC validates cacheBustToken types and disposed contexts
         "bindImage after disposal must not attach visibilitychange listeners"
     );
     lateBinding.dispose();
+});
+
+test("bindImage with lazy:true defers detached images to IntersectionObserver in host and sandbox", async (t) => {
+    const doc = createMockDocument();
+    const observedHostEntries = [];
+    class FakeHostIntersectionObserver {
+        constructor(callback) {
+            this.callback = callback;
+            this.disconnected = false;
+            this.targets = [];
+            observedHostEntries.push(this);
+        }
+        observe(target) {
+            this.targets.push(target);
+        }
+        disconnect() {
+            this.disconnected = true;
+        }
+        trigger(isIntersecting) {
+            this.callback([{ isIntersecting }]);
+        }
+    }
+
+    let hostFetchCount = 0;
+    const hostGlobal = {
+        Blob,
+        IntersectionObserver: FakeHostIntersectionObserver,
+        URL,
+        atob: globalThis.atob,
+        document: doc,
+        async fetch() {
+            hostFetchCount += 1;
+            return {
+                headers: new Headers({
+                    "content-type": "image/png",
+                    etag: '"lazy-etag"',
+                    "x-stratomicon-thumbnail-animated": "false",
+                    "x-stratomicon-thumbnail-cache-hit": "true",
+                    "x-stratomicon-thumbnail-height": "64",
+                    "x-stratomicon-thumbnail-provider": "os:linux:glycin",
+                    "x-stratomicon-thumbnail-width": "64",
+                }),
+                ok: true,
+                status: 200,
+            };
+        },
+    };
+    const hostTransport = {
+        kind: "http",
+        resolveVaultThumbnailUrl: (size, path) =>
+            `http://127.0.0.1:3847/api/thumbnails/vault/${size}/${path}`,
+    };
+    const hostApi = createScopedPluginThumbnailsApi(
+        hostTransport,
+        { id: "app-images", origin: "core", permissions: ["file:read"] },
+        { globalObject: /** @type {any} */ (hostGlobal) }
+    );
+
+    const detachedImage = doc.createElement("img");
+    assert.equal(detachedImage.isConnected, false);
+    const hostBinding = hostApi.bindImage(detachedImage, {
+        lazy: true,
+        size: "md",
+        target: { kind: "vault", relativePath: "assets/deferred.png" },
+    });
+    t.after(() => hostBinding.dispose());
+    doc.body.appendChild(detachedImage);
+    await flushMicrotasks();
+
+    assert.equal(hostFetchCount, 0, "detached lazy image must not eagerly load before intersection");
+    assert.equal(observedHostEntries.length, 1, "IntersectionObserver must observe detached lazy image");
+    assert.ok(observedHostEntries[0].targets[0] === detachedImage);
+
+    observedHostEntries[0].trigger(true);
+    await flushMicrotasks();
+    assert.equal(hostFetchCount, 1, "lazy image must load once IntersectionObserver reports intersection");
+    assert.equal(observedHostEntries[0].disconnected, true);
+
+    // Sandbox parity: detached lazy:true image must also observe via IntersectionObserver instead of eager load.
+    const observedSandboxEntries = [];
+    class FakeSandboxIntersectionObserver {
+        constructor(callback) {
+            this.callback = callback;
+            this.targets = [];
+            observedSandboxEntries.push(this);
+        }
+        observe(target) {
+            this.targets.push(target);
+        }
+        disconnect() {}
+        trigger(isIntersecting) {
+            this.callback([{ isIntersecting }]);
+        }
+    }
+    let sandboxRpcCalls = 0;
+    const mountedCleanups = [];
+    t.after(() => {
+        for (const cleanup of [...mountedCleanups]) {
+            cleanup();
+        }
+    });
+    const { sandboxContext } = createSandboxPluginContext({
+        activeLocalOverlayServices: new Set(),
+        createWindowController: () => ({}),
+        documentObject: doc,
+        domAndTheme: { dom: {}, helpers: {}, theme: {} },
+        eventListeners: new Map(),
+        flushDirtyStateProviders: () => {},
+        initPayload: {
+            hasShellApi: false,
+            plugin: { id: "ext-lazy", origin: "external", permissions: ["file:read"] },
+        },
+        lifecycleSignal: new AbortController().signal,
+        mountedCleanups,
+        protocol: "plugin-bridge/1",
+        runtime: {
+            activeRestoreWorkspaceState: false,
+            activeSlotId: null,
+            activeSurface: "window",
+            activeTheme: "dark",
+            activeVaultEpoch: 1,
+            activeWindowController: null,
+            activeWindowId: "win-1",
+            activeWorkspaceId: 1,
+            disposed: false,
+            stateDirty: false,
+            stateSaveTimerId: null,
+        },
+        runtimeModules: {
+            createSandboxComponents: () => ({}),
+            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
+            createSandboxOverlayService: () => ({}),
+        },
+        async sendRpcRequest() {
+            sandboxRpcCalls += 1;
+            return {
+                animated: false,
+                bytesBase64: PNG_1X1_BASE64,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"sb-lazy"',
+                height: 64,
+                providerId: "os:linux:glycin",
+                sourceHeight: 64,
+                sourceWidth: 64,
+                status: "ready",
+                width: 64,
+            };
+        },
+        slotActionHandlers: [],
+        slotActivateHandlers: [],
+        stateProviders: [],
+        stateSaveDebounceMs: 100,
+        windowObject: {
+            Blob,
+            IntersectionObserver: FakeSandboxIntersectionObserver,
+            URL,
+            atob: globalThis.atob,
+            document: doc,
+        },
+        windowOpenEntityHandlers: [],
+        windowOpenVaultFileHandlers: [],
+    });
+
+    const detachedSandboxImage = doc.createElement("img");
+    const sandboxBinding = sandboxContext.thumbnails.bindImage(detachedSandboxImage, {
+        lazy: true,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/sb-lazy.png" },
+    });
+    t.after(() => sandboxBinding.dispose());
+    doc.body.appendChild(detachedSandboxImage);
+    await flushMicrotasks();
+
+    assert.equal(sandboxRpcCalls, 0, "sandbox detached lazy image must not eagerly invoke RPC");
+    assert.equal(observedSandboxEntries.length, 1);
+    observedSandboxEntries[0].trigger(true);
+    await flushMicrotasks();
+    assert.equal(sandboxRpcCalls, 1, "sandbox lazy image must invoke RPC once intersecting");
+});
+
+test("visibilitychange restores only connected visible bindings belonging to the target document", async (t) => {
+    const docA = createMockDocument();
+    const docB = createMockDocument();
+    const makeThumbnails = (documentObject) =>
+        createScopedPluginThumbnailsApi(
+            {
+                kind: "http",
+                resolveVaultThumbnailUrl: (size, path) =>
+                    `http://127.0.0.1:3847/api/thumbnails/vault/${size}/${path}`,
+            },
+            { id: "app-gallery", origin: "core", permissions: ["file:read"] },
+            {
+                globalObject: /** @type {any} */ ({
+                    Blob,
+                    URL,
+                    atob: globalThis.atob,
+                    document: documentObject,
+                    async fetch() {
+                        return {
+                            headers: new Headers({
+                                "content-type": "image/png",
+                                etag: '"vis-etag"',
+                                "x-stratomicon-thumbnail-animated": "false",
+                                "x-stratomicon-thumbnail-cache-hit": "true",
+                                "x-stratomicon-thumbnail-height": "64",
+                                "x-stratomicon-thumbnail-provider": "os:linux:glycin",
+                                "x-stratomicon-thumbnail-width": "64",
+                            }),
+                            ok: true,
+                            status: 200,
+                        };
+                    },
+                }),
+            }
+        );
+
+    const apiA = makeThumbnails(docA);
+    const apiB = makeThumbnails(docB);
+
+    const visibleImgA = docA.createElement("img");
+    docA.body.appendChild(visibleImgA);
+
+    const detachedImgA = docA.createElement("img");
+
+    const hiddenTile = docA.createElement("section");
+    hiddenTile.classList.add("is-hidden-tile");
+    const hiddenTileImgA = docA.createElement("img");
+    hiddenTile.appendChild(hiddenTileImgA);
+    docA.body.appendChild(hiddenTile);
+
+    const hiddenAttrWrap = docA.createElement("div");
+    hiddenAttrWrap.setAttribute("hidden", "");
+    const hiddenAttrImgA = docA.createElement("img");
+    hiddenAttrWrap.appendChild(hiddenAttrImgA);
+    docA.body.appendChild(hiddenAttrWrap);
+
+    const inertWrap = docA.createElement("div");
+    inertWrap.setAttribute("inert", "");
+    const inertImgA = docA.createElement("img");
+    inertWrap.appendChild(inertImgA);
+    docA.body.appendChild(inertWrap);
+
+    const visibleImgB = docB.createElement("img");
+    docB.body.appendChild(visibleImgB);
+
+    const loadCounts = {
+        detachedA: 0,
+        hiddenAttrA: 0,
+        hiddenTileA: 0,
+        inertA: 0,
+        visibleA: 0,
+        visibleB: 0,
+    };
+    const bindings = [
+        apiA.bindImage(visibleImgA, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.visibleA += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "a/visible.png" },
+        }),
+        apiA.bindImage(detachedImgA, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.detachedA += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "a/detached.png" },
+        }),
+        apiA.bindImage(hiddenTileImgA, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.hiddenTileA += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "a/hidden-tile.png" },
+        }),
+        apiA.bindImage(hiddenAttrImgA, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.hiddenAttrA += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "a/hidden-attr.png" },
+        }),
+        apiA.bindImage(inertImgA, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.inertA += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "a/inert.png" },
+        }),
+        apiB.bindImage(visibleImgB, {
+            lazy: false,
+            onLoaded: () => {
+                loadCounts.visibleB += 1;
+            },
+            size: "sm",
+            target: { kind: "vault", relativePath: "b/visible.png" },
+        }),
+    ];
+    t.after(() => {
+        for (const binding of bindings) {
+            binding.dispose();
+        }
+    });
+
+    await flushMicrotasks();
+    assert.deepEqual(loadCounts, {
+        detachedA: 1,
+        hiddenAttrA: 1,
+        hiddenTileA: 1,
+        inertA: 1,
+        visibleA: 1,
+        visibleB: 1,
+    });
+
+    trimAllThumbnailBindings();
+
+    // visibilitychange on docB must restore ONLY visibleImgB, never docA bindings.
+    docB.visibilityState = "visible";
+    docB.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(loadCounts.visibleB, 2);
+    assert.equal(loadCounts.visibleA, 1, "docB visibilitychange must not restore docA bindings");
+
+    // visibilitychange on docA must restore ONLY connected visibleImgA; skip detached/hidden/inert.
+    docA.visibilityState = "visible";
+    docA.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.deepEqual(loadCounts, {
+        detachedA: 1,
+        hiddenAttrA: 1,
+        hiddenTileA: 1,
+        inertA: 1,
+        visibleA: 2,
+        visibleB: 2,
+    });
+});
+
+test("createScopedPluginThumbnailsApi signal disposes bindings automatically on abort and nom_views/file_views teardown", async (t) => {
+    const doc = createMockDocument();
+    const makeGlobal = () => ({
+        Blob,
+        URL,
+        atob: globalThis.atob,
+        customElements: doc.customElements,
+        document: doc,
+        async fetch() {
+            return {
+                headers: new Headers({
+                    "content-type": "image/png",
+                    etag: '"sig-etag"',
+                    "x-stratomicon-thumbnail-animated": "false",
+                    "x-stratomicon-thumbnail-cache-hit": "true",
+                    "x-stratomicon-thumbnail-height": "64",
+                    "x-stratomicon-thumbnail-provider": "os:linux:glycin",
+                    "x-stratomicon-thumbnail-width": "64",
+                }),
+                ok: true,
+                status: 200,
+            };
+        },
+    });
+    const transport = {
+        kind: "http",
+        resolvePluginAssetUrl: (pluginId, assetPath) => `plugin://${pluginId}/${assetPath}`,
+        resolveVaultThumbnailUrl: (size, path) =>
+            `http://127.0.0.1:3847/api/thumbnails/vault/${size}/${path}`,
+    };
+
+    // 1. Direct AbortSignal disposal + post-abort no-op bindImage handle.
+    const abortController = new AbortController();
+    const api = createScopedPluginThumbnailsApi(
+        transport,
+        { id: "app-images", origin: "core", permissions: ["file:read"] },
+        { globalObject: /** @type {any} */ (makeGlobal()), signal: abortController.signal }
+    );
+    const img1 = doc.createElement("img");
+    doc.body.appendChild(img1);
+    api.bindImage(img1, {
+        lazy: false,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/one.png" },
+    });
+    await flushMicrotasks();
+    assert.ok(img1.src.includes("assets/one.png"));
+
+    abortController.abort();
+    assert.equal(img1.getAttribute("src"), null, "aborting signal must dispose active thumbnail bindings");
+
+    const imgAfterAbort = doc.createElement("img");
+    doc.body.appendChild(imgAfterAbort);
+    const noopHandle = api.bindImage(imgAfterAbort, {
+        lazy: false,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/after.png" },
+    });
+    await flushMicrotasks();
+    assert.equal(imgAfterAbort.getAttribute("src"), null, "bindImage after abort must return no-op handle");
+    noopHandle.dispose();
+
+    // 2. nom_views passes mountAbortController.signal so undisposed bindings clean up on unmount.
+    const nomContainer = doc.createElement("div");
+    doc.body.appendChild(nomContainer);
+    const nomImg = doc.createElement("img");
+    doc.body.appendChild(nomImg);
+    const nomGlobal = makeGlobal();
+    doc.registerCustomElement(
+        "test-thumb-block",
+        class TestThumbBlock {
+            setPluginContext(ctx) {
+                ctx.thumbnails.bindImage(nomImg, {
+                    lazy: false,
+                    size: "sm",
+                    target: { kind: "vault", relativePath: "assets/nom-block.png" },
+                });
+            }
+        }
+    );
+    const nomHandle = await mountNomPluginElement(
+        nomContainer,
+        {
+            handler: {
+                appliesTo: ["note"],
+                directive: "test::img",
+                priority: 100,
+                tagName: "test-thumb-block",
+            },
+            matchedWildcard: false,
+            plugin: {
+                active: true,
+                enabled: true,
+                id: "app-test-nom-thumb",
+                origin: "core",
+                permissions: ["file:read"],
+                status: "active",
+                ui: { entry: "ui/nom.js", styles: null, tagName: "test-thumb-block" },
+            },
+        },
+        { block: null, detail: null, diagnostics: [], file: null, isEditing: false, readOnly: true },
+        {
+            globalObject: /** @type {any} */ (nomGlobal),
+            importModule: async () => ({}),
+            transport: /** @type {any} */ (transport),
+        }
+    );
+    assert.ok(nomHandle !== null);
+    t.after(() => nomHandle.dispose());
+    await flushMicrotasks();
+    assert.ok(nomImg.src.includes("assets/nom-block.png"));
+    nomHandle.dispose();
+    assert.equal(nomImg.getAttribute("src"), null, "nom_views dispose must abort and dispose thumbnail bindings");
+
+    // 3. file_views passes mountAbortController.signal so undisposed bindings clean up on unmount.
+    const fileContainer = doc.createElement("div");
+    doc.body.appendChild(fileContainer);
+    const fileImg = doc.createElement("img");
+    doc.body.appendChild(fileImg);
+    const fileGlobal = makeGlobal();
+    doc.registerCustomElement(
+        "test-thumb-viewer",
+        class TestThumbViewer {
+            setPluginContext(ctx) {
+                ctx.thumbnails.bindImage(fileImg, {
+                    lazy: false,
+                    size: "sm",
+                    target: { kind: "vault", relativePath: "assets/file-view.png" },
+                });
+            }
+        }
+    );
+    const fileHandle = await mountPluginHostView(
+        fileContainer,
+        {
+            fileName: "sample.bin",
+            handler: { extensions: ["bin"], mimeTypes: [], mode: "view", priority: 100 },
+            hasWasm: false,
+            kind: "plugin_handled",
+            pluginId: "app-test-file-thumb",
+            relativePath: "assets/sample.bin",
+            sizeBytes: 12,
+            syncRules: null,
+            uiEntry: "ui/viewer.js",
+            uiStyles: null,
+            uiTagName: "test-thumb-viewer",
+            wasmEnabled: false,
+        },
+        {
+            globalObject: /** @type {any} */ (fileGlobal),
+            importModule: async () => ({}),
+            plugin: {
+                active: true,
+                enabled: true,
+                id: "app-test-file-thumb",
+                origin: "core",
+                permissions: ["file:read"],
+                status: "active",
+                ui: { entry: "ui/viewer.js", styles: null, tagName: "test-thumb-viewer" },
+            },
+            transport: /** @type {any} */ (transport),
+        }
+    );
+    t.after(() => fileHandle.dispose());
+    await flushMicrotasks();
+    assert.ok(fileImg.src.includes("assets/file-view.png"));
+    fileHandle.dispose();
+    assert.equal(fileImg.getAttribute("src"), null, "file_views dispose must abort and dispose thumbnail bindings");
+});
+
+test("createScopedPluginThumbnailsApi.request composes lifecycleSignal with requestSignal and avoids Blob URL leaks on abort", async () => {
+    const lifecycleAbort = new AbortController();
+    const requestAbort = new AbortController();
+    const createdUrls = [];
+    const revokedUrls = [];
+    let blobSeq = 0;
+    /** @type {AbortSignal | null} */
+    let observedFetchSignal = null;
+    /** @type {((value: any) => void) | null} */
+    let resolveVaultRpc = null;
+    const fakeGlobal = {
+        Blob: class FakeBlob {
+            constructor(parts, options) {
+                this.parts = parts;
+                this.type = options?.type ?? "";
+            }
+        },
+        URL: {
+            createObjectURL() {
+                blobSeq += 1;
+                const url = `blob:test-composed-${blobSeq}`;
+                createdUrls.push(url);
+                return url;
+            },
+            revokeObjectURL(url) {
+                revokedUrls.push(url);
+            },
+        },
+        fetch(_url, init) {
+            observedFetchSignal = init?.signal ?? null;
+            return new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener(
+                    "abort",
+                    () => reject(new DOMException("aborted", "AbortError")),
+                    { once: true }
+                );
+            });
+        },
+    };
+
+    // 1. RPC fallback path: aborting lifecycleSignal while caller supplied requestSignal rejects and leaks zero Blob URLs.
+    const rpcTransport = {
+        kind: "tauri",
+        pluginGetVaultThumbnail() {
+            return new Promise((resolve) => {
+                resolveVaultRpc = resolve;
+            });
+        },
+    };
+    const rpcApi = createScopedPluginThumbnailsApi(
+        /** @type {any} */ (rpcTransport),
+        { id: "app-test-abort", origin: "core", permissions: ["file:read"] },
+        { globalObject: /** @type {any} */ (fakeGlobal), signal: lifecycleAbort.signal }
+    );
+
+    const pendingRpc = rpcApi.request({
+        signal: requestAbort.signal,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/photo.png" },
+    });
+    assert.ok(typeof resolveVaultRpc === "function");
+    lifecycleAbort.abort();
+    resolveVaultRpc({
+        animated: false,
+        bytesBase64: "iVBORw0KGgo=",
+        cacheHit: false,
+        contentType: "image/png",
+        etag: '"etag-1"',
+        height: 64,
+        providerId: "os",
+        status: "ready",
+        width: 64,
+    });
+    await assert.rejects(pendingRpc, (error) => error?.code === "aborted");
+    assert.equal(
+        createdUrls.length - revokedUrls.length,
+        0,
+        "lifecycle abort during in-flight RPC thumbnail resolution must not leak any Blob URL"
+    );
+
+    // 2. HEAD probe path: lifecycleSignal aborts the composed fetch signal even when requestSignal stays live.
+    const headLifecycleAbort = new AbortController();
+    const headRequestAbort = new AbortController();
+    const headTransport = {
+        kind: "http",
+        resolveVaultThumbnailUrl(size, path) {
+            return `http://127.0.0.1:43123/api/thumbnails/vault/${size}/${path}`;
+        },
+    };
+    const headApi = createScopedPluginThumbnailsApi(
+        /** @type {any} */ (headTransport),
+        { id: "app-test-abort-head", origin: "core", permissions: ["file:read"] },
+        { globalObject: /** @type {any} */ (fakeGlobal), signal: headLifecycleAbort.signal }
+    );
+    const pendingHead = headApi.request({
+        signal: headRequestAbort.signal,
+        size: "sm",
+        target: { kind: "vault", relativePath: "assets/photo.png" },
+    });
+    assert.ok(observedFetchSignal !== null);
+    assert.equal(observedFetchSignal.aborted, false);
+    headLifecycleAbort.abort();
+    assert.equal(
+        observedFetchSignal.aborted,
+        true,
+        "composed HEAD fetch signal must abort immediately when lifecycleSignal aborts"
+    );
+    await assert.rejects(pendingHead, (error) => error?.name === "AbortError" || error?.code === "aborted");
 });

@@ -4,14 +4,10 @@
 //! Disposable desktop OS window position, size, and startup state (`normal`, `maximized`,
 //! `minimized`) persistence with multi-monitor clamping and Windows sentinel protection.
 
-#[cfg(any(test, not(target_os = "android")))]
-use std::fs::Metadata;
 use std::fs::{self, OpenOptions};
 use std::io::{Error as IoError, ErrorKind, Read, Write};
 #[cfg(all(unix, any(test, not(target_os = "android"))))]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +17,9 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(any(test, not(target_os = "android")))]
+use crate::fs_open_flags::{apply_nofollow_nonblock_open_flags, is_symlink_or_reparse_point};
 
 /// Canonical filename for disposable device-local desktop window geometry and startup state.
 #[cfg(any(test, not(target_os = "android")))]
@@ -70,46 +69,6 @@ const MIN_VISIBLE_VERTICAL_OVERLAP_PX: i64 = 40;
 /// Grace window in milliseconds suppressing passive OS move/resize noise during startup restoration.
 #[cfg(any(test, not(target_os = "android")))]
 const STARTUP_RESTORE_GRACE_MS: u64 = 450;
-
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "arm", target_arch = "aarch64"),
-    any(test, not(target_os = "android"))
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
-
-/// Linux/Android `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(target_arch = "x86", target_arch = "x86_64"),
-    any(test, not(target_os = "android"))
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
-
-/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
-#[cfg(all(
-    unix,
-    any(test, not(target_os = "android")),
-    not(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "x86_64"
-        )
-    ))
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
-
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
-#[cfg(windows)]
-const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Base exponential backoff delay in milliseconds between Windows atomic rename retries.
 #[cfg(any(test, windows))]
@@ -689,20 +648,6 @@ fn is_retryable_windows_rename_error(error: &IoError) -> bool {
     error.kind() == ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
 }
 
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-#[cfg(any(test, not(target_os = "android")))]
-fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
 /// Serializes and atomically writes `state` to `path` via a sibling temporary file.
 ///
 /// # Errors
@@ -729,12 +674,7 @@ fn read_window_state_file(path: &Path) -> Option<PersistedWindowState> {
 
     let mut open_options = OpenOptions::new();
     open_options.read(true);
-    #[cfg(unix)]
-    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
-        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
-    }
-    #[cfg(windows)]
-    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    apply_nofollow_nonblock_open_flags(&mut open_options);
 
     let file = open_options.open(path).ok()?;
     let open_metadata = file.metadata().ok()?;
@@ -1415,11 +1355,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn read_window_state_file_must_not_hang_on_concurrent_fifo_swap() {
-        use std::os::unix::fs::OpenOptionsExt;
         use std::process::Command;
         use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
         use std::sync::Arc;
         use std::thread;
+
+        use crate::fs_open_flags::apply_nonblock_open_flags;
 
         let temp_dir = unique_temp_dir("toctou-fifo");
         fs::create_dir_all(&temp_dir).expect("create temp dir");
@@ -1504,11 +1445,10 @@ mod tests {
         swapper.join().expect("join swapper thread");
         if hung {
             // Wake any reader blocked in open(O_RDONLY) without blocking this thread if already exited.
-            const LINUX_O_NONBLOCK: i32 = 0x800;
-            let _ = OpenOptions::new()
-                .write(true)
-                .custom_flags(LINUX_O_NONBLOCK)
-                .open(&fifo_anchor);
+            let mut wake_options = OpenOptions::new();
+            wake_options.write(true);
+            apply_nonblock_open_flags(&mut wake_options);
+            let _ = wake_options.open(&fifo_anchor);
         }
         reader.join().expect("join reader thread");
         let _ = fs::remove_dir_all(&temp_dir);

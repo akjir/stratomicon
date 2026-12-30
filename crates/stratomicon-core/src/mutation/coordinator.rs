@@ -128,7 +128,7 @@ impl<'a> MutationCoordinator<'a, OptimisticRevisionGuard, VaultIndexHealthObserv
     }
 }
 
-impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
+impl<'a, R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'a, R, H> {
     /// Borrows the encapsulated [`FileStore`] for read-only routing and identity checks prior to dispatch.
     #[must_use]
     pub(super) const fn files(&self) -> &FileStore {
@@ -163,6 +163,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
     #[must_use]
     pub(super) const fn origin(&self) -> MutationOrigin {
         self.origin
+    }
+
+    /// Borrows the compiled [`CompiledRegistry`] active for this coordinator.
+    #[must_use]
+    pub(super) const fn rulesets(&self) -> &'a CompiledRegistry {
+        self.rulesets
     }
 
     /// Executes Stages 1 and 2 only (Prepare/Validate -> Revision Check) without invoking Stage 3
@@ -313,39 +319,76 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             };
 
         // Stage 3: Persist via FileStore (authoritative commit point).
-        let persisted = match persist(self.files, prepared.payload) {
-            Ok(persisted) => persisted,
-            Err(stage3_error) => {
-                self.index_observer
-                    .on_disk_commit_aborted(self.index.health_tracker_mut(), pending_token);
-                let mut sink = EventLogSink::new(
-                    self.events,
-                    self.logger,
-                    self.vault_epoch,
-                    self.origin.event_source(),
-                );
-                log_mutation_stage_failure(
-                    &mut sink,
-                    &MutationStageFailure {
-                        error: &stage3_error,
-                        event_name: "mutation.persist_failed",
+        let (committed_to_disk, persisted_payload, resulting_revision) =
+            match persist(self.files, prepared.payload) {
+                Ok(PersistedStage::Completed {
+                    committed_to_disk,
+                    payload,
+                    resulting_revision,
+                }) => (committed_to_disk, payload, resulting_revision),
+                Ok(PersistedStage::AbortedWithDirtyLeftovers(stage3_error)) => {
+                    let changed = self.index_observer.on_index_update_failed(
+                        self.index.health_tracker_mut(),
                         kind,
-                        level: LogLevel::Error,
-                        origin: self.origin,
-                        stage: "persist",
-                        target_path: Some(&prepared.target_path),
-                    },
-                );
-                return Err(stage3_error);
-            }
-        };
-        if persisted.committed_to_disk {
+                        &prepared.target_path,
+                        pending_token,
+                        &stage3_error,
+                    );
+                    self.index.sync_read_pool_state();
+                    let mut sink = EventLogSink::new(
+                        self.events,
+                        self.logger,
+                        self.vault_epoch,
+                        self.origin.event_source(),
+                    );
+                    log_mutation_stage_failure(
+                        &mut sink,
+                        &MutationStageFailure {
+                            error: &stage3_error,
+                            event_name: "mutation.persist_failed",
+                            kind,
+                            level: LogLevel::Error,
+                            origin: self.origin,
+                            stage: "persist",
+                            target_path: Some(&prepared.target_path),
+                        },
+                    );
+                    if let Some(health) = changed {
+                        sink.emit(CoreEvent::IndexHealthChanged { health });
+                    }
+                    return Err(stage3_error);
+                }
+                Err(stage3_error) => {
+                    self.index_observer
+                        .on_disk_commit_aborted(self.index.health_tracker_mut(), pending_token);
+                    let mut sink = EventLogSink::new(
+                        self.events,
+                        self.logger,
+                        self.vault_epoch,
+                        self.origin.event_source(),
+                    );
+                    log_mutation_stage_failure(
+                        &mut sink,
+                        &MutationStageFailure {
+                            error: &stage3_error,
+                            event_name: "mutation.persist_failed",
+                            kind,
+                            level: LogLevel::Error,
+                            origin: self.origin,
+                            stage: "persist",
+                            target_path: Some(&prepared.target_path),
+                        },
+                    );
+                    return Err(stage3_error);
+                }
+            };
+        if committed_to_disk {
             self.index_observer
                 .on_disk_committed(kind, &prepared.target_path);
         }
 
         // Post-Stage-3 local version history capture (strictly fault-isolated from disk commit).
-        let (captured_history_entry_id, history_capture_error) = if persisted.committed_to_disk {
+        let (captured_history_entry_id, history_capture_error) = if committed_to_disk {
             if let Some(capture) = prepared.history_capture {
                 let capture_input = HistoryCaptureInput {
                     bytes: capture.bytes,
@@ -355,7 +398,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     origin: self.origin.history_origin(),
                     path: capture.path,
                     previous_revision: capture.previous_revision,
-                    resulting_revision: persisted.resulting_revision,
+                    resulting_revision,
                 };
                 match self.history.record_snapshot_at(
                     capture_input,
@@ -375,7 +418,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
         // Stage 4: Update SQLite via IndexService (never masks a committed Stage 3 disk write).
         let (mut output, health_change, stage4_error) =
-            match update_index(self.files, self.index, self.rulesets, persisted.payload) {
+            match update_index(self.files, self.index, self.rulesets, persisted_payload) {
                 Stage4Outcome::Synced(output) => {
                     let changed = if kind == MutationKind::ExternalReconciliation {
                         let heal_scope = prepared

@@ -349,7 +349,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
 
     let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
-    fs::write(temp.join("app-pdf-0.16.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
+    fs::write(temp.join("app-pdf-0.17.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -360,7 +360,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "app-pdf");
-    assert_eq!(list[0].version, "0.16.0");
+    assert_eq!(list[0].version, "0.17.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);
@@ -388,7 +388,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
             .inspect_wasm_plugin_info("app-pdf")
             .expect("wasm info must execute from .nomp archive");
         assert_eq!(info.plugin_id, "app-pdf");
-        assert_eq!(info.version, "0.11.0");
+        assert_eq!(info.version, "0.12.0");
         assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
         let minimal_pdf = b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\ntrailer << >>\n%%EOF\n";
         let response = registry
@@ -2306,23 +2306,16 @@ fn apply_staged_external_plugins_cannot_overwrite_core_or_exceed_registry_cap() 
         .expect("load core app-docs");
     assert!(registry.is_core_plugin("app-docs"));
 
-    registry.apply_staged_external_plugins(staged);
-    assert!(
-        registry.is_core_plugin("app-docs"),
-        "staged external plugins must never overwrite a loaded Core plugin"
-    );
-
-    // Also verify explicit typed error from try_apply_staged_external_plugins.
-    let fresh_for_stage = PluginRegistry::new(PluginTrustPolicy::new());
-    let staged_duplicate = fresh_for_stage
-        .prepare_external_plugins_reload(&ext_dir)
-        .expect("stage external for typed error");
     assert!(
         matches!(
-            registry.try_apply_staged_external_plugins(staged_duplicate),
+            registry.try_apply_staged_external_plugins(staged),
             Err(PluginError::DuplicatePluginId)
         ),
         "try_apply_staged_external_plugins must return DuplicatePluginId on Core collision"
+    );
+    assert!(
+        registry.is_core_plugin("app-docs"),
+        "staged external plugins must never overwrite a loaded Core plugin"
     );
 
     // 2. Staged external entry must never hijack an excluded Core plugin ID.
@@ -2338,7 +2331,13 @@ fn apply_staged_external_plugins_cannot_overwrite_core_or_exceed_registry_cap() 
     excluded_registry
         .load_core_plugins_dir_excluding(&repo_core_dir, &[EXCLUDE_REQUIRED_CORE_PLUGINS])
         .expect("load excluded core");
-    excluded_registry.apply_staged_external_plugins(staged_for_excluded);
+    assert!(
+        matches!(
+            excluded_registry.try_apply_staged_external_plugins(staged_for_excluded),
+            Err(PluginError::DuplicatePluginId)
+        ),
+        "staged external plugins must reject an excluded Core ID"
+    );
     assert!(
         !excluded_registry.contains_plugin("app-docs"),
         "staged external plugins must not register an excluded Core ID"
@@ -2358,22 +2357,17 @@ fn apply_staged_external_plugins_cannot_overwrite_core_or_exceed_registry_cap() 
             .register_plugin(manifest, PluginOrigin::Core, None, None)
             .expect("register core up to cap");
     }
-    capped_registry.apply_staged_external_plugins(staged_one);
-    assert_eq!(
-        capped_registry.list_plugins().len(),
-        MAX_REGISTERED_PLUGINS,
-        "apply_staged_external_plugins must never exceed MAX_REGISTERED_PLUGINS"
-    );
-    let another_registry = PluginRegistry::new(PluginTrustPolicy::new());
-    let staged_over_cap = another_registry
-        .prepare_external_plugins_reload(&ext_dir)
-        .expect("stage external for cap test");
     assert!(
         matches!(
-            capped_registry.try_apply_staged_external_plugins(staged_over_cap),
+            capped_registry.try_apply_staged_external_plugins(staged_one),
             Err(PluginError::RegistryLimitExceeded { .. })
         ),
         "try_apply_staged_external_plugins must return RegistryLimitExceeded above cap"
+    );
+    assert_eq!(
+        capped_registry.list_plugins().len(),
+        MAX_REGISTERED_PLUGINS,
+        "try_apply_staged_external_plugins must never exceed MAX_REGISTERED_PLUGINS"
     );
 
     let _ = fs::remove_dir_all(&ext_dir);

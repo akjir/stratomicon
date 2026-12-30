@@ -413,7 +413,17 @@ pub(crate) fn is_entry_active(
     entry: &RegisteredPlugin,
 ) -> bool {
     let mut visiting = [""; MAX_REGISTERED_PLUGINS];
-    is_entry_active_dfs(plugins, policy, entry, &mut visiting, 0)
+    let mut verified = [""; MAX_REGISTERED_PLUGINS];
+    let mut verified_len: usize = 0;
+    is_entry_active_dfs(
+        plugins,
+        policy,
+        entry,
+        &mut visiting,
+        0,
+        &mut verified,
+        &mut verified_len,
+    )
 }
 
 /// Returns deterministic dependency-aware descriptors for all registered plugins.
@@ -870,21 +880,31 @@ fn find_winning_file_handler<'a>(
     best_match
 }
 
-/// Evaluates effective activity for `entry` with a fixed-capacity cycle guard (`0` heap allocations).
+/// Evaluates effective activity for `entry` with a fixed-capacity cycle guard and verified-node
+/// memoization buffer (`0` heap allocations, `O(V + E)` on diamond dependency DAGs).
 fn is_entry_active_dfs<'a>(
     plugins: &'a BTreeMap<String, RegisteredPlugin>,
     policy: &PluginTrustPolicy,
     entry: &'a RegisteredPlugin,
     visiting: &mut [&'a str; MAX_REGISTERED_PLUGINS],
     depth: usize,
+    verified: &mut [&'a str; MAX_REGISTERED_PLUGINS],
+    verified_len: &mut usize,
 ) -> bool {
+    let plugin_id = entry.manifest.id.as_str();
+    if verified[..*verified_len].contains(&plugin_id) {
+        return true;
+    }
     if !evaluate_plugin_lifecycle(policy, entry).active {
         return false;
     }
     if entry.manifest.requires.is_empty() {
+        if *verified_len < verified.len() {
+            verified[*verified_len] = plugin_id;
+            *verified_len += 1;
+        }
         return true;
     }
-    let plugin_id = entry.manifest.id.as_str();
     if depth >= visiting.len() || visiting[..depth].contains(&plugin_id) {
         return false;
     }
@@ -893,9 +913,21 @@ fn is_entry_active_dfs<'a>(
         let Some(dependency) = plugins.get(dependency_id.as_str()) else {
             return false;
         };
-        if !is_entry_active_dfs(plugins, policy, dependency, visiting, depth + 1) {
+        if !is_entry_active_dfs(
+            plugins,
+            policy,
+            dependency,
+            visiting,
+            depth + 1,
+            verified,
+            verified_len,
+        ) {
             return false;
         }
+    }
+    if *verified_len < verified.len() {
+        verified[*verified_len] = plugin_id;
+        *verified_len += 1;
     }
     true
 }
@@ -1073,5 +1105,114 @@ fn select_higher_thumbnail_provider<'a>(
         candidate
     } else {
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::manifest::types::{PluginManifest, PluginOrigin};
+    use crate::package::directory::PluginPackageSource;
+    use crate::registry::types::{RegisteredPlugin, RegisteredPluginInit};
+    use crate::security::PluginTrustPolicy;
+
+    use super::*;
+
+    fn synthetic_plugin(id: &str, entity_id: &str, requires: Vec<String>) -> RegisteredPlugin {
+        let manifest = PluginManifest {
+            block_handlers: Vec::new(),
+            config_modules: Vec::new(),
+            config_sections: Vec::new(),
+            description: String::new(),
+            entity_handlers: Vec::new(),
+            entity_id: entity_id.to_owned(),
+            file_handlers: Vec::new(),
+            id: id.to_owned(),
+            link_handlers: Vec::new(),
+            name: id.to_owned(),
+            origin: PluginOrigin::Core,
+            permissions: Vec::new(),
+            plugin_spec: "0.4.0".to_owned(),
+            required: false,
+            requires,
+            rulesets: Vec::new(),
+            sync: None,
+            thumbnail_providers: Vec::new(),
+            ui: None,
+            ui_slots: Vec::new(),
+            vault_seeds: Vec::new(),
+            version: "0.1.0".to_owned(),
+            views: Vec::new(),
+            wasm: None,
+        };
+        RegisteredPlugin::new(RegisteredPluginInit {
+            declarative_view_diagnostics: Vec::new(),
+            declarative_views: Vec::new(),
+            hash_summary: None,
+            inline_wasm_bytes: None,
+            manifest,
+            origin: PluginOrigin::Core,
+            package_source: PluginPackageSource::Inline,
+            whitelist_verified: false,
+        })
+    }
+
+    #[test]
+    fn is_entry_active_handles_30_layer_diamond_dag_in_linear_time_and_detects_disabled_and_cycles()
+    {
+        let mut plugins = BTreeMap::new();
+        for layer in 0..30_usize {
+            let requires = if layer == 0 {
+                Vec::new()
+            } else {
+                vec![
+                    format!("diam-{:02}-a", layer - 1),
+                    format!("diam-{:02}-b", layer - 1),
+                ]
+            };
+            for suffix in ['a', 'b'] {
+                let id = format!("diam-{layer:02}-{suffix}");
+                let entity_id = format!("7dIaM{layer:02}{suffix}00");
+                plugins.insert(
+                    id.clone(),
+                    synthetic_plugin(&id, &entity_id, requires.clone()),
+                );
+            }
+        }
+        assert_eq!(plugins.len(), 60);
+
+        let mut policy = PluginTrustPolicy::new();
+        let top_a = plugins.get("diam-29-a").expect("top layer plugin");
+        assert!(
+            is_entry_active(&plugins, &policy, top_a),
+            "30-layer diamond DAG must resolve active in O(V + E)"
+        );
+        let active_set = evaluate_effective_active_set(&plugins, &policy);
+        assert_eq!(active_set.len(), 60);
+
+        // Disabling one bottom-layer dependency must deactivate the top layer immediately.
+        policy.set_plugin_enabled("diam-00-b", false);
+        assert!(
+            !is_entry_active(&plugins, &policy, top_a),
+            "disabled bottom dependency must propagate to top of diamond DAG"
+        );
+        let remaining_active = evaluate_effective_active_set(&plugins, &policy);
+        assert!(remaining_active.contains("diam-00-a"));
+        assert!(!remaining_active.contains("diam-29-a"));
+
+        // Re-enable bottom leaf and inject a back-edge cycle: cycle must resolve inactive safely.
+        policy.set_plugin_enabled("diam-00-b", true);
+        plugins
+            .get_mut("diam-00-a")
+            .expect("bottom leaf")
+            .manifest
+            .requires
+            .push("diam-29-a".to_owned());
+        let top_a_cyclic = plugins.get("diam-29-a").expect("top layer plugin");
+        assert!(
+            !is_entry_active(&plugins, &policy, top_a_cyclic),
+            "cyclic diamond dependency must resolve inactive"
+        );
     }
 }

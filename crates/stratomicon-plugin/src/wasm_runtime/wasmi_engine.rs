@@ -553,7 +553,8 @@ fn map_wasmi_trap(error: &wasmi::Error) -> PluginError {
     }
 }
 
-/// Reads a packed `(ptr << 32) | len` output buffer from guest linear memory.
+/// Reads a packed `(ptr << 32) | len` output buffer from guest linear memory, validating linear
+/// memory bounds before allocating the owned output [`Vec`].
 fn read_packed_guest_output(
     store: &Store<SandboxStoreState>,
     memory: Memory,
@@ -576,14 +577,19 @@ fn read_packed_guest_output(
         });
     }
 
-    let mut output_bytes = vec![0_u8; output_length];
-    memory
-        .read(store, output_pointer, &mut output_bytes)
-        .map_err(|_| PluginError::WasmExecutionFailed {
+    let output_end = output_pointer.checked_add(output_length).ok_or_else(|| {
+        PluginError::WasmExecutionFailed {
+            reason: "guest output buffer out of linear memory bounds".into(),
+        }
+    })?;
+    let slice = memory
+        .data(store)
+        .get(output_pointer..output_end)
+        .ok_or_else(|| PluginError::WasmExecutionFailed {
             reason: "guest output buffer out of linear memory bounds".into(),
         })?;
 
-    Ok(output_bytes)
+    Ok(slice.to_vec())
 }
 
 /// Scans one raw WASM Element section (`id = 9`), bounding segment count and cumulative items
@@ -1604,7 +1610,7 @@ mod tests {
             .plugin_info(&key, &mut || Ok(wasm_bytes.clone()), &limits)
             .expect("plugin_info must succeed");
         assert_eq!(info.plugin_id, "app-pdf");
-        assert_eq!(info.version, "0.11.0");
+        assert_eq!(info.version, "0.12.0");
         assert_eq!(
             info.commands,
             vec!["inspect_pdf".to_owned(), "plan_pdf_transform".to_owned()]
@@ -1827,5 +1833,59 @@ mod tests {
             0x00,
         ])
         .is_err());
+    }
+
+    #[test]
+    fn read_packed_guest_output_rejects_out_of_bounds_one_page_guest_before_allocating() {
+        let limits = WasmSandboxLimits::default();
+        let claimed_length = u64::try_from(limits.max_output_bytes).expect("max_output fits u64");
+        assert!(
+            claimed_length > 65_536,
+            "default max_output_bytes must exceed one 64 KiB WASM page"
+        );
+
+        let mut module = WASM_BINARY_HEADER.to_vec();
+        // Type section: () -> i64.
+        push_wasm_section(&mut module, 1, &[0x01, 0x60, 0x00, 0x01, 0x7E]);
+        // Function section: 1 function of type 0.
+        push_wasm_section(&mut module, 3, &[0x01, 0x00]);
+        // Memory section: 1 page (64 KiB).
+        push_wasm_section(&mut module, 5, &[0x01, 0x00, 0x01]);
+        // Export section: memory and stratomicon_plugin_info.
+        let mut export_section = vec![0x02];
+        export_section.push(u8::try_from(GUEST_MEMORY_EXPORT.len()).expect("memory export len"));
+        export_section.extend_from_slice(GUEST_MEMORY_EXPORT.as_bytes());
+        export_section.extend_from_slice(&[0x02, 0x00]);
+        export_section.push(u8::try_from(GUEST_PLUGIN_INFO_EXPORT.len()).expect("info export len"));
+        export_section.extend_from_slice(GUEST_PLUGIN_INFO_EXPORT.as_bytes());
+        export_section.extend_from_slice(&[0x00, 0x00]);
+        push_wasm_section(&mut module, 7, &export_section);
+
+        // Body returns (16 << 32) | limits.max_output_bytes against a 1-page memory.
+        let packed_bits = (16_u64 << 32) | claimed_length;
+        let mut body = vec![0x00, 0x42];
+        push_i64_sleb128(&mut body, i64::from_ne_bytes(packed_bits.to_ne_bytes()));
+        body.push(0x0B);
+        let mut code_section = vec![0x01];
+        push_uleb128(
+            &mut code_section,
+            u32::try_from(body.len()).expect("body len fits u32"),
+        );
+        code_section.extend_from_slice(&body);
+        push_wasm_section(&mut module, 10, &code_section);
+
+        let engine = WasmiEngine::new();
+        let key = WasmModuleCacheKey::from_inline(Some("oob-output"), &module);
+        let error = engine
+            .plugin_info(&key, &mut || Ok(module.clone()), &limits)
+            .expect_err("1-page guest claiming max_output_bytes must fail out of bounds");
+        assert!(
+            matches!(
+                &error,
+                PluginError::WasmExecutionFailed { reason }
+                    if reason.contains("out of linear memory bounds")
+            ),
+            "expected out-of-bounds WasmExecutionFailed, got {error:?}"
+        );
     }
 }

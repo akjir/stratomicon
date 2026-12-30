@@ -31,7 +31,7 @@ import {
 } from "./inline_edit_session.js";
 import {
     allocateBase62BlockId,
-    findBlockRule,
+    findBlockRuleForEntityNode,
     findBlockRulesForEntityNode,
     formatDirectiveLabel,
     getEntityAliases,
@@ -98,7 +98,7 @@ export async function handleDisplayAddBlock(
         );
         return;
     }
-    const blockRule = resolveBlockRuleForEntity(
+    const blockRule = findBlockRuleForEntityNode(
         runtime.state.activeSchema,
         draft.entity,
         blockDirective
@@ -732,22 +732,4 @@ function resolveAnchorBlockIndex(blocks, anchorBlockId, fallbackIndex) {
         return fallbackIndex;
     }
     return -1;
-}
-
-/**
- * Resolves the compiled `BlockRule` for `blockDirective` inside `entity`, supporting template
- * entities targeting another entity directive.
- * @param {ActiveSchema | null | undefined} schema Active compiled ruleset schema.
- * @param {NomEntity} entity Active root entity AST node.
- * @param {string} blockDirective Target block directive.
- * @returns {BlockRule | null}
- */
-function resolveBlockRuleForEntity(schema, entity, blockDirective) {
-    const allowedRules = findBlockRulesForEntityNode(schema, entity);
-    for (const rule of allowedRules) {
-        if (rule.directive === blockDirective) {
-            return rule;
-        }
-    }
-    return findBlockRule(schema, entity.directive, blockDirective);
 }

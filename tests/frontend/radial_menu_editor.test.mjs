@@ -12,9 +12,16 @@ import {
 import { createShellActionRegistry } from "../../frontend/shell/action_registry.js";
 import { createShellContextMenuHost } from "../../frontend/shell/context_menu_host.js";
 import { createShellApiForPlugin } from "../../frontend/shell/plugin_api.js";
+import { queryShellElements } from "../../frontend/shell/dom.js";
 import { normalizeContextMenusSnapshot } from "../../frontend/transport/norm_config_plugins.js";
 import { createRadialMenuEditorController } from "../../frontend/views/radial_menu_editor.js";
-import { createMockDocument, createMockGlobalObject, waitForCondition } from "./helpers/mock_dom.mjs";
+import { createShellSettingsController } from "../../frontend/views/settings.js";
+import {
+    createMockDocument,
+    createMockDocumentFromIndexHtml,
+    createMockGlobalObject,
+    waitForCondition,
+} from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
 function makeSampleActions() {
@@ -747,4 +754,202 @@ test("sandboxed external iframe shell.openContextMenu translates and clamps coor
     openedMenus[0].items[0].children[0].onSelect?.();
     await settleSandboxMessages();
     assert.equal(selectedTokens.length, 1);
+});
+
+test("radial menu editor preserves focus and cursor on inspector edits, uses proportional canvas coords, discards changes, and resets dirty draft on Settings close", (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const elements = queryShellElements(doc);
+    let currentMenus = {
+        profiles: {
+            custom: {
+                items: [
+                    {
+                        actionId: "shell:open-settings",
+                        angle: 270,
+                        icon: "settings",
+                        id: "slice-1",
+                        kind: "action",
+                        label: "Open settings",
+                        shortLabel: "Settings",
+                    },
+                    {
+                        actionId: "shell:toggle-theme",
+                        angle: 90,
+                        icon: "sun",
+                        id: "slice-2",
+                        kind: "action",
+                        label: "Toggle theme",
+                        shortLabel: "Theme",
+                    },
+                ],
+            },
+        },
+        version: 1,
+    };
+
+    const settingsController = createShellSettingsController({
+        addListener(target, eventName, handler, capture = false) {
+            target?.addEventListener?.(eventName, handler, capture);
+        },
+        documentObject: doc,
+        elements,
+        getAvailableActions: () => makeSampleActions(),
+        getCustomContextMenus: () => currentMenus,
+        onNotify() {},
+        async onPluginsChanged() {},
+        onThemeChange() {},
+        async onWindowFrameChange() {},
+    });
+    t.after(() => settingsController.dispose());
+
+    settingsController.openSettings("context_menu");
+    const root = elements.settingsRadialMenuEditorRoot;
+    assert.equal(root !== null, true);
+
+    // 1. Canvas center and slice pills use proportional percentage coordinates matching viewBox 320x320.
+    const centerBtn = root.querySelector(".radial-editor-center");
+    const slicePills = root.querySelectorAll(".radial-editor-slice");
+    assert.equal(centerBtn !== null && slicePills.length === 2, true);
+    assert.equal(centerBtn.style.left, "50%");
+    assert.equal(centerBtn.style.top, "50%");
+    assert.equal(slicePills[0].style.left.endsWith("%"), true);
+    assert.equal(slicePills[0].style.top.endsWith("%"), true);
+
+    // 2. Discard changes starts disabled while clean.
+    const initialDiscardBtn = root.querySelector('[data-testid="radial-editor-discard-btn"]');
+    assert.equal(initialDiscardBtn !== null, true, "radial editor must render Discard changes button");
+    assert.equal(initialDiscardBtn.disabled, true);
+
+    // 3. Editing Label preserves focus and selection range on the label input after re-render.
+    const labelInput = root.querySelector('[data-testid="radial-editor-label-input"]');
+    assert.equal(labelInput !== null, true);
+    labelInput.focus();
+    labelInput.value = "Preferences";
+    labelInput.selectionStart = 4;
+    labelInput.selectionEnd = 11;
+    labelInput.dispatchEvent({ type: "change" });
+
+    const reRenderedLabel = root.querySelector('[data-testid="radial-editor-label-input"]');
+    assert.equal(
+        doc.activeElement === reRenderedLabel,
+        true,
+        "editing Label must preserve focus on label input instead of dropping to body"
+    );
+    assert.equal(reRenderedLabel.selectionStart, 4);
+    assert.equal(reRenderedLabel.selectionEnd, 11);
+
+    // 4. Editing Short label, Bound action, Icon, Angle, reorder, and remove preserves focus cleanly.
+    const shortInput = root.querySelector('[data-testid="radial-editor-short-label-input"]');
+    shortInput.focus();
+    shortInput.value = "Prefs";
+    shortInput.dispatchEvent({ type: "change" });
+    assert.equal(
+        doc.activeElement === root.querySelector('[data-testid="radial-editor-short-label-input"]'),
+        true,
+        "editing Short label must preserve focus"
+    );
+
+    const actionSelect = root.querySelector('[data-testid="radial-editor-action-select"]');
+    actionSelect.focus();
+    actionSelect.value = "shell:toggle-theme";
+    actionSelect.dispatchEvent({ type: "change" });
+    assert.equal(
+        doc.activeElement === root.querySelector('[data-testid="radial-editor-action-select"]'),
+        true,
+        "editing Bound action must preserve focus"
+    );
+
+    const iconSelect = root.querySelector('[data-testid="radial-editor-icon-select"]');
+    iconSelect.focus();
+    iconSelect.value = "settings";
+    iconSelect.dispatchEvent({ type: "change" });
+    assert.equal(
+        doc.activeElement === root.querySelector('[data-testid="radial-editor-icon-select"]'),
+        true,
+        "editing Icon must preserve focus"
+    );
+
+    const angleSelect = root.querySelector('[data-testid="radial-editor-angle-select"]');
+    angleSelect.focus();
+    angleSelect.value = "0";
+    angleSelect.dispatchEvent({ type: "change" });
+    assert.equal(
+        doc.activeElement === root.querySelector('[data-testid="radial-editor-angle-select"]'),
+        true,
+        "editing Angle must preserve focus"
+    );
+
+    const moveLaterBtn = root.querySelector('[data-testid="radial-editor-move-later-btn"]');
+    assert.equal(moveLaterBtn !== null && !moveLaterBtn.disabled, true);
+    moveLaterBtn.focus();
+    moveLaterBtn.dispatchEvent({ type: "click" });
+    assert.equal(
+        root.contains(doc.activeElement),
+        true,
+        "reordering a slice must keep focus inside the radial editor even when button hits boundary"
+    );
+
+    const removeBtn = root.querySelector('[data-testid="radial-editor-remove-btn"]');
+    assert.equal(removeBtn !== null, true);
+    removeBtn.focus();
+    removeBtn.dispatchEvent({ type: "click" });
+    assert.equal(
+        doc.activeElement === root.querySelector('[data-testid="radial-editor-remove-btn"]'),
+        true,
+        "removing a slice while another remains must keep focus on Remove slice"
+    );
+
+    // 5. Clicking Discard changes reverts unsaved edits and clears dirty state.
+    const discardBtn = root.querySelector('[data-testid="radial-editor-discard-btn"]');
+    assert.equal(discardBtn.disabled, false, "Discard changes must enable when draft is dirty");
+    discardBtn.dispatchEvent({ type: "click" });
+    assert.equal(
+        root.querySelector('[data-testid="radial-editor-label-input"]').value,
+        "Open settings",
+        "Discard changes must restore synced label"
+    );
+    assert.equal(
+        root.querySelector('[data-testid="radial-editor-discard-btn"]').disabled,
+        true,
+        "Discard changes must disable after reverting"
+    );
+
+    // 6. Unsaved dirty edit followed by Settings close clears dirty so later setCustomContextMenus applies.
+    const dirtyLabel = root.querySelector('[data-testid="radial-editor-label-input"]');
+    dirtyLabel.value = "Unsaved draft";
+    dirtyLabel.dispatchEvent({ type: "change" });
+    assert.equal(root.querySelector('[data-testid="radial-editor-discard-btn"]').disabled, false);
+
+    settingsController.closeSettings();
+    assert.equal(
+        root.querySelector('[data-testid="radial-editor-label-input"]').value,
+        "Open settings",
+        "closing Settings must discard unsaved radial draft"
+    );
+
+    const refreshedConfig = {
+        profiles: {
+            custom: {
+                items: [
+                    {
+                        actionId: "shell:toggle-theme",
+                        angle: 180,
+                        icon: "sun",
+                        id: "slice-refreshed",
+                        kind: "action",
+                        label: "Synced from vault",
+                        shortLabel: "Synced",
+                    },
+                ],
+            },
+        },
+        version: 1,
+    };
+    currentMenus = refreshedConfig;
+    settingsController.setCustomContextMenus(refreshedConfig);
+    assert.equal(
+        root.querySelector('[data-testid="radial-editor-label-input"]').value,
+        "Synced from vault",
+        "subsequent setCustomContextMenus after closing Settings must not be permanently ignored"
+    );
 });

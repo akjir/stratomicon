@@ -26,6 +26,19 @@ const MAX_EMITTED_OBJECTS: usize = 16_384;
 /// Maximum JSON recipe size kept safely below `MAX_GUEST_JSON_BYTES` (`1 MiB`).
 const MAX_RECIPE_JSON_BYTES: usize = 960 * 1024;
 
+/// Static JSON fragments shared by [`PdfTransformPlan::encoded_json_len`] and [`PdfTransformPlan::write_json_into`].
+const JSON_HEX_PREFIX: &str = "{\"t\":\"hex\",\"v\":\"";
+const JSON_LIT_PREFIX: &str = "{\"t\":\"lit\",\"v\":\"";
+const JSON_MID_OUTPUT_BYTE_LENGTH: &str = ",\"outputByteLength\":";
+const JSON_MID_PAGE_COUNT: &str = ",\"pageCount\":";
+const JSON_MID_PARTS: &str = ",\"parts\":[";
+const JSON_PREFIX_OBJECT_COUNT: &str = "{\"objectCount\":";
+const JSON_SLICE_MID_OFFSET: &str = ",\"o\":";
+const JSON_SLICE_PREFIX: &str = "{\"l\":";
+const JSON_SLICE_SUFFIX: &str = ",\"t\":\"slice\"}";
+const JSON_STR_PART_SUFFIX: &str = "\"}";
+const JSON_SUFFIX: &str = "]}";
+
 /// Safe `/Catalog` keys preserved on the synthesized output catalog.
 const PRESERVED_CATALOG_KEYS: [&str; 4] = ["Lang", "PageLayout", "PageMode", "ViewerPreferences"];
 
@@ -50,13 +63,56 @@ pub struct PdfTransformPlan {
 }
 
 impl PdfTransformPlan {
+    /// Returns the exact UTF-8 byte length that [`Self::write_json_into`] emits without allocating.
+    #[must_use]
+    pub(crate) fn encoded_json_len(&self) -> usize {
+        let mut total = JSON_PREFIX_OBJECT_COUNT.len()
+            + decimal_usize_len(self.object_count)
+            + JSON_MID_OUTPUT_BYTE_LENGTH.len()
+            + decimal_usize_len(self.output_byte_length)
+            + JSON_MID_PAGE_COUNT.len()
+            + decimal_usize_len(self.page_count)
+            + JSON_MID_PARTS.len()
+            + JSON_SUFFIX.len();
+        if self.parts.len() > 1 {
+            total = total.saturating_add(self.parts.len() - 1);
+        }
+        for part in &self.parts {
+            let part_len = match part {
+                PdfPlanPart::Literal(text) => {
+                    JSON_LIT_PREFIX.len()
+                        + json::escaped_json_str_len(text)
+                        + JSON_STR_PART_SUFFIX.len()
+                }
+                PdfPlanPart::Hex(hex) => {
+                    JSON_HEX_PREFIX.len() + hex.len() + JSON_STR_PART_SUFFIX.len()
+                }
+                PdfPlanPart::Slice { length, offset } => {
+                    JSON_SLICE_PREFIX.len()
+                        + decimal_usize_len(*length)
+                        + JSON_SLICE_MID_OFFSET.len()
+                        + decimal_usize_len(*offset)
+                        + JSON_SLICE_SUFFIX.len()
+                }
+            };
+            total = total.saturating_add(part_len);
+        }
+        total
+    }
+
     /// Encodes the assembly plan as a compact UTF-8 JSON object for `stratomicon_invoke`.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut output = String::with_capacity(self.parts.len().saturating_mul(64) + 128);
+        let mut output = String::with_capacity(self.encoded_json_len());
+        self.write_json_into(&mut output);
+        output
+    }
+
+    /// Appends the compact UTF-8 JSON representation of this plan directly into `output`.
+    pub(crate) fn write_json_into(&self, output: &mut String) {
         let _ = write!(
             output,
-            "{{\"objectCount\":{},\"outputByteLength\":{},\"pageCount\":{},\"parts\":[",
+            "{JSON_PREFIX_OBJECT_COUNT}{}{JSON_MID_OUTPUT_BYTE_LENGTH}{}{JSON_MID_PAGE_COUNT}{}{JSON_MID_PARTS}",
             self.object_count, self.output_byte_length, self.page_count
         );
         for (index, part) in self.parts.iter().enumerate() {
@@ -65,22 +121,24 @@ impl PdfTransformPlan {
             }
             match part {
                 PdfPlanPart::Literal(text) => {
-                    output.push_str("{\"t\":\"lit\",\"v\":\"");
-                    output.push_str(&json::escape_json_string(text));
-                    output.push_str("\"}");
+                    output.push_str(JSON_LIT_PREFIX);
+                    json::push_escaped_json_str(output, text);
+                    output.push_str(JSON_STR_PART_SUFFIX);
                 }
                 PdfPlanPart::Hex(hex) => {
-                    output.push_str("{\"t\":\"hex\",\"v\":\"");
+                    output.push_str(JSON_HEX_PREFIX);
                     output.push_str(hex);
-                    output.push_str("\"}");
+                    output.push_str(JSON_STR_PART_SUFFIX);
                 }
                 PdfPlanPart::Slice { length, offset } => {
-                    let _ = write!(output, "{{\"l\":{length},\"o\":{offset},\"t\":\"slice\"}}");
+                    let _ = write!(
+                        output,
+                        "{JSON_SLICE_PREFIX}{length}{JSON_SLICE_MID_OFFSET}{offset}{JSON_SLICE_SUFFIX}"
+                    );
                 }
             }
         }
-        output.push_str("]}");
-        output
+        output.push_str(JSON_SUFFIX);
     }
 }
 
@@ -438,7 +496,7 @@ where
         page_count: emitted_page_dicts.len(),
         parts: builder.parts,
     };
-    if plan.to_json().len() > MAX_RECIPE_JSON_BYTES {
+    if plan.encoded_json_len() > MAX_RECIPE_JSON_BYTES {
         return Err(PdfTransformError::PlanTooLarge);
     }
     Ok(plan)
@@ -590,6 +648,16 @@ fn build_output_info_dict(
             (count > 0).then_some(text)
         }
     }
+}
+
+/// Returns the exact ASCII decimal digit count of `value`.
+const fn decimal_usize_len(mut value: usize) -> usize {
+    let mut digits: usize = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
 }
 
 /// Serializes an emitted `/Page` dictionary injecting `/Parent <pages_id> 0 R`.
@@ -991,5 +1059,211 @@ mod tests {
             Some("PDF 1.5 Compressed")
         );
         assert_eq!(reinspected.info.author.as_deref(), Some("Tester"));
+    }
+
+    #[test]
+    fn large_400_object_pdf_inspects_and_transforms_with_low_host_reads() {
+        use std::cell::Cell;
+
+        use crate::pdf_inspect::inspect_pdf_stream_checked;
+
+        let page_count: u32 = 200;
+        let stream_payload = format!("BT ({}) Tj ET", "STRATOMICON-PDF-CACHE-".repeat(44));
+        let mut pdf = Vec::with_capacity(260 * 1024);
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+
+        // Objects: 1 = Catalog, 2 = Pages, 3 = Info, 4..=203 = Pages, 204..=403 = Streams (403 objects).
+        let mut offsets = Vec::with_capacity(404);
+        offsets.push(0_usize); // 0: free
+
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        offsets.push(pdf.len());
+        let mut kids = String::with_capacity(200 * 8);
+        for page_index in 0..page_count {
+            if page_index > 0 {
+                kids.push(' ');
+            }
+            let _ = write!(kids, "{} 0 R", 4 + page_index);
+        }
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {page_count} /MediaBox [0 0 612 792] >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"3 0 obj\n<< /Title (400-Object Cache Test) >>\nendobj\n");
+
+        for page_index in 0..page_count {
+            let page_obj = 4 + page_index;
+            let content_obj = 4 + page_count + page_index;
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{page_obj} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents {content_obj} 0 R >>\nendobj\n"
+                )
+                .as_bytes(),
+            );
+        }
+        for page_index in 0..page_count {
+            let content_obj = 4 + page_count + page_index;
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{content_obj} 0 obj\n<< /Length {} >>\nstream\n{stream_payload}\nendstream\nendobj\n",
+                    stream_payload.len()
+                )
+                .as_bytes(),
+            );
+        }
+
+        let xref_offset = pdf.len();
+        let total_objects = offsets.len();
+        assert!(total_objects > 400);
+        pdf.extend_from_slice(format!("xref\n0 {total_objects}\n0000000000 65535 f \n").as_bytes());
+        for &offset in &offsets[1..] {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {total_objects} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        assert!(
+            pdf.len() > 200 * 1024,
+            "fixture must exceed 200 KiB, got {} bytes",
+            pdf.len()
+        );
+
+        let inspect_calls = Cell::new(0_usize);
+        let inspect_bytes = Cell::new(0_usize);
+        let metadata = inspect_pdf_stream_checked(pdf.len(), |offset, destination| {
+            inspect_calls.set(inspect_calls.get() + 1);
+            let slice = pdf.get(offset..)?;
+            let count = slice.len().min(destination.len());
+            destination[..count].copy_from_slice(&slice[..count]);
+            inspect_bytes.set(inspect_bytes.get() + count);
+            Some(count)
+        })
+        .expect("inspect_pdf_stream_checked must succeed on >200 KiB 400-object PDF");
+        assert!(metadata.is_valid_pdf);
+        assert!(metadata.can_transform);
+        assert!(metadata.page_count_exact);
+        assert_eq!(
+            metadata.page_count,
+            usize::try_from(page_count).expect("fits")
+        );
+        assert!(
+            inspect_bytes.get() <= pdf.len(),
+            "inspect host read bytes ({}) must not thrash past file size ({})",
+            inspect_bytes.get(),
+            pdf.len()
+        );
+        assert!(
+            inspect_calls.get() <= 20,
+            "inspect host read calls ({}) must stay low",
+            inspect_calls.get()
+        );
+
+        let request = PdfTransformRequest {
+            metadata: MetadataTransform::Keep,
+            pages: (1..=page_count)
+                .map(|page| PageTransformSpec {
+                    page,
+                    rotate_delta: 0,
+                })
+                .collect(),
+        };
+        let plan_calls = Cell::new(0_usize);
+        let plan_bytes = Cell::new(0_usize);
+        let plan = plan_pdf_transform_stream(pdf.len(), &request, |offset, destination| {
+            plan_calls.set(plan_calls.get() + 1);
+            let slice = pdf.get(offset..)?;
+            let count = slice.len().min(destination.len());
+            destination[..count].copy_from_slice(&slice[..count]);
+            plan_bytes.set(plan_bytes.get() + count);
+            Some(count)
+        })
+        .expect("plan_pdf_transform_stream must succeed on >200 KiB 400-object PDF");
+        assert_eq!(plan.page_count, usize::try_from(page_count).expect("fits"));
+        assert!(
+            plan_bytes.get() <= pdf.len(),
+            "transform host read bytes ({}) must not thrash past file size ({})",
+            plan_bytes.get(),
+            pdf.len()
+        );
+        assert!(
+            plan_calls.get() <= 20,
+            "transform host read calls ({}) must stay low",
+            plan_calls.get()
+        );
+    }
+
+    #[test]
+    fn encoded_json_len_matches_serialized_bytes_and_enforces_recipe_limit() {
+        let plan = PdfTransformPlan {
+            object_count: 10_042,
+            output_byte_length: 987_654,
+            page_count: 99,
+            parts: vec![
+                PdfPlanPart::Literal("line1\n\"quoted\"\\path\t\r\x00\x1fÜ".to_owned()),
+                PdfPlanPart::Hex("25E2E3CFD30A".to_owned()),
+                PdfPlanPart::Slice {
+                    length: 0,
+                    offset: 0,
+                },
+                PdfPlanPart::Slice {
+                    length: 123_456,
+                    offset: 654_321,
+                },
+            ],
+        };
+        let encoded = plan.to_json();
+        assert_eq!(plan.encoded_json_len(), encoded.len());
+        assert_eq!(encoded.capacity(), encoded.len());
+
+        // Trigger PlanTooLarge when emitted recipe JSON exceeds MAX_RECIPE_JSON_BYTES.
+        let mut big_page_pdf = Vec::new();
+        big_page_pdf.extend_from_slice(b"%PDF-1.7\n");
+        let padding_text = "X".repeat(260);
+        let obj1 = b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec();
+        let obj2 = b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec();
+        let obj3 = format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Note ({padding_text}) >>\nendobj\n"
+        )
+        .into_bytes();
+        let mut offsets = Vec::new();
+        for obj in [obj1, obj2, obj3] {
+            offsets.push(big_page_pdf.len());
+            big_page_pdf.extend_from_slice(&obj);
+        }
+        let xref_offset = big_page_pdf.len();
+        big_page_pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+        for offset in offsets {
+            big_page_pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        big_page_pdf.extend_from_slice(
+            format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let oversized_request = PdfTransformRequest {
+            metadata: MetadataTransform::Strip,
+            pages: vec![
+                PageTransformSpec {
+                    page: 1,
+                    rotate_delta: 0,
+                };
+                MAX_TRANSFORM_PAGES
+            ],
+        };
+        assert_eq!(
+            plan_pdf_transform_bytes(&big_page_pdf, &oversized_request),
+            Err(PdfTransformError::PlanTooLarge)
+        );
     }
 }

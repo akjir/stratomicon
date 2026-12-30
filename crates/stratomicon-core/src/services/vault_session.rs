@@ -259,13 +259,8 @@ impl VaultSession {
             );
             return Err(CoreError::StaleVaultEpoch);
         }
-        let content_changed = events.content_revision() != built.content_revision();
-        let exclusions_changed = self.active.as_ref().is_some_and(|vault| {
-            vault.files().exclusions().fingerprint() != built.exclusion_fingerprint()
-        });
-        let needs_catchup_sync = content_changed || exclusions_changed;
         if let Some(token) = rebuild_id {
-            if token <= self.committed_rebuild_watermark && !needs_catchup_sync {
+            if token <= self.committed_rebuild_watermark {
                 if let Some(vault) = self.active.as_ref() {
                     if vault.index().health_status() == IndexHealthStatus::Current {
                         return vault.index().get_stats();
@@ -273,6 +268,11 @@ impl VaultSession {
                 }
             }
         }
+        let content_changed = events.content_revision() != built.content_revision();
+        let exclusions_changed = self.active.as_ref().is_some_and(|vault| {
+            vault.files().exclusions().fingerprint() != built.exclusion_fingerprint()
+        });
+        let needs_catchup_sync = content_changed || exclusions_changed;
         let commit_result = {
             let vault = self.active.as_mut().ok_or(CoreError::VaultNotOpen)?;
             let (files, index, _history) = vault.parts_mut();

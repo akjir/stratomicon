@@ -21,6 +21,7 @@ import {
     buildQueryActionButton,
     formatQueryError,
     isIndexDegradedError,
+    isInvalidCursorError,
     isSameSortClause,
     matchesQuickFilter,
     renderQueryCell,
@@ -52,12 +53,18 @@ class QueryTableBlockController {
     #host;
     /** @type {QuerySort | null} */
     #activeSort = null;
+    /** @type {Array<PluginDescriptor> | null} */
+    #cachedPlugins = null;
+    /** @type {number | null} */
+    #cachedPluginsEpoch = null;
     /** @type {NomPluginContext | null} */
     #context = null;
     /** @type {string | null} */
     #currentCursor = null;
     /** @type {Array<string | null>} */
     #cursorHistory = [];
+    /** @type {boolean} */
+    #dirtyWhileEditing = false;
     /** @type {boolean} */
     #disposed = false;
     /** @type {string | null} */
@@ -70,6 +77,16 @@ class QueryTableBlockController {
     #eventDisposers = [];
     /** @type {boolean} */
     #expandedFreshBlock = false;
+    /** @type {number | null} */
+    #inFlightPluginsEpoch = null;
+    /** @type {Promise<Array<PluginDescriptor>> | null} */
+    #inFlightPluginsPromise = null;
+    /** @type {number} */
+    #inFlightPluginsVersion = 0;
+    /** @type {number} */
+    #lastRerenderSeq = 0;
+    /** @type {string} */
+    #lastSpecSignature = "";
     /** @type {NomBlock | null} */
     #latestBlock = null;
     /** @type {Array<import("./query_table_model.js").QueryTableColumn>} */
@@ -82,6 +99,10 @@ class QueryTableBlockController {
     #latestWarnings = [];
     /** @type {boolean} */
     #loading = false;
+    /** @type {NomBlock | null} */
+    #mountedEditBlock = null;
+    /** @type {number} */
+    #pluginsCacheVersion = 0;
     /** @type {string} */
     #quickFilter = "";
     /** @type {ReturnType<typeof setTimeout> | null} */
@@ -90,8 +111,6 @@ class QueryTableBlockController {
     #requestGeneration = 0;
     /** @type {{ bodyHost: HTMLElement, countPill: HTMLElement, filterInput: HTMLInputElement, footerHost: HTMLElement, noticeHost: HTMLElement, root: HTMLElement, titleEl: HTMLElement } | null} */
     #restingRefs = null;
-    /** @type {string} */
-    #lastSpecSignature = "";
     /** @type {(() => void) | null} */
     #signalAbortCleanup = null;
 
@@ -111,11 +130,13 @@ class QueryTableBlockController {
         this.#cancelRefreshTimer();
         this.#disposeEvents();
         this.#disposeEditor();
+        this.#invalidatePluginCache();
         if (this.#signalAbortCleanup !== null) {
             this.#signalAbortCleanup();
             this.#signalAbortCleanup = null;
         }
         this.#context = null;
+        this.#dirtyWhileEditing = false;
         this.#latestBlock = null;
         this.#latestResult = null;
         this.#restingRefs = null;
@@ -183,6 +204,8 @@ class QueryTableBlockController {
         }
         this.#editingBlockId = null;
         this.#expandedFreshBlock = false;
+        this.#lastRerenderSeq = 0;
+        this.#mountedEditBlock = null;
     }
 
     #disposeEvents() {
@@ -226,13 +249,14 @@ class QueryTableBlockController {
             (this.#context?.nom?.vaultEpoch ?? null) !== capturedVaultEpoch ||
             Boolean(this.#context?.nom?.isEditing);
 
+        /** @type {DeclarativeViewSpec | null} */
+        let baseViewSpec = null;
+        /** @type {Array<string>} */
+        const extraWarnings = [];
+
         try {
-            /** @type {DeclarativeViewSpec | null} */
-            let baseViewSpec = null;
-            /** @type {Array<string>} */
-            const extraWarnings = [];
             if (spec.viewRef.length > 0 && typeof transport.listPlugins === "function") {
-                const plugins = await transport.listPlugins();
+                const plugins = await this.#loadPluginsCached(transport, capturedVaultEpoch);
                 if (isStale()) {
                     return;
                 }
@@ -264,19 +288,69 @@ class QueryTableBlockController {
             if (isStale()) {
                 return;
             }
+            if (this.#currentCursor !== null && isInvalidCursorError(error)) {
+                this.#currentCursor = null;
+                this.#cursorHistory = [];
+                const retryCompiled = compileQueryTableSpec(spec, {
+                    activeSort: this.#activeSort,
+                    baseViewSpec,
+                    cursor: null,
+                    selfEntityId: nom.file?.entity?.id ?? null,
+                });
+                try {
+                    const retryResult = await transport.queryVault(retryCompiled.query);
+                    if (isStale()) {
+                        return;
+                    }
+                    this.#latestColumns = retryCompiled.columns;
+                    this.#latestTitle = retryCompiled.title;
+                    this.#latestWarnings = [...extraWarnings, ...retryCompiled.warnings];
+                    this.#latestResult = retryResult;
+                    this.#loading = false;
+                    this.#error = null;
+                    this.#renderRestingSurface();
+                    return;
+                } catch (retryError) {
+                    if (isStale()) {
+                        return;
+                    }
+                    this.#loading = false;
+                    this.#error = retryError;
+                    this.#renderRestingSurface();
+                    return;
+                }
+            }
             this.#loading = false;
             this.#error = error;
             this.#renderRestingSurface();
         }
     }
 
-    async #hydrateAvailableViewsForEditor(editorHandle) {
+    /**
+     * @param {string} topic
+     * @param {unknown} payload
+     */
+    #handleReactiveEvent(topic, payload) {
+        if (this.#disposed) {
+            return;
+        }
+        if (topic === "core:entity:updated" && this.#shouldIgnoreEntityUpdated(payload)) {
+            return;
+        }
+        if (this.#context?.nom?.isEditing) {
+            this.#dirtyWhileEditing = true;
+            return;
+        }
+        this.#scheduleReactiveRefresh();
+    }
+
+    async #hydrateAvailableViewsForEditor(editorHandle, capturedVaultEpoch) {
         const transport = this.#context?.transport ?? null;
         if (this.#disposed || typeof transport?.listPlugins !== "function") {
             return;
         }
         try {
-            const plugins = await transport.listPlugins();
+            const plugins = await this.#loadPluginsCached(transport, capturedVaultEpoch);
             if (this.#disposed || this.#editorHandle !== editorHandle) {
                 return;
             }
@@ -303,6 +377,56 @@ class QueryTableBlockController {
         }
     }
 
+    #invalidatePluginCache() {
+        this.#pluginsCacheVersion += 1;
+        this.#cachedPlugins = null;
+        this.#cachedPluginsEpoch = null;
+        this.#inFlightPluginsEpoch = null;
+        this.#inFlightPluginsPromise = null;
+    }
+
+    /**
+     * Loads and caches `transport.listPlugins()` per `vaultEpoch` until invalidated by `plugins:changed`.
+     * @param {Partial<StratomiconTransport>} transport Active transport.
+     * @param {number | null} capturedVaultEpoch Vault epoch for the query.
+     * @returns {Promise<Array<PluginDescriptor>>}
+     */
+    async #loadPluginsCached(transport, capturedVaultEpoch) {
+        if (this.#cachedPlugins !== null && this.#cachedPluginsEpoch === capturedVaultEpoch) {
+            return this.#cachedPlugins;
+        }
+        const requestVersion = this.#pluginsCacheVersion;
+        if (
+            this.#inFlightPluginsPromise !== null &&
+            this.#inFlightPluginsEpoch === capturedVaultEpoch &&
+            this.#inFlightPluginsVersion === requestVersion
+        ) {
+            return this.#inFlightPluginsPromise;
+        }
+        const promise = Promise.resolve(transport.listPlugins());
+        this.#inFlightPluginsPromise = promise;
+        this.#inFlightPluginsEpoch = capturedVaultEpoch;
+        this.#inFlightPluginsVersion = requestVersion;
+        try {
+            const plugins = await promise;
+            const normalized = Array.isArray(plugins) ? plugins : [];
+            if (
+                !this.#disposed &&
+                this.#pluginsCacheVersion === requestVersion &&
+                (this.#context?.nom?.vaultEpoch ?? null) === capturedVaultEpoch
+            ) {
+                this.#cachedPlugins = normalized;
+                this.#cachedPluginsEpoch = capturedVaultEpoch;
+            }
+            return normalized;
+        } finally {
+            if (this.#inFlightPluginsPromise === promise) {
+                this.#inFlightPluginsPromise = null;
+                this.#inFlightPluginsEpoch = null;
+            }
+        }
+    }
+
     /**
      * @param {Readonly<NomHandlerViewContext> | null} nom
      */
@@ -318,13 +442,26 @@ class QueryTableBlockController {
         this.#latestBlock = block;
 
         if (nom.isEditing && !nom.readOnly) {
-            this.#cancelRefreshTimer();
+            if (this.#refreshTimer !== null) {
+                this.#dirtyWhileEditing = true;
+                this.#cancelRefreshTimer();
+            }
             this.#restingRefs = null;
             nom.onRegisterCardChrome?.("default");
             nom.onRegisterCommitMode?.("ctrl-enter");
 
             if (this.#editorHandle !== null && this.#editingBlockId === block.id) {
-                this.#editorHandle.syncExternalSpec(parseQueryTableBlock(block));
+                const nextRerenderSeq = Number(nom.rerenderSeq) || 0;
+                if (nextRerenderSeq !== this.#lastRerenderSeq) {
+                    this.#lastRerenderSeq = nextRerenderSeq;
+                    this.#editorHandle.rerender(nom.focusHint ?? null, nom);
+                    return;
+                }
+                if (block !== this.#mountedEditBlock) {
+                    this.#mountedEditBlock = block;
+                    this.#latestBlock = block;
+                    this.#editorHandle.syncExternalSpec(parseQueryTableBlock(block));
+                }
                 return;
             }
 
@@ -334,6 +471,8 @@ class QueryTableBlockController {
                 (!Array.isArray(block.children) || block.children.length === 0);
             const initialSpec = parseQueryTableBlock(block, { expandFreshDefault: true });
             this.#editingBlockId = block.id;
+            this.#mountedEditBlock = block;
+            this.#lastRerenderSeq = Number(nom.rerenderSeq) || 0;
 
             if (isFreshEmpty && !this.#expandedFreshBlock) {
                 this.#expandedFreshBlock = true;
@@ -354,7 +493,7 @@ class QueryTableBlockController {
                 },
             });
             this.#editorHandle = editorHandle;
-            void this.#hydrateAvailableViewsForEditor(editorHandle);
+            void this.#hydrateAvailableViewsForEditor(editorHandle, nom.vaultEpoch ?? null);
             return;
         }
 
@@ -364,9 +503,15 @@ class QueryTableBlockController {
         const signature = `${block.id}::${nom.file?.entity?.id ?? ""}::${nom.vaultEpoch ?? 0}::${JSON.stringify(block.children ?? [])}`;
         if (signature !== this.#lastSpecSignature) {
             this.#lastSpecSignature = signature;
+            this.#dirtyWhileEditing = false;
             this.#activeSort = null;
             this.#currentCursor = null;
             this.#cursorHistory = [];
+            void this.#executeQuery();
+            return;
+        }
+        if (this.#dirtyWhileEditing) {
+            this.#dirtyWhileEditing = false;
             void this.#executeQuery();
             return;
         }
@@ -711,6 +856,31 @@ class QueryTableBlockController {
     }
 
     /**
+     * Ignores `core:entity:updated` when a static `entityType` target is set, no link/backlink
+     * filters are configured, and the event explicitly declares a different entity directive.
+     * @param {unknown} payload Delivered event payload.
+     * @returns {boolean}
+     */
+    #shouldIgnoreEntityUpdated(payload) {
+        if (!this.#latestBlock) {
+            return false;
+        }
+        const spec = parseQueryTableBlock(this.#latestBlock);
+        const staticEntityType = spec.entityType.trim();
+        if (staticEntityType.length === 0) {
+            return false;
+        }
+        if (spec.linksTo.trim().length > 0 || spec.linkedFrom.trim().length > 0) {
+            return false;
+        }
+        const eventDirective = extractEventDirective(payload);
+        if (eventDirective === null) {
+            return false;
+        }
+        return eventDirective !== staticEntityType;
+    }
+
+    /**
      * @param {NomPluginContext | null | undefined} context
      */
     #subscribeReactiveEvents(context) {
@@ -718,12 +888,18 @@ class QueryTableBlockController {
             return;
         }
         for (const topic of REACTIVE_TOPICS) {
-            const unsubscribe = context.onEvent(topic, () => {
-                this.#scheduleReactiveRefresh();
+            const unsubscribe = context.onEvent(topic, (payload) => {
+                this.#handleReactiveEvent(topic, payload);
             });
             if (typeof unsubscribe === "function") {
                 this.#eventDisposers.push(unsubscribe);
             }
+        }
+        const unsubscribePlugins = context.onEvent("plugins:changed", () => {
+            this.#invalidatePluginCache();
+        });
+        if (typeof unsubscribePlugins === "function") {
+            this.#eventDisposers.push(unsubscribePlugins);
         }
     }
 }
@@ -778,6 +954,35 @@ export function registerQueryTableBlockElement(globalObject = globalThis) {
     }
 
     registry.define(QUERY_TABLE_TAG_NAME, StratomiconQueryTableBlock);
+}
+
+/**
+ * Extracts an explicit entity directive string from a `core:entity:updated` envelope or payload.
+ * Returns `null` when omitted so callers conservatively refresh.
+ * @param {unknown} payload Event envelope or detail object.
+ * @returns {string | null}
+ */
+function extractEventDirective(payload) {
+    if (!payload || typeof payload !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const nested =
+        record.event && typeof record.event === "object"
+            ? /** @type {Record<string, unknown>} */ (record.event)
+            : null;
+    const candidates = [
+        nested?.entityDirective,
+        nested?.directive,
+        record.entityDirective,
+        record.directive,
+    ];
+    for (const candidate of candidates) {
+        if (typeof candidate === "string" && candidate.trim().length > 0) {
+            return candidate.trim();
+        }
+    }
+    return null;
 }
 
 /**

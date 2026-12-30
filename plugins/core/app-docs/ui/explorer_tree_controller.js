@@ -12,6 +12,7 @@ import {
     commitCatalogDeltaUi,
     syncCatalogIndexes,
 } from "./catalog_store.js";
+import { syncCutDimmingForContainer } from "./clipboard_actions.js";
 import { attachPaneToDocument } from "./document_pane_sync.js";
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
 import {
@@ -971,6 +972,7 @@ function renderFileTreeForPane(runtime, controllers, pane) {
             shouldSuppressClick: () => Boolean(pane.fileDragController?.shouldSuppressClick()),
         }
     );
+    syncCutDimmingForContainer(runtime, filesElements.documentList);
 }
 
 /**

@@ -15,6 +15,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use stratomicon_core::{CoreError, ThumbnailArtifact};
+use stratomicon_library::http;
 use stratomicon_library::{
     encode_base64, has_unsafe_relative_path_pattern, is_valid_http_field_value, is_valid_plugin_id,
     is_valid_strong_etag, percent_decode_utf8, sha256_bytes, trim_http_ows, PercentDecodeError,
@@ -26,6 +27,8 @@ use tauri::http::{HeaderMap, Method as HttpMethod, Response as HttpResponse};
 use crate::error::IpcError;
 use crate::ipc::AppState;
 use crate::system_fs::is_valid_grant_token;
+#[cfg(not(target_os = "android"))]
+use crate::thumbnails_system::SystemThumbnailProtocolResponse;
 
 /// Custom protocol scheme registered by the Tauri v2 shell for plugin assets and vault previews.
 pub const PLUGIN_PROTOCOL_SCHEME: &str = "stratomicon-plugin";
@@ -150,11 +153,35 @@ enum IfRangeHeader<'a> {
     StrongTag(&'a str),
 }
 
+/// Controls whether executable JavaScript MIME types are downgraded on untrusted protocol routes.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ProtocolMimePolicy {
+    /// Preserve executable JavaScript MIME types for verified `/plugins/*` ES modules.
+    PluginAsset,
+    /// Downgrade executable JavaScript MIME types to `text/plain; charset=utf-8` on untrusted routes.
+    UntrustedFile,
+}
+
 /// Precomputed immutable response data for the `/sandbox` static loader document.
 struct SandboxHostPayload {
     content_length: String,
     csp: String,
     html: Vec<u8>,
+}
+
+/// Metadata headers shared across `200 OK` (`GET` and bodyless `HEAD`) thumbnail protocol responses.
+struct ThumbnailResponseHeaders<'a> {
+    animated: bool,
+    cache_control: &'static str,
+    cache_hit: bool,
+    content_length: u64,
+    content_type: &'static str,
+    etag: &'a str,
+    height: u32,
+    provider_id: &'a str,
+    source_height: Option<u32>,
+    source_width: Option<u32>,
+    width: u32,
 }
 
 /// Parses and validates a custom-protocol request URI path, rejecting traversal and control bytes.
@@ -293,6 +320,11 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     } else {
         "no-cache"
     };
+    let mime_policy = if matches!(&route, PluginProtocolRoute::PluginAsset { .. }) {
+        ProtocolMimePolicy::PluginAsset
+    } else {
+        ProtocolMimePolicy::UntrustedFile
+    };
     let outcome = match route {
         PluginProtocolRoute::PluginAsset {
             asset_path,
@@ -351,14 +383,30 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
             }
         }
         PluginProtocolRoute::SystemThumbnail { token } => {
-            let thumb_result =
-                state.read_system_thumbnail_grant_conditional(&token, if_none_match.as_deref());
-            return build_thumbnail_protocol_response(
-                thumb_result,
-                allowed_origin,
-                "no-store",
-                is_head,
-            );
+            #[cfg(target_os = "android")]
+            {
+                let _ = token;
+                return build_thumbnail_error_http_response(
+                    &IpcError::SystemFsUnavailable,
+                    allowed_origin,
+                    is_head,
+                    None,
+                );
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let thumb_result = state.read_system_thumbnail_grant_conditional(
+                    &token,
+                    if_none_match.as_deref(),
+                    is_head,
+                );
+                return build_system_thumbnail_protocol_response(
+                    thumb_result,
+                    allowed_origin,
+                    "no-store",
+                    is_head,
+                );
+            }
         }
         PluginProtocolRoute::VaultThumbnail {
             bucket,
@@ -406,9 +454,13 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
     };
 
     match outcome {
-        Ok(conditional) => {
-            build_conditional_http_response(conditional, allowed_origin, cache_control, is_head)
-        }
+        Ok(conditional) => build_conditional_http_response(
+            conditional,
+            allowed_origin,
+            cache_control,
+            mime_policy,
+            is_head,
+        ),
         Err(error) => build_error_http_response(
             status_code_for_ipc_error(&error),
             if is_head {
@@ -495,6 +547,7 @@ fn build_conditional_http_response(
     conditional: ConditionalBinaryResponse,
     allowed_origin: Option<&'static str>,
     cache_control: &'static str,
+    mime_policy: ProtocolMimePolicy,
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match conditional {
@@ -536,9 +589,10 @@ fn build_conditional_http_response(
             total_size,
         } => {
             let content_length = body.len().to_string();
+            let effective_mime = resolve_protocol_content_type(content_type, mime_policy);
             let mut builder = HttpResponse::builder()
                 .status(206)
-                .header("Content-Type", content_type)
+                .header("Content-Type", effective_mime)
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
                 .header("Content-Length", content_length)
@@ -547,7 +601,7 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
-            if is_active_document_mime(content_type) {
+            if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -565,9 +619,10 @@ fn build_conditional_http_response(
             total_size,
         } => {
             let content_length = end.saturating_sub(start).saturating_add(1).to_string();
+            let effective_mime = resolve_protocol_content_type(content_type, mime_policy);
             let mut builder = HttpResponse::builder()
                 .status(206)
-                .header("Content-Type", content_type)
+                .header("Content-Type", effective_mime)
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", format!("bytes {start}-{end}/{total_size}"))
                 .header("Content-Length", content_length)
@@ -576,7 +631,7 @@ fn build_conditional_http_response(
                 .header("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS)
                 .header("X-Content-Type-Options", "nosniff")
                 .header("Vary", "Origin");
-            if is_active_document_mime(content_type) {
+            if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -593,9 +648,10 @@ fn build_conditional_http_response(
             total_size,
         } => {
             let content_length = total_size.to_string();
+            let effective_mime = resolve_protocol_content_type(content_type, mime_policy);
             let mut builder = HttpResponse::builder()
                 .status(200)
-                .header("Content-Type", content_type)
+                .header("Content-Type", effective_mime)
                 .header("Content-Length", content_length)
                 .header("Cache-Control", cache_control)
                 .header("ETag", etag)
@@ -605,7 +661,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if is_active_document_mime(content_type) {
+            if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -622,9 +678,10 @@ fn build_conditional_http_response(
             supports_ranges,
         } => {
             let content_length = body.len().to_string();
+            let effective_mime = resolve_protocol_content_type(content_type, mime_policy);
             let mut builder = HttpResponse::builder()
                 .status(200)
-                .header("Content-Type", content_type)
+                .header("Content-Type", effective_mime)
                 .header("Content-Length", content_length)
                 .header("Cache-Control", cache_control)
                 .header("ETag", etag)
@@ -634,7 +691,7 @@ fn build_conditional_http_response(
             if supports_ranges {
                 builder = builder.header("Accept-Ranges", "bytes");
             }
-            if is_active_document_mime(content_type) {
+            if is_active_document_mime(effective_mime) {
                 builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
             }
             if let Some(origin) = allowed_origin {
@@ -874,6 +931,70 @@ fn resolve_allowed_origin_for_route(
     }
 }
 
+/// Resolves the emitted `Content-Type` under `mime_policy`, downgrading executable JavaScript
+/// MIME types on untrusted `/vault/*` and `/system-file/*` routes while preserving `/plugins/*`.
+fn resolve_protocol_content_type(
+    content_type: &'static str,
+    mime_policy: ProtocolMimePolicy,
+) -> &'static str {
+    match mime_policy {
+        ProtocolMimePolicy::PluginAsset => content_type,
+        ProtocolMimePolicy::UntrustedFile => http::safe_untrusted_file_mime(content_type),
+    }
+}
+
+/// Projects a conditional desktop system-thumbnail lookup (including bodyless `HEAD` metadata)
+/// into a `200`, `304`, `422`, or strict error response.
+#[cfg(not(target_os = "android"))]
+fn build_system_thumbnail_protocol_response(
+    result: Result<SystemThumbnailProtocolResponse, IpcError>,
+    allowed_origin: Option<&'static str>,
+    cache_control: &'static str,
+    is_head: bool,
+) -> HttpResponse<Vec<u8>> {
+    match result {
+        Ok(SystemThumbnailProtocolResponse::Head {
+            animated,
+            cache_hit,
+            content_length,
+            content_type,
+            etag,
+            height,
+            provider_id,
+            source_height,
+            source_width,
+            width,
+        }) => build_thumbnail_ok_http_response(
+            &ThumbnailResponseHeaders {
+                animated,
+                cache_control,
+                cache_hit,
+                content_length,
+                content_type,
+                etag: &etag,
+                height,
+                provider_id: &provider_id,
+                source_height,
+                source_width,
+                width,
+            },
+            allowed_origin,
+            Vec::new(),
+        ),
+        Ok(SystemThumbnailProtocolResponse::NotModified { etag }) => {
+            build_thumbnail_not_modified_http_response(&etag, allowed_origin, cache_control)
+        }
+        Ok(SystemThumbnailProtocolResponse::Ready(artifact)) => {
+            build_ready_thumbnail_http_response(artifact, allowed_origin, cache_control, is_head)
+        }
+        Ok(SystemThumbnailProtocolResponse::Unsupported { animated, .. }) => {
+            let error = IpcError::Core(CoreError::ThumbnailUnsupportedType);
+            build_thumbnail_error_http_response(&error, allowed_origin, is_head, Some(animated))
+        }
+        Err(error) => build_thumbnail_error_http_response(&error, allowed_origin, is_head, None),
+    }
+}
+
 /// Projects a conditional thumbnail lookup into a `200`, `304`, `422`, or strict error response.
 fn build_thumbnail_protocol_response(
     result: Result<ConditionalThumbnailResponse, IpcError>,
@@ -883,22 +1004,7 @@ fn build_thumbnail_protocol_response(
 ) -> HttpResponse<Vec<u8>> {
     match result {
         Ok(ConditionalThumbnailResponse::NotModified { etag }) => {
-            let mut builder = HttpResponse::builder()
-                .status(304)
-                .header("Cache-Control", cache_control)
-                .header("ETag", etag)
-                .header(
-                    "Access-Control-Expose-Headers",
-                    CORS_THUMBNAIL_EXPOSE_HEADERS,
-                )
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Vary", "Origin");
-            if let Some(origin) = allowed_origin {
-                builder = builder.header("Access-Control-Allow-Origin", origin);
-            }
-            builder
-                .body(Vec::new())
-                .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
+            build_thumbnail_not_modified_http_response(&etag, allowed_origin, cache_control)
         }
         Ok(ConditionalThumbnailResponse::Ready(artifact)) => {
             build_ready_thumbnail_http_response(artifact, allowed_origin, cache_control, is_head)
@@ -909,6 +1015,30 @@ fn build_thumbnail_protocol_response(
         }
         Err(error) => build_thumbnail_error_http_response(&error, allowed_origin, is_head, None),
     }
+}
+
+/// Builds a `304 Not Modified` thumbnail response preserving thumbnail CORS expose headers.
+fn build_thumbnail_not_modified_http_response(
+    etag: &str,
+    allowed_origin: Option<&'static str>,
+    cache_control: &'static str,
+) -> HttpResponse<Vec<u8>> {
+    let mut builder = HttpResponse::builder()
+        .status(304)
+        .header("Cache-Control", cache_control)
+        .header("ETag", etag)
+        .header(
+            "Access-Control-Expose-Headers",
+            CORS_THUMBNAIL_EXPOSE_HEADERS,
+        )
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Vary", "Origin");
+    if let Some(origin) = allowed_origin {
+        builder = builder.header("Access-Control-Allow-Origin", origin);
+    }
+    builder
+        .body(Vec::new())
+        .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
 /// Builds a sanitized thumbnail error response carrying `X-Stratomicon-Error-Code` even on `HEAD`.
@@ -947,20 +1077,43 @@ fn build_thumbnail_error_http_response(
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 
-/// Builds a `200 OK` thumbnail response carrying structured metadata headers and strict `nosniff`.
+/// Builds a `200 OK` thumbnail response from a materialized [`ThumbnailArtifact`].
 fn build_ready_thumbnail_http_response(
     artifact: ThumbnailArtifact,
     allowed_origin: Option<&'static str>,
     cache_control: &'static str,
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
-    let content_length = artifact.bytes.len().to_string();
+    let content_length = u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX);
+    let headers = ThumbnailResponseHeaders {
+        animated: artifact.animated,
+        cache_control,
+        cache_hit: artifact.cache_hit,
+        content_length,
+        content_type: artifact.content_type,
+        etag: &artifact.etag,
+        height: artifact.height,
+        provider_id: &artifact.provider_id,
+        source_height: artifact.source_height,
+        source_width: artifact.source_width,
+        width: artifact.width,
+    };
+    let body = if is_head { Vec::new() } else { artifact.bytes };
+    build_thumbnail_ok_http_response(&headers, allowed_origin, body)
+}
+
+/// Builds a `200 OK` thumbnail response carrying structured metadata headers and strict `nosniff`.
+fn build_thumbnail_ok_http_response(
+    headers: &ThumbnailResponseHeaders<'_>,
+    allowed_origin: Option<&'static str>,
+    body: Vec<u8>,
+) -> HttpResponse<Vec<u8>> {
     let mut builder = HttpResponse::builder()
         .status(200)
-        .header("Content-Type", artifact.content_type)
-        .header("Content-Length", content_length)
-        .header("Cache-Control", cache_control)
-        .header("ETag", artifact.etag)
+        .header("Content-Type", headers.content_type)
+        .header("Content-Length", headers.content_length.to_string())
+        .header("Cache-Control", headers.cache_control)
+        .header("ETag", headers.etag)
         .header(
             "Access-Control-Expose-Headers",
             CORS_THUMBNAIL_EXPOSE_HEADERS,
@@ -968,39 +1121,36 @@ fn build_ready_thumbnail_http_response(
         .header("X-Content-Type-Options", "nosniff")
         .header(
             "X-Stratomicon-Thumbnail-Animated",
-            if artifact.animated { "true" } else { "false" },
+            if headers.animated { "true" } else { "false" },
         )
         .header(
             "X-Stratomicon-Thumbnail-Cache-Hit",
-            if artifact.cache_hit { "true" } else { "false" },
+            if headers.cache_hit { "true" } else { "false" },
         )
-        .header("X-Stratomicon-Thumbnail-Width", artifact.width.to_string())
-        .header(
-            "X-Stratomicon-Thumbnail-Height",
-            artifact.height.to_string(),
-        )
-        .header("X-Stratomicon-Thumbnail-Provider", artifact.provider_id)
+        .header("X-Stratomicon-Thumbnail-Width", headers.width.to_string())
+        .header("X-Stratomicon-Thumbnail-Height", headers.height.to_string())
+        .header("X-Stratomicon-Thumbnail-Provider", headers.provider_id)
         .header("Vary", "Origin");
-    if let Some(source_width) = artifact.source_width {
+    if let Some(source_width) = headers.source_width {
         builder = builder.header(
             "X-Stratomicon-Thumbnail-Source-Width",
             source_width.to_string(),
         );
     }
-    if let Some(source_height) = artifact.source_height {
+    if let Some(source_height) = headers.source_height {
         builder = builder.header(
             "X-Stratomicon-Thumbnail-Source-Height",
             source_height.to_string(),
         );
     }
-    if is_active_document_mime(artifact.content_type) {
+    if is_active_document_mime(headers.content_type) {
         builder = builder.header("Content-Security-Policy", ACTIVE_DOCUMENT_SANDBOX_CSP);
     }
     if let Some(origin) = allowed_origin {
         builder = builder.header("Access-Control-Allow-Origin", origin);
     }
     builder
-        .body(if is_head { Vec::new() } else { artifact.bytes })
+        .body(body)
         .unwrap_or_else(|_| HttpResponse::new(Vec::new()))
 }
 

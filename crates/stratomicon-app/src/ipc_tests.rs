@@ -2429,3 +2429,399 @@ fn system_file_grant_supports_same_folder_and_explicit_sibling_navigation_with_s
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn plugins_changed_reconciles_grants_and_transitive_disable_revokes_dependents() {
+    use stratomicon_core::{OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest};
+    use stratomicon_library::crc32_ieee;
+
+    struct FakePngOsBackend(Vec<u8>);
+
+    impl OsThumbnailBackend for FakePngOsBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:ipc-grants"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            fs::write(&request.output_path, &self.0)?;
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:ipc-grants".to_owned(),
+                source_height: Some(1),
+                source_width: Some(1),
+            })
+        }
+    }
+
+    fn minimal_png_1x1() -> Vec<u8> {
+        fn push_chunk(target: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+            let len = u32::try_from(data.len()).unwrap_or(0);
+            target.extend_from_slice(&len.to_be_bytes());
+            let start = target.len();
+            target.extend_from_slice(&kind);
+            target.extend_from_slice(data);
+            let crc = crc32_ieee(&target[start..]);
+            target.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut png = Vec::with_capacity(96);
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, *b"IHDR", &ihdr);
+        let raw = [0_u8, 255, 0, 0, 255];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for byte in raw {
+            s1 = (s1 + u32::from(byte)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = Vec::with_capacity(16);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF]);
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        push_chunk(&mut png, *b"IDAT", &zlib);
+        push_chunk(&mut png, *b"IEND", &[]);
+        png
+    }
+
+    let root = unique_temp_vault("plugins-changed-and-transitive-disable");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let base_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("base-dep");
+    let dep_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("dep-files");
+    fs::create_dir_all(&base_plugin_dir).expect("create base plugin dir");
+    fs::create_dir_all(&dep_plugin_dir).expect("create dep plugin dir");
+    fs::create_dir_all(&external_dir).expect("create external dir");
+    fs::write(
+        base_plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7bAsEdEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id base-dep\n    name \"Base Dep\"\n    version 0.1.0\n    origin external\n}\n",
+    )
+    .expect("write base plugin.nom");
+    fs::write(
+        dep_plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7dEpFiLe01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id dep-files\n    name \"Dep Files\"\n    version 0.1.0\n    origin external\n    requires base-dep\n    permissions system_fs:read system_fs:write\n}\n",
+    )
+    .expect("write dep plugin.nom");
+
+    let webp_bytes =
+        b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00";
+    let outside_webp = external_dir.join("sample.webp");
+    fs::write(&outside_webp, webp_bytes).expect("write outside webp");
+    let outside_str = outside_webp.to_str().expect("utf8 outside webp");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    {
+        let mut core = state.core().lock_core().expect("lock core");
+        core.configure_config_path(&root.join("config.nom"))
+            .expect("config path");
+        core.set_thumbnail_cache_dir(root.join("thumb-cache"));
+        core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(minimal_png_1x1())));
+        core.configure_core_plugins_dir_verified(
+            &repo_core_plugins_dir(),
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+        core.open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+    }
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions(
+            "dep-files",
+            &["system_fs:read".to_owned(), "system_fs:write".to_owned()],
+        )
+        .expect("approve dep-files permissions");
+
+    // Part A: Direct CoreBridge mutation emits CoreEvent::PluginsChanged -> reconciles BOTH
+    // system_fs file grants and thumbnail grants asynchronously.
+    let _ = state
+        .plugin_resolve_system_file_open("dep-files", outside_str, None, None)
+        .expect("mint system file grant");
+    let _ = state
+        .plugin_resolve_system_thumbnail_token("dep-files", outside_str, "md", false)
+        .expect("mint thumbnail grant");
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 1);
+    assert_eq!(state.active_thumbnail_grant_count(), 1);
+
+    let _ = state
+        .core()
+        .set_plugin_host_permissions("dep-files", &[])
+        .expect("revoke directly on core");
+    let mut reconciled = false;
+    for _ in 0..100_usize {
+        if state.system_fs_runtime().active_grant_count() == 0
+            && state.active_thumbnail_grant_count() == 0
+        {
+            reconciled = true;
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        reconciled,
+        "CoreEvent::PluginsChanged must revoke both system_fs file grants and thumbnail grants"
+    );
+
+    // Part B: Disabling base-dep via AppState::set_plugin_enabled transitively disables dep-files
+    // (DisabledByDependency) and must immediately revoke dep-files watches, jobs, and both grants.
+    let _ = state
+        .set_plugin_host_permissions(
+            "dep-files",
+            &["system_fs:read".to_owned(), "system_fs:write".to_owned()],
+        )
+        .expect("re-approve dep-files permissions");
+    let watch_id = state
+        .plugin_system_fs_watch_directory("dep-files", external_dir.to_str().expect("utf8 dir"))
+        .expect("watch external dir");
+    let job_lease = state
+        .register_verified_system_fs_job(
+            "dep-files",
+            PluginPermission::SystemFsWrite,
+            Some("dep-write-job"),
+        )
+        .expect("register dep-files job");
+    let _ = state
+        .plugin_resolve_system_file_open("dep-files", outside_str, None, None)
+        .expect("mint dep-files file grant");
+    let _ = state
+        .plugin_resolve_system_thumbnail_token("dep-files", outside_str, "md", false)
+        .expect("mint dep-files thumb grant");
+
+    assert!(state.system_fs_runtime().has_active_watch(&watch_id));
+    assert!(!job_lease.cancel_flag().load(Ordering::SeqCst));
+    assert_eq!(state.system_fs_runtime().active_grant_count(), 1);
+    assert_eq!(state.active_thumbnail_grant_count(), 1);
+
+    let disabled_base = state
+        .set_plugin_enabled("base-dep", false)
+        .expect("disable base-dep");
+    assert!(!disabled_base.active);
+
+    assert!(
+        !state.system_fs_runtime().has_active_watch(&watch_id),
+        "transitive DisabledByDependency must synchronously unwatch dependent plugin dirs"
+    );
+    assert!(
+        job_lease.cancel_flag().load(Ordering::SeqCst),
+        "transitive DisabledByDependency must synchronously cancel dependent plugin jobs"
+    );
+    assert_eq!(
+        state.system_fs_runtime().active_grant_count(),
+        0,
+        "transitive DisabledByDependency must synchronously revoke dependent file grants"
+    );
+    assert_eq!(
+        state.active_thumbnail_grant_count(),
+        0,
+        "transitive DisabledByDependency must synchronously revoke dependent thumbnail grants"
+    );
+
+    drop(job_lease);
+    state.shutdown_for_exit();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher() {
+    use std::net::TcpListener;
+
+    use stratomicon_core::{OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest};
+    use stratomicon_library::crc32_ieee;
+
+    struct FakePngOsBackend(Vec<u8>);
+
+    impl OsThumbnailBackend for FakePngOsBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:shutdown"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, CoreError> {
+            fs::write(&request.output_path, &self.0)?;
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:shutdown".to_owned(),
+                source_height: Some(1),
+                source_width: Some(1),
+            })
+        }
+    }
+
+    fn minimal_png_1x1() -> Vec<u8> {
+        fn push_chunk(target: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
+            let len = u32::try_from(data.len()).unwrap_or(0);
+            target.extend_from_slice(&len.to_be_bytes());
+            let start = target.len();
+            target.extend_from_slice(&kind);
+            target.extend_from_slice(data);
+            let crc = crc32_ieee(&target[start..]);
+            target.extend_from_slice(&crc.to_be_bytes());
+        }
+        let mut png = Vec::with_capacity(96);
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&1_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, *b"IHDR", &ihdr);
+        let raw = [0_u8, 255, 0, 0, 255];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for byte in raw {
+            s1 = (s1 + u32::from(byte)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = Vec::with_capacity(16);
+        zlib.extend_from_slice(&[0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF]);
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        push_chunk(&mut png, *b"IDAT", &zlib);
+        push_chunk(&mut png, *b"IEND", &[]);
+        png
+    }
+
+    let root = unique_temp_vault("shutdown-for-exit");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("exit-files");
+    fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+    fs::create_dir_all(&external_dir).expect("create external dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7eXiTfIl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id exit-files\n    name \"Exit Files\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let webp_bytes =
+        b"RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00";
+    let outside_webp = external_dir.join("exit.webp");
+    fs::write(&outside_webp, webp_bytes).expect("write outside webp");
+    let outside_str = outside_webp.to_str().expect("utf8 outside webp");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    {
+        let mut core = state.core().lock_core().expect("lock core");
+        core.configure_config_path(&root.join("config.nom"))
+            .expect("config path");
+        core.set_thumbnail_cache_dir(root.join("thumb-cache"));
+        core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(minimal_png_1x1())));
+        core.configure_core_plugins_dir_verified(
+            &repo_core_plugins_dir(),
+            &build_core_plugin_whitelist().expect("core plugin whitelist"),
+            &[],
+        )
+        .expect("load core plugins");
+        core.open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+    }
+
+    let ephemeral_port = TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let _ = state
+        .core()
+        .set_config_option(
+            ConfigScopeDto {
+                kind: "module".into(),
+                name: "server".into(),
+                tier: None,
+            },
+            "bind_address",
+            &serde_json::json!(format!("127.0.0.1:{ephemeral_port}")),
+        )
+        .expect("set bind_address");
+    let started = state.start_server().expect("start embedded server");
+    assert_eq!(started.state, "running");
+
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+    let _ = state
+        .set_plugin_host_permissions(
+            "exit-files",
+            &["system_fs:read".to_owned(), "system_fs:write".to_owned()],
+        )
+        .expect("approve exit-files permissions");
+
+    let watch_id = state
+        .plugin_system_fs_watch_directory("exit-files", external_dir.to_str().expect("utf8 dir"))
+        .expect("watch external dir");
+    let job_lease = state
+        .register_verified_system_fs_job(
+            "exit-files",
+            PluginPermission::SystemFsWrite,
+            Some("exit-job"),
+        )
+        .expect("register job");
+    let _ = state
+        .plugin_resolve_system_file_open("exit-files", outside_str, None, None)
+        .expect("mint file grant");
+    let _ = state
+        .plugin_resolve_system_thumbnail_token("exit-files", outside_str, "md", false)
+        .expect("mint thumbnail grant");
+
+    // Wait briefly so the live vault watcher attaches before shutdown_for_exit tears it down.
+    for _ in 0..100_usize {
+        if state.is_vault_watcher_active() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(state.is_vault_watcher_active());
+
+    state.shutdown_for_exit();
+
+    assert_eq!(
+        state.get_server_status().expect("server status").state,
+        "stopped",
+        "shutdown_for_exit must stop the embedded server"
+    );
+    assert!(
+        job_lease.cancel_flag().load(Ordering::SeqCst),
+        "shutdown_for_exit must cancel active system_fs jobs"
+    );
+    assert!(
+        !state.system_fs_runtime().has_active_watch(&watch_id),
+        "shutdown_for_exit must unwatch active system_fs directories"
+    );
+    assert_eq!(
+        state.system_fs_runtime().active_grant_count(),
+        0,
+        "shutdown_for_exit must revoke all system_fs file grants"
+    );
+    assert_eq!(
+        state.active_thumbnail_grant_count(),
+        0,
+        "shutdown_for_exit must revoke all thumbnail grants"
+    );
+    assert!(
+        !state.is_vault_watcher_active(),
+        "shutdown_for_exit must detach and shut down the live vault watcher"
+    );
+
+    drop(job_lease);
+    let _ = fs::remove_dir_all(&root);
+}

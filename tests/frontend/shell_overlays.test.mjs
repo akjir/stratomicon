@@ -5159,3 +5159,315 @@ test("Pass 11 regression: external open/close of target vault while openVaultPat
     assert.equal(state.vaultSnapshot?.vaultPath, "/tmp/vault-b");
     assert.equal(state.activeVaultEpoch, 5);
 });
+
+test("regression: async applyLayoutPresetById honors canClose/captureCloseState, clipboardPasteAs guards post-await modal & anchors to stage, events handles same-path epoch reopen & resync context menus, and openVaultPath guards pre-canClose race", async () => {
+    // 1. Async applyLayoutPresetById checks canClose() on evicted non-singleton windows, skips reused singletons,
+    //    aborts on false or stale epoch, and captures close state for undo restoration.
+    {
+        const doc = createMockDocumentFromIndexHtml();
+        const elements = queryShellElements(doc);
+        elements.stage.getBoundingClientRect = () => ({
+            bottom: 740,
+            height: 700,
+            left: 44,
+            right: 1044,
+            top: 40,
+            width: 1000,
+        });
+        const state = createInitialShellState(doc);
+        state.activeVaultEpoch = 3;
+        const { emit } = createShellEventBus(state, () => {});
+        const store = createWorkspaceStore({
+            windowTypes: [
+                { icon: "documents", pluginId: "app-docs", title: "Docs", typeId: "app-docs:doc", windowMode: "multi" },
+                { icon: "logs", pluginId: "app-log", title: "Logs", typeId: "app-log:log", windowMode: "single" },
+            ],
+        });
+        const winDoc = store.spawnWindow("app-docs:doc", { workspaceId: 1 });
+        const winLog = store.spawnWindow("app-log:log", { workspaceId: 1 });
+        assert.ok(winDoc && winLog);
+
+        // Create a preset on WS 2 containing only the singleton log window, then return log to WS 1.
+        store.moveWindowToWorkspace(winLog.windowId, 2);
+        const preset = store.saveLayoutPreset("Logs Only", 2);
+        assert.ok(preset);
+        store.moveWindowToWorkspace(winLog.windowId, 1);
+
+        let allowDocClose = false;
+        let docCanCloseCalls = 0;
+        let logCanCloseCalls = 0;
+        const mockShells = new Map([
+            [
+                winDoc.windowId,
+                {
+                    async canClose() {
+                        docCanCloseCalls += 1;
+                        return allowDocClose;
+                    },
+                    captureCloseState: () => ({ draft: "unsaved" }),
+                },
+            ],
+            [
+                winLog.windowId,
+                {
+                    async canClose() {
+                        logCanCloseCalls += 1;
+                        return false;
+                    },
+                    captureCloseState: () => ({ logFilter: "error" }),
+                },
+            ],
+        ]);
+
+        let modalOpen = false;
+        let resolvePasteMenuDeferred = null;
+        const openedMenus = [];
+        const commandRegistry = createShellCommandRegistry();
+        const actions = hostActionsModule.createShellHostActions({
+            clipboardController: /** @type {any} */ ({
+                clear: () => true,
+                dispatchCopyToFocusedWindow: async () => true,
+                dispatchPasteToFocusedWindow: async () => ({ accepted: true }),
+                getInfo: () => ({ hasContent: true }),
+                resolvePasteMenu: () =>
+                    new Promise((resolve) => {
+                        resolvePasteMenuDeferred = resolve;
+                    }),
+            }),
+            closeShortcutsModal() {},
+            commandRegistry,
+            contextMenu: /** @type {any} */ ({
+                open(x, y, items, ownerId, trigger) {
+                    openedMenus.push({ count: items.length, ownerId, trigger, x, y });
+                },
+            }),
+            documentObject: doc,
+            elements,
+            emit,
+            getFastSwitcher: () => null,
+            getLatestPolicy: () => null,
+            getPluginManager: () => null,
+            getSettingsController: () => null,
+            getStageRect: () => ({ height: 700, width: 1000, x: 0, y: 0 }),
+            getTilingStage: () => ({
+                getWindowShell: (id) => mockShells.get(id) ?? null,
+            }),
+            globalObject: createMockGlobalObject({ innerHeight: 800, innerWidth: 1200 }),
+            isModalOpen: () => modalOpen,
+            isShortcutsModalOpen: () => false,
+            notify() {},
+            openShortcutsModal() {},
+            overlayController: { showPrompt: async () => null },
+            reconcileShellView() {},
+            renderTopBar() {},
+            state,
+            workspaceStore: store,
+        });
+
+        // Denied canClose aborts preset application and never asks reused singleton winLog.
+        assert.equal(await actions.applyLayoutPresetById(preset.id, preset.name, 1), false);
+        assert.equal(docCanCloseCalls, 1);
+        assert.equal(logCanCloseCalls, 0, "reused singleton must not be asked canClose()");
+        assert.equal(store.getWindow(winDoc.windowId) !== null, true);
+
+        // Allowed canClose commits preset and stores captured close state for undo!
+        allowDocClose = true;
+        assert.equal(await actions.applyLayoutPresetById(preset.id, preset.name, 1), true);
+        assert.equal(store.getWindow(winDoc.windowId), null);
+        assert.equal(store.undoLastLayoutAction(), true);
+        assert.deepEqual(store.getWindow(winDoc.windowId)?.restoredState, { draft: "unsaved" });
+
+        // clipboardPasteAs: if modal opens while awaiting resolvePasteMenu, menu must NOT open.
+        commandRegistry.executeCommand("shell:clipboard-paste-as");
+        modalOpen = true;
+        resolvePasteMenuDeferred?.([{ icon: "copy", label: "Paste link", run: async () => ({ accepted: true }) }]);
+        await flushMicrotasks();
+        assert.equal(openedMenus.length, 0, "clipboardPasteAs must abort when modal opens during resolvePasteMenu");
+
+        // When no modal is open, clipboardPasteAs anchors to stage viewport bounds with keyboard trigger.
+        modalOpen = false;
+        commandRegistry.executeCommand("shell:clipboard-paste-as");
+        resolvePasteMenuDeferred?.([{ icon: "copy", label: "Paste link", run: async () => ({ accepted: true }) }]);
+        await flushMicrotasks();
+        assert.equal(openedMenus.length, 1);
+        assert.equal(openedMenus[0].x, 544, "anchorX must use stage.getBoundingClientRect().left + width / 2");
+        assert.equal(openedMenus[0].y, 120, "anchorY must use stage.getBoundingClientRect().top + 80");
+        assert.equal(openedMenus[0].trigger?.source, "keyboard");
+        assert.equal(openedMenus[0].trigger?.buttons, 0);
+        actions.disposeShellCommands();
+    }
+
+    // 2. events.js: higher-epoch external vault_opened for SAME path forces unload + re-hydration,
+    //    sequence gap on external vault_opened while vaultSnapshot !== null triggers resync,
+    //    and reconcileCoreResync refreshes transport.getContextMenus().
+    {
+        const doc = createMockDocumentFromIndexHtml();
+        const state = createInitialShellState(doc);
+        state.activeVaultEpoch = 1;
+        state.lastCoreEventSeq = 10;
+        state.vaultSnapshot = /** @type {any} */ ({
+            entities: [],
+            files: [],
+            folders: [],
+            stats: null,
+            vaultPath: "/tmp/vault-same",
+        });
+        const { emit, emitAsync } = createShellEventBus(state, () => {});
+        let unloads = 0;
+        let hydrations = 0;
+        let contextMenusFetches = 0;
+        let syncedCustomMenus = null;
+        let resyncRuntimeCalls = 0;
+
+        state.transport = /** @type {any} */ ({
+            async getConfig() {
+                return { modules: { app: {}, global: {} } };
+            },
+            async getContextMenus() {
+                contextMenusFetches += 1;
+                return { config: { profiles: { global: { items: [] } }, version: 1 } };
+            },
+            async getRuntimeStatus() {
+                resyncRuntimeCalls += 1;
+                return { eventSeq: 20, vaultEpoch: 3, vaultPath: "/tmp/vault-same", vaultState: "open" };
+            },
+            async getVaultSnapshot() {
+                hydrations += 1;
+                return { entities: [], files: [], folders: [], stats: null, vaultPath: "/tmp/vault-same" };
+            },
+            kind: "http",
+        });
+
+        const eventController = createShellEventController({
+            emit,
+            emitAsync,
+            notify() {},
+            pluginManager: {
+                async reconcileUiPlugins() {},
+                unloadExternalUiPlugins() {
+                    unloads += 1;
+                },
+            },
+            refreshWindowState: async () => state.windowState,
+            setTheme() {},
+            setWindowHeaderMode() {},
+            settingsController: /** @type {any} */ ({
+                async refreshFileHandlers() {},
+                async refreshPluginsList() {
+                    return [];
+                },
+                async refreshServerStatus() {},
+                setCustomContextMenus(nextConfig) {
+                    syncedCustomMenus = nextConfig;
+                },
+                setExternalPluginsPath() {},
+                setPluginPolicy() {},
+                setRestoreWorkspaceState() {},
+            }),
+            state,
+            vaultController: /** @type {any} */ ({
+                closeVaultManager() {},
+                openVaultManager() {},
+                async refreshVaults() {},
+                setLanguage() {},
+                setVaultPath() {},
+            }),
+        });
+
+        // 2a. Contiguous higher-epoch external vault_opened for SAME path forces unload + full re-hydration.
+        eventController.handleCoreEvent({
+            event: { type: "vault_opened", vaultPath: "/tmp/vault-same" },
+            seq: 11,
+            source: "core",
+            vaultEpoch: 2,
+        });
+        await flushMicrotasks(12);
+        assert.equal(unloads, 1, "higher-epoch external vault_opened for same path must unload external plugins");
+        assert.equal(hydrations, 1, "higher-epoch external vault_opened for same path must re-hydrate vault");
+
+        // 2b. External vault_opened with a sequence gap while vaultSnapshot !== null must trigger resync
+        //     and refresh transport.getContextMenus().
+        eventController.handleCoreEvent({
+            event: { type: "vault_opened", vaultPath: "/tmp/vault-same" },
+            seq: 20,
+            source: "core",
+            vaultEpoch: 3,
+        });
+        await flushMicrotasks(12);
+        assert.equal(resyncRuntimeCalls, 1, "sequence gap on external vault_opened with open vault must run resync");
+        assert.equal(contextMenusFetches, 1, "reconcileCoreResync must refresh transport.getContextMenus()");
+        assert.deepEqual(syncedCustomMenus, { profiles: { global: { items: [] } }, version: 1 });
+        assert.deepEqual(state.customContextMenus, { profiles: { global: { items: [] } }, version: 1 });
+    }
+
+    // 3. vault_lifecycle.js:openVaultPath captures pre-guard sequence token before ensureAllWindowsCanClose().
+    {
+        const doc = createMockDocumentFromIndexHtml();
+        const state = createInitialShellState(doc);
+        state.vaultSnapshot = /** @type {any} */ ({
+            entities: [],
+            files: [],
+            folders: [],
+            stats: null,
+            vaultPath: "/tmp/vault-initial",
+        });
+        const { emitAsync } = createShellEventBus(state, () => {});
+        const openedPaths = [];
+        const canCloseResolvers = [];
+
+        state.transport = /** @type {any} */ ({
+            async getConfig() {
+                return { modules: { app: {}, global: {} } };
+            },
+            async getRuntimeStatus() {
+                return { eventSeq: 1, vaultEpoch: 2, vaultPath: "/tmp/vault-second", vaultState: "open" };
+            },
+            kind: "http",
+            async openVault(vaultPath) {
+                openedPaths.push(vaultPath);
+                return { entities: [], files: [], folders: [], stats: null, vaultPath };
+            },
+        });
+
+        const lifecycle = createShellVaultLifecycle({
+            emitAsync,
+            getEventController: () => null,
+            getPluginManager: () => /** @type {any} */ ({ async reconcileUiPlugins() {}, unloadExternalUiPlugins() {} }),
+            getSessionStateController: () => null,
+            getSettingsController: () => /** @type {any} */ ({
+                async refreshFileHandlers() {},
+                async refreshPluginsList() {
+                    return [];
+                },
+                setExternalPluginsPath() {},
+            }),
+            getTilingStage: () => ({
+                canCloseAllWindows() {
+                    return new Promise((resolve) => {
+                        canCloseResolvers.push(resolve);
+                    });
+                },
+            }),
+            getVaultController: () => /** @type {any} */ ({
+                async refreshVaults() {},
+                setVaultPath() {},
+            }),
+            notify() {},
+            state,
+        });
+
+        const firstOpen = lifecycle.openVaultPath("/tmp/vault-first");
+        const secondOpen = lifecycle.openVaultPath("/tmp/vault-second");
+        assert.equal(canCloseResolvers.length, 2);
+
+        // Second open finishes canClose first and opens /tmp/vault-second; first open then resolves true -> MUST abort!
+        canCloseResolvers[1](true);
+        const secondResult = await secondOpen;
+        assert.equal(secondResult?.vaultPath, "/tmp/vault-second");
+
+        canCloseResolvers[0](true);
+        const firstResult = await firstOpen;
+        assert.equal(firstResult, null, "superseded openVaultPath awaiting ensureAllWindowsCanClose must abort cleanly");
+        assert.deepEqual(openedPaths, ["/tmp/vault-second"], "superseded openVaultPath must never call transport.openVault");
+    }
+});

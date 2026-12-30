@@ -402,7 +402,21 @@ impl PluginService {
             return Err(error);
         }
         if let Some(staged) = staged_external {
-            self.registry.apply_staged_external_plugins(staged);
+            if let Err(plugin_error) = self.registry.try_apply_staged_external_plugins(staged) {
+                let _ = self.sync_policy_from_config(config);
+                self.sync_active_rulesets(open_vault, sink);
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                    "plugins.external.apply_failed",
+                    Some(plugin_error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), plugin_error.code().to_owned());
+                    },
+                );
+                sink.emit(CoreEvent::PluginsChanged);
+                return Err(CoreError::Plugin(plugin_error));
+            }
         }
         let _ = self.sync_policy_from_config(config);
         let effective_allowed = self.registry.policy().allow_external_plugins();

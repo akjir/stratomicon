@@ -24,7 +24,9 @@ export const SETTINGS_TAB_TITLES = new Map([
  *   isCore: boolean,
  *   navButton: HTMLButtonElement | null,
  *   onActivate: (() => void) | null,
+ *   paneId: string,
  *   pluginId: string,
+ *   tabId: string,
  *   title: string,
  * }} PluginSettingsSectionEntry
  */
@@ -96,12 +98,24 @@ export function createPluginSettingsSectionEntry(
     if (state.pluginSections.some((existing) => existing.id === sectionId)) {
         throw new Error(`Plugin settings section ID ${sectionId} is already registered.`);
     }
-    const container = documentObject.createElement("div");
+    let paneId;
+    let tabId;
     if (isCore) {
-        container.id = `settings-pane-${sectionId}`;
+        paneId = `settings-pane-${sectionId}`;
+        tabId = `settings-tab-${sectionId}`;
+    } else {
+        const nextSequence =
+            (typeof state.externalSectionDomSeq === "number" ? state.externalSectionDomSeq : 0) + 1;
+        state.externalSectionDomSeq = nextSequence;
+        paneId = `settings-ext-pane-${nextSequence}`;
+        tabId = `settings-ext-tab-${nextSequence}`;
     }
+    const container = documentObject.createElement("div");
+    container.id = paneId;
     container.className = "settings-pane";
     container.hidden = true;
+    container.setAttribute("role", "tabpanel");
+    container.setAttribute("aria-labelledby", tabId);
     container.setAttribute("data-plugin-id", pluginId);
     container.setAttribute("data-settings-tab", sectionId);
     const cleanup = typeof spec?.mount === "function" ? spec.mount(container) : null;
@@ -116,7 +130,9 @@ export function createPluginSettingsSectionEntry(
         isCore,
         navButton: /** @type {HTMLButtonElement | null} */ (null),
         onActivate: typeof spec?.onActivate === "function" ? spec.onActivate : null,
+        paneId,
         pluginId,
+        tabId,
         title,
     };
     section.navButton = buildPluginNavButton(documentObject, section, state.activeTab, onSelectTab);
@@ -145,16 +161,13 @@ export function renderPluginSettingsSections(elements, state) {
             ["plugins", elements.settingsTabPlugins],
         ]) {
             if (button) {
-                button.setAttribute("aria-selected", String(id === state.activeTab));
+                syncTabSelectionState(button, id === state.activeTab);
                 combinedCoreNav.push({ button, id, title: SETTINGS_TAB_TITLES.get(id) ?? id });
             }
         }
         for (const section of coreSections) {
             if (section.navButton) {
-                section.navButton.setAttribute(
-                    "aria-selected",
-                    String(section.id === state.activeTab)
-                );
+                syncTabSelectionState(section.navButton, section.id === state.activeTab);
                 combinedCoreNav.push({
                     button: section.navButton,
                     id: section.id,
@@ -175,10 +188,7 @@ export function renderPluginSettingsSections(elements, state) {
         const desiredExternalButtons = [];
         for (const section of externalSections) {
             if (section.navButton) {
-                section.navButton.setAttribute(
-                    "aria-selected",
-                    String(section.id === state.activeTab)
-                );
+                syncTabSelectionState(section.navButton, section.id === state.activeTab);
                 desiredExternalButtons.push(section.navButton);
             }
         }
@@ -250,10 +260,17 @@ export function syncBuiltInSettingsPanes(elements, activeTab) {
     ]) {
         const isSelected = id === activeTab;
         if (button) {
-            button.setAttribute("aria-selected", String(isSelected));
+            syncTabSelectionState(button, isSelected);
+            if (typeof pane?.id === "string" && pane.id.length > 0) {
+                button.setAttribute("aria-controls", pane.id);
+            }
         }
         if (pane) {
             pane.hidden = !isSelected;
+            pane.setAttribute("role", "tabpanel");
+            if (typeof button?.id === "string" && button.id.length > 0) {
+                pane.setAttribute("aria-labelledby", button.id);
+            }
         }
     }
 }
@@ -268,15 +285,14 @@ export function syncBuiltInSettingsPanes(elements, activeTab) {
  */
 function buildPluginNavButton(documentObject, section, activeTab, onSelect) {
     const button = documentObject.createElement("button");
-    if (section.isCore) {
-        button.id = `settings-tab-${section.id}`;
-    }
+    button.id = section.tabId;
     button.type = "button";
     button.className = "settings-nav-item";
     button.setAttribute("role", "tab");
+    button.setAttribute("aria-controls", section.paneId);
     button.setAttribute("data-settings-tab", section.id);
     button.setAttribute("data-plugin-id", section.pluginId);
-    button.setAttribute("aria-selected", String(section.id === activeTab));
+    syncTabSelectionState(button, section.id === activeTab);
     button.textContent = section.title;
     button.addEventListener("click", () => onSelect(section.id));
     return button;
@@ -365,4 +381,15 @@ function sortSectionsAlphabetically(entries) {
         });
         return titleOrder !== 0 ? titleOrder : String(left.id).localeCompare(String(right.id));
     });
+}
+
+/**
+ * Synchronizes `aria-selected` and roving `tabindex` (`0` active, `-1` inactive) on one Settings tab.
+ * @param {HTMLElement} button Settings `[role="tab"]` button element.
+ * @param {boolean} isSelected True when this tab is active.
+ */
+function syncTabSelectionState(button, isSelected) {
+    button.setAttribute("aria-selected", String(isSelected));
+    button.tabIndex = isSelected ? 0 : -1;
+    button.setAttribute("tabindex", isSelected ? "0" : "-1");
 }

@@ -28,6 +28,7 @@ const PREVIEW_CENTER_PX = 160;
 const PREVIEW_DEADZONE_PX = 34;
 const PREVIEW_RADIUS_PX = 104;
 const PREVIEW_VIEWBOX_PX = 320;
+const SAFE_TESTID_PATTERN = /^[a-z0-9-]+$/;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 /**
@@ -43,7 +44,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
  *   onResetContextMenus?: (() => Promise<ContextMenusSnapshot | null>) | null,
  *   onSaveContextMenus?: ((config: ContextMenusConfig) => Promise<ContextMenusSnapshot | null>) | null,
  * }} options Editor dependencies.
- * @returns {{ dispose: () => void, refresh: () => void, setCustomMenus: (config: ContextMenusConfig | null) => void }}
+ * @returns {{ discardChanges: () => void, dispose: () => void, refresh: () => void, setCustomMenus: (config: ContextMenusConfig | null) => void }}
  */
 export function createRadialMenuEditorController(options) {
     const {
@@ -59,16 +60,17 @@ export function createRadialMenuEditorController(options) {
     } = options;
 
     if (!container) {
-        return { dispose() {}, refresh() {}, setCustomMenus() {} };
+        return { discardChanges() {}, dispose() {}, refresh() {}, setCustomMenus() {} };
     }
 
+    const initialConfig = cloneContextMenusConfig(getCustomMenus());
     const state = {
         actionFilter: "",
         activeProfileId: DEFAULT_CUSTOM_PROFILE_ID,
         dirty: false,
         disposed: false,
         /** @type {ContextMenusConfig} */
-        draft: cloneContextMenusConfig(getCustomMenus()),
+        draft: cloneContextMenusConfig(initialConfig),
         /** @type {Array<string>} */
         pathIds: [],
         saving: false,
@@ -76,6 +78,8 @@ export function createRadialMenuEditorController(options) {
         selectedNodeId: null,
         statusMessage: "",
         statusTone: "muted",
+        /** @type {ContextMenusConfig} */
+        syncedConfig: initialConfig,
     };
 
     const getAvailableActionsList = () => {
@@ -160,6 +164,19 @@ export function createRadialMenuEditorController(options) {
         return cloned;
     };
 
+    const handleDiscard = (statusText = "") => {
+        if (state.disposed || !state.dirty) {
+            return;
+        }
+        state.draft = cloneContextMenusConfig(state.syncedConfig);
+        state.dirty = false;
+        state.pathIds = [];
+        state.selectedNodeId = null;
+        state.statusMessage = statusText;
+        state.statusTone = "muted";
+        render();
+    };
+
     const handleSave = async () => {
         if (state.disposed || state.saving || typeof onSaveContextMenus !== "function") {
             return;
@@ -168,14 +185,17 @@ export function createRadialMenuEditorController(options) {
         state.statusMessage = "Saving custom radial menus...";
         state.statusTone = "muted";
         render();
+        const payload = buildSavePayload();
         try {
-            const snapshot = await onSaveContextMenus(buildSavePayload());
+            const snapshot = await onSaveContextMenus(payload);
             if (state.disposed) {
                 return;
             }
-            if (snapshot?.config) {
-                state.draft = cloneContextMenusConfig(snapshot.config);
-            }
+            const persisted = snapshot?.config
+                ? cloneContextMenusConfig(snapshot.config)
+                : cloneContextMenusConfig(payload);
+            state.syncedConfig = cloneContextMenusConfig(persisted);
+            state.draft = persisted;
             state.dirty = false;
             state.statusMessage = "Saved custom radial menus.";
             state.statusTone = "success";
@@ -221,7 +241,9 @@ export function createRadialMenuEditorController(options) {
             if (state.disposed) {
                 return;
             }
-            state.draft = buildDefaultCustomRadialConfig();
+            const defaults = buildDefaultCustomRadialConfig();
+            state.syncedConfig = cloneContextMenusConfig(defaults);
+            state.draft = defaults;
             state.activeProfileId = DEFAULT_CUSTOM_PROFILE_ID;
             state.pathIds = [];
             state.selectedNodeId = state.draft.profiles.custom.items[0]?.id ?? null;
@@ -334,6 +356,7 @@ export function createRadialMenuEditorController(options) {
         if (state.disposed) {
             return;
         }
+        const capturedFocus = captureFocusedEditorControl(container, documentObject);
         const actions = getAvailableActionsList();
         const actionsById = new Map(actions.map((entry) => [entry.id, entry]));
         const { breadcrumbs, depth, items } = resolveActiveRingContext();
@@ -344,7 +367,7 @@ export function createRadialMenuEditorController(options) {
         const root = documentObject.createElement("div");
         root.className = "radial-editor";
 
-        // 1. Top toolbar: profile selector + Preview / Save / Reset actions.
+        // 1. Top toolbar: profile selector + Preview / Discard / Save / Reset actions.
         const toolbar = documentObject.createElement("div");
         toolbar.className = "radial-editor-toolbar";
 
@@ -375,6 +398,19 @@ export function createRadialMenuEditorController(options) {
         );
         previewBtn.dataset.testid = "radial-editor-preview-btn";
 
+        const discardBtn = createActionButton(
+            documentObject,
+            "Discard changes",
+            "btn btn-xs",
+            () => {
+                if (!state.saving) {
+                    handleDiscard("Discarded unsaved radial menu changes.");
+                }
+            }
+        );
+        discardBtn.dataset.testid = "radial-editor-discard-btn";
+        discardBtn.disabled = !state.dirty || state.saving;
+
         const saveBtn = createActionButton(
             documentObject,
             state.saving ? "Saving..." : state.dirty ? "Save changes" : "Save",
@@ -397,7 +433,7 @@ export function createRadialMenuEditorController(options) {
         resetBtn.dataset.testid = "radial-editor-reset-btn";
         resetBtn.disabled = state.saving;
 
-        toolbarActions.append(previewBtn, saveBtn, resetBtn);
+        toolbarActions.append(previewBtn, discardBtn, saveBtn, resetBtn);
         toolbar.append(profileSelect, toolbarActions);
         root.appendChild(toolbar);
 
@@ -547,11 +583,15 @@ export function createRadialMenuEditorController(options) {
 
         fragment.appendChild(root);
         container.replaceChildren(fragment);
+        restoreFocusedEditorControl(container, capturedFocus);
     };
 
     render();
 
     return {
+        discardChanges() {
+            handleDiscard("");
+        },
         dispose() {
             state.disposed = true;
             container.replaceChildren();
@@ -565,8 +605,10 @@ export function createRadialMenuEditorController(options) {
             if (state.disposed) {
                 return;
             }
+            const cloned = cloneContextMenusConfig(nextConfig);
+            state.syncedConfig = cloneContextMenusConfig(cloned);
             if (!state.dirty) {
-                state.draft = cloneContextMenusConfig(nextConfig);
+                state.draft = cloned;
                 state.pathIds = [];
                 state.selectedNodeId = null;
                 render();
@@ -629,8 +671,8 @@ function buildRadialPreviewCanvas(documentObject, items, actionsById, state, cal
     const centerBtn = documentObject.createElement("button");
     centerBtn.type = "button";
     centerBtn.className = "radial-editor-center";
-    centerBtn.style.left = `${PREVIEW_CENTER_PX}px`;
-    centerBtn.style.top = `${PREVIEW_CENTER_PX}px`;
+    centerBtn.style.left = formatCanvasPercent(PREVIEW_CENTER_PX);
+    centerBtn.style.top = formatCanvasPercent(PREVIEW_CENTER_PX);
     if (state.pathIds.length > 0) {
         centerBtn.setAttribute("aria-label", "Back to parent ring");
         centerBtn.appendChild(createShellIcon(documentObject, "arrow-left", "ui-icon-xs"));
@@ -666,8 +708,8 @@ function buildRadialPreviewCanvas(documentObject, items, actionsById, state, cal
             ? "radial-editor-slice is-selected"
             : "radial-editor-slice";
         pill.dataset.nodeId = sourceNode.id;
-        pill.style.left = `${slot.x}px`;
-        pill.style.top = `${slot.y}px`;
+        pill.style.left = formatCanvasPercent(slot.x);
+        pill.style.top = formatCanvasPercent(slot.y);
         if (slot.item.icon) {
             pill.appendChild(createShellIcon(documentObject, slot.item.icon, "ui-icon-xs"));
         }
@@ -739,6 +781,7 @@ function buildSliceInspector(
         filterInput.type = "search";
         filterInput.className = "text-input";
         filterInput.placeholder = "Search commands or plugins...";
+        filterInput.dataset.testid = "radial-editor-action-filter";
         filterInput.value = state.actionFilter;
         filterInput.addEventListener("input", () => {
             state.actionFilter = filterInput.value;
@@ -882,11 +925,13 @@ function buildSliceInspector(
     const earlierBtn = createActionButton(documentObject, "Move earlier", "btn btn-xs", () =>
         callbacks.onReorderSelected(-1)
     );
+    earlierBtn.dataset.testid = "radial-editor-move-earlier-btn";
     earlierBtn.disabled = selectedIndex <= 0;
 
     const laterBtn = createActionButton(documentObject, "Move later", "btn btn-xs", () =>
         callbacks.onReorderSelected(1)
     );
+    laterBtn.dataset.testid = "radial-editor-move-later-btn";
     laterBtn.disabled = selectedIndex < 0 || selectedIndex >= items.length - 1;
 
     const removeBtn = createActionButton(documentObject, "Remove slice", "btn btn-danger btn-xs", () =>
@@ -898,6 +943,87 @@ function buildSliceInspector(
     panel.appendChild(footer);
 
     return panel;
+}
+
+/**
+ * Captures the currently focused radial editor control and optional input selection range prior to
+ * DOM replacement so edits never drop keyboard focus to `document.body`.
+ * @param {HTMLElement} container Radial editor mount container.
+ * @param {Document} documentObject Owning DOM document.
+ * @returns {{ nodeId: string | null, selectionEnd: number | null, selectionStart: number | null, testId: string | null } | null}
+ */
+function captureFocusedEditorControl(container, documentObject) {
+    const activeElement = /** @type {any} */ (documentObject?.activeElement ?? null);
+    if (!activeElement || activeElement.nodeType !== 1 || !container.contains(activeElement)) {
+        return null;
+    }
+    const rawTestId =
+        typeof activeElement.dataset?.testid === "string"
+            ? activeElement.dataset.testid
+            : activeElement.getAttribute?.("data-testid") ?? null;
+    const testId =
+        typeof rawTestId === "string" && SAFE_TESTID_PATTERN.test(rawTestId) ? rawTestId : null;
+    const rawNodeId =
+        typeof activeElement.dataset?.nodeId === "string"
+            ? activeElement.dataset.nodeId
+            : activeElement.getAttribute?.("data-node-id") ?? null;
+    const nodeId = typeof rawNodeId === "string" && rawNodeId.length > 0 ? rawNodeId : null;
+    if (testId === null && nodeId === null) {
+        return null;
+    }
+    const isTextInput =
+        activeElement.tagName === "INPUT" &&
+        (activeElement.type === "text" || activeElement.type === "search");
+    return {
+        nodeId,
+        selectionEnd:
+            isTextInput && typeof activeElement.selectionEnd === "number"
+                ? activeElement.selectionEnd
+                : null,
+        selectionStart:
+            isTextInput && typeof activeElement.selectionStart === "number"
+                ? activeElement.selectionStart
+                : null,
+        testId,
+    };
+}
+
+function createActionButton(documentObject, text, className, onClick) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = className;
+    button.textContent = text;
+    button.addEventListener("click", onClick);
+    return button;
+}
+
+function createLabeledControl(documentObject, labelText) {
+    const wrapper = documentObject.createElement("label");
+    wrapper.className = "radial-editor-field";
+    const span = documentObject.createElement("span");
+    span.className = "radial-editor-field-label";
+    span.textContent = labelText;
+    wrapper.appendChild(span);
+    return wrapper;
+}
+
+function createSvgNode(documentObject, tagName, className) {
+    const element =
+        typeof documentObject.createElementNS === "function"
+            ? documentObject.createElementNS(SVG_NS, tagName)
+            : documentObject.createElement(tagName);
+    element.setAttribute("class", className);
+    return element;
+}
+
+/**
+ * Converts a `320x320` SVG viewBox coordinate into a responsive CSS percentage string.
+ * @param {number} coordPx Coordinate in `PREVIEW_VIEWBOX_PX` space.
+ * @returns {string}
+ */
+function formatCanvasPercent(coordPx) {
+    const percent = (coordPx / PREVIEW_VIEWBOX_PX) * 100;
+    return `${Number(percent.toFixed(4))}%`;
 }
 
 function populateActionSelect(selectElement, actions, currentActionId, rawFilter) {
@@ -937,30 +1063,98 @@ function populateActionSelect(selectElement, actions, currentActionId, rawFilter
     }
 }
 
-function createActionButton(documentObject, text, className, onClick) {
-    const button = documentObject.createElement("button");
-    button.type = "button";
-    button.className = className;
-    button.textContent = text;
-    button.addEventListener("click", onClick);
-    return button;
+/**
+ * Resolves a fallback focus target when the previously focused control disappeared or became
+ * disabled during a re-render (e.g. removing the last slice or moving a slice to the edge).
+ * @param {HTMLElement} container Radial editor mount container.
+ * @param {string | null} testId Previously focused `data-testid`.
+ * @returns {HTMLElement | null}
+ */
+function resolveFallbackEditorFocus(container, testId) {
+    /** @type {Array<string>} */
+    let candidateIds = [];
+    if (testId === "radial-editor-move-earlier-btn") {
+        candidateIds = [
+            "radial-editor-move-later-btn",
+            "radial-editor-remove-btn",
+            "radial-editor-add-action",
+        ];
+    } else if (testId === "radial-editor-move-later-btn") {
+        candidateIds = [
+            "radial-editor-move-earlier-btn",
+            "radial-editor-remove-btn",
+            "radial-editor-add-action",
+        ];
+    } else if (testId === "radial-editor-remove-btn") {
+        candidateIds = ["radial-editor-add-action", "radial-editor-profile-select"];
+    } else if (
+        testId === "radial-editor-add-action" ||
+        testId === "radial-editor-add-submenu" ||
+        testId === "radial-editor-add-context" ||
+        testId === "radial-editor-discard-btn"
+    ) {
+        candidateIds = ["radial-editor-save-btn", "radial-editor-profile-select"];
+    }
+    for (const candidateId of candidateIds) {
+        const candidate = /** @type {any} */ (
+            container.querySelector(`[data-testid="${candidateId}"]`)
+        );
+        if (candidate && !candidate.disabled) {
+            return candidate;
+        }
+    }
+    return null;
 }
 
-function createLabeledControl(documentObject, labelText) {
-    const wrapper = documentObject.createElement("label");
-    wrapper.className = "radial-editor-field";
-    const span = documentObject.createElement("span");
-    span.className = "radial-editor-field-label";
-    span.textContent = labelText;
-    wrapper.appendChild(span);
-    return wrapper;
-}
-
-function createSvgNode(documentObject, tagName, className) {
-    const element =
-        typeof documentObject.createElementNS === "function"
-            ? documentObject.createElementNS(SVG_NS, tagName)
-            : documentObject.createElement(tagName);
-    element.setAttribute("class", className);
-    return element;
+/**
+ * Restores keyboard focus and text selection range inside `container` after DOM replacement.
+ * @param {HTMLElement} container Radial editor mount container.
+ * @param {{ nodeId: string | null, selectionEnd: number | null, selectionStart: number | null, testId: string | null } | null} capturedFocus Captured focus descriptor.
+ */
+function restoreFocusedEditorControl(container, capturedFocus) {
+    if (capturedFocus === null) {
+        return;
+    }
+    /** @type {any} */
+    let target = null;
+    if (capturedFocus.testId !== null) {
+        const direct = /** @type {any} */ (
+            container.querySelector(`[data-testid="${capturedFocus.testId}"]`)
+        );
+        if (direct && !direct.disabled) {
+            target = direct;
+        } else {
+            target = resolveFallbackEditorFocus(container, capturedFocus.testId);
+        }
+    } else if (capturedFocus.nodeId !== null) {
+        for (const candidate of container.querySelectorAll(".radial-editor-slice")) {
+            if (candidate.getAttribute("data-node-id") === capturedFocus.nodeId) {
+                target = candidate;
+                break;
+            }
+        }
+    }
+    if (!target || typeof target.focus !== "function") {
+        return;
+    }
+    target.focus();
+    if (
+        capturedFocus.selectionStart !== null &&
+        capturedFocus.selectionEnd !== null &&
+        target.tagName === "INPUT"
+    ) {
+        const maxLength = typeof target.value === "string" ? target.value.length : 0;
+        const start = Math.max(0, Math.min(capturedFocus.selectionStart, maxLength));
+        const end = Math.max(start, Math.min(capturedFocus.selectionEnd, maxLength));
+        if (typeof target.setSelectionRange === "function") {
+            try {
+                target.setSelectionRange(start, end);
+            } catch {
+                // Ignore input types that reject selection ranges.
+            }
+        } else {
+            target.selectionStart = start;
+            target.selectionEnd = end;
+        }
+    }
 }

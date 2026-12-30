@@ -325,6 +325,14 @@ export const ICON_DEFINITIONS = new Map([
         ],
     ],
     [
+        "info",
+        [
+            ["circle", { cx: "12", cy: "12", r: "9" }],
+            ["line", { x1: "12", x2: "12", y1: "11", y2: "16" }],
+            ["circle", { cx: "12", cy: "8", r: "0.7" }],
+        ],
+    ],
+    [
         "keyboard",
         [
             ["rect", { height: "12", rx: "2", width: "20", x: "2", y: "6" }],
@@ -333,6 +341,13 @@ export const ICON_DEFINITIONS = new Map([
             ["line", { x1: "14", x2: "14.01", y1: "10", y2: "10" }],
             ["line", { x1: "18", x2: "18.01", y1: "10", y2: "10" }],
             ["line", { x1: "7", x2: "17", y1: "14", y2: "14" }],
+        ],
+    ],
+    [
+        "link",
+        [
+            ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
+            ["path", { d: "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }],
         ],
     ],
     [
@@ -445,6 +460,14 @@ export const ICON_DEFINITIONS = new Map([
         [
             ["rect", { height: "16", rx: "2", width: "14", x: "5", y: "5" }],
             ["path", { d: "M9 5V3h6v2" }],
+        ],
+    ],
+    [
+        "path",
+        [
+            ["circle", { cx: "6", cy: "19", r: "3" }],
+            ["path", { d: "M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15" }],
+            ["circle", { cx: "18", cy: "5", r: "3" }],
         ],
     ],
     [

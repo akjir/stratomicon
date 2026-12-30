@@ -585,7 +585,12 @@ impl CoreReadSession {
         let absolute_path = snapshot
             .files
             .resolve_contained_file(&validated_vault_path)?;
-        let validated = RelativeNomPath::parse(validated_vault_path.as_str())?;
+        let validated_input = RelativeNomPath::parse(validated_vault_path.as_str())?;
+        let validated = snapshot
+            .files
+            .canonical_relative_path(&absolute_path)
+            .and_then(|canonical| RelativeNomPath::parse(&canonical).ok())
+            .unwrap_or(validated_input);
         let raw_nom = FileStore::read_bounded_nom_at(&absolute_path)?;
         let size_bytes = u64::try_from(raw_nom.len()).unwrap_or(u64::MAX);
 

@@ -283,17 +283,21 @@ export function buildContextMenuActions(runtime, controllers) {
                 typeof surfaceContext?.insertIndex === "number"
                     ? surfaceContext.insertIndex
                     : null;
+            const folderPath =
+                typeof surfaceContext?.folderPath === "string" ? surfaceContext.folderPath : "";
             const inputElement =
                 /** @type {HTMLInputElement | HTMLTextAreaElement | null} */ (
                     surfaceContext?.inputElement ?? null
                 );
             return buildPasteAsSubmenuItems(runtime, {
                 importSystemFiles: (hostPaths) =>
-                    importOsFilesIntoFolder(runtime, controllers, hostPaths, ""),
+                    importOsFilesIntoFolder(runtime, controllers, hostPaths, folderPath),
                 insertBlocks: (blocks) =>
                     insertBlocksIntoPane(runtime, controllers, paneId, blocks, insertIndex),
-                insertText: (text) =>
-                    inputElement !== null ? insertTextIntoInput(inputElement, text) : false,
+                insertText:
+                    inputElement !== null
+                        ? (text) => insertTextIntoInput(inputElement, text)
+                        : undefined,
                 surface: surfaceContext?.surface ?? "global",
             });
         },
@@ -652,6 +656,7 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
             onOpenVaultFile({ opened, relativePath, windowId }) {
                 if (typeof relativePath === "string" && relativePath.length > 0) {
                     void controllers.navigation.openVaultFileByPath(relativePath, {
+                        fromShellRouter: true,
                         opened: opened ?? null,
                         paneId: windowId,
                     });

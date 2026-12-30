@@ -6,7 +6,7 @@
 //!
 //! Exposes Stratomicon WASM Host-Guest ABI `v2` over linear memory, reading invocation-scoped
 //! vault file slices strictly through `stratomicon_host::{file_size, read_file_slice}` with
-//! bounded block caching (`64 KiB`) and zero full-file buffering.
+//! bounded block caching (`256 KiB`) and zero full-file buffering.
 //!
 //! All parsing, decompression, inspection, transform planning, and JSON modules enforce
 //! `#![forbid(unsafe_code)]`; FFI and guest linear-memory operations remain isolated in `abi`.

@@ -305,9 +305,15 @@ export async function activate(context) {
             shell.on("core:folder:deleted", (event) =>
                 workspaceController.handleVaultFileEvent(event)
             ),
-            shell.on("core:index:rebuilt", () => void workspaceController.refreshVaultImages()),
-            shell.on("core:sync:completed", () => void workspaceController.refreshVaultImages()),
-            shell.on("core:resync", () => void workspaceController.refreshVaultImages()),
+            shell.on("core:index:rebuilt", () =>
+                void workspaceController.refreshVaultImages({ bustCache: true })
+            ),
+            shell.on("core:sync:completed", () =>
+                void workspaceController.refreshVaultImages({ bustCache: true })
+            ),
+            shell.on("core:resync", () =>
+                void workspaceController.refreshVaultImages({ bustCache: true })
+            ),
             shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages()),
             shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()),
             shell.on("core:config:changed", (envelope) => {

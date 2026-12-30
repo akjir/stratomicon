@@ -10,7 +10,7 @@ import { computeFixedBlockPolicy, getBlockActionCapabilities } from "./fixed_blo
 import { inlineToDisplayText } from "./inline.js";
 import { formatListBlockDisplayText } from "./list_block_component.js";
 import {
-    findBlockRule,
+    findBlockRuleForEntityNode,
     findBlockRulesForEntityNode,
     formatDirectiveLabel,
     getBlockDirectFields,
@@ -54,7 +54,7 @@ export function buildBlockMenuItems(blockId, context) {
     const targetBlock = activeEntity.blocks[blockIndex];
     const capabilities = getBlockActionCapabilities(activeEntity, blockIndex);
     const isBlockSupported =
-        findBlockRule(state.activeSchema, activeEntity.directive, targetBlock.directive) !== null;
+        findBlockRuleForEntityNode(state.activeSchema, activeEntity, targetBlock.directive) !== null;
     const quickAddDirective = resolveQuickAddBlockDirective(state.activeSchema, activeEntity);
     const hasBlockClipboard = Boolean(
         clipboardInfo?.hasContent &&

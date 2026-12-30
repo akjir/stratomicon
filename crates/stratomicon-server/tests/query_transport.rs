@@ -671,4 +671,57 @@ acme::task 4hTpTsK003 2026-12-13T10:00:00Z {
 
         let _ = fs::remove_dir_all(vault_dir);
     }
+
+    #[tokio::test]
+    async fn mcp_query_vault_hydrates_select_block_fields_and_rejects_unknown_projection_keys() {
+        let (vault_dir, _state, router) = build_open_state("select-block-fields");
+
+        let valid_query = json!({
+            "target": "entities",
+            "filter": { "kind": "entity_id", "entityId": "4hTpDoC001" },
+            "selectBlockFields": [
+                { "blockDirective": "text", "fields": ["body"] }
+            ]
+        });
+        let (http_status, http_body) = post_http_query(&router, &valid_query).await;
+        assert_eq!(http_status, StatusCode::OK);
+
+        let (mcp_status, mcp_body) = post_mcp_query(&router, valid_query).await;
+        assert_eq!(mcp_status, StatusCode::OK);
+        assert_eq!(mcp_body["result"]["isError"], json!(false));
+        let structured = &mcp_body["result"]["structuredContent"];
+        assert_eq!(
+            structured, &http_body,
+            "MCP and HTTP selectBlockFields projections must match identically"
+        );
+        assert_eq!(structured["items"][0]["id"], json!("4hTpDoC001"));
+        assert_eq!(
+            structured["items"][0]["blockFields"][0]["blockDirective"],
+            json!("text")
+        );
+        assert_eq!(
+            structured["items"][0]["blockFields"][0]["blockId"],
+            json!("t1")
+        );
+        assert_eq!(
+            structured["items"][0]["blockFields"][0]["fields"][0]["name"],
+            json!("body")
+        );
+
+        let invalid_unknown_key_query = json!({
+            "target": "entities",
+            "selectBlockFields": [
+                { "blockDirective": "text", "fields": ["body"], "extraKey": true }
+            ]
+        });
+        let (bad_status, bad_body) = post_mcp_query(&router, invalid_unknown_key_query).await;
+        assert_eq!(bad_status, StatusCode::OK);
+        assert_eq!(bad_body["result"]["isError"], json!(true));
+        assert_eq!(
+            bad_body["result"]["structuredContent"]["code"],
+            json!("invalid_tool_arguments")
+        );
+
+        let _ = fs::remove_dir_all(vault_dir);
+    }
 }

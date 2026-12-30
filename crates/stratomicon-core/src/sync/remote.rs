@@ -15,8 +15,9 @@ use stratomicon_library::{
 /// Maximum permitted ASCII byte length for one strong remote `ETag` validator token.
 pub const MAX_REMOTE_ETAG_BYTES: usize = 512;
 
-/// Maximum permitted byte size for one remote object payload (`16 MiB`).
-pub const MAX_REMOTE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum permitted byte size for one remote object payload (`32 MiB`), aligned with
+/// `MAX_VAULT_BINARY_BYTES`.
+pub const MAX_REMOTE_OBJECT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Maximum permitted total objects stored in a remote vault listing (`250_000`).
 pub const MAX_REMOTE_OBJECTS: usize = 250_000;
@@ -375,5 +376,10 @@ mod tests {
             RemoteEtag::new("a".repeat(MAX_REMOTE_ETAG_BYTES + 1)).is_none(),
             "MAX_REMOTE_ETAG_BYTES + 1 ETag must be rejected"
         );
+    }
+
+    #[test]
+    fn max_remote_object_bytes_matches_32_mib_vault_binary_limit() {
+        assert_eq!(MAX_REMOTE_OBJECT_BYTES, 32 * 1024 * 1024);
     }
 }

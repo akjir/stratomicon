@@ -12,6 +12,7 @@ import {
     normalizeTransferTypes,
 } from "../shared/data_transfer.js";
 import { TransportError } from "../transport/errors.js";
+import { attachSystemFsRpcMethods } from "./iframe_rpc_system_fs.js";
 import { isReservedShellEventTopic } from "./sandbox.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
 
@@ -93,28 +94,6 @@ const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
     ["getLinkGraph", "request", true],
     ["queryVault", "query", true],
 ]);
-const SYSTEM_FS_NO_ARG_METHODS = Object.freeze(["emptyTrash", "getCapabilities", "listPlaces", "listTrash"]);
-/** @type {ReadonlyArray<readonly [string, string]>} */
-const SYSTEM_FS_SINGLE_KEY_METHODS = Object.freeze([
-    ["cancelJob", "jobId"], ["listOpenWithApps", "path"], ["openTerminal", "directoryPath"],
-    ["restoreTrashEntries", "ids"], ["statPath", "path"], ["trashEntries", "paths"],
-    ["unwatchDirectory", "watchId"], ["watchDirectory", "path"],
-]);
-/** @type {ReadonlyArray<readonly [string, (api: Record<string, any>, params: Record<string, any>) => unknown]>} */
-const SYSTEM_FS_MULTI_ARG_METHODS = Object.freeze([
-    ["compressEntries", (api, params) => api.compressEntries(params.paths, params.targetArchivePath, params.options ?? null)],
-    ["copyEntries", (api, params) => api.copyEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
-    ["createDirectory", (api, params) => api.createDirectory(params.parentPath, params.name)],
-    ["createFile", (api, params) => api.createFile(params.parentPath, params.name)],
-    ["deletePermanently", (api, params) => api.deletePermanently(params.paths, params.options ?? null)],
-    ["listDirectory", (api, params) => api.listDirectory(params.path, params.options ?? null)],
-    ["listRecents", (api, params) => api.listRecents(params.options ?? null)],
-    ["moveEntries", (api, params) => api.moveEntries(params.sourcePaths, params.targetDir, params.options ?? null)],
-    ["openWithApp", (api, params) => api.openWithApp(params.path, params.appId ?? null)],
-    ["renameEntry", (api, params) => api.renameEntry(params.path, params.newName)],
-    ["searchDirectory", (api, params) => api.searchDirectory(params.rootPath, params.options ?? null)],
-    ["setExecutable", (api, params) => api.setExecutable(params.path, Boolean(params.executable))],
-]);
 
 /**
  * Builds the complete `plugin-bridge/1` RPC handler table scoped to one verified plugin's
@@ -144,6 +123,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         scopedThumbnailRpc = null,
         scopedTransport,
         sendEvent = null,
+        sharedClipboardActionState = null,
         sharedCommandState = null,
         sharedModalState = null,
         shellApi = null,
@@ -152,6 +132,19 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     } = options;
     const pluginId = String(plugin?.id ?? "");
     const isCore = plugin?.origin === "core";
+    const clipboardActionState =
+        sharedClipboardActionState && typeof sharedClipboardActionState === "object"
+            ? sharedClipboardActionState
+            : { activeCount: 0, owners: new Map() };
+    if (!(clipboardActionState.owners instanceof Map)) {
+        clipboardActionState.owners = new Map();
+    }
+    if (
+        !Number.isSafeInteger(clipboardActionState.activeCount) ||
+        clipboardActionState.activeCount < 0
+    ) {
+        clipboardActionState.activeCount = 0;
+    }
     const commandState =
         sharedCommandState && typeof sharedCommandState === "object"
             ? sharedCommandState
@@ -345,7 +338,11 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     }
 
     attachFilesRpcMethods(table, scopedFiles);
-    attachSystemFsRpcMethods(table, scopedSystemFs, pluginId);
+    attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, {
+        isCore,
+        isInteractiveAuthorized,
+        requireExternalLaunchActivation,
+    });
     table.set("previews.inspect", (params) => {
         if (typeof scopedPreviews?.inspect !== "function") {
             throw bridgeError("transport_unavailable", "File preview inspection is unavailable.");
@@ -383,6 +380,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         plugin,
         pluginId,
         isCore,
+        clipboardActionState,
         commandState,
         modalState,
         activeModalReleasers,
@@ -481,6 +479,7 @@ function attachShellRpcMethods(
     plugin,
     pluginId,
     isCore,
+    clipboardActionState,
     commandState,
     modalState,
     activeModalReleasers,
@@ -604,23 +603,24 @@ function attachShellRpcMethods(
             );
         }
         const actionId = normalized.value.actionId;
-        const existingRelease = registeredClipboardActions.get(actionId) ?? null;
+        const existingOwner = clipboardActionState.owners.get(actionId) ?? null;
         if (
-            existingRelease === null &&
+            existingOwner === null &&
             !isCore &&
-            registeredClipboardActions.size >= MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN
+            clipboardActionState.activeCount >= MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN
         ) {
             throw bridgeError(
                 "too_many_requests",
                 `Plugin ${pluginId} exceeded maximum registered clipboard actions (${MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN}).`
             );
         }
-        existingRelease?.();
+        existingOwner?.();
         const disposeHostAction = shellRecord.clipboard.registerAction({
             ...normalized.value,
             run: (payload, surfaceContext) =>
                 requestClipboardAction(actionId, payload, surfaceContext),
         });
+        clipboardActionState.activeCount += 1;
         let released = false;
         const releaseAction = () => {
             if (released) {
@@ -631,6 +631,13 @@ function attachShellRpcMethods(
                 registeredClipboardActions.delete(actionId);
             }
             activeModalReleasers.delete(releaseAction);
+            if (clipboardActionState.owners.get(actionId) === releaseAction) {
+                clipboardActionState.owners.delete(actionId);
+                clipboardActionState.activeCount = Math.max(
+                    0,
+                    clipboardActionState.activeCount - 1
+                );
+            }
             if (typeof disposeHostAction === "function") {
                 try {
                     disposeHostAction();
@@ -639,6 +646,7 @@ function attachShellRpcMethods(
                 }
             }
         };
+        clipboardActionState.owners.set(actionId, releaseAction);
         registeredClipboardActions.set(actionId, releaseAction);
         activeModalReleasers.add(releaseAction);
         return { actionId };
@@ -1057,28 +1065,6 @@ function attachSurfaceRpcMethods(
     }
 }
 
-function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId) {
-    const apiRecord = /** @type {Record<string, any> | null} */ (scopedSystemFs);
-    const registerMethod = (localName, invoke) => {
-        const rpcMethod = `systemFs.${localName}`;
-        table.set(rpcMethod, (params) => {
-            if (!apiRecord || typeof apiRecord[localName] !== "function") {
-                throw bridgeError("permission_denied", `Plugin ${pluginId} is not authorized for ${rpcMethod}.`);
-            }
-            return invoke(apiRecord, params);
-        });
-    };
-    for (const localName of SYSTEM_FS_NO_ARG_METHODS) {
-        registerMethod(localName, (api) => api[localName]());
-    }
-    for (const [localName, paramKey] of SYSTEM_FS_SINGLE_KEY_METHODS) {
-        registerMethod(localName, (api, params) => api[localName](params[paramKey]));
-    }
-    for (const [localName, invoke] of SYSTEM_FS_MULTI_ARG_METHODS) {
-        registerMethod(localName, invoke);
-    }
-}
-
 function attachWindowShellRpcMethods(
     table,
     windowShellCallbacks,
@@ -1100,6 +1086,8 @@ function attachWindowShellRpcMethods(
     });
     table.set("windowShell.getMetrics", () => windowShellCallbacks.getMetrics?.() ?? null);
     setAction("windowShell.setBeforeCloseGuardActive", (params) => windowShellCallbacks.setBeforeCloseGuardActive?.(Boolean(params.active)));
+    setAction("windowShell.setCaptureCloseStateActive", (params) => windowShellCallbacks.setCaptureCloseStateActive?.(Boolean(params.active)));
+    setAction("windowShell.setCapturedCloseState", (params) => windowShellCallbacks.setCapturedCloseState?.(params.state ?? null));
     setAction("windowShell.setClipboardTargetConfig", (params) => {
         const accepts = normalizeTransferTypes(params.accepts);
         windowShellCallbacks.setClipboardTargetConfig?.({

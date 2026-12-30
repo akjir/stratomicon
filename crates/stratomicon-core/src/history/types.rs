@@ -6,7 +6,7 @@
 
 use std::fmt::{Display, Formatter, Result as FmtResult};
 
-use stratomicon_library::{encode_base64, is_path_excluded_by_patterns, NomUtcTimestamp};
+use stratomicon_library::{encode_base64, NomUtcTimestamp, PathExclusionSet};
 
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
@@ -274,14 +274,15 @@ impl HistorySnapshot {
     }
 }
 
-/// Returns true when normalized vault-relative `relative_path` matches any pattern in `excluded_paths`.
+/// Returns true when normalized vault-relative `relative_path` matches any pattern in `excluded_paths`,
+/// inheriting OS-native path case sensitivity via [`PathExclusionSet::new`].
 ///
 /// Supports exact relative paths (`"secrets.nom"`), directory prefixes (`"private/"` or `"private"`),
 /// and deterministic non-backtracking globs (`*` within one path segment, `**` across path segments,
 /// and `?` for one non-`/` byte).
 #[must_use]
 pub fn is_history_path_excluded(relative_path: &str, excluded_paths: &[String]) -> bool {
-    is_path_excluded_by_patterns(relative_path, excluded_paths, false, false)
+    PathExclusionSet::new(excluded_paths).is_file_excluded(relative_path)
 }
 
 /// Validates a caller-provided history `entry_id` rejecting empty, oversized, or traversal tokens.
@@ -399,5 +400,38 @@ mod tests {
         assert!(is_valid_path_exclusion_pattern(&"a".repeat(512)));
         assert!(!is_valid_path_exclusion_pattern(&"a".repeat(513)));
         assert!(is_valid_path_exclusion_pattern("**/secrets/"));
+    }
+
+    #[test]
+    fn exclusion_matcher_inherits_os_native_case_sensitivity_and_matches_case_insensitively() {
+        use stratomicon_library::default_path_case_insensitive;
+
+        let rules = vec![
+            "secrets/".to_owned(),
+            "Private/*.nom".to_owned(),
+            "VaultKey.nom".to_owned(),
+        ];
+        let policy = HistoryRetentionPolicy {
+            excluded_paths: rules.clone(),
+            ..HistoryRetentionPolicy::default()
+        };
+
+        let os_case_insensitive = default_path_case_insensitive();
+        assert_eq!(
+            is_history_path_excluded("SECRETS/Token.nom", &rules),
+            os_case_insensitive
+        );
+        assert_eq!(
+            policy.is_path_excluded("PRIVATE/alpha.NOM"),
+            os_case_insensitive
+        );
+        assert_eq!(policy.is_path_excluded("vaultkey.nom"), os_case_insensitive);
+
+        let case_insensitive_set =
+            PathExclusionSet::new_with_case_sensitivity(&policy.excluded_paths, true);
+        assert!(case_insensitive_set.is_file_excluded("SECRETS/Token.nom"));
+        assert!(case_insensitive_set.is_file_excluded("PRIVATE/alpha.NOM"));
+        assert!(case_insensitive_set.is_file_excluded("vaultkey.nom"));
+        assert!(!case_insensitive_set.is_file_excluded("public/readme.nom"));
     }
 }

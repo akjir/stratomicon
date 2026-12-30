@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use stratomicon_library::nom_base::model::MAX_BLOCKS_PER_FILE;
+use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{is_valid_sha256_hex, NomUtcTimestamp, PathExclusionSet};
+use stratomicon_plugin::has_nom_extension;
 
 use crate::error::CoreError;
 use crate::fs_util::{
@@ -36,6 +38,7 @@ use crate::runtime::{INTERNAL_METADATA_DIRECTORY, SYNC_SUBDIRECTORY};
 use crate::sync::conflict::{ConflictKind, SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::error::SyncError;
 use crate::sync::remote::{validate_remote_path, RemoteEtag};
+use crate::sync::resolution::is_valid_conflict_id;
 
 /// Current JSON schema version written into `baseline.json` and `conflicts.json`.
 pub const SYNC_STORE_SCHEMA_VERSION: u64 = 1;
@@ -193,24 +196,6 @@ impl SyncLocalStore {
         }
     }
 
-    /// Removes one conflict by `conflict_id` from `conflicts.json`, returning `(removed, remaining_ids)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SyncError`] when loading or atomically saving `conflicts.json` fails.
-    pub(crate) fn clear_conflict(
-        &self,
-        conflict_id: &str,
-    ) -> Result<(bool, Vec<String>), SyncError> {
-        let mut conflicts = self.load_conflict_map()?;
-        let removed = conflicts.remove(conflict_id).is_some();
-        if removed {
-            self.save_conflict_map(&conflicts)?;
-        }
-        let remaining_ids = conflicts.keys().cloned().collect();
-        Ok((removed, remaining_ids))
-    }
-
     /// Loads one persisted [`SyncConflictReport`] by exact `conflict_id`.
     ///
     /// # Errors
@@ -363,6 +348,27 @@ impl SyncLocalStore {
             })
     }
 
+    /// Atomically persists `baseline.json` (when `save_baseline` is `true`) and `conflicts.json`
+    /// without intermediate garbage collection, then runs a single unified blob GC pass over the
+    /// in-memory manifests without re-parsing either JSON file from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when entry/size bounds are exceeded, symlinks are present, or writing fails.
+    pub(crate) fn commit_conflict_resolution_store(
+        &self,
+        conflicts: &BTreeMap<String, SyncConflictReport>,
+        baseline: &PersistentBaselineState,
+        save_baseline: bool,
+    ) -> Result<(), SyncError> {
+        if save_baseline {
+            self.save_baseline_state_without_gc(baseline)?;
+        }
+        self.save_conflict_map_without_gc(conflicts)?;
+        self.gc_unreferenced_blobs(baseline, conflicts)?;
+        Ok(())
+    }
+
     /// Atomically persists `baseline.json`, runs blob GC when `conflicts.json` is readable or
     /// absent, and returns an optional sanitized warning message when GC was skipped because
     /// loading `conflicts.json` failed with a non-`NotFound` error.
@@ -374,6 +380,32 @@ impl SyncLocalStore {
         &self,
         state: &PersistentBaselineState,
     ) -> Result<Option<String>, SyncError> {
+        self.save_baseline_state_without_gc(state)?;
+        match self.load_conflict_map() {
+            Ok(active_conflicts) => {
+                self.gc_unreferenced_blobs(state, &active_conflicts)?;
+                Ok(None)
+            }
+            Err(ref error) if is_not_found_sync_error(error) => {
+                self.gc_unreferenced_blobs(state, &BTreeMap::new())?;
+                Ok(None)
+            }
+            Err(error) => Ok(Some(format!(
+                "Skipped sync blob GC after saving baseline.json because conflicts.json failed to load: {error}"
+            ))),
+        }
+    }
+
+    /// Atomically persists `baseline.json` without running blob GC (used when paired with
+    /// `conflicts.json` persistence followed by one unified blob GC pass).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when entry/size bounds are exceeded, symlinks are present, or writing fails.
+    pub(crate) fn save_baseline_state_without_gc(
+        &self,
+        state: &PersistentBaselineState,
+    ) -> Result<(), SyncError> {
         if state.entries.len() > MAX_SYNC_BASELINE_ENTRIES {
             return Err(SyncError::StoreLimitExceeded {
                 limit: MAX_SYNC_BASELINE_ENTRIES,
@@ -401,35 +433,6 @@ impl SyncLocalStore {
             false,
             CoreError::InvalidRelativeVaultPath,
         )?;
-        match self.load_conflict_map() {
-            Ok(active_conflicts) => {
-                self.gc_unreferenced_blobs(state, &active_conflicts)?;
-                Ok(None)
-            }
-            Err(ref error) if is_not_found_sync_error(error) => {
-                self.gc_unreferenced_blobs(state, &BTreeMap::new())?;
-                Ok(None)
-            }
-            Err(error) => Ok(Some(format!(
-                "Skipped sync blob GC after saving baseline.json because conflicts.json failed to load: {error}"
-            ))),
-        }
-    }
-
-    /// Atomically persists `conflicts.json` and garbage-collects unreferenced `.blob` files
-    /// while preserving blobs referenced by `baseline.json` or remaining active conflicts.
-    ///
-    /// Skips blob GC without failing when `baseline.json` cannot be loaded due to a non-`NotFound`
-    /// error, preserving referenced baseline blobs on disk.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SyncError`] when conflict count/size bounds are exceeded or writing fails.
-    pub(crate) fn save_conflict_map(
-        &self,
-        conflicts: &BTreeMap<String, SyncConflictReport>,
-    ) -> Result<(), SyncError> {
-        let _ = self.save_conflict_map_reporting_gc_warning(conflicts)?;
         Ok(())
     }
 
@@ -694,6 +697,47 @@ impl SyncLocalStore {
     }
 }
 
+/// Computes the highest live UTC revision timestamp present in `file` (entity and surviving
+/// Top-Level Blocks only; prunable `deleted` tombstones are excluded per `NOM-SYNC-008` #3).
+#[must_use]
+pub(crate) fn compute_max_nom_live_timestamp(file: &FileNode) -> NomUtcTimestamp {
+    let mut highest = file.entity.modified;
+    for block in &file.entity.blocks {
+        if let Some(modified) = block.modified {
+            if modified > highest {
+                highest = modified;
+            }
+        }
+    }
+    highest
+}
+
+/// Extracts optional `.nom` baseline metadata `(entity_id, entity_modified, max_block_modified)`
+/// when `path` has the `.nom` extension and `bytes` parse as valid `NOM Base 1.0.0`.
+#[must_use]
+pub(crate) fn extract_nom_baseline_metadata(
+    path: &str,
+    bytes: &[u8],
+) -> (
+    Option<String>,
+    Option<NomUtcTimestamp>,
+    Option<NomUtcTimestamp>,
+) {
+    if !has_nom_extension(path) {
+        return (None, None, None);
+    }
+    let Some(parsed) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|source| parse_nom_base_str(source).ok())
+    else {
+        return (None, None, None);
+    };
+    let entity_id = Some(parsed.entity.id.clone());
+    let entity_modified = Some(parsed.entity.modified);
+    let max_block_modified = Some(compute_max_nom_live_timestamp(&parsed));
+    (entity_id, entity_modified, max_block_modified)
+}
+
 /// Returns `true` when `error` represents a missing companion manifest file (`NotFound`).
 fn is_not_found_sync_error(error: &SyncError) -> bool {
     matches!(
@@ -850,11 +894,26 @@ fn baseline_entry_from_json(
         .ok_or_else(|| SyncError::InvalidStoreData {
             detail: format!("Baseline entry '{key}' missing byte_size."),
         })?;
-    let relative_path = object
-        .get("relative_path")
-        .and_then(JsonValue::as_str)
-        .unwrap_or(key)
-        .to_owned();
+    let relative_path_raw = match object.get("relative_path") {
+        None => key,
+        Some(JsonValue::String(text)) => text.as_str(),
+        Some(_) => {
+            return Err(SyncError::InvalidStoreData {
+                detail: format!("Baseline entry '{key}' has non-string relative_path."),
+            });
+        }
+    };
+    let relative_path =
+        validate_remote_path(relative_path_raw).map_err(|_| SyncError::InvalidStoreData {
+            detail: format!("Baseline entry '{key}' has invalid relative_path."),
+        })?;
+    if key != relative_path {
+        return Err(SyncError::InvalidStoreData {
+            detail: format!(
+                "Baseline entry key '{key}' does not match relative_path '{relative_path}'."
+            ),
+        });
+    }
     let remote_etag_raw = object
         .get("remote_etag")
         .and_then(JsonValue::as_str)
@@ -893,23 +952,31 @@ fn baseline_entry_from_json(
     let entity_id = parse_optional_string(object.get("entity_id"))?;
     let entity_modified = parse_optional_timestamp(object.get("entity_modified"))?;
     let max_block_modified = parse_optional_timestamp(object.get("max_block_modified"))?;
-    let resolved_remote_path = match parse_optional_string(object.get("resolved_remote_path"))? {
-        Some(raw) => Some(
-            validate_remote_path(&raw).map_err(|_| SyncError::InvalidStoreData {
-                detail: format!("Baseline entry '{key}' has invalid resolved_remote_path."),
-            })?,
-        ),
-        None => None,
-    };
+    let resolved_remote_path =
+        parse_optional_validated_path(object.get("resolved_remote_path"), "resolved_remote_path")?;
     let mut previous_remote_etags = Vec::new();
-    if let Some(array) = object
-        .get("previous_remote_etags")
-        .and_then(JsonValue::as_array)
-    {
-        for item in array.iter().take(MAX_PREVIOUS_REMOTE_ETAGS) {
-            if let Some(text) = item.as_str() {
-                previous_remote_etags.push(text.to_owned());
+    match object.get("previous_remote_etags") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Array(array)) => {
+            for item in array.iter().take(MAX_PREVIOUS_REMOTE_ETAGS) {
+                let text = item.as_str().ok_or_else(|| SyncError::InvalidStoreData {
+                    detail: format!(
+                        "Baseline entry '{key}' has non-string previous_remote_etags item."
+                    ),
+                })?;
+                let validated =
+                    RemoteEtag::new(text).ok_or_else(|| SyncError::InvalidStoreData {
+                        detail: format!(
+                            "Baseline entry '{key}' has invalid previous_remote_etags entry."
+                        ),
+                    })?;
+                previous_remote_etags.push(validated.as_str().to_owned());
             }
+        }
+        Some(_) => {
+            return Err(SyncError::InvalidStoreData {
+                detail: format!("Baseline entry '{key}' previous_remote_etags must be an array."),
+            });
         }
     }
     Ok(PersistentBaselineEntry {
@@ -1075,6 +1142,11 @@ fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, Sy
             detail: "Conflict entry must be a JSON object.".to_owned(),
         })?;
     let conflict_id = required_string_field(object, "conflict_id")?;
+    if !is_valid_conflict_id(&conflict_id) {
+        return Err(SyncError::InvalidStoreData {
+            detail: "Conflict entry has invalid conflict_id.".to_owned(),
+        });
+    }
     let detail = required_string_field(object, "detail")?;
     let handler_id = required_string_field(object, "handler_id")?;
     let kind_raw = required_string_field(object, "kind")?;
@@ -1082,7 +1154,11 @@ fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, Sy
         ConflictKind::from_str_name(&kind_raw).ok_or_else(|| SyncError::InvalidStoreData {
             detail: format!("Unknown conflict kind '{kind_raw}'."),
         })?;
-    let relative_path = required_string_field(object, "relative_path")?;
+    let relative_path_raw = required_string_field(object, "relative_path")?;
+    let relative_path =
+        validate_remote_path(&relative_path_raw).map_err(|_| SyncError::InvalidStoreData {
+            detail: "Conflict entry has invalid relative_path.".to_owned(),
+        })?;
     let detected_at_raw = required_string_field(object, "detected_at")?;
     let detected_at = NomUtcTimestamp::parse_strict(&detected_at_raw).ok_or_else(|| {
         SyncError::InvalidStoreData {
@@ -1090,25 +1166,45 @@ fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, Sy
         }
     })?;
     let mut block_ids = Vec::new();
-    if let Some(array) = object.get("block_ids").and_then(JsonValue::as_array) {
-        if array.len() > MAX_SYNC_CONFLICT_BLOCK_IDS {
-            return Err(SyncError::StoreLimitExceeded {
-                limit: MAX_SYNC_CONFLICT_BLOCK_IDS,
-                target: CONFLICTS_FILE_NAME.to_owned(),
-            });
-        }
-        block_ids.reserve(array.len());
-        for item in array {
-            if let Some(text) = item.as_str() {
+    match object.get("block_ids") {
+        None | Some(JsonValue::Null) => {}
+        Some(JsonValue::Array(array)) => {
+            if array.len() > MAX_SYNC_CONFLICT_BLOCK_IDS {
+                return Err(SyncError::StoreLimitExceeded {
+                    limit: MAX_SYNC_CONFLICT_BLOCK_IDS,
+                    target: CONFLICTS_FILE_NAME.to_owned(),
+                });
+            }
+            block_ids.reserve(array.len());
+            for item in array {
+                let text = item.as_str().ok_or_else(|| SyncError::InvalidStoreData {
+                    detail: "Conflict block_ids must contain only strings.".to_owned(),
+                })?;
                 block_ids.push(text.to_owned());
             }
         }
+        Some(_) => {
+            return Err(SyncError::InvalidStoreData {
+                detail: "Conflict block_ids must be an array.".to_owned(),
+            });
+        }
     }
+    let base_revision =
+        parse_optional_validated_revision(object.get("base_revision"), "base_revision")?;
+    let conflict_copy_path =
+        parse_optional_validated_path(object.get("conflict_copy_path"), "conflict_copy_path")?;
+    let local_path = parse_optional_validated_path(object.get("local_path"), "local_path")?;
+    let local_revision =
+        parse_optional_validated_revision(object.get("local_revision"), "local_revision")?;
+    let remote_etag = parse_optional_validated_etag(object.get("remote_etag"))?;
+    let remote_path = parse_optional_validated_path(object.get("remote_path"), "remote_path")?;
+    let remote_revision =
+        parse_optional_validated_revision(object.get("remote_revision"), "remote_revision")?;
     Ok(SyncConflictReport {
         base_excerpt: parse_optional_string(object.get("base_excerpt"))?,
-        base_revision: parse_optional_string(object.get("base_revision"))?,
+        base_revision,
         block_ids,
-        conflict_copy_path: parse_optional_string(object.get("conflict_copy_path"))?,
+        conflict_copy_path,
         conflict_id,
         detected_at,
         detail,
@@ -1116,13 +1212,13 @@ fn conflict_report_from_json(value: &JsonValue) -> Result<SyncConflictReport, Sy
         handler_id,
         kind,
         local_excerpt: parse_optional_string(object.get("local_excerpt"))?,
-        local_path: parse_optional_string(object.get("local_path"))?,
-        local_revision: parse_optional_string(object.get("local_revision"))?,
+        local_path,
+        local_revision,
         relative_path,
-        remote_etag: parse_optional_string(object.get("remote_etag"))?,
+        remote_etag,
         remote_excerpt: parse_optional_string(object.get("remote_excerpt"))?,
-        remote_path: parse_optional_string(object.get("remote_path"))?,
-        remote_revision: parse_optional_string(object.get("remote_revision"))?,
+        remote_path,
+        remote_revision,
     })
 }
 
@@ -1172,6 +1268,54 @@ fn parse_optional_timestamp(
                 }
             })?;
             Ok(Some(parsed))
+        }
+    }
+}
+
+/// Parses an optional strong remote `ETag` JSON field, rejecting control bytes and non-ASCII.
+fn parse_optional_validated_etag(value: Option<&JsonValue>) -> Result<Option<String>, SyncError> {
+    match parse_optional_string(value)? {
+        None => Ok(None),
+        Some(raw) => {
+            let validated = RemoteEtag::new(&raw).ok_or_else(|| SyncError::InvalidStoreData {
+                detail: "Sync store contains an invalid remote_etag.".to_owned(),
+            })?;
+            Ok(Some(validated.as_str().to_owned()))
+        }
+    }
+}
+
+/// Parses an optional vault-relative path JSON field, rejecting traversal and unsafe characters.
+fn parse_optional_validated_path(
+    value: Option<&JsonValue>,
+    field: &str,
+) -> Result<Option<String>, SyncError> {
+    match parse_optional_string(value)? {
+        None => Ok(None),
+        Some(raw) => {
+            let validated =
+                validate_remote_path(&raw).map_err(|_| SyncError::InvalidStoreData {
+                    detail: format!(
+                        "Sync store field '{field}' contains an invalid relative path."
+                    ),
+                })?;
+            Ok(Some(validated))
+        }
+    }
+}
+
+/// Parses an optional canonical `sha256:<64-lowercase-hex>` revision field.
+fn parse_optional_validated_revision(
+    value: Option<&JsonValue>,
+    field: &str,
+) -> Result<Option<String>, SyncError> {
+    match parse_optional_string(value)? {
+        None => Ok(None),
+        Some(raw) => {
+            let parsed = Revision::parse(&raw).map_err(|_| SyncError::InvalidStoreData {
+                detail: format!("Sync store field '{field}' contains an invalid revision."),
+            })?;
+            Ok(Some(parsed.into_string()))
         }
     }
 }
@@ -1353,7 +1497,9 @@ mod tests {
         });
         let mut conflicts = BTreeMap::new();
         conflicts.insert(report.conflict_id.clone(), report.clone());
-        store.save_conflict_map(&conflicts).expect("save conflicts");
+        let _ = store
+            .save_conflict_map_reporting_gc_warning(&conflicts)
+            .expect("save conflicts");
 
         let listed = store.list_conflicts().expect("list conflicts");
         assert_eq!(listed, vec![report.clone()]);
@@ -1364,11 +1510,15 @@ mod tests {
         assert_eq!(status.last_sync_generation, 4);
         assert_eq!(status.unresolved_conflict_count, 1);
 
-        let (removed, remaining) = store
-            .clear_conflict(&report.conflict_id)
-            .expect("clear conflict");
+        let removed = conflicts.remove(&report.conflict_id).is_some();
         assert!(removed);
-        assert_eq!(remaining, Vec::<String>::new());
+        store
+            .commit_conflict_resolution_store(&conflicts, &state, false)
+            .expect("commit conflict removal with unified gc");
+        assert_eq!(
+            store.list_conflicts().expect("remaining conflicts"),
+            Vec::new()
+        );
 
         let _ = fs::remove_dir_all(&vault_root);
     }
@@ -1646,6 +1796,147 @@ mod tests {
             matches!(err, Err(SyncError::InvalidStoreData { .. })),
             "traversal resolved_remote_path must fail with InvalidStoreData, got {err:?}"
         );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn load_baseline_state_rejects_traversal_mismatched_key_and_invalid_prior_etags() {
+        let vault_root = unique_temp_vault("tampered-baseline");
+        let store = SyncLocalStore::new(&vault_root);
+        let bytes = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let rev = store.write_baseline_blob(bytes).expect("write blob");
+
+        let mut state = PersistentBaselineState::default();
+        state.entries.insert(
+            "Notes/Valid.nom".to_owned(),
+            PersistentBaselineEntry {
+                byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                entity_id: Some("1aBcDeFgHi".to_owned()),
+                entity_modified: Some(utc("2026-06-01T10:00:00Z")),
+                max_block_modified: Some(utc("2026-06-01T10:00:00Z")),
+                previous_remote_etags: vec!["\"e0\"".to_owned()],
+                relative_path: "Notes/Valid.nom".to_owned(),
+                remote_etag: RemoteEtag::new("\"e1\"").expect("etag"),
+                resolved_remote_path: None,
+                source_digest: rev,
+                sync_generation: 1,
+                synced_at: utc("2026-06-01T10:00:00Z"),
+            },
+        );
+        let _ = store
+            .save_baseline_state_reporting_gc_warning(&state)
+            .expect("save valid baseline");
+        let valid_raw = fs::read_to_string(&store.baseline_path).expect("read valid baseline");
+
+        // 1. Traversal relative_path and key.
+        let traversal_raw = valid_raw.replace("Notes/Valid.nom", "../escape.nom");
+        fs::write(&store.baseline_path, &traversal_raw).expect("write traversal baseline");
+        assert!(
+            matches!(
+                store.load_baseline_state(),
+                Err(SyncError::InvalidStoreData { .. })
+            ),
+            "traversal baseline relative_path must fail with InvalidStoreData"
+        );
+
+        // 2. Mismatched JSON object key vs entry relative_path.
+        let mismatched_raw =
+            valid_raw.replacen("\"Notes/Valid.nom\": {", "\"Notes/Other.nom\": {", 1);
+        fs::write(&store.baseline_path, &mismatched_raw).expect("write mismatched baseline");
+        assert!(
+            matches!(
+                store.load_baseline_state(),
+                Err(SyncError::InvalidStoreData { .. })
+            ),
+            "mismatched baseline map key vs relative_path must fail with InvalidStoreData"
+        );
+
+        // 3. Control-byte ETag inside previous_remote_etags.
+        let bad_etag_raw = valid_raw.replace("\\\"e0\\\"", "\\\"e0\\nInjected\\\"");
+        fs::write(&store.baseline_path, &bad_etag_raw).expect("write bad prior etag baseline");
+        assert!(
+            matches!(
+                store.load_baseline_state(),
+                Err(SyncError::InvalidStoreData { .. })
+            ),
+            "control-byte previous_remote_etags entry must fail with InvalidStoreData"
+        );
+
+        let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn load_conflict_map_rejects_tampered_ids_paths_revisions_and_etags() {
+        let vault_root = unique_temp_vault("tampered-conflicts");
+        let store = SyncLocalStore::new(&vault_root);
+        let bytes = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let report = SyncConflictReport::build(SyncConflictBuilder {
+            base_bytes: Some(bytes),
+            block_ids: vec!["b1".to_owned()],
+            conflict_copy_path: Some("Notes/Copy.nom".to_owned()),
+            detected_at: utc("2026-06-01T12:00:00Z"),
+            detail: "Divergent edits.",
+            entity_id: Some("1aBcDeFgHi".to_owned()),
+            handler_id: "nom-sync-1.0.0",
+            kind: ConflictKind::BlockContentConflict,
+            local_bytes: Some(bytes),
+            local_path: Some("Notes/Local.nom".to_owned()),
+            relative_path: "Notes/Base.nom",
+            remote_bytes: Some(bytes),
+            remote_etag: Some("\"etag-valid\"".to_owned()),
+            remote_path: Some("Notes/Remote.nom".to_owned()),
+        });
+        let mut map = BTreeMap::new();
+        map.insert(report.conflict_id.clone(), report.clone());
+        let _ = store
+            .save_conflict_map_reporting_gc_warning(&map)
+            .expect("save valid conflicts");
+        let valid_raw = fs::read_to_string(&store.conflicts_path).expect("read valid conflicts");
+
+        let invalid_cases = [
+            (
+                "invalid conflict_id",
+                valid_raw.replace(&report.conflict_id, "../bad-id"),
+            ),
+            (
+                "traversal relative_path",
+                valid_raw.replace("Notes/Base.nom", "../escape.nom"),
+            ),
+            (
+                "traversal local_path",
+                valid_raw.replace("Notes/Local.nom", "../local.nom"),
+            ),
+            (
+                "traversal remote_path",
+                valid_raw.replace("Notes/Remote.nom", "../remote.nom"),
+            ),
+            (
+                "traversal conflict_copy_path",
+                valid_raw.replace("Notes/Copy.nom", "../copy.nom"),
+            ),
+            (
+                "invalid base_revision",
+                valid_raw.replacen(
+                    report.base_revision.as_deref().expect("base rev"),
+                    "not-a-sha256",
+                    1,
+                ),
+            ),
+            (
+                "control-byte remote_etag",
+                valid_raw.replace("\\\"etag-valid\\\"", "\\\"bad\\nheader\\\""),
+            ),
+        ];
+
+        for (label, tampered) in invalid_cases {
+            fs::write(&store.conflicts_path, &tampered).expect("write tampered conflicts");
+            let loaded = store.load_conflict_map();
+            assert!(
+                matches!(loaded, Err(SyncError::InvalidStoreData { .. })),
+                "{label} must fail with InvalidStoreData, got {loaded:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&vault_root);
     }

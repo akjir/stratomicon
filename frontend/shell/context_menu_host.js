@@ -30,6 +30,7 @@ const POINTER_TRIGGER_SET = new Set([
 ]);
 const SINGLE_ALNUM_PATTERN = /^[a-z0-9]$/;
 const SUPPRESS_TRAILING_CONTEXTMENU_MS = 400;
+const SYNTHETIC_CONTEXTMENU_TAG = Symbol("stratomicon.syntheticContextMenu");
 
 /**
  * Builds the default curated custom radial pie menu backed by the central Action Registry.
@@ -402,6 +403,9 @@ export function createShellContextMenuHost(options) {
             startY: 0,
             target: null,
         };
+        let rightDragMarkingActive = false;
+        /** @type {Event | null} */
+        let activeSyntheticContextMenuEvent = null;
 
         const handlePointerMovePassive = (event) => {
             if (Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY)) {
@@ -428,6 +432,7 @@ export function createShellContextMenuHost(options) {
                 const armedTarget = rightDragArm.target;
                 rightDragArm.active = false;
                 rightDragArm.target = null;
+                rightDragMarkingActive = true;
 
                 // On Windows WebView2 (where contextmenu fires on mouseup), dispatch a synthetic
                 // bubbling contextmenu on the original mousedown target so target-specific actions
@@ -441,20 +446,27 @@ export function createShellContextMenuHost(options) {
                     /** @type {any} */ (armedTarget).isConnected !== false &&
                     typeof MouseEventCtor === "function"
                 ) {
-                    /** @type {EventTarget} */ (armedTarget).dispatchEvent(
-                        new MouseEventCtor("contextmenu", {
-                            altKey: modifiers.altKey,
-                            bubbles: true,
-                            button: 2,
-                            buttons: 2,
-                            cancelable: true,
-                            clientX: startX,
-                            clientY: startY,
-                            ctrlKey: modifiers.ctrlKey,
-                            metaKey: modifiers.metaKey,
-                            shiftKey: modifiers.shiftKey,
-                        })
-                    );
+                    const syntheticEvent = new MouseEventCtor("contextmenu", {
+                        altKey: modifiers.altKey,
+                        bubbles: true,
+                        button: 2,
+                        buttons: 2,
+                        cancelable: true,
+                        clientX: startX,
+                        clientY: startY,
+                        ctrlKey: modifiers.ctrlKey,
+                        metaKey: modifiers.metaKey,
+                        shiftKey: modifiers.shiftKey,
+                    });
+                    /** @type {Record<symbol, unknown>} */ (/** @type {unknown} */ (syntheticEvent))[
+                        SYNTHETIC_CONTEXTMENU_TAG
+                    ] = true;
+                    activeSyntheticContextMenuEvent = syntheticEvent;
+                    try {
+                        /** @type {EventTarget} */ (armedTarget).dispatchEvent(syntheticEvent);
+                    } finally {
+                        activeSyntheticContextMenuEvent = null;
+                    }
                 }
                 if (!radialMenu.isOpen() && !classicMenu.isOpen()) {
                     openGlobalRadialAt(startX, startY, {
@@ -524,6 +536,7 @@ export function createShellContextMenuHost(options) {
                         ));
                 if (shouldArm && Number.isFinite(event.clientX) && Number.isFinite(event.clientY)) {
                     rightDragArm.active = true;
+                    rightDragMarkingActive = false;
                     rightDragArm.startX = event.clientX;
                     rightDragArm.startY = event.clientY;
                     rightDragArm.target = event.target ?? null;
@@ -540,14 +553,43 @@ export function createShellContextMenuHost(options) {
         const handlePointerUpClear = () => {
             rightDragArm.active = false;
             rightDragArm.target = null;
+            if (rightDragMarkingActive) {
+                rightDragMarkingActive = false;
+                suppressTrailingContextMenuUntilMs = Date.now() + SUPPRESS_TRAILING_CONTEXTMENU_MS;
+            }
+        };
+
+        const isHostSyntheticContextMenu = (event) =>
+            event === activeSyntheticContextMenuEvent ||
+            (activeSyntheticContextMenuEvent !== null &&
+                Boolean(
+                    event &&
+                        /** @type {Record<symbol, unknown>} */ (event)[SYNTHETIC_CONTEXTMENU_TAG] ===
+                            true
+                ));
+
+        const handleContextMenuCapture = (event) => {
+            if (isHostSyntheticContextMenu(event)) {
+                return;
+            }
+            rightDragArm.active = false;
+            rightDragArm.target = null;
+            if (rightDragMarkingActive || Date.now() <= suppressTrailingContextMenuUntilMs) {
+                rightDragMarkingActive = false;
+                suppressTrailingContextMenuUntilMs = 0;
+                event.preventDefault?.();
+                event.stopImmediatePropagation?.();
+            }
         };
 
         const handleFallbackContextMenu = (event) => {
-            rightDragArm.active = false;
-            if (Date.now() <= suppressTrailingContextMenuUntilMs) {
-                event.preventDefault?.();
-                suppressTrailingContextMenuUntilMs = 0;
-                return;
+            if (!isHostSyntheticContextMenu(event)) {
+                rightDragArm.active = false;
+                if (Date.now() <= suppressTrailingContextMenuUntilMs) {
+                    event.preventDefault?.();
+                    suppressTrailingContextMenuUntilMs = 0;
+                    return;
+                }
             }
             if (event.defaultPrevented || isModalOpen()) {
                 return;
@@ -615,15 +657,20 @@ export function createShellContextMenuHost(options) {
         });
         targetDocument.addEventListener("mousedown", handleMouseDownCapture, true);
         targetDocument.addEventListener("pointerup", handlePointerUpClear, true);
+        targetDocument.addEventListener("contextmenu", handleContextMenuCapture, true);
         targetDocument.addEventListener("contextmenu", handleFallbackContextMenu, false);
         targetDocument.addEventListener("keydown", handleKeyDownTrigger, true);
 
         return () => {
             rightDragArm.active = false;
             rightDragArm.target = null;
+            rightDragMarkingActive = false;
+            activeSyntheticContextMenuEvent = null;
+            suppressTrailingContextMenuUntilMs = 0;
             targetDocument.removeEventListener("pointermove", handlePointerMovePassive, true);
             targetDocument.removeEventListener("mousedown", handleMouseDownCapture, true);
             targetDocument.removeEventListener("pointerup", handlePointerUpClear, true);
+            targetDocument.removeEventListener("contextmenu", handleContextMenuCapture, true);
             targetDocument.removeEventListener("contextmenu", handleFallbackContextMenu, false);
             targetDocument.removeEventListener("keydown", handleKeyDownTrigger, true);
         };

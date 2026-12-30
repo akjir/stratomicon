@@ -6,8 +6,9 @@
 //! host PNG sanitization, and strict error propagation (no silent fallback).
 
 use std::env;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value as JsonValue};
@@ -18,11 +19,16 @@ use stratomicon_library::{
 use stratomicon_plugin::{encode_rgba_to_png, PreparedWasmInvocation, WasmFileInput};
 
 use crate::error::CoreError;
-use crate::fs_util::{open_regular_file_nofollow, read_regular_file_bounded_bytes};
+use crate::fs_util::{
+    canonicalize_contained_regular_file_retrying, is_symlink_or_reparse_point,
+    open_regular_file_nofollow, read_regular_file_bounded_bytes, retry_windows_transient_io,
+    strip_path_prefix_with_case,
+};
+use crate::storage::files::is_strictly_contained_non_hidden_path;
 
 use super::cache::{
-    self, SingleflightOutcome, SingleflightRegistry, SingleflightRole, StagingFileGuard,
-    ThumbnailExecutionGate,
+    self, CacheQuotaTracker, SingleflightOutcome, SingleflightRegistry, SingleflightRole,
+    StagingFileGuard, ThumbnailExecutionGate,
 };
 use super::os_backend::OsThumbnailBackend;
 #[cfg(target_os = "linux")]
@@ -84,6 +90,7 @@ pub fn default_os_thumbnail_backend() -> Arc<dyn OsThumbnailBackend> {
 /// Thread-safe, lock-isolated thumbnail execution runtime shared across [`crate::CoreApi`],
 /// `CoreBridge`, and `stratomicon-app` desktop `system_fs` thumbnails.
 pub struct ThumbnailRuntime {
+    cache_quota: CacheQuotaTracker,
     cache_root: RwLock<Option<PathBuf>>,
     gate: ThumbnailExecutionGate,
     os_backend: RwLock<Arc<dyn OsThumbnailBackend>>,
@@ -95,6 +102,7 @@ impl ThumbnailRuntime {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            cache_quota: CacheQuotaTracker::new(),
             cache_root: RwLock::new(None),
             gate: ThumbnailExecutionGate::new(),
             os_backend: RwLock::new(default_os_thumbnail_backend()),
@@ -122,13 +130,13 @@ impl ThumbnailRuntime {
     ///
     /// Returns [`CoreError`] when the cache root is symlinked.
     pub fn clear_all(&self) -> Result<ThumbnailClearReport, CoreError> {
-        cache::clear_all_cache(&self.cache_root())
+        cache::clear_all_cache(&self.cache_root(), &self.cache_quota)
     }
 
     /// Deletes all cached thumbnails belonging strictly to `vault_id`.
     #[must_use]
     pub fn clear_vault(&self, vault_id: &str) -> ThumbnailClearReport {
-        cache::clear_vault_cache(&self.cache_root(), vault_id)
+        cache::clear_vault_cache(&self.cache_root(), vault_id, &self.cache_quota)
     }
 
     /// Executes a prepared vault or system thumbnail job completely off the [`crate::CoreApi`] mutex.
@@ -145,7 +153,8 @@ impl ThumbnailRuntime {
         &self,
         job: &PreparedThumbnailJob,
     ) -> Result<ThumbnailResolution, CoreError> {
-        let source_meta = inspect_source_regular_file(&job.canonical_path)?;
+        let source_meta =
+            inspect_source_regular_file(&job.canonical_path, job.canonical_root.as_deref())?;
         if source_meta.size_bytes > job.config.max_source_bytes {
             return Err(CoreError::ThumbnailTooLarge {
                 length: usize::try_from(source_meta.size_bytes).unwrap_or(usize::MAX),
@@ -276,6 +285,7 @@ impl ThumbnailRuntime {
         if let Ok(mut guard) = self.cache_root.write() {
             *guard = Some(directory);
         }
+        self.cache_quota.reset();
     }
 
     /// Replaces the active [`OsThumbnailBackend`] (used for Android's Kotlin bridge and tests).
@@ -350,6 +360,7 @@ impl ThumbnailRuntime {
             &cache_key,
             &sanitized.bytes,
             job.config.max_cache_bytes,
+            &self.cache_quota,
         )?;
 
         Ok(ThumbnailResolution::Ready(build_artifact(
@@ -423,10 +434,20 @@ fn build_artifact(params: ArtifactBuildParams) -> ThumbnailArtifact {
     }
 }
 
-/// Opens `canonical_path` without following symlinks, stats it, and inspects up to `64 KiB` for
-/// natural dimensions and animation flags.
-fn inspect_source_regular_file(canonical_path: &Path) -> Result<SourceFileHeaderMeta, CoreError> {
+/// Opens `canonical_path` without following symlinks (re-verifying ancestor containment against
+/// `canonical_root` before and after open when present), stats it, and inspects up to `64 KiB`
+/// for natural dimensions and animation flags.
+fn inspect_source_regular_file(
+    canonical_path: &Path,
+    canonical_root: Option<&Path>,
+) -> Result<SourceFileHeaderMeta, CoreError> {
+    if let Some(root) = canonical_root {
+        verify_source_contained_in_root(canonical_path, root)?;
+    }
     let (file, metadata) = open_regular_file_nofollow(canonical_path)?;
+    if let Some(root) = canonical_root {
+        verify_source_ancestors_in_root(canonical_path, root)?;
+    }
     let size_bytes = metadata.len();
     let (mtime_secs, mtime_ns) = cache::system_time_to_epoch_parts(metadata.modified().ok());
     let sample_cap = usize::try_from(size_bytes)
@@ -454,6 +475,9 @@ fn run_os_thumbnail_backend(
     source_meta: &SourceFileHeaderMeta,
     cache_root: &Path,
 ) -> Result<Option<RawGeneratedThumbnail>, CoreError> {
+    if let Some(root) = job.canonical_root.as_deref() {
+        verify_source_contained_in_root(&job.canonical_path, root)?;
+    }
     let staging = StagingFileGuard::allocate(cache_root)?;
     let request = OsThumbnailRequest {
         bucket: job.bucket,
@@ -486,6 +510,100 @@ fn run_os_thumbnail_backend(
             }))
         }
     }
+}
+
+/// Re-verifies after open that every ancestor directory of `canonical_path` beneath
+/// `canonical_root` remains a real non-symlink directory canonically contained inside `canonical_root`.
+fn verify_source_ancestors_in_root(
+    canonical_path: &Path,
+    canonical_root: &Path,
+) -> Result<(), CoreError> {
+    let relative = strip_path_prefix_with_case(canonical_path, canonical_root, cfg!(windows))
+        .ok_or(CoreError::InvalidRelativeVaultPath)?;
+    let mut current = canonical_root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(segment) = component else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        let Some(segment_str) = segment.to_str() else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        if segment_str.starts_with('.') {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        if components.peek().is_none() {
+            break;
+        }
+        current.push(segment);
+        let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::InvalidRelativeVaultPath);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+    if current != canonical_root {
+        let canonical_parent = retry_windows_transient_io(|| fs::canonicalize(&current))?;
+        let parent_meta = retry_windows_transient_io(|| fs::symlink_metadata(&canonical_parent))?;
+        if !is_strictly_contained_non_hidden_path(canonical_root, &canonical_parent)
+            || is_symlink_or_reparse_point(&parent_meta)
+            || !parent_meta.file_type().is_dir()
+        {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every ancestor directory and the leaf file of `canonical_path` beneath `canonical_root`
+/// are non-symlinked and canonically contained inside `canonical_root`.
+fn verify_source_contained_in_root(
+    canonical_path: &Path,
+    canonical_root: &Path,
+) -> Result<(), CoreError> {
+    let relative = strip_path_prefix_with_case(canonical_path, canonical_root, cfg!(windows))
+        .ok_or(CoreError::InvalidRelativeVaultPath)?;
+    let mut current = canonical_root.to_path_buf();
+    let mut components = relative.components().peekable();
+    let mut leaf_seen = false;
+    while let Some(component) = components.next() {
+        let Component::Normal(segment) = component else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        let Some(segment_str) = segment.to_str() else {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        };
+        if segment_str.starts_with('.') {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        current.push(segment);
+        if components.peek().is_none() {
+            leaf_seen = true;
+            break;
+        }
+        let metadata = match retry_windows_transient_io(|| fs::symlink_metadata(&current)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(CoreError::FileNotFound);
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_dir() {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+    }
+    if !leaf_seen {
+        return Err(CoreError::InvalidRelativeVaultPath);
+    }
+    let _ = canonicalize_contained_regular_file_retrying(&current, |canonical| {
+        is_strictly_contained_non_hidden_path(canonical_root, canonical)
+    })?;
+    Ok(())
 }
 
 /// Invokes a sandboxed WASM ABI `v2` `thumbnail_provider` with read-only file slicing only.

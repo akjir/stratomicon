@@ -21,8 +21,8 @@ use super::dto::SystemFsEntryDto;
 #[cfg(unix)]
 use super::shared::open_verified_regular_file;
 use super::shared::{
-    build_system_fs_entry, check_not_cancelled, is_filesystem_root, map_io_error,
-    open_verified_directory, path_exists_no_follow, paths_refer_to_same_entry,
+    build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, is_filesystem_root,
+    map_io_error, open_verified_directory, path_exists_no_follow, paths_refer_to_same_entry,
     validate_existing_target_dir, validate_single_segment, validate_system_path,
     verify_directory_identity, DirectoryIdentity, MapSystemFsIo, VerifiedDirectory,
     MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
@@ -157,7 +157,10 @@ pub(super) fn rename_via_temp_sibling(
     let mut temporary_path = None;
     for _ in 0..64_u32 {
         let sequence = TEMP_RENAME_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".stratomicon-rename-{process_id}-{sequence}.tmp"));
+        let entropy = generate_temp_entropy_token(sequence);
+        let candidate = parent.join(format!(
+            ".stratomicon-rename-{process_id}-{entropy:016x}-{sequence}.tmp"
+        ));
         if !path_exists_no_follow(&candidate) {
             temporary_path = Some(candidate);
             break;
@@ -535,6 +538,36 @@ mod tests {
                 Err(IpcError::SystemFsInvalidPath)
             ),
             "regular file must be rejected"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rename_via_temp_sibling_uses_entropy_and_avoids_predictable_temp_collisions() {
+        let root = unique_write_temp_dir("rename-entropy");
+        let source = root.join("readme.txt");
+        let target = root.join("README.txt");
+        fs::write(&source, "important").expect("write source");
+
+        let process_id = process::id();
+        let start = TEMP_RENAME_COUNTER.load(Ordering::Relaxed);
+        let mut planted = Vec::new();
+        for sequence in start..start + 16 {
+            let predictable = root.join(format!(".stratomicon-rename-{process_id}-{sequence}.tmp"));
+            fs::write(&predictable, "pre-existing").expect("plant predictable sibling");
+            planted.push(predictable);
+        }
+
+        rename_via_temp_sibling(&root, &source, &target)
+            .expect("rename_via_temp_sibling must succeed with entropy-hardened temp name");
+        assert_eq!(
+            fs::read_to_string(&target).expect("read renamed target"),
+            "important"
+        );
+        assert!(
+            planted.iter().all(|path| path.is_file()),
+            "pre-existing predictable sibling files must remain untouched"
         );
 
         let _ = fs::remove_dir_all(&root);

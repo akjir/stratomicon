@@ -1221,3 +1221,292 @@ test("app-pdf opens newly created or copied vault PDFs without stale cache not-f
     await workspace.refreshVaultPdfs();
     assert.ok(container2.textContent.includes("PDF not found in vault: docs/copied.pdf"));
 });
+
+test("app-pdf hardcodes PDF MIME on Blob fallback, revokes rejected/aborted system grants, busts cache on sync/index/resync, guards catch epoch, preserves toolkit focus, and gates hidden visibility restore", async (t) => {
+    t.after(() => disposeAllPdfLoaders(null));
+
+    // 1. pdf_source_loader always forces application/pdf MIME type even if system source claims text/html or image/svg+xml.
+    const doc = createMockDocument();
+    doc.visibilityState = "visible";
+    const createdBlobs = [];
+    const globalStub = {
+        Blob: globalThis.Blob,
+        URL: {
+            createObjectURL(blob) {
+                createdBlobs.push(blob);
+                return `blob:safe-pdf-${createdBlobs.length}`;
+            },
+            revokeObjectURL() {},
+        },
+        atob: globalThis.atob,
+        document: doc,
+        navigator: { pdfViewerEnabled: true },
+    };
+    let canRestoreFlag = false;
+    const readyUrls = [];
+    const mimeLoader = createManagedPdfLoader({
+        canRestore: () => canRestoreFlag,
+        documentObject: doc,
+        globalObject: /** @type {any} */ (globalStub),
+        onSourceReady(url) {
+            readyUrls.push(url);
+        },
+        scope: "workspace",
+        transport: null,
+    });
+    t.after(() => mimeLoader.dispose());
+    mimeLoader.load({
+        displayPath: "/tmp/evil.pdf",
+        fileName: "evil.pdf",
+        fileUrl: null,
+        kind: "system",
+        mimeType: "image/svg+xml",
+        async readBase64() {
+            return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "text/html" };
+        },
+    });
+    await flushMicrotasks();
+    assert.equal(createdBlobs.length, 1);
+    assert.equal(
+        createdBlobs[0].type,
+        "application/pdf",
+        "PDF Blob fallback must hardcode application/pdf regardless of caller or payload MIME"
+    );
+
+    // Visibilitychange must not restore loader when canRestore() returns false.
+    doc.visibilityState = "hidden";
+    mimeLoader.trimMemory();
+    const urlsBeforeVisibility = readyUrls.length;
+    doc.visibilityState = "visible";
+    doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(
+        readyUrls.length,
+        urlsBeforeVisibility,
+        "visibilitychange must not restore hidden-tile trimmed PDF loader when canRestore() is false"
+    );
+    canRestoreFlag = true;
+    mimeLoader.restoreIfTrimmed();
+    await flushMicrotasks();
+    assert.equal(readyUrls.length, urlsBeforeVisibility + 1);
+
+    // 2. pdf_toolkit_panel skips DOM replacement when (sourceKey, loading, error, wasmEnabled, report) are unchanged.
+    const toolkitContainer = doc.createElement("div");
+    const toolkit = createPdfToolkitController({
+        container: toolkitContainer,
+        documentObject: doc,
+        globalObject: /** @type {any} */ (globalStub),
+        transport: /** @type {any} */ ({}),
+    });
+    t.after(() => toolkit.dispose());
+    const sharedReport = createSampleInspection();
+    const stableState = {
+        error: null,
+        file: { fileName: "guide.pdf", relativePath: "docs/guide.pdf", sizeBytes: 4096 },
+        loading: false,
+        report: sharedReport,
+        wasmEnabled: true,
+    };
+    toolkit.update(stableState);
+    const rangeInputBefore = toolkitContainer.querySelector('[data-field="extract-ranges"]');
+    assert.ok(rangeInputBefore !== null);
+    rangeInputBefore.value = "2-3";
+    rangeInputBefore.dispatchEvent({ type: "input" });
+    doc.activeElement = rangeInputBefore;
+
+    toolkit.update({ ...stableState });
+    const rangeInputAfter = toolkitContainer.querySelector('[data-field="extract-ranges"]');
+    assert.ok(
+        rangeInputAfter === rangeInputBefore,
+        "unchanged toolkit update must preserve mounted input DOM node without blur"
+    );
+    assert.equal(rangeInputAfter.value, "2-3", "unchanged toolkit update must preserve user draft");
+    doc.activeElement = null;
+
+    // 3. pdf_viewport runWasmInspection catch branch ignores stale rejections after vaultEpoch changes.
+    let currentEpoch = 1;
+    let rejectInspect = null;
+    const inspectionUpdates = [];
+    const { createPdfViewportController } = await import(
+        "../../plugins/core/app-pdf/ui/pdf_viewport.js"
+    );
+    const viewportHost = doc.createElement("div");
+    const viewport = createPdfViewportController({
+        container: viewportHost,
+        documentObject: doc,
+        file: { fileName: "epoch.pdf", relativePath: "docs/epoch.pdf", sizeBytes: 1024 },
+        getVaultEpoch: () => currentEpoch,
+        globalObject: /** @type {any} */ (globalStub),
+        onInspectionChanged(state) {
+            inspectionUpdates.push({ error: state.error, loading: state.loading });
+        },
+        transport: /** @type {any} */ ({
+            invokePluginCommand() {
+                return new Promise((_resolve, reject) => {
+                    rejectInspect = reject;
+                });
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        }),
+        wasmEnabled: true,
+    });
+    t.after(() => viewport.dispose());
+    const updatesBeforeReject = inspectionUpdates.length;
+    currentEpoch = 2;
+    rejectInspect(new Error("old vault error"));
+    await flushMicrotasks();
+    assert.equal(
+        inspectionUpdates.length,
+        updatesBeforeReject,
+        "stale WASM inspection rejection after vaultEpoch switch must not overwrite state"
+    );
+
+    // 4. app-pdf.js sync/index/resync events bust cache, hidden tile stays trimmed on visibilitychange, and rejected/aborted system grants revoke immediately.
+    const listeners = new Map();
+    let registeredWindowType = null;
+    const activation = await activate(
+        /** @type {any} */ ({
+            documentObject: doc,
+            files: { async createBinaryVaultFile() {} },
+            globalObject: /** @type {any} */ (globalStub),
+            log: { warn() {} },
+            shell: {
+                getPlatformCapabilities: () => ({
+                    externalOpenSupported: true,
+                    revealInExplorerSupported: true,
+                }),
+                getVaultEpoch: () => 1,
+                notify() {},
+                on(topic, handler) {
+                    listeners.set(topic, handler);
+                    return () => listeners.delete(topic);
+                },
+                openVaultFile: () => Promise.resolve(true),
+                registerWindowType(spec) {
+                    registeredWindowType = spec;
+                    return () => {};
+                },
+            },
+            state: {
+                markDirty() {},
+                registerProvider: () => () => {},
+            },
+            transport: {
+                async invokePluginCommand() {
+                    return createSampleInspection();
+                },
+                async listPlugins() {
+                    return [{ active: true, id: APP_PDF_PLUGIN_ID, wasmEnabled: true }];
+                },
+                async listVaultFiles() {
+                    return [
+                        {
+                            entityDirective: null,
+                            entityId: null,
+                            fileName: "sync.pdf",
+                            isNom: false,
+                            relativePath: "docs/sync.pdf",
+                            sizeBytes: 2048,
+                        },
+                    ];
+                },
+                resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+            },
+        })
+    );
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const paneContainer = doc.createElement("div");
+    const unmountPane = registeredWindowType.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "docs/sync.pdf" },
+        signal: new AbortController().signal,
+        windowId: "win-pdf-bust",
+        windowShell: {
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget: () => () => {},
+            registerDrawerView: () => () => {},
+            setDrawerOpen() {},
+            setHeaderBadge() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    const srcBeforeSync = paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src");
+    assert.equal(srcBeforeSync, "stratomicon-plugin://localhost/vault/docs/sync.pdf");
+    for (const topic of ["core:sync:completed", "core:index:rebuilt", "core:resync"]) {
+        const prevSrc = paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src");
+        listeners.get(topic)?.();
+        await flushMicrotasks();
+        const nextSrc = paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src");
+        assert.ok(
+            typeof nextSrc === "string" && nextSrc.includes("?v=") && nextSrc !== prevSrc,
+            `${topic} must force mounted vault PDF viewport to reload with cache-bust token`
+        );
+    }
+
+    // Missing pane openSystemFile and aborted mount immediately revoke system grants.
+    const revokedOrphans = [];
+    const makeOrphanGrant = (token) =>
+        Object.freeze({
+            displayPath: `/tmp/${token}.pdf`,
+            fileName: `${token}.pdf`,
+            fileUrl: `stratomicon-plugin://localhost/system-file/${token}`,
+            grantToken: token,
+            mimeType: "application/pdf",
+            async revoke() {
+                revokedOrphans.push(token);
+                return true;
+            },
+            sizeBytes: 128,
+        });
+    registeredWindowType.onOpenSystemFile({
+        systemFile: makeOrphanGrant("missing-pane-grant"),
+        windowId: "non-existent-pane",
+    });
+    const abortedSignal = new AbortController();
+    abortedSignal.abort();
+    registeredWindowType.mount({
+        container: doc.createElement("div"),
+        launchParams: { systemFile: makeOrphanGrant("aborted-mount-grant") },
+        signal: abortedSignal.signal,
+        windowId: "win-aborted",
+        windowShell: {
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget: () => () => {},
+            registerDrawerView: () => () => {},
+            setDrawerOpen() {},
+            setHeaderBadge() {},
+            setSubtitle() {},
+            setTitle() {},
+        },
+    });
+    activation.dispose();
+    registeredWindowType.onOpenSystemFile({
+        systemFile: makeOrphanGrant("disposed-grant"),
+        windowId: "win-pdf-bust",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedOrphans, [
+        "missing-pane-grant",
+        "aborted-mount-grant",
+        "disposed-grant",
+    ]);
+
+    // 5. app-pdf.css uses var(--surface) rather than hardcoded #ffffff.
+    const fs = await import("node:fs");
+    const cssText = fs.readFileSync(
+        new URL("../../plugins/core/app-pdf/ui/app-pdf.css", import.meta.url),
+        "utf8"
+    );
+    assert.equal(cssText.includes("#ffffff"), false, "app-pdf.css must not hardcode #ffffff");
+    assert.ok(cssText.includes("background: var(--surface);"));
+});

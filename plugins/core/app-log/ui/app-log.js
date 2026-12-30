@@ -86,6 +86,7 @@ export async function activate(context) {
                 level,
                 "Updated diagnostic log capture level in config.nom."
             ),
+        onVisibilityChanged: (visible) => runtime.handleViewerVisibilityChanged(visible),
         shell,
     });
 

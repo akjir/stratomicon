@@ -6,7 +6,13 @@
  */
 
 import { validateNomBareToken, validateNomStringControl } from "./block_ui_helpers.js";
-import { cloneNomAst, isValidBlockId, isValidDirectiveName } from "./nom_ast_helpers.js";
+import {
+    allocateBase62BlockId,
+    cloneNomAst,
+    collectUsedBlockIds,
+    isValidBlockId,
+    isValidDirectiveName,
+} from "./nom_ast_helpers.js";
 import {
     hasInvalidPathSegmentCharacter,
     isWindowsReservedDeviceName,
@@ -187,12 +193,78 @@ export function sanitizeIncomingEntityFile(expectedFile, updatedFile) {
         } else {
             delete sanitizedEntity.attributes;
         }
+    } else {
+        delete sanitizedEntity.attributes;
     }
     return /** @type {NomFile} */ ({
         deleted: sanitizedDeleted,
         entity: sanitizedEntity,
         nomVersion: expectedFile.nomVersion,
     });
+}
+
+/**
+ * Reconciles a restored `.nom` snapshot (`candidateFile`) against active `NOM-SYNC-008` `deleted`
+ * tombstones on `currentOnDiskFile`, retaining all active tombstone records and allocating fresh
+ * Base62 IDs for any restored Top-Level Block colliding with an active tombstone.
+ * @param {NomFile} candidateFile Pre-mutation or origin snapshot to restore.
+ * @param {NomFile | null | undefined} currentOnDiskFile Latest persisted on-disk `.nom` file AST.
+ * @returns {NomFile}
+ */
+export function sanitizeRestoredFileAgainstTombstones(candidateFile, currentOnDiskFile) {
+    const restored = cloneNomAst(candidateFile);
+    if (!restored || typeof restored !== "object") {
+        return restored;
+    }
+    /** @type {Map<string, DeletedBlockRecord>} */
+    const tombstonesById = new Map();
+    const recordTombstones = (records) => {
+        if (!Array.isArray(records)) {
+            return;
+        }
+        for (const record of records) {
+            if (typeof record?.blockId !== "string" || record.blockId.length === 0) {
+                continue;
+            }
+            const clonedRecord = cloneNomAst(record);
+            const existing = tombstonesById.get(record.blockId);
+            if (
+                !existing ||
+                (typeof clonedRecord.deletedAt === "string" &&
+                    (typeof existing.deletedAt !== "string" ||
+                        clonedRecord.deletedAt >= existing.deletedAt))
+            ) {
+                tombstonesById.set(record.blockId, clonedRecord);
+            }
+        }
+    };
+    recordTombstones(restored.deleted);
+    recordTombstones(currentOnDiskFile?.deleted);
+    restored.deleted = Array.from(tombstonesById.values());
+
+    if (
+        tombstonesById.size === 0 ||
+        !restored.entity ||
+        !Array.isArray(restored.entity.blocks)
+    ) {
+        return restored;
+    }
+    const reservedIds = collectUsedBlockIds(restored);
+    for (const usedId of collectUsedBlockIds(currentOnDiskFile)) {
+        reservedIds.add(usedId);
+    }
+    for (const tombstoneId of tombstonesById.keys()) {
+        reservedIds.add(tombstoneId);
+    }
+    for (const block of restored.entity.blocks) {
+        if (typeof block?.id === "string" && tombstonesById.has(block.id)) {
+            const freshId = allocateBase62BlockId(restored, reservedIds);
+            reservedIds.add(freshId);
+            block.id = freshId;
+            block.modified = null;
+        }
+    }
+    return restored;
 }
 
 /**

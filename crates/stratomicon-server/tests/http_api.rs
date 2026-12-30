@@ -4552,4 +4552,95 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let _ = fs::remove_dir_all(&workspace);
     }
+
+    #[tokio::test]
+    async fn raw_vault_javascript_files_downgrade_to_text_plain_while_plugin_and_static_preserve() {
+        let workspace = unique_temp_dir("js-mime-downgrade");
+        let vault_dir = workspace.join("vault");
+        let frontend_dir = workspace.join("frontend");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&frontend_dir).expect("create frontend dir");
+        fs::write(vault_dir.join("untrusted.js"), "alert('vault-js');").expect("write vault js");
+        fs::write(vault_dir.join("module.mjs"), "export default 1;").expect("write vault mjs");
+        fs::write(frontend_dir.join("app.js"), "export const boot = true;")
+            .expect("write frontend js");
+        fs::write(frontend_dir.join("mod.mjs"), "export const mod = true;")
+            .expect("write frontend mjs");
+
+        let state =
+            ServerState::new(RuntimeMode::LocalVault).with_frontend_dir(Some(frontend_dir.clone()));
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8 vault")), false)
+            .expect("open vault");
+        let router = build_router(state);
+
+        // Untrusted /api/files/raw/* must downgrade .js and .mjs to text/plain + nosniff.
+        for uri in ["/api/files/raw/untrusted.js", "/api/files/raw/module.mjs"] {
+            for method in [Method::GET, Method::HEAD] {
+                let (status, headers, body) =
+                    send_raw(&router, method.clone(), uri, &[("host", "127.0.0.1:3847")]).await;
+                assert_eq!(status, StatusCode::OK, "{method} {uri}");
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("text/plain; charset=utf-8"),
+                    "{method} {uri} must downgrade JS MIME to text/plain"
+                );
+                assert_eq!(
+                    headers
+                        .get("x-content-type-options")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("nosniff")
+                );
+                if method == Method::HEAD {
+                    assert_eq!(body.as_slice(), b"");
+                }
+            }
+
+            let (partial_status, partial_headers, _) = send_raw(
+                &router,
+                Method::GET,
+                uri,
+                &[("host", "127.0.0.1:3847"), ("range", "bytes=0-3")],
+            )
+            .await;
+            assert_eq!(partial_status, StatusCode::PARTIAL_CONTENT);
+            assert_eq!(
+                partial_headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "206 {uri} must downgrade JS MIME to text/plain"
+            );
+        }
+
+        // Verified plugin assets and static frontend assets must strictly preserve text/javascript.
+        for trusted_uri in [
+            "/api/plugins/app-pdf/assets/ui/app-pdf.js",
+            "/app.js",
+            "/mod.mjs",
+        ] {
+            let (status, headers, _) = send_raw(
+                &router,
+                Method::GET,
+                trusted_uri,
+                &[("host", "127.0.0.1:3847")],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "GET {trusted_uri}");
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/javascript; charset=utf-8"),
+                "GET {trusted_uri} must preserve text/javascript"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
 }

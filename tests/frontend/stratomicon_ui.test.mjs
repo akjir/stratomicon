@@ -2453,3 +2453,229 @@ test("regression: createVirtualList skips scroll/layout reads and DOM writes on 
     assert.equal(replaceChildrenCalls, 0, "empty virtual list scroll must skip redundant DOM clears");
     list.dispose();
 });
+
+test("overlay_service enforces modal aria-labelledby, Tab wrap, Escape focus restore, and popover scroll/resize/onClose parity", () => {
+    const doc = createMockDocument();
+    const resizeListeners = new Set();
+    const globalObject = {
+        addEventListener(type, handler) {
+            if (type === "resize") {
+                resizeListeners.add(handler);
+            }
+        },
+        innerHeight: 800,
+        innerWidth: 1200,
+        removeEventListener(type, handler) {
+            if (type === "resize") {
+                resizeListeners.delete(handler);
+            }
+        },
+    };
+    const overlay = createOverlayService({ documentObject: doc, globalObject });
+
+    const triggerButton = doc.createElement("button");
+    triggerButton.textContent = "Launch modal";
+    doc.body.appendChild(triggerButton);
+    triggerButton.focus();
+    assert.ok(doc.activeElement === triggerButton);
+
+    const firstInput = doc.createElement("input");
+    const lastButton = doc.createElement("button");
+    lastButton.textContent = "Confirm";
+    const modalHandle = overlay.showCustomModal({
+        body(container) {
+            container.append(firstInput, lastButton);
+            lastButton.focus();
+        },
+        title: "Accessible dialog",
+    });
+
+    const dialogNode = doc.body.querySelector('[role="dialog"]');
+    const titleNode = doc.body.querySelector(".skit-dialog-title");
+    assert.ok(dialogNode !== null && titleNode !== null);
+    assert.ok(titleNode.id.length > 0, "modal title must receive generated id");
+    assert.equal(dialogNode.getAttribute("aria-labelledby"), titleNode.id);
+
+    const forwardTab = doc.dispatchEvent({ key: "Tab", shiftKey: false, type: "keydown" });
+    assert.equal(forwardTab.defaultPrevented, true);
+    assert.ok(doc.activeElement === firstInput, "Tab at last focusable element must wrap to first");
+
+    const backwardTab = doc.dispatchEvent({ key: "Tab", shiftKey: true, type: "keydown" });
+    assert.equal(backwardTab.defaultPrevented, true);
+    assert.ok(doc.activeElement === lastButton, "Shift+Tab at first focusable element must wrap to last");
+
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlay.isModalOpen(), false);
+    assert.ok(doc.activeElement === triggerButton, "Escape must restore focus to triggerButton");
+    modalHandle.close();
+
+    // Popover reposition on scroll/resize, close on detached anchor, focus restore, and onClose callback.
+    const anchor = doc.createElement("button");
+    anchor.setBoundingRect({ bottom: 100, height: 30, left: 40, right: 120, top: 70, width: 80 });
+    doc.body.appendChild(anchor);
+    anchor.focus();
+
+    let onCloseCalls = 0;
+    const popInnerBtn = doc.createElement("button");
+    const popHandle = overlay.showPopover({
+        anchor,
+        ariaLabel: "Actions",
+        mount(container) {
+            container.appendChild(popInnerBtn);
+            popInnerBtn.focus();
+        },
+        onClose() {
+            onCloseCalls += 1;
+        },
+    });
+    const popoverNode = doc.body.querySelector(".skit-popover");
+    assert.ok(popoverNode !== null);
+    assert.equal(popoverNode.style.top, "106px");
+
+    anchor.setBoundingRect({ bottom: 180, height: 30, left: 60, right: 140, top: 150, width: 80 });
+    doc.dispatchEvent({ type: "scroll" });
+    assert.equal(popoverNode.style.top, "186px", "scroll must reposition popover");
+
+    anchor.setBoundingRect({ bottom: 240, height: 30, left: 90, right: 170, top: 210, width: 80 });
+    for (const listener of [...resizeListeners]) {
+        listener({ type: "resize" });
+    }
+    assert.equal(popoverNode.style.top, "246px", "resize must reposition popover");
+
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlay.isPopoverOpen(), false);
+    assert.equal(onCloseCalls, 1, "onClose must be invoked when local popover closes");
+    assert.ok(doc.activeElement === anchor, "closing popover must restore focus to anchor");
+    assert.equal(resizeListeners.size, 0, "resize listener must detach on close");
+    popHandle.close();
+
+    // Detaching anchor while open closes popover on subsequent scroll.
+    let detachedCloseCalls = 0;
+    overlay.showPopover({
+        anchor,
+        ariaLabel: "Detachable",
+        mount() {},
+        onClose() {
+            detachedCloseCalls += 1;
+        },
+    });
+    anchor.remove();
+    doc.dispatchEvent({ type: "scroll" });
+    assert.equal(overlay.isPopoverOpen(), false, "detached anchor must close popover on scroll");
+    assert.equal(detachedCloseCalls, 1);
+    overlay.dispose();
+});
+
+test("createVirtualList coalesces scroll updates via requestAnimationFrame and reuses overlapping row DOM nodes", () => {
+    const doc = createMockDocument();
+    /** @type {Map<number, Function>} */
+    const scheduledFrames = new Map();
+    let nextFrameId = 1;
+    const cancelledFrames = [];
+    doc.defaultView = {
+        cancelAnimationFrame(frameId) {
+            cancelledFrames.push(frameId);
+            scheduledFrames.delete(frameId);
+        },
+        requestAnimationFrame(callback) {
+            const frameId = nextFrameId;
+            nextFrameId += 1;
+            scheduledFrames.set(frameId, callback);
+            return frameId;
+        },
+    };
+    const flushFrames = () => {
+        const entries = [...scheduledFrames.entries()];
+        scheduledFrames.clear();
+        for (const [, callback] of entries) {
+            callback(16);
+        }
+    };
+
+    const renderedIndices = [];
+    const items = Array.from({ length: 100 }, (_, index) => ({ label: `Row ${index}` }));
+    const list = createVirtualList(doc, {
+        itemHeight: 32,
+        items,
+        overscan: 2,
+        renderItem(item, index) {
+            renderedIndices.push(index);
+            const row = doc.createElement("div");
+            row.setAttribute("data-index", String(index));
+            row.textContent = item.label;
+            return row;
+        },
+    });
+    list.root.clientHeight = 160; // 5 visible rows + overscan 2 -> [0..6]
+    doc.body.appendChild(list.root);
+    list.refresh();
+
+    const viewport = list.root.querySelector(".skit-virtual-list-items");
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 6, startIndex: 0 });
+    const initialRowNodesByIndex = new Map();
+    for (const child of viewport.children) {
+        initialRowNodesByIndex.set(Number(child.getAttribute("data-index")), child);
+    }
+
+    // Multiple burst scroll events coalesce into a single rAF frame.
+    renderedIndices.length = 0;
+    list.root.scrollTop = 32;
+    list.root.dispatchEvent({ type: "scroll" });
+    list.root.scrollTop = 64;
+    list.root.dispatchEvent({ type: "scroll" });
+    list.root.scrollTop = 96; // firstVisible=3, lastVisible=7, overscan=2 -> [1..9]
+    list.root.dispatchEvent({ type: "scroll" });
+
+    assert.equal(scheduledFrames.size, 1, "scroll bursts must coalesce into one rAF callback");
+    assert.deepEqual(
+        list.getVisibleRange(),
+        { endIndex: 6, startIndex: 0 },
+        "scroll must wait for scheduled rAF before updating DOM"
+    );
+
+    flushFrames();
+    assert.deepEqual(list.getVisibleRange(), { endIndex: 9, startIndex: 1 });
+    assert.deepEqual(
+        renderedIndices,
+        [7, 8, 9],
+        "overlapping rows [1..6] must be reused without invoking renderItem again"
+    );
+    for (const child of viewport.children) {
+        const rowIndex = Number(child.getAttribute("data-index"));
+        if (initialRowNodesByIndex.has(rowIndex)) {
+            assert.ok(
+                child === initialRowNodesByIndex.get(rowIndex),
+                `overlapping row ${rowIndex} must retain exact DOM node identity across scroll`
+            );
+        }
+    }
+
+    // refresh() clears cache and re-renders visible rows with fresh DOM nodes.
+    const row5BeforeRefresh = viewport.children.find(
+        (child) => child.getAttribute("data-index") === "5"
+    );
+    renderedIndices.length = 0;
+    list.refresh();
+    assert.equal(renderedIndices.length, 9);
+    const row5AfterRefresh = viewport.children.find(
+        (child) => child.getAttribute("data-index") === "5"
+    );
+    assert.ok(
+        row5AfterRefresh !== row5BeforeRefresh,
+        "refresh() must clear cached nodes and re-render visible rows"
+    );
+
+    // setItems() synchronously updates visible rows without waiting for rAF.
+    renderedIndices.length = 0;
+    list.setItems(Array.from({ length: 100 }, (_, index) => ({ label: `Updated ${index}` })));
+    assert.equal(viewport.children[0].textContent, "Updated 1");
+    assert.equal(renderedIndices.length, 9);
+
+    // dispose() cancels any pending rAF callback.
+    list.root.scrollTop = 160;
+    list.root.dispatchEvent({ type: "scroll" });
+    assert.equal(scheduledFrames.size, 1);
+    list.dispose();
+    assert.equal(cancelledFrames.length, 1, "dispose() must cancel pending scroll rAF");
+    assert.equal(scheduledFrames.size, 0);
+});

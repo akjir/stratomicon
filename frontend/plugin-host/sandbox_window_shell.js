@@ -720,6 +720,11 @@ export function createSandboxWindowController(runtimeDeps) {
             active: beforeCloseGuards.size > 0,
         }).catch(() => {});
     };
+    const notifyCaptureCloseStateGuardState = () => {
+        void sendRpcRequest("windowShell.setCaptureCloseStateActive", {
+            active: captureCloseStateHandlers.size > 0,
+        }).catch(() => {});
+    };
 
     const transferController =
         typeof createWindowTransferController === "function"
@@ -779,9 +784,16 @@ export function createSandboxWindowController(runtimeDeps) {
             if (typeof handler !== "function") {
                 return () => {};
             }
+            const wasEmpty = captureCloseStateHandlers.size === 0;
             captureCloseStateHandlers.add(handler);
+            if (wasEmpty) {
+                notifyCaptureCloseStateGuardState();
+            }
             return () => {
-                captureCloseStateHandlers.delete(handler);
+                const removed = captureCloseStateHandlers.delete(handler);
+                if (removed && captureCloseStateHandlers.size === 0) {
+                    notifyCaptureCloseStateGuardState();
+                }
             };
         },
         onExternalFileDrop(handler) {

@@ -28,7 +28,7 @@ import {
 } from "../../plugins/core/app-gallery/ui/app-gallery.js";
 import { createManagedGalleryLoader } from "../../plugins/core/app-gallery/ui/gallery_source_loader.js";
 import { createGalleryWorkspaceController } from "../../plugins/core/app-gallery/ui/gallery_view.js";
-import { handleExternalOsDrop } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
+import { handleExternalOsDrop, pasteIntoGallery } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
 import {
     buildNomImageBlockSnippet,
     buildPastedImageFileName,
@@ -1150,5 +1150,193 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
         requestedThumbnails[0]?.size,
         "md",
         "small grid size must request md (256px) thumbnails"
+    );
+});
+
+test("gallery_source_loader separates off-screen unload from trimMemory and gates visibilitychange restore on tile/card visibility", async (t) => {
+    const observerInstances = [];
+    class RecordingIntersectionObserver {
+        constructor(callback, options) {
+            this.record = { callback, options, targets: [] };
+            observerInstances.push(this.record);
+        }
+        disconnect() {
+            this.record.targets.length = 0;
+        }
+        observe(target) {
+            this.record.targets.push(target);
+        }
+    }
+
+    const requestedPaths = [];
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/a-visible.png", 1024, 1000),
+        makeImageEntry("assets/z-scrolled-past.png", 1024, 2000),
+    ]);
+    harness.context.globalObject.IntersectionObserver = RecordingIntersectionObserver;
+    const origRequest = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        requestedPaths.push(reqOptions.target?.relativePath ?? "");
+        return origRequest(reqOptions);
+    };
+
+    const controller = createGalleryWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({ galleryGridSize: "medium", importFolder: "assets/images" }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 15,
+        onStateChanged() {},
+    });
+    t.after(() => {
+        controller.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = controller.mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-vis-gate",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    const activeObserver = observerInstances.at(-1);
+    const [cardA, cardB] = activeObserver.targets;
+    activeObserver.callback([
+        { isIntersecting: true, target: cardA },
+        { isIntersecting: true, target: cardB },
+    ]);
+    await flushMicrotasks();
+    assert.equal(requestedPaths.length, 2);
+
+    // Scroll cardB off-screen -> unload() evicts it permanently from visibilitychange restore.
+    activeObserver.callback([{ isIntersecting: false, target: cardB }]);
+    requestedPaths.length = 0;
+
+    // App-level trimPluginMemory followed by visibilitychange while tile is visible restores ONLY intersecting cardA.
+    harness.doc.visibilityState = "hidden";
+    trimPluginMemory();
+    harness.doc.visibilityState = "visible";
+    harness.doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        requestedPaths,
+        ["assets/a-visible.png"],
+        "visibilitychange must restore only intersecting trimmed card, never off-screen evicted cards"
+    );
+
+    // Hide tile past grace delay, then trigger visibilitychange -> must NOT restore while hidden!
+    requestedPaths.length = 0;
+    container.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    harness.doc.visibilityState = "visible";
+    harness.doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.deepEqual(
+        requestedPaths,
+        [],
+        "visibilitychange while gallery tile is hidden must not reload trimmed cards"
+    );
+
+    // Return tile to visible -> restores only intersecting cardA.
+    container.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.deepEqual(requestedPaths, ["assets/a-visible.png"]);
+});
+
+test("pasteIntoGallery isolates per-entry move/copy errors, notifies error, and still refreshes on partial success", async () => {
+    const notifications = [];
+    let refreshCount = 0;
+    let stateChangedCount = 0;
+    let consumeCutCalls = 0;
+    const pane = { activeFolder: "target", selectedPath: null, windowId: "win-gallery-paste" };
+    const deps = {
+        dimensionsByPath: new Map(),
+        filesApi: {
+            async copyVaultFile(sourcePath, targetPath) {
+                if (sourcePath.includes("broken")) {
+                    throw new Error("Copy denied");
+                }
+                return makeImageEntry(targetPath, 512);
+            },
+            async moveVaultFile(sourcePath, targetPath) {
+                if (sourcePath.includes("locked")) {
+                    throw new Error("File is locked");
+                }
+                return { newRelativePath: targetPath };
+            },
+        },
+        getAllVaultPaths: () => new Set(["src/good.png", "src/broken.png", "src/locked.png"]),
+        getPreferences: () => ({ galleryGridSize: "medium", importFolder: "assets/images" }),
+        isDisposed: () => false,
+        isPaneOpen: () => true,
+        onOpenVaultImage() {},
+        onStateChanged() {
+            stateChangedCount += 1;
+        },
+        async refreshVaultImages() {
+            refreshCount += 1;
+        },
+        shell: {
+            clipboard: {
+                consumeCut() {
+                    consumeCutCalls += 1;
+                },
+            },
+            getVaultEpoch: () => 1,
+            notify(message, tone) {
+                notifications.push({ message, tone });
+            },
+        },
+        syncWindowView() {},
+    };
+
+    const copyOutcome = await pasteIntoGallery(deps, pane, {
+        dataByType: {
+            "stratomicon/vault-files": {
+                entries: [
+                    { isDir: false, relativePath: "src/good.png" },
+                    { isDir: false, relativePath: "src/broken.png" },
+                ],
+            },
+        },
+        effect: "copy",
+        id: "clip-copy",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(copyOutcome.accepted, true);
+    assert.equal(refreshCount, 1, "partial copy success must still refresh vault images");
+    assert.equal(stateChangedCount, 1, "partial copy success must still call onStateChanged");
+    assert.ok(
+        notifications.some((n) => n.tone === "error" && n.message.includes("Copy denied")),
+        "failed copy entry must notify error"
+    );
+
+    const cutOutcome = await pasteIntoGallery(deps, pane, {
+        dataByType: {
+            "stratomicon/vault-files": {
+                entries: [
+                    { isDir: false, relativePath: "src/good.png" },
+                    { isDir: false, relativePath: "src/locked.png" },
+                ],
+            },
+        },
+        effect: "cut",
+        id: "clip-cut",
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(cutOutcome.accepted, true);
+    assert.equal(cutOutcome.consumeCut, false, "partial cut failure must not consume clipboard cut");
+    assert.equal(consumeCutCalls, 0);
+    assert.equal(refreshCount, 2, "partial cut success must still refresh vault images");
+    assert.equal(stateChangedCount, 2);
+    assert.ok(
+        notifications.some((n) => n.tone === "error" && n.message.includes("File is locked")),
+        "failed move entry must notify error"
     );
 });

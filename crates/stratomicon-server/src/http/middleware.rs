@@ -184,10 +184,11 @@ pub(super) async fn security_middleware(
 /// Attaches safe loopback CORS headers onto `headers` when a validated origin is supplied.
 fn apply_loopback_cors_headers(headers: &mut HeaderMap, origin: Option<&str>) {
     headers.insert(VARY, HeaderValue::from_static("Origin"));
-    headers.insert(
-        ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("ETag, Accept-Ranges, Content-Range, Content-Length"),
-    );
+    headers
+        .entry(ACCESS_CONTROL_EXPOSE_HEADERS)
+        .or_insert_with(|| {
+            HeaderValue::from_static("ETag, Accept-Ranges, Content-Range, Content-Length")
+        });
     if let Some(allowed_origin) = origin {
         if let Ok(value) = HeaderValue::from_str(allowed_origin) {
             headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, value);

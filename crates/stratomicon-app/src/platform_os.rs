@@ -370,10 +370,10 @@ pub(crate) fn open_system_path_with_default_app(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let path_text = path.to_string_lossy().into_owned();
+        let open_target = resolve_windows_default_open_target(path);
         app_handle
             .opener()
-            .open_path(path_text, None::<&str>)
+            .open_path(open_target, None::<&str>)
             .map_err(|_| IpcError::OsLaunchFailed)
     }
 }
@@ -1199,6 +1199,15 @@ fn sanitize_single_filter(filter: &FilePickerFilterDto) -> Option<ValidatedFileF
     }
 
     (!extensions.is_empty()).then_some(ValidatedFileFilter { extensions, name })
+}
+
+/// Normalizes a pre-validated desktop path for Windows default-app launch by simplifying short
+/// `\\?\C:\...` and `\\?\UNC\...` verbatim prefixes for `ShellExecuteW` compatibility.
+#[cfg(any(all(not(target_os = "android"), not(target_os = "linux")), test))]
+#[must_use]
+fn resolve_windows_default_open_target(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    simplify_windows_verbatim_path_str(raw.as_ref()).into_owned()
 }
 
 /// Simplifies short Windows verbatim drive (`\\?\C:\...`) and UNC (`\\?\UNC\...`) prefixes before

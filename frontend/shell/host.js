@@ -238,6 +238,7 @@ export function createShellHost(options) {
         commandRegistry,
         contextMenu,
         documentObject,
+        elements,
         emit,
         ensureColorSchemeObserver: () => viewportObservers?.ensureColorSchemeObserver?.() ?? null,
         getFastSwitcher: () => fastSwitcher,
@@ -517,9 +518,9 @@ export function createShellHost(options) {
             dataTransferController.cancel();
             clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
         }),
-        on("vault:closed", () => {
+        on("core:vault:closed", () => {
             dataTransferController.cancel();
-            clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
+            clipboardController.clearVaultScoped();
         })
     );
 

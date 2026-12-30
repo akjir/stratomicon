@@ -42,6 +42,8 @@ export function createSyncConflictController(options) {
     let activeDialogHandle = null;
     /** @type {HTMLElement | null} */
     let previouslyFocusedElement = null;
+    let conflictsGeneration = 0;
+    let dialogGeneration = 0;
     let isReplacingDialog = false;
 
     const restoreSavedFocus = () => {
@@ -56,6 +58,7 @@ export function createSyncConflictController(options) {
     };
 
     const closeActiveDialog = () => {
+        dialogGeneration += 1;
         if (activeDialogHandle !== null) {
             const handle = activeDialogHandle;
             activeDialogHandle = null;
@@ -85,6 +88,7 @@ export function createSyncConflictController(options) {
             if (isReplacingDialog) {
                 return;
             }
+            dialogGeneration += 1;
             activeDialogHandle = null;
             restoreSavedFocus();
         };
@@ -110,6 +114,8 @@ export function createSyncConflictController(options) {
     };
 
     const refreshConflicts = async () => {
+        conflictsGeneration += 1;
+        const requestGeneration = conflictsGeneration;
         if (isDisposed() || typeof transport.listSyncConflicts !== "function") {
             cachedConflicts = [];
             notifyConflictsChanged();
@@ -118,14 +124,22 @@ export function createSyncConflictController(options) {
         const capturedEpoch = getVaultEpoch();
         try {
             const reports = await transport.listSyncConflicts();
-            if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
-                return [];
+            if (
+                isDisposed() ||
+                getVaultEpoch() !== capturedEpoch ||
+                requestGeneration !== conflictsGeneration
+            ) {
+                return [...cachedConflicts];
             }
             cachedConflicts = Array.isArray(reports) ? reports : [];
             notifyConflictsChanged();
             return [...cachedConflicts];
         } catch {
-            if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+            if (
+                !isDisposed() &&
+                getVaultEpoch() === capturedEpoch &&
+                requestGeneration === conflictsGeneration
+            ) {
                 notifyConflictsChanged();
             }
             return [...cachedConflicts];
@@ -133,9 +147,15 @@ export function createSyncConflictController(options) {
     };
 
     const openConflictOverview = async () => {
+        dialogGeneration += 1;
+        const capturedDialogGeneration = dialogGeneration;
         const capturedEpoch = getVaultEpoch();
         await refreshConflicts();
-        if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
+        if (
+            isDisposed() ||
+            getVaultEpoch() !== capturedEpoch ||
+            capturedDialogGeneration !== dialogGeneration
+        ) {
             return;
         }
         const items = buildSyncConflictList(cachedConflicts);
@@ -159,17 +179,28 @@ export function createSyncConflictController(options) {
         ) {
             return;
         }
+        dialogGeneration += 1;
+        const capturedDialogGeneration = dialogGeneration;
         const capturedEpoch = getVaultEpoch();
         let detail = null;
         try {
             detail = await transport.getSyncConflict(conflictId);
         } catch (error) {
-            if (!isDisposed() && getVaultEpoch() === capturedEpoch) {
+            if (
+                !isDisposed() &&
+                getVaultEpoch() === capturedEpoch &&
+                capturedDialogGeneration === dialogGeneration
+            ) {
                 shell.notify(formatSyncError(error, "Unable to load sync conflict."), "error");
             }
             return;
         }
-        if (isDisposed() || getVaultEpoch() !== capturedEpoch || detail === null) {
+        if (
+            isDisposed() ||
+            getVaultEpoch() !== capturedEpoch ||
+            capturedDialogGeneration !== dialogGeneration ||
+            detail === null
+        ) {
             return;
         }
 
@@ -201,6 +232,7 @@ export function createSyncConflictController(options) {
                     if (isDisposed() || getVaultEpoch() !== capturedEpoch) {
                         return;
                     }
+                    conflictsGeneration += 1;
                     cachedConflicts = cachedConflicts.filter(
                         (entry) => entry.conflictId !== conflictId
                     );
@@ -217,10 +249,12 @@ export function createSyncConflictController(options) {
                         strategy: result.strategy,
                     });
                     shell.notify(`Resolved sync conflict for ${result.relativePath}.`, "success");
-                    if (openOptions.fromOverview && result.remainingConflictCount > 0) {
-                        await openConflictOverview();
-                    } else {
-                        closeActiveDialog();
+                    if (capturedDialogGeneration === dialogGeneration) {
+                        if (openOptions.fromOverview && result.remainingConflictCount > 0) {
+                            await openConflictOverview();
+                        } else {
+                            closeActiveDialog();
+                        }
                     }
                     void refreshConflicts();
                 },
@@ -229,6 +263,7 @@ export function createSyncConflictController(options) {
     };
 
     const resetForVaultChange = () => {
+        conflictsGeneration += 1;
         closeActiveDialog();
         cachedConflicts = [];
         notifyConflictsChanged();

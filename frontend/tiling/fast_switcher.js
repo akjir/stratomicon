@@ -394,13 +394,16 @@ export function createFastSwitcher(options) {
         if (!entry) {
             return;
         }
+        if (entry.kind === "command") {
+            closeInternal(true);
+            onExecuteCommand?.(entry.command.id);
+            return;
+        }
         closeInternal(false);
         if (entry.kind === "window") {
             onFocusWindow(entry.record.windowId);
         } else if (entry.kind === "launch") {
             onSpawnType(entry.typeSpec.typeId);
-        } else if (entry.kind === "command") {
-            onExecuteCommand?.(entry.command.id);
         }
     };
 

@@ -48,6 +48,78 @@ export function createSandboxOverlayService(runtimeDeps) {
     const normalizeDialogWidth = (rawWidth) =>
         rawWidth === "sm" || rawWidth === "lg" ? rawWidth : "md";
 
+    const hasHiddenOrInertAncestorNode = (element, stopAt) => {
+        let current = element ?? null;
+        while (current !== null && current !== undefined) {
+            const hasAttr = typeof current.getAttribute === "function";
+            if (
+                current.hidden ||
+                current.inert ||
+                (hasAttr &&
+                    (current.getAttribute("hidden") !== null ||
+                        current.getAttribute("inert") !== null ||
+                        current.getAttribute("aria-hidden") === "true")) ||
+                current.classList?.contains?.("is-hidden-tile")
+            ) {
+                return true;
+            }
+            if (stopAt !== null && current === stopAt) {
+                break;
+            }
+            current = current.parentNode ?? null;
+        }
+        return false;
+    };
+
+    const collectModalFocusableElements = (container) => {
+        const candidates = container?.querySelectorAll?.(
+            "button, [href], input, select, textarea, [tabindex]"
+        );
+        if (!candidates) {
+            return [];
+        }
+        const focusable = [];
+        for (const element of candidates) {
+            const rawType =
+                typeof element.tagName === "string" && element.tagName.toUpperCase() === "INPUT"
+                    ? String(element.getAttribute?.("type") ?? element.type ?? "")
+                          .trim()
+                          .toLowerCase()
+                    : "";
+            const rawTabIndex = element.getAttribute?.("tabindex");
+            const parsedTabIndex =
+                typeof rawTabIndex === "string" ? Number.parseInt(rawTabIndex, 10) : Number.NaN;
+            if (
+                element.disabled ||
+                rawType === "hidden" ||
+                (Number.isFinite(parsedTabIndex) && parsedTabIndex < 0) ||
+                hasHiddenOrInertAncestorNode(element, container)
+            ) {
+                continue;
+            }
+            focusable.push(element);
+        }
+        return focusable;
+    };
+
+    const restoreElementFocusSafely = (element) => {
+        if (
+            !element ||
+            typeof element.focus !== "function" ||
+            element.isConnected === false ||
+            element.disabled ||
+            hasHiddenOrInertAncestorNode(element, null)
+        ) {
+            return false;
+        }
+        try {
+            element.focus();
+            return true;
+        } catch {
+            return false;
+        }
+    };
+
     const createOverlayService = (overlayOptions = {}) => {
         const safeOptions = overlayOptions ?? {};
         const doc = safeOptions.documentObject ?? documentObject;
@@ -58,6 +130,7 @@ export function createSandboxOverlayService(runtimeDeps) {
         const activeModalClosers = new Set();
         /** @type {(() => void) | null} */
         let activePopoverClose = null;
+        let nextDialogTitleId = 0;
         let overlayDisposed = false;
         let pendingDelegatedModalCount = 0;
 
@@ -100,11 +173,25 @@ export function createSandboxOverlayService(runtimeDeps) {
 
         const openLocalModal = (dialogElement, onDismiss) => {
             closeActivePopover();
+            const previouslyFocusedElement = doc.activeElement ?? null;
             const modalController = new AbortController();
+            if (dialogElement.getAttribute?.("tabindex") === null) {
+                dialogElement.tabIndex = -1;
+            }
             const backdrop = createSafeElement(doc, "div", {
                 attrs: { "aria-modal": "true", role: "dialog" },
                 className: "skit-modal-backdrop",
             });
+            const titleElement = dialogElement.querySelector?.(".skit-dialog-title") ?? null;
+            if (titleElement !== null) {
+                const existingId = titleElement.getAttribute?.("id") || titleElement.id || "";
+                const titleId =
+                    typeof existingId === "string" && existingId.length > 0
+                        ? existingId
+                        : `skit-dialog-title-${++nextDialogTitleId}`;
+                titleElement.id = titleId;
+                backdrop.setAttribute("aria-labelledby", titleId);
+            }
             backdrop.appendChild(dialogElement);
             if (doc.body) {
                 doc.body.appendChild(backdrop);
@@ -120,6 +207,7 @@ export function createSandboxOverlayService(runtimeDeps) {
                 if (backdrop.parentNode) {
                     backdrop.parentNode.removeChild(backdrop);
                 }
+                restoreElementFocusSafely(previouslyFocusedElement);
                 onDismiss?.();
             };
             backdrop.addEventListener(
@@ -135,16 +223,40 @@ export function createSandboxOverlayService(runtimeDeps) {
                 "keydown",
                 (event) => {
                     if (
-                        event.key !== "Escape" ||
+                        event.defaultPrevented ||
                         activePopoverClose !== null ||
                         !isTopMostModal(close)
                     ) {
                         return;
                     }
-                    event.preventDefault?.();
-                    event.stopPropagation?.();
-                    event.stopImmediatePropagation?.();
-                    close();
+                    if (event.key === "Escape") {
+                        event.preventDefault?.();
+                        event.stopPropagation?.();
+                        event.stopImmediatePropagation?.();
+                        close();
+                        return;
+                    }
+                    if (event.key === "Tab") {
+                        const focusable = collectModalFocusableElements(dialogElement);
+                        if (focusable.length === 0) {
+                            event.preventDefault?.();
+                            dialogElement.focus?.();
+                            return;
+                        }
+                        const firstElement = focusable[0];
+                        const lastElement = focusable[focusable.length - 1];
+                        const activeElement = doc.activeElement ?? null;
+                        const insideDialog = dialogElement.contains?.(activeElement) ?? false;
+                        if (event.shiftKey) {
+                            if (activeElement === firstElement || !insideDialog) {
+                                event.preventDefault?.();
+                                lastElement.focus?.();
+                            }
+                        } else if (activeElement === lastElement || !insideDialog) {
+                            event.preventDefault?.();
+                            firstElement.focus?.();
+                        }
+                    }
                 },
                 { capture: true, signal: modalController.signal }
             );
@@ -565,6 +677,7 @@ export function createSandboxOverlayService(runtimeDeps) {
                 return { close() {} };
             }
             closeActivePopover();
+            const previouslyFocusedElement = doc.activeElement ?? null;
             const popAbort = new AbortController();
             const ariaLabel =
                 typeof spec.ariaLabel === "string" && spec.ariaLabel.trim()
@@ -574,18 +687,74 @@ export function createSandboxOverlayService(runtimeDeps) {
                 attrs: { "aria-label": ariaLabel, role: "menu" },
                 className: composeClasses("skit-popover", spec.className),
             });
+            const repositionPopover = () => {
+                const anchorRect = readBoundingRect(spec.anchor) ?? {
+                    bottom: 40,
+                    height: 30,
+                    left: 16,
+                    right: 46,
+                    top: 10,
+                    width: 30,
+                };
+                const popRect = readBoundingRect(popover);
+                const width =
+                    popRect && popRect.width > 0 ? popRect.width : POPOVER_ESTIMATED_WIDTH_PX;
+                const height =
+                    popRect && popRect.height > 0 ? popRect.height : POPOVER_ESTIMATED_HEIGHT_PX;
+                const viewportWidth = Number.isFinite(win?.innerWidth) ? win.innerWidth : 1200;
+                const viewportHeight = Number.isFinite(win?.innerHeight) ? win.innerHeight : 800;
+                const rawLeft = spec.align === "end" ? anchorRect.right - width : anchorRect.left;
+                const rawTop =
+                    spec.placement === "top"
+                        ? anchorRect.top - height - POPOVER_GAP_PX
+                        : anchorRect.bottom + POPOVER_GAP_PX;
+                popover.style.left = `${Math.round(
+                    clampNumber(
+                        rawLeft,
+                        POPOVER_MARGIN_PX,
+                        Math.max(POPOVER_MARGIN_PX, viewportWidth - width - POPOVER_MARGIN_PX)
+                    )
+                )}px`;
+                popover.style.top = `${Math.round(
+                    clampNumber(
+                        rawTop,
+                        POPOVER_MARGIN_PX,
+                        Math.max(POPOVER_MARGIN_PX, viewportHeight - height - POPOVER_MARGIN_PX)
+                    )
+                )}px`;
+            };
             if (doc.body) {
                 doc.body.appendChild(popover);
             }
             /** @type {(() => void) | null} */
             let mountCleanup = null;
             let closed = false;
+            const handleViewportUpdate = (event) => {
+                if (closed) {
+                    return;
+                }
+                if (
+                    event?.type === "scroll" &&
+                    event.target &&
+                    popover.contains?.(event.target)
+                ) {
+                    return;
+                }
+                if (spec.anchor && spec.anchor.isConnected === false) {
+                    close();
+                    return;
+                }
+                repositionPopover();
+            };
             const close = () => {
                 if (closed) {
                     return;
                 }
                 closed = true;
                 popAbort.abort();
+                if (typeof win?.removeEventListener === "function") {
+                    win.removeEventListener("resize", handleViewportUpdate);
+                }
                 if (activePopoverClose === close) {
                     activePopoverClose = null;
                 }
@@ -597,6 +766,7 @@ export function createSandboxOverlayService(runtimeDeps) {
                 if (popover.parentNode) {
                     popover.parentNode.removeChild(popover);
                 }
+                restoreElementFocusSafely(previouslyFocusedElement);
                 spec.onClose?.();
             };
             activePopoverClose = close;
@@ -614,39 +784,7 @@ export function createSandboxOverlayService(runtimeDeps) {
                 }
                 return { close };
             }
-            const anchorRect = readBoundingRect(spec.anchor) ?? {
-                bottom: 40,
-                height: 30,
-                left: 16,
-                right: 46,
-                top: 10,
-                width: 30,
-            };
-            const popRect = readBoundingRect(popover);
-            const width = popRect && popRect.width > 0 ? popRect.width : POPOVER_ESTIMATED_WIDTH_PX;
-            const height =
-                popRect && popRect.height > 0 ? popRect.height : POPOVER_ESTIMATED_HEIGHT_PX;
-            const viewportWidth = Number.isFinite(win?.innerWidth) ? win.innerWidth : 1200;
-            const viewportHeight = Number.isFinite(win?.innerHeight) ? win.innerHeight : 800;
-            const rawLeft = spec.align === "end" ? anchorRect.right - width : anchorRect.left;
-            const rawTop =
-                spec.placement === "top"
-                    ? anchorRect.top - height - POPOVER_GAP_PX
-                    : anchorRect.bottom + POPOVER_GAP_PX;
-            popover.style.left = `${Math.round(
-                clampNumber(
-                    rawLeft,
-                    POPOVER_MARGIN_PX,
-                    Math.max(POPOVER_MARGIN_PX, viewportWidth - width - POPOVER_MARGIN_PX)
-                )
-            )}px`;
-            popover.style.top = `${Math.round(
-                clampNumber(
-                    rawTop,
-                    POPOVER_MARGIN_PX,
-                    Math.max(POPOVER_MARGIN_PX, viewportHeight - height - POPOVER_MARGIN_PX)
-                )
-            )}px`;
+            repositionPopover();
             doc.addEventListener(
                 "mousedown",
                 (event) => {
@@ -671,6 +809,17 @@ export function createSandboxOverlayService(runtimeDeps) {
                 },
                 { capture: true, signal: popAbort.signal }
             );
+            doc.addEventListener("scroll", handleViewportUpdate, {
+                capture: true,
+                passive: true,
+                signal: popAbort.signal,
+            });
+            if (typeof win?.addEventListener === "function") {
+                win.addEventListener("resize", handleViewportUpdate, {
+                    passive: true,
+                    signal: popAbort.signal,
+                });
+            }
             return { close };
         };
 

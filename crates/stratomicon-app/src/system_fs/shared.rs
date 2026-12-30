@@ -18,9 +18,9 @@ use std::io::{Error as IoError, ErrorKind, Read, Result as IoResult};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 #[cfg(all(unix, not(target_os = "android")))]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 #[cfg(windows)]
 use std::path::Prefix;
 #[cfg(not(target_os = "android"))]
@@ -39,6 +39,11 @@ use stratomicon_library::{
 
 #[cfg(not(target_os = "android"))]
 use crate::error::IpcError;
+#[cfg(not(target_os = "android"))]
+use crate::fs_open_flags::{
+    apply_nofollow_directory_open_flags, apply_nofollow_nonblock_open_flags,
+    apply_nonblock_open_flags, is_symlink_open_error, is_symlink_or_reparse_point,
+};
 
 use super::dto::SystemFsCapabilitiesDto;
 #[cfg(not(target_os = "android"))]
@@ -99,98 +104,6 @@ const MAX_FILENAME_BYTES: usize = 255;
 /// Maximum UTF-8 byte length permitted for an absolute OS filesystem path argument.
 #[cfg(not(target_os = "android"))]
 const MAX_SYSTEM_PATH_BYTES: usize = 4_096;
-
-/// Linux `ELOOP` errno returned when `O_NOFOLLOW` encounters a symbolic link.
-#[cfg(target_os = "linux")]
-const UNIX_ERRNO_ELOOP: i32 = 40;
-
-/// Linux `O_NOFOLLOW | O_DIRECTORY` flags for `arm`/`aarch64`.
-#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0x8000 | 0x4000;
-
-/// Linux `O_NOFOLLOW | O_DIRECTORY` flags for `x86`/`x86_64`.
-#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0x2_0000 | 0x1_0000;
-
-/// Fallback Unix directory open flags when architecture-specific flag values are unknown.
-#[cfg(all(
-    unix,
-    not(target_os = "android"),
-    not(all(
-        target_os = "linux",
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "x86_64"
-        )
-    ))
-))]
-const UNIX_OPEN_NOFOLLOW_DIRECTORY: i32 = 0;
-
-/// Linux `O_NOFOLLOW | O_NONBLOCK` flags for `arm`/`aarch64`.
-#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x8000 | 0x800;
-
-/// Linux `O_NOFOLLOW | O_NONBLOCK` flags for `x86`/`x86_64`.
-#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x2_0000 | 0x800;
-
-/// Fallback Unix custom open flags when architecture-specific flag values are unknown.
-#[cfg(all(
-    unix,
-    not(target_os = "android"),
-    not(all(
-        target_os = "linux",
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "x86_64"
-        )
-    ))
-))]
-const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
-
-/// Linux `O_NONBLOCK` flag preventing `open` from blocking on readerless FIFOs while following symlinks.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "x86_64"
-    )
-))]
-const UNIX_OPEN_NONBLOCK: i32 = 0x800;
-
-/// Fallback Unix non-blocking open flag when architecture-specific flag values are unknown.
-#[cfg(all(
-    unix,
-    not(target_os = "android"),
-    not(all(
-        target_os = "linux",
-        any(
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "x86_64"
-        )
-    ))
-))]
-const UNIX_OPEN_NONBLOCK: i32 = 0;
-
-/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symbolic links and NTFS junctions.
-#[cfg(windows)]
-const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-/// Windows `FILE_FLAG_BACKUP_SEMANTICS` flag required to open a directory handle.
-#[cfg(windows)]
-const WINDOWS_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-
-/// Windows `FILE_FLAG_OPEN_REPARSE_POINT` flag opening reparse points without dereferencing.
-#[cfg(windows)]
-const WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Normalized entry scheduled to be written into a `.zip` or `.tar.gz` archive.
 #[cfg(not(target_os = "android"))]
@@ -628,13 +541,7 @@ pub(super) fn open_verified_directory(
     }
     let mut open_options = OpenOptions::new();
     open_options.read(true);
-    #[cfg(unix)]
-    if UNIX_OPEN_NOFOLLOW_DIRECTORY != 0 {
-        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_DIRECTORY);
-    }
-    #[cfg(windows)]
-    open_options
-        .custom_flags(WINDOWS_FILE_FLAG_BACKUP_SEMANTICS | WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    apply_nofollow_directory_open_flags(&mut open_options);
 
     let handle = match open_options.open(directory_path) {
         Ok(file) => file,
@@ -689,12 +596,7 @@ pub(super) fn open_verified_regular_file(source_path: &Path) -> Result<File, Ipc
     }
     let mut open_options = OpenOptions::new();
     open_options.read(true);
-    #[cfg(unix)]
-    if UNIX_OPEN_NOFOLLOW_NONBLOCK != 0 {
-        open_options.custom_flags(UNIX_OPEN_NOFOLLOW_NONBLOCK);
-    }
-    #[cfg(windows)]
-    open_options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
+    apply_nofollow_nonblock_open_flags(&mut open_options);
 
     let input = match open_options.open(source_path) {
         Ok(file) => file,
@@ -758,10 +660,7 @@ pub(super) fn read_bounded_follow_symlinks(path: &Path, max_bytes: usize) -> Opt
     }
     let mut open_options = OpenOptions::new();
     open_options.read(true);
-    #[cfg(unix)]
-    if UNIX_OPEN_NONBLOCK != 0 {
-        open_options.custom_flags(UNIX_OPEN_NONBLOCK);
-    }
+    apply_nonblock_open_flags(&mut open_options);
     let file = open_options.open(path).ok()?;
     let opened_metadata = file.metadata().ok()?;
     if !opened_metadata.is_file() || opened_metadata.len() > max_bytes_u64 {
@@ -1027,34 +926,6 @@ fn is_forbidden_windows_prefix(kind: Prefix<'_>) -> bool {
             server.is_empty() || server == "?" || server == "."
         }
         Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
-    }
-}
-
-/// Returns true when `error` indicates `open` rejected a symbolic link via `O_NOFOLLOW`.
-#[cfg(not(target_os = "android"))]
-fn is_symlink_open_error(error: &IoError) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        error.raw_os_error() == Some(UNIX_ERRNO_ELOOP)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = error;
-        false
-    }
-}
-
-/// Returns true when `metadata` represents a symbolic link or Windows reparse point.
-#[cfg(not(target_os = "android"))]
-fn is_symlink_or_reparse_point(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        metadata.file_type().is_symlink()
-            || (metadata.file_attributes() & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
     }
 }
 

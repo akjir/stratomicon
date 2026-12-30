@@ -144,7 +144,7 @@
   <text x="480" y="218" class="label-muted">• api/ thin public facade</text>
   <text x="480" y="236" class="label-muted">• 5-stage MutationCoordinator</text>
   <text x="480" y="254" class="label-muted">• FileStore (atomic disk I/O)</text>
-  <text x="480" y="272" class="label-muted">• IndexService (SQLite v6)</text>
+  <text x="480" y="272" class="label-muted">• IndexService (SQLite v7)</text>
   <text x="480" y="290" class="label-muted">• query_engine/ (VaultQuery)</text>
   <text x="480" y="308" class="label-muted">• HistoryStore (local blobs)</text>
   <text x="480" y="326" class="label-muted">• SyncEngine + WebDavRemote</text>

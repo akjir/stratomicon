@@ -40,6 +40,7 @@ export {
     allocateBase62BlockId,
     defaultArgTokenForSlot,
     findBlockRule,
+    findBlockRuleForEntityNode,
     findBlockRulesForEntity,
     findBlockRulesForEntityNode,
     findEntityRule,

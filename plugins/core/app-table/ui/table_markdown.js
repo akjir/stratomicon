@@ -157,7 +157,8 @@ export function serializeMarkdownTable(model, options = {}) {
 
 /**
  * Splits a single Markdown table row on unescaped `|` delimiters while keeping `\|`,
- * backtick `` `code` `` spans, and Stratomicon `[[id|label]]` interlinks intact.
+ * consecutive backslash (`\\`) escape parity, backtick `` `code` `` spans, and Stratomicon
+ * `[[id|label]]` interlinks intact.
  * @param {string} line Trimmed Markdown table line.
  * @returns {Array<string>}
  */
@@ -175,34 +176,57 @@ export function splitMarkdownTableRow(line) {
     let current = "";
     let inBackticks = false;
     let inWikiLink = false;
+    let backslashCount = 0;
+    const lastBacktickIndex = trimmed.lastIndexOf("`");
+    const lastWikiCloseIndex = trimmed.lastIndexOf("]]");
 
     for (let index = 0; index < trimmed.length; index += 1) {
         const ch = trimmed[index];
         const next = index + 1 < trimmed.length ? trimmed[index + 1] : "";
 
-        if (!inBackticks && ch === "\\" && next === "|") {
-            current += "\\|";
-            index += 1;
-            continue;
-        }
-        if (ch === "`") {
-            inBackticks = !inBackticks;
+        if (!inBackticks && ch === "\\") {
+            backslashCount += 1;
             current += ch;
             continue;
         }
-        if (!inBackticks && ch === "[" && next === "[") {
+        if (ch === "`") {
+            if (inBackticks) {
+                inBackticks = false;
+            } else if (backslashCount % 2 === 0 && index < lastBacktickIndex) {
+                inBackticks = true;
+            }
+            backslashCount = 0;
+            current += ch;
+            continue;
+        }
+        if (
+            !inBackticks &&
+            !inWikiLink &&
+            backslashCount % 2 === 0 &&
+            ch === "[" &&
+            next === "[" &&
+            index + 1 < lastWikiCloseIndex
+        ) {
             inWikiLink = true;
+            backslashCount = 0;
             current += "[[";
             index += 1;
             continue;
         }
         if (!inBackticks && inWikiLink && ch === "]" && next === "]") {
             inWikiLink = false;
+            backslashCount = 0;
             current += "]]";
             index += 1;
             continue;
         }
         if (!inBackticks && !inWikiLink && ch === "|") {
+            if (backslashCount % 2 === 1) {
+                backslashCount = 0;
+                current += "|";
+                continue;
+            }
+            backslashCount = 0;
             cells.push(current.trim());
             current = "";
             if (cells.length >= MAX_TABLE_COLUMNS) {
@@ -210,6 +234,7 @@ export function splitMarkdownTableRow(line) {
             }
             continue;
         }
+        backslashCount = 0;
         current += ch;
     }
     cells.push(current.trim());
@@ -235,37 +260,81 @@ function collectNonEmptyLines(rawText) {
 }
 
 /**
- * Escapes unescaped pipes and newlines cleanly for GFM pipe-table serialization.
+ * Escapes unescaped pipes (preserving backslash parity) and newlines for GFM pipe-table
+ * serialization while leaving pipes inside backtick code spans and `[[id|label]]` links intact.
  * @param {string} rawCell Raw cell string.
  * @returns {string}
  */
 function escapeMarkdownCell(rawCell) {
     const normalized = String(rawCell ?? "").replace(/\r\n?/g, "\n");
     let escaped = "";
+    let inBackticks = false;
     let inWikiLink = false;
+    let pendingBackslashes = 0;
+    const lastBacktickIndex = normalized.lastIndexOf("`");
+    const lastWikiCloseIndex = normalized.lastIndexOf("]]");
+
+    const flushPendingBackslashes = () => {
+        if (pendingBackslashes > 0) {
+            escaped += "\\".repeat(pendingBackslashes);
+            pendingBackslashes = 0;
+        }
+    };
+
     for (let index = 0; index < normalized.length; index += 1) {
         const ch = normalized[index];
         const next = index + 1 < normalized.length ? normalized[index + 1] : "";
-        if (ch === "[" && next === "[") {
+
+        if (!inBackticks && !inWikiLink && ch === "\\") {
+            pendingBackslashes += 1;
+            continue;
+        }
+        if (ch === "`") {
+            const isEscapedBacktick = !inBackticks && pendingBackslashes % 2 === 1;
+            flushPendingBackslashes();
+            if (inBackticks) {
+                inBackticks = false;
+            } else if (!isEscapedBacktick && !inWikiLink && index < lastBacktickIndex) {
+                inBackticks = true;
+            }
+            escaped += ch;
+            continue;
+        }
+        if (
+            !inBackticks &&
+            !inWikiLink &&
+            pendingBackslashes % 2 === 0 &&
+            ch === "[" &&
+            next === "[" &&
+            index + 1 < lastWikiCloseIndex
+        ) {
+            flushPendingBackslashes();
             inWikiLink = true;
             escaped += "[[";
             index += 1;
             continue;
         }
-        if (inWikiLink && ch === "]" && next === "]") {
+        if (!inBackticks && inWikiLink && ch === "]" && next === "]") {
             inWikiLink = false;
             escaped += "]]";
             index += 1;
             continue;
         }
         if (ch === "\n") {
+            flushPendingBackslashes();
             escaped += "<br>";
-        } else if (ch === "|" && !inWikiLink) {
-            escaped += "\\|";
-        } else {
-            escaped += ch;
+            continue;
         }
+        if (ch === "|" && !inBackticks && !inWikiLink) {
+            escaped += "\\".repeat(pendingBackslashes * 2 + 1);
+            pendingBackslashes = 0;
+            escaped += "|";
+            continue;
+        }
+        flushPendingBackslashes();
+        escaped += ch;
     }
+    flushPendingBackslashes();
     return escaped;
 }
 
@@ -367,12 +436,57 @@ function parseSeparatorRow(line) {
 }
 
 /**
- * Unescapes `\|` and converts `<br>` tags back to newlines while clamping cell bounds.
+ * Unescapes backslash-escaped pipes honoring consecutive backslash parity and converts `<br>` tags
+ * back to newlines while clamping cell bounds.
  * @param {string} rawCell Raw split cell text.
  * @param {number} maxScalars Maximum scalar bound.
  * @returns {string}
  */
 function unescapeMarkdownCell(rawCell, maxScalars) {
-    const unescaped = rawCell.replace(/\\\|/g, "|").replace(BR_TAG_PATTERN, "\n");
-    return sanitizeTableText(unescaped, maxScalars);
+    const source = String(rawCell ?? "");
+    let unescaped = "";
+    let inBackticks = false;
+    let pendingBackslashes = 0;
+    const lastBacktickIndex = source.lastIndexOf("`");
+
+    const flushPendingBackslashes = () => {
+        if (pendingBackslashes > 0) {
+            unescaped += "\\".repeat(pendingBackslashes);
+            pendingBackslashes = 0;
+        }
+    };
+
+    for (let index = 0; index < source.length; index += 1) {
+        const ch = source[index];
+        if (!inBackticks && ch === "\\") {
+            pendingBackslashes += 1;
+            continue;
+        }
+        if (ch === "`") {
+            const isEscapedBacktick = !inBackticks && pendingBackslashes % 2 === 1;
+            flushPendingBackslashes();
+            if (inBackticks) {
+                inBackticks = false;
+            } else if (!isEscapedBacktick && index < lastBacktickIndex) {
+                inBackticks = true;
+            }
+            unescaped += ch;
+            continue;
+        }
+        if (!inBackticks && ch === "|" && pendingBackslashes > 0) {
+            if (pendingBackslashes % 2 === 1) {
+                unescaped += "\\".repeat((pendingBackslashes - 1) / 2);
+            } else {
+                unescaped += "\\".repeat(pendingBackslashes);
+            }
+            pendingBackslashes = 0;
+            unescaped += "|";
+            continue;
+        }
+        flushPendingBackslashes();
+        unescaped += ch;
+    }
+    flushPendingBackslashes();
+
+    return sanitizeTableText(unescaped.replace(BR_TAG_PATTERN, "\n"), maxScalars);
 }

@@ -12,7 +12,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createFakeTransport, mountApp } from "./helpers/app_base_harness.mjs";
+import { buildContextMenuActions } from "../../plugins/core/app-docs/ui/app_docs_registrations.js";
+import { registerAppDocsClipboardActions } from "../../plugins/core/app-docs/ui/clipboard_actions.js";
+import { copyFolderToFolder } from "../../plugins/core/app-docs/ui/file_actions.js";
+import {
+    CORE_DESIGN_ENTITY_ID,
+    WELCOME_ENTITY_ID,
+    createFakeTransport,
+    mountApp,
+} from "./helpers/app_base_harness.mjs";
 import { createMockDocumentFromIndexHtml, createMockGlobalObject } from "./helpers/mock_dom.mjs";
 
 function flushMicrotasks() {
@@ -175,4 +183,453 @@ test("app-docs unifies Files copy -> editor right-click paste, Paste as submenu,
     } finally {
         app.dispose();
     }
+});
+
+test("handleCutBlockConsumed sends expectedRevision for non-open entities, preserves dirty raw/inline panes, and syncCutDimmingClasses persists .is-clipboard-cut across re-renders", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createWindowFocusMockGlobal(doc);
+    const deleteBlockCalls = [];
+    const baseTransport = createFakeTransport({
+        enableEntityPatches: true,
+        enforceOcc: true,
+        extraFolders: ["archive"],
+    });
+    const transport = {
+        ...baseTransport,
+        async deleteBlock(request) {
+            deleteBlockCalls.push(JSON.parse(JSON.stringify(request)));
+            if (typeof request.expectedRevision !== "string" || request.expectedRevision.length === 0) {
+                throw new Error("Missing mandatory expectedRevision");
+            }
+            return baseTransport.deleteBlock(request);
+        },
+        async readClipboardFingerprint() {
+            return { fingerprint: "empty", itemCount: 0, kind: "empty" };
+        },
+        async readClipboardSnapshot() {
+            return { fingerprint: "empty", kind: "empty", paths: [], text: null };
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    };
+
+    const app = mountApp({ documentObject: doc, globalObject, transport });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    assert.equal(Boolean(firstWin), true);
+    if (firstWin.querySelector(".tile-drawer-left")?.hidden) {
+        firstWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+    }
+
+    // 1. Cut a file and folder in Files tree -> verify .is-clipboard-cut dimming and re-render persistence.
+    const docRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${WELCOME_ENTITY_ID}"]`);
+    assert.equal(Boolean(docRow), true);
+    docRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    const cutFileItem = findMenuItemByLabel(doc, "Cut");
+    assert.equal(Boolean(cutFileItem), true);
+    cutFileItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        firstWin
+            .querySelector(`.tree-file-item[data-entity-id="${WELCOME_ENTITY_ID}"]`)
+            ?.classList.contains("is-clipboard-cut"),
+        true,
+        "Cut file row must carry .is-clipboard-cut"
+    );
+
+    const archiveRow = firstWin.querySelector('.tree-folder-row[data-folder-path="archive"]');
+    assert.equal(Boolean(archiveRow), true);
+    archiveRow.dispatchEvent({ clientX: 40, clientY: 70, type: "contextmenu" });
+    await flushMicrotasks();
+    findMenuItemByLabel(doc, "Cut").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        firstWin
+            .querySelector(`.tree-file-item[data-entity-id="${WELCOME_ENTITY_ID}"]`)
+            ?.classList.contains("is-clipboard-cut"),
+        false,
+        "Cutting another entry must clear prior file .is-clipboard-cut class"
+    );
+    assert.equal(
+        firstWin
+            .querySelector('.tree-folder-row[data-folder-path="archive"]')
+            ?.classList.contains("is-clipboard-cut"),
+        true,
+        "Cut folder row must carry .is-clipboard-cut"
+    );
+
+    // Collapse/expand folder re-renders the Files tree -> .is-clipboard-cut must survive re-render!
+    archiveRow.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        firstWin
+            .querySelector('.tree-folder-row[data-folder-path="archive"]')
+            ?.classList.contains("is-clipboard-cut"),
+        true,
+        "Cut folder dimming must persist across file tree re-renders"
+    );
+
+    // 2. Cut a block from Welcome, verify .is-clipboard-cut on [data-block-id], navigate to Core Design
+    //    (so Welcome is no longer open in any pane), and Paste -> cross-entity deleteBlock receives expectedRevision!
+    const modeToggle = firstWin.querySelector("#mode-toggle-button");
+    modeToggle.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const welcomeBefore = await transport.getEntity(WELCOME_ENTITY_ID);
+    const cutSourceBlockId = welcomeBefore.file.entity.blocks[0].id;
+    const sourceCard = firstWin.querySelector(`[data-block-id="${cutSourceBlockId}"]`);
+    assert.equal(Boolean(sourceCard), true);
+    sourceCard.dispatchEvent({ clientX: 80, clientY: 80, type: "contextmenu" });
+    await flushMicrotasks();
+    findMenuItemByLabel(doc, "Cut block").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        firstWin
+            .querySelector(`[data-block-id="${cutSourceBlockId}"]`)
+            ?.classList.contains("is-clipboard-cut"),
+        true,
+        "Cut block card must carry .is-clipboard-cut"
+    );
+
+    // Navigate same pane to Core Design (Welcome is now closed) and paste the cut block there.
+    const coreRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
+    assert.equal(Boolean(coreRow), true);
+    coreRow.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const coreCard = firstWin.querySelector("#display-blocks .block-card");
+    assert.equal(Boolean(coreCard), true);
+    coreCard.dispatchEvent({ clientX: 80, clientY: 120, type: "contextmenu" });
+    await flushMicrotasks();
+    const pasteBelowCore = findMenuItemByLabel(doc, "Paste block below");
+    assert.equal(Boolean(pasteBelowCore), true);
+    pasteBelowCore.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const crossEntityDelete = deleteBlockCalls.find(
+        (call) => call.entityId === WELCOME_ENTITY_ID && call.blockId === cutSourceBlockId
+    );
+    assert.equal(
+        Boolean(crossEntityDelete),
+        true,
+        "Cross-entity cut paste must call transport.deleteBlock on the non-open source entity"
+    );
+    assert.equal(
+        crossEntityDelete.expectedRevision,
+        welcomeBefore.revision,
+        "Cross-entity deleteBlock must include mandatory expectedRevision from sourceDetail"
+    );
+    const welcomeAfter = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(
+        welcomeAfter.file.entity.blocks.some((block) => block.id === cutSourceBlockId),
+        false,
+        "Non-open source entity must have the cut block removed"
+    );
+
+    // 3. Direct handler test: dirty Raw pane aborts cut-consume without overwriting; open inline edit flushes first.
+    const listeners = new Map();
+    const makeMockPane = (overrides) => ({
+        activeDetail: {
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [
+                        {
+                            children: [{ arguments: [{ kind: "quoted", value: "Cut me" }], kind: "field", name: "body" }],
+                            directive: "text",
+                            id: "blkCut1",
+                            modified: "2026-12-30T00:00:00Z",
+                        },
+                        {
+                            children: [{ arguments: [{ kind: "quoted", value: "Edited inline" }], kind: "field", name: "body" }],
+                            directive: "text",
+                            id: "blkKeep1",
+                            modified: "2026-12-30T00:00:00Z",
+                        },
+                    ],
+                    directive: "document",
+                    fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                    id: "9tEsTeNt01",
+                    modified: "2026-12-30T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
+            revision: "rev-open-1",
+        },
+        editMode: true,
+        inlineTarget: null,
+        paneId: "win-mock",
+        rawMode: false,
+        ...overrides,
+    });
+
+    const rawDirtySaves = [];
+    const rawDirtyPane = makeMockPane({ rawMode: true });
+    const rawDisposers = [];
+    registerAppDocsClipboardActions(
+        /** @type {any} */ ({
+            disposed: false,
+            getVisiblePanes: () => [rawDirtyPane],
+            ownedContainers: new Set(),
+            shell: {
+                on(topic, handler) {
+                    listeners.set(topic, handler);
+                    return () => listeners.delete(topic);
+                },
+            },
+            state: { entityRevisions: new Map(), inFlightSavePromise: null, vaultGeneration: 1 },
+            transport: {},
+        }),
+        /** @type {any} */ ({
+            inline: {},
+            save: {
+                isRawDirty: (paneId) => paneId === "win-mock",
+                async saveStructuredEntity(file) {
+                    rawDirtySaves.push(file);
+                    return true;
+                },
+            },
+        }),
+        rawDisposers
+    );
+    await listeners.get("clipboard:consumed")({
+        samePluginMeta: { blockId: "blkCut1", entityId: "9tEsTeNt01", kind: "nom-block" },
+        sourcePluginId: "app-docs",
+    });
+    assert.equal(
+        rawDirtySaves.length,
+        0,
+        "Dirty raw pane must prevent handleCutBlockConsumed from overwriting unsaved Raw edits"
+    );
+
+    // Open structured pane with active inline edit must flush ensureInlineCommitted before deleting cut block.
+    const inlineEvents = [];
+    const structuredPane = makeMockPane({
+        inlineTarget: { blockId: "blkKeep1", focusHint: null, kind: "block" },
+    });
+    const structuredListeners = new Map();
+    const structuredDisposers = [];
+    registerAppDocsClipboardActions(
+        /** @type {any} */ ({
+            disposed: false,
+            getVisiblePanes: () => [structuredPane],
+            ownedContainers: new Set(),
+            shell: {
+                on(topic, handler) {
+                    structuredListeners.set(topic, handler);
+                    return () => structuredListeners.delete(topic);
+                },
+            },
+            state: { entityRevisions: new Map(), inFlightSavePromise: null, vaultGeneration: 1 },
+            transport: {},
+        }),
+        /** @type {any} */ ({
+            inline: {
+                async ensureInlineCommitted(paneId) {
+                    inlineEvents.push(`flush:${paneId}`);
+                    structuredPane.activeDetail.file.entity.blocks[1].children[0].arguments[0].value =
+                        "Committed before cut delete";
+                    structuredPane.inlineTarget = null;
+                    return true;
+                },
+            },
+            save: {
+                isRawDirty: () => false,
+                isStructuredDirty: () => false,
+                async saveStructuredEntity(file) {
+                    inlineEvents.push(
+                        `save:${file.entity.blocks.map((b) => `${b.id}=${b.children[0].arguments[0].value}`).join(",")}`
+                    );
+                    return true;
+                },
+            },
+        }),
+        structuredDisposers
+    );
+    await structuredListeners.get("clipboard:consumed")({
+        samePluginMeta: { blockId: "blkCut1", entityId: "9tEsTeNt01", kind: "nom-block" },
+        sourcePluginId: "app-docs",
+    });
+    assert.deepEqual(
+        inlineEvents,
+        ["flush:win-mock", "save:blkKeep1=Committed before cut delete"],
+        "Open structured pane must flush active inline edits before deleting the cut block"
+    );
+});
+
+test("Paste as -> Paste interlink on nom-editor persists a text block and importSystemFiles forwards folderPath", async (t) => {
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createWindowFocusMockGlobal(doc);
+    const baseTransport = createFakeTransport({ enableEntityPatches: true, enforceOcc: true });
+    const transport = {
+        ...baseTransport,
+        async readClipboardFingerprint() {
+            return { fingerprint: "empty", itemCount: 0, kind: "empty" };
+        },
+        async readClipboardSnapshot() {
+            return { fingerprint: "empty", kind: "empty", paths: [], text: null };
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    };
+
+    const app = mountApp({ documentObject: doc, globalObject, transport });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    if (firstWin.querySelector(".tile-drawer-left")?.hidden) {
+        firstWin.querySelector(".tile-window-left-toggle").dispatchEvent({ type: "click" });
+        await flushMicrotasks();
+    }
+
+    // 1. Copy Core Design document in Files tree.
+    const coreRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`);
+    assert.equal(Boolean(coreRow), true);
+    coreRow.dispatchEvent({ clientX: 40, clientY: 50, type: "contextmenu" });
+    await flushMicrotasks();
+    findMenuItemByLabel(doc, "Copy").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    // 2. Switch Welcome to Edit mode and open a block context menu -> Paste as -> Paste interlink!
+    firstWin.querySelector("#mode-toggle-button").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const welcomeBefore = await transport.getEntity(WELCOME_ENTITY_ID);
+    const initialCount = welcomeBefore.file.entity.blocks.length;
+    const firstBlockCard = firstWin.querySelector("#display-blocks .block-card");
+    assert.equal(Boolean(firstBlockCard), true);
+    firstBlockCard.dispatchEvent({ clientX: 80, clientY: 90, type: "contextmenu" });
+    await flushMicrotasks();
+
+    const pasteAsMenu = findMenuItemByLabel(doc, "Paste as");
+    assert.equal(Boolean(pasteAsMenu), true, "Block menu must expose Paste as submenu");
+    pasteAsMenu.dispatchEvent({ type: "mouseenter" });
+    await flushMicrotasks();
+    const pasteInterlinkItem = findMenuItemByLabel(doc, "Paste interlink");
+    assert.equal(Boolean(pasteInterlinkItem), true, "Paste as submenu must include Paste interlink");
+    pasteInterlinkItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const welcomeAfter = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(
+        welcomeAfter.file.entity.blocks.length,
+        initialCount + 1,
+        "Paste as -> Paste interlink on nom-editor must insert and persist a new text block"
+    );
+    const insertedBlock = welcomeAfter.file.entity.blocks[1];
+    assert.equal(insertedBlock.directive, "text");
+    assert.equal(
+        insertedBlock.children[0].arguments[0].value,
+        `[[${CORE_DESIGN_ENTITY_ID}|Core architecture]]`
+    );
+
+    // 3. Verify resolvePasteAsItems forwards surfaceContext.folderPath to importSystemFiles
+    //    and leaves insertText undefined when inputElement is absent.
+    const capturedSurfaceContexts = [];
+    const importedCalls = [];
+    const actions = buildContextMenuActions(
+        /** @type {any} */ ({
+            disposed: false,
+            filesApi: {
+                async importVaultFile(hostPath, targetPath) {
+                    importedCalls.push({ hostPath, targetPath });
+                    return { relativePath: targetPath };
+                },
+            },
+            shell: {
+                clipboard: {
+                    resolvePasteMenuSync(surfaceContext) {
+                        capturedSurfaceContexts.push(surfaceContext);
+                        return [
+                            {
+                                actionId: "test:import",
+                                icon: null,
+                                label: "Import",
+                                run: () => surfaceContext.importSystemFiles(["/tmp/spec.pdf"]),
+                            },
+                        ];
+                    },
+                },
+            },
+            state: { allEntities: [], vaultFiles: [], vaultGeneration: 1 },
+        }),
+        /** @type {any} */ ({
+            save: {
+                async refreshCatalogAndStats() {},
+                setNotice() {},
+            },
+        })
+    );
+    const menuItems = actions.resolvePasteAsItems({
+        folderPath: "docs/specs",
+        insertIndex: 0,
+        paneId: "win-1",
+        surface: "nom-editor",
+    });
+    assert.equal(capturedSurfaceContexts.length, 1);
+    assert.equal(
+        capturedSurfaceContexts[0].insertText,
+        undefined,
+        "nom-editor without inputElement must leave insertText undefined so insertBlocks runs"
+    );
+    menuItems[0].onSelect();
+    await flushMicrotasks();
+    assert.deepEqual(
+        importedCalls,
+        [{ hostPath: "/tmp/spec.pdf", targetPath: "docs/specs/spec.pdf" }],
+        "importSystemFiles must target surfaceContext.folderPath"
+    );
+});
+
+test("copyFolderToFolder allocates collision-free '<name> Copy' suffix from state.vaultFolders and ancestor file prefixes", async () => {
+    const copyCalls = [];
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        filesApi: {
+            async copyFolder(sourceRelativePath, targetRelativePath) {
+                copyCalls.push({ sourceRelativePath, targetRelativePath });
+                return {
+                    copiedEntities: 0,
+                    copiedFiles: 1,
+                    sourceRelativePath,
+                    targetRelativePath,
+                };
+            },
+        },
+        state: {
+            allEntities: [{ relativePath: "implicit/sub/Note.nom" }],
+            collapsedFolders: new Set(),
+            isCommittingRename: false,
+            vaultFiles: [{ relativePath: "implicit Copy/readme.txt" }],
+            vaultFolders: ["archive", "projects/alpha", "projects/alpha Copy"],
+            vaultGeneration: 1,
+        },
+    });
+    const controllers = /** @type {any} */ ({
+        save: {
+            async refreshCatalogAndStats() {},
+            setNotice() {},
+        },
+    });
+
+    assert.equal(await copyFolderToFolder(runtime, controllers, "archive", ""), true);
+    assert.equal(await copyFolderToFolder(runtime, controllers, "projects/alpha", "projects"), true);
+    assert.equal(await copyFolderToFolder(runtime, controllers, "implicit", ""), true);
+    assert.deepEqual(copyCalls, [
+        { sourceRelativePath: "archive", targetRelativePath: "archive Copy" },
+        { sourceRelativePath: "projects/alpha", targetRelativePath: "projects/alpha Copy 2" },
+        { sourceRelativePath: "implicit", targetRelativePath: "implicit Copy 2" },
+    ]);
 });

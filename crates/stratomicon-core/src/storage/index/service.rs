@@ -38,7 +38,7 @@ use super::rebuild::{
 };
 use super::schema::{
     discover_nom_files_under, resolve_contained_vault_directory, resolve_contained_vault_nom_file,
-    EntityFilter, EntityPage, EntityPathMetadata, INDEX_FILE_NAME,
+    EntityFilter, EntityPage, EntityPathMetadata, PreparedEntityRows, INDEX_FILE_NAME,
 };
 use super::store::{validate_sqlite_database_paths, EntityUpsertOptions, VaultIndex};
 
@@ -1016,6 +1016,19 @@ impl IndexService {
             revision,
             validation,
         )
+    }
+
+    /// Inserts or replaces one pre-extracted [`PreparedEntityRows`] bundle atomically without
+    /// requiring callers to hold parsed `.nom` ASTs in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn upsert_prepared_entity(
+        &mut self,
+        prepared: &PreparedEntityRows,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?.upsert_prepared_entity(prepared)
     }
 
     /// Installs a deterministic fault-injection mode for unit tests in `stratomicon-core`.

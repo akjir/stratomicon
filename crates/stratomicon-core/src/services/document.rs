@@ -143,7 +143,7 @@ impl ResolvedVaultFileHandle {
             &mut file,
             &open_metadata,
             MAX_VAULT_BINARY_BYTES,
-            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
         )
         .map(Some)
     }
@@ -192,7 +192,7 @@ impl ResolvedVaultFileHandle {
             file,
             &open_metadata,
             MAX_VAULT_BINARY_BYTES,
-            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
         )
     }
 
@@ -254,7 +254,7 @@ impl ResolvedVaultFileHandle {
             file,
             &open_metadata,
             MAX_VAULT_BINARY_BYTES,
-            |length, max_length| CoreError::RawTextFileTooLarge { length, max_length },
+            |length, max_length| CoreError::BinaryFileTooLarge { length, max_length },
         )?;
         Ok(ConditionalFileRead::Full { body, etag })
     }
@@ -995,10 +995,15 @@ fn open_native_nom_file(
     normalized_path: &str,
     rulesets: &CompiledRegistry,
 ) -> Result<OpenedVaultFile, CoreError> {
-    let relative_path = RelativeNomPath::parse(normalized_path)?;
+    let validated_input = RelativeNomPath::parse(normalized_path)?;
     let absolute_path = open_vault
         .files()
-        .resolve_contained_nom_file(&relative_path)?;
+        .resolve_contained_nom_file(&validated_input)?;
+    let relative_path = open_vault
+        .files()
+        .canonical_relative_path(&absolute_path)
+        .and_then(|canonical| RelativeNomPath::parse(&canonical).ok())
+        .unwrap_or(validated_input);
     let raw_nom = FileStore::read_bounded_nom_at(&absolute_path)?;
     let size_bytes = u64::try_from(raw_nom.len()).unwrap_or(u64::MAX);
 
@@ -1215,6 +1220,121 @@ mod tests {
                 .expect("missing file revision returns Ok(None)"),
             None
         );
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn resolved_vault_file_handle_reports_binary_file_too_large_for_oversized_files() {
+        let vault_dir = unique_temp_vault("handle-oversized-binary");
+        let file_store =
+            FileStore::open(vault_dir.to_str().expect("utf8 path"), &[]).expect("open file store");
+        let target = vault_dir.join("huge.bin");
+        let file = File::create(&target).expect("create sparse file");
+        let oversized_len = u64::try_from(MAX_VAULT_BINARY_BYTES)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        file.set_len(oversized_len).expect("set sparse length");
+        drop(file);
+
+        let handle =
+            ResolvedVaultFileHandle::resolve_from_files(&file_store, "huge.bin").expect("resolve");
+        assert!(matches!(
+            handle.compute_bounded_revision(),
+            Err(CoreError::BinaryFileTooLarge {
+                max_length: MAX_VAULT_BINARY_BYTES,
+                ..
+            })
+        ));
+        assert!(matches!(
+            handle.read_bounded_bytes(),
+            Err(CoreError::BinaryFileTooLarge {
+                max_length: MAX_VAULT_BINARY_BYTES,
+                ..
+            })
+        ));
+        assert!(matches!(
+            handle.read_conditional(None, None),
+            Err(CoreError::BinaryFileTooLarge {
+                max_length: MAX_VAULT_BINARY_BYTES,
+                ..
+            })
+        ));
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn open_native_nom_file_returns_canonical_relative_path_across_document_and_read_services() {
+        let vault_dir = unique_temp_vault("open-native-canonical-path");
+        fs::create_dir_all(vault_dir.join("Notes")).expect("create Notes dir");
+        let nom_path = vault_dir.join("Notes").join("DesignDoc.nom");
+        fs::write(
+            &nom_path,
+            "NOM 1.0.0\n\ndocument 4cAnOnP001 2026-12-28T00:00:00Z {\n}\n",
+        )
+        .expect("write DesignDoc.nom");
+
+        let rulesets = CompiledRegistry::empty();
+        let (open_vault, _) =
+            OpenVault::open(vault_dir.to_str().expect("utf8"), &[], &rulesets).expect("open vault");
+        let read_handle = crate::services::CoreReadHandle::new();
+        read_handle.publish_active_vault(
+            1,
+            open_vault.files_arc(),
+            open_vault.index().read_pool_arc(),
+        );
+
+        let expected_canonical = open_vault
+            .files()
+            .canonical_relative_path(
+                &fs::canonicalize(&nom_path).expect("canonicalize DesignDoc.nom"),
+            )
+            .expect("canonical relative path");
+        assert_eq!(expected_canonical, "Notes/DesignDoc.nom");
+
+        // Probe whether this filesystem folds ASCII case (Windows/Android/casefold Unix).
+        let query_path =
+            if fs::symlink_metadata(vault_dir.join("notes").join("designdoc.nom")).is_ok() {
+                "notes/designdoc.nom"
+            } else {
+                "Notes/DesignDoc.nom"
+            };
+
+        let doc_opened = open_native_nom_file(&open_vault, query_path, &rulesets)
+            .expect("DocumentService open_native_nom_file");
+        let read_opened = read_handle
+            .open_native_nom_file(query_path)
+            .expect("CoreReadHandle open_native_nom_file");
+
+        match doc_opened {
+            OpenedVaultFile::NomEntity {
+                detail,
+                relative_path,
+            } => {
+                assert_eq!(relative_path, expected_canonical);
+                assert_eq!(detail.relative_path, expected_canonical);
+                assert_eq!(detail.title, "DesignDoc");
+            }
+            other => assert_eq!(
+                format!("{other:?}"),
+                "NomEntity",
+                "expected NomEntity from DocumentService::open_native_nom_file"
+            ),
+        }
+        match read_opened {
+            OpenedVaultFile::NomEntity {
+                detail,
+                relative_path,
+            } => {
+                assert_eq!(relative_path, expected_canonical);
+                assert_eq!(detail.relative_path, expected_canonical);
+                assert_eq!(detail.title, "DesignDoc");
+            }
+            other => assert_eq!(
+                format!("{other:?}"),
+                "NomEntity",
+                "expected NomEntity from CoreReadHandle::open_native_nom_file"
+            ),
+        }
         let _ = fs::remove_dir_all(&vault_dir);
     }
 }

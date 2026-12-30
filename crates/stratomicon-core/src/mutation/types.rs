@@ -516,21 +516,35 @@ impl<T> PreparedStage<T> {
     }
 }
 
-/// Output produced by Stage 3 (`FileStore`) indicating whether a physical disk commit occurred.
-pub(crate) struct PersistedStage<T> {
-    /// True when Stage 3 mutated files or directories on disk (`false` for no-ops and external reconciliation).
-    pub(crate) committed_to_disk: bool,
-    /// Stage 3 result passed into Stage 4 (`IndexService`).
-    pub(crate) payload: T,
-    /// Canonical `sha256:<64-lowercase-hex>` revision written to disk (`None` for deletions or folder ops).
-    pub(crate) resulting_revision: Option<String>,
+/// Output produced by Stage 3 (`FileStore`) indicating whether a physical disk commit occurred,
+/// was a deliberate disk no-op, or aborted mid-way with uncleaned on-disk leftovers.
+pub(crate) enum PersistedStage<T> {
+    /// Stage 3 failed after creating partial on-disk state whose rollback failed or left files
+    /// behind; the pre-Stage-3 recovery-ledger scope must remain dirty and index health must
+    /// transition instead of rolling back the pending ledger entry.
+    AbortedWithDirtyLeftovers(CoreError),
+    /// Stage 3 completed its disk phase cleanly (either committed or deliberate no-op).
+    Completed {
+        /// True when Stage 3 mutated files or directories on disk (`false` for no-ops and external reconciliation).
+        committed_to_disk: bool,
+        /// Stage 3 result passed into Stage 4 (`IndexService`).
+        payload: T,
+        /// Canonical `sha256:<64-lowercase-hex>` revision written to disk (`None` for deletions or folder ops).
+        resulting_revision: Option<String>,
+    },
 }
 
 impl<T> PersistedStage<T> {
+    /// Marks Stage 3 as having aborted after partial disk writes left uncleaned files on disk.
+    #[must_use]
+    pub(crate) const fn aborted_with_dirty_leftovers(error: CoreError) -> Self {
+        Self::AbortedWithDirtyLeftovers(error)
+    }
+
     /// Marks Stage 3 as having committed a physical mutation on disk via [`crate::storage::files::FileStore`].
     #[must_use]
     pub(crate) const fn committed(payload: T) -> Self {
-        Self {
+        Self::Completed {
             committed_to_disk: true,
             payload,
             resulting_revision: None,
@@ -540,7 +554,7 @@ impl<T> PersistedStage<T> {
     /// Marks Stage 3 as a deliberate disk no-op (for example no-op moves or external reconciliation).
     #[must_use]
     pub(crate) const fn no_disk_commit(payload: T) -> Self {
-        Self {
+        Self::Completed {
             committed_to_disk: false,
             payload,
             resulting_revision: None,
@@ -550,7 +564,13 @@ impl<T> PersistedStage<T> {
     /// Stamps the resulting post-write content revision for local version history metadata.
     #[must_use]
     pub(crate) fn with_resulting_revision(mut self, revision: Option<String>) -> Self {
-        self.resulting_revision = revision;
+        if let Self::Completed {
+            ref mut resulting_revision,
+            ..
+        } = self
+        {
+            *resulting_revision = revision;
+        }
         self
     }
 }

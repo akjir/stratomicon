@@ -7,7 +7,12 @@
  */
 
 import { DOCUMENT_EVENTS, DOCUMENT_STATES } from "./document_state_machine.js";
-import { cloneNomFile, extractTitleFromRelativePath, nomFilesEqual } from "./editor_model.js";
+import {
+    cloneNomFile,
+    extractTitleFromRelativePath,
+    nomFilesEqual,
+    sanitizeRestoredFileAgainstTombstones,
+} from "./editor_model.js";
 import { formatErrorMessage } from "./workspace_helpers.js";
 
 /**
@@ -482,14 +487,48 @@ export function setNotice(runtime, controllers, message, tone = "info", undoFile
                 runtime.shell.notify("Cannot undo changes from a previous vault.", "info", null);
                 return;
             }
-            const restored = cloneNomFile(undoSnapshot);
-            void controllers.save.saveStructuredEntity(
-                restored,
-                "Undid changes.",
-                null,
-                paneId,
-                { skipUndoRecord: true }
-            );
+            const runUndo = async () => {
+                if (runtime.state.inFlightSavePromise !== null) {
+                    await waitForInFlightSave(runtime);
+                }
+                if (runtime.disposed || runtime.state.vaultGeneration !== capturedGeneration) {
+                    return;
+                }
+                let currentOnDiskFile = resolveCurrentOnDiskEntityFile(
+                    runtime,
+                    paneId,
+                    targetEntityId
+                );
+                if (
+                    currentOnDiskFile === null &&
+                    typeof runtime.transport?.getEntity === "function"
+                ) {
+                    try {
+                        const liveDetail = await runtime.transport.getEntity(targetEntityId);
+                        if (
+                            runtime.disposed ||
+                            runtime.state.vaultGeneration !== capturedGeneration
+                        ) {
+                            return;
+                        }
+                        currentOnDiskFile = liveDetail?.file ?? null;
+                    } catch {
+                        // Fall back to snapshot when disk read fails transiently.
+                    }
+                }
+                const restored = sanitizeRestoredFileAgainstTombstones(
+                    undoSnapshot,
+                    currentOnDiskFile
+                );
+                await controllers.save.saveStructuredEntity(
+                    restored,
+                    "Undid changes.",
+                    null,
+                    paneId,
+                    { skipUndoRecord: true }
+                );
+            };
+            void runUndo();
         };
     }
     const safeTone =
@@ -592,6 +631,31 @@ export async function waitForInFlightSave(runtime) {
             break;
         }
     }
+}
+
+/**
+ * Resolves the latest known persisted `NomFile` for `entityId` across `paneId`, `documentStore`,
+ * and open panes so Undo restoration can retain active `NOM-SYNC-008` tombstones.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {string | undefined} paneId Preferred window ID.
+ * @param {string} entityId Target entity identifier.
+ * @returns {NomFile | null}
+ */
+function resolveCurrentOnDiskEntityFile(runtime, paneId, entityId) {
+    const preferredPane = runtime.getPane(paneId);
+    if (preferredPane?.activeDetail?.file?.entity?.id === entityId) {
+        return preferredPane.activeDetail.file;
+    }
+    const storedDetail = runtime.documentStore?.findByEntityId(entityId)?.state?.detail ?? null;
+    if (storedDetail?.file?.entity?.id === entityId) {
+        return storedDetail.file;
+    }
+    for (const candidate of runtime.getVisiblePanes()) {
+        if (candidate.activeDetail?.file?.entity?.id === entityId) {
+            return candidate.activeDetail.file;
+        }
+    }
+    return null;
 }
 
 /**

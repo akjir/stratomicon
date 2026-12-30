@@ -21,7 +21,7 @@ import {
     renderInlineFragment,
 } from "./inline.js";
 import {
-    findBlockRule,
+    findBlockRuleForEntityNode,
     getBlockFieldInt,
     getBlockFieldString,
 } from "./nom_ast_helpers.js";
@@ -94,7 +94,11 @@ export async function mountDisplayBlockCard(parameters) {
         viewState,
     } = parameters;
 
-    const blockRule = findBlockRule(viewState.activeSchema, activeEntity.directive, block.directive);
+    const blockRule = findBlockRuleForEntityNode(
+        viewState.activeSchema,
+        activeEntity,
+        block.directive
+    );
     const hasBlockHandler = Boolean(
         viewState.nomViews?.resolveBlockHandler?.(activeEntity.directive, block.directive)
     );

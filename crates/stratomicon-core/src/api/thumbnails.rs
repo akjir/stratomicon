@@ -21,11 +21,12 @@ use crate::runtime::{RelativeFolderPath, RelativeVaultPath};
 use crate::services::DocumentService;
 use crate::storage::files::OpenedVaultFile;
 use crate::thumbnails::{
-    build_folder_preview, build_nom_entity_preview, build_regular_file_preview, FilePreview,
-    OsThumbnailBackend, PreparedThumbnailJob, ThumbnailCacheStats, ThumbnailClearReport,
-    ThumbnailConfig, ThumbnailDomain, ThumbnailResolution, ThumbnailRuntime,
-    DEFAULT_THUMBNAIL_CACHE_MAX_MB, DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_THUMBNAIL_CACHE_MAX_MB,
-    MAX_THUMBNAIL_MAX_SOURCE_MB, MIN_THUMBNAIL_CACHE_MAX_MB, MIN_THUMBNAIL_MAX_SOURCE_MB,
+    build_folder_preview_with_exclusions, build_nom_entity_preview_with_exclusions,
+    build_regular_file_preview, FilePreview, OsThumbnailBackend, PreparedThumbnailJob,
+    ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailDomain,
+    ThumbnailResolution, ThumbnailRuntime, DEFAULT_THUMBNAIL_CACHE_MAX_MB,
+    DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB,
+    MIN_THUMBNAIL_CACHE_MAX_MB, MIN_THUMBNAIL_MAX_SOURCE_MB,
 };
 
 impl CoreApi {
@@ -67,7 +68,13 @@ impl CoreApi {
                 || "Vault".to_owned(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            return build_folder_preview(open_vault.files().canonical_root(), &folder_name);
+            return build_folder_preview_with_exclusions(
+                open_vault.files().canonical_root(),
+                &folder_name,
+                Some(open_vault.files().exclusions()),
+                "",
+                true,
+            );
         }
 
         if let Ok(validated_folder) = RelativeFolderPath::parse(trimmed) {
@@ -82,8 +89,25 @@ impl CoreApi {
                 .files()
                 .resolve_contained_directory(&validated_folder)
             {
-                let folder_name = extract_relative_file_name(validated_folder.as_str());
-                return build_folder_preview(&canonical_dir, folder_name);
+                let canonical_relative = open_vault.files().canonical_relative_path(&canonical_dir);
+                let effective_prefix = canonical_relative
+                    .as_deref()
+                    .unwrap_or(validated_folder.as_str());
+                if open_vault
+                    .files()
+                    .exclusions()
+                    .is_dir_excluded(effective_prefix)
+                {
+                    return Err(CoreError::PathExcluded);
+                }
+                let folder_name = extract_relative_file_name(effective_prefix);
+                return build_folder_preview_with_exclusions(
+                    &canonical_dir,
+                    folder_name,
+                    Some(open_vault.files().exclusions()),
+                    effective_prefix,
+                    true,
+                );
             }
         }
 
@@ -109,7 +133,11 @@ impl CoreApi {
                 self.plugins.ruleset_registry(),
                 &self.config,
             ) {
-                return Ok(build_nom_entity_preview(&detail, size_bytes));
+                return Ok(build_nom_entity_preview_with_exclusions(
+                    &detail,
+                    size_bytes,
+                    Some(open_vault.files().exclusions()),
+                ));
             }
             let file_name = extract_relative_file_name(validated_file.as_str());
             return build_regular_file_preview(handle.canonical_path(), file_name, "text/plain");

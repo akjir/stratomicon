@@ -225,7 +225,10 @@ export function createTilingStage(options) {
         if (event.defaultPrevented || !activeActionMenu) {
             return;
         }
-        if (event.key === "Escape") {
+        if (event.ctrlKey || event.altKey || event.metaKey) {
+            return;
+        }
+        if (event.key === "Escape" || event.key === "Tab") {
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation?.();
@@ -270,6 +273,9 @@ export function createTilingStage(options) {
     };
 
     const handleWindowBlur = () => {
+        if (activeActionMenu !== null) {
+            closeActionMenu(false);
+        }
         const activeEl = /** @type {HTMLElement | null} */ (documentObject.activeElement);
         if (activeEl && activeEl.tagName === "IFRAME") {
             const ownerWindowId =
@@ -278,9 +284,14 @@ export function createTilingStage(options) {
                     ?.windowId ??
                 null;
             if (ownerWindowId && mountedShells.has(ownerWindowId)) {
-                closeActionMenu(false);
                 onFocusWindow(ownerWindowId);
             }
+        }
+    };
+
+    const handleWindowResize = () => {
+        if (activeActionMenu !== null) {
+            closeActionMenu(false);
         }
     };
 
@@ -295,6 +306,7 @@ export function createTilingStage(options) {
     });
     documentObject.addEventListener("keydown", handleActionMenuKeyDown, true);
     globalObject.addEventListener?.("blur", handleWindowBlur);
+    globalObject.addEventListener?.("resize", handleWindowResize);
 
     const openActionMenuForWindow = (windowId, anchorElement) => {
         closeActionMenu();
@@ -391,6 +403,9 @@ export function createTilingStage(options) {
                 closeActionMenu();
                 onWindowAction("move-workspace", windowId, wsId);
             });
+            if (!wsBtn.disabled) {
+                menuItems.push(wsBtn);
+            }
             wsRow.appendChild(wsBtn);
         }
         menu.appendChild(wsRow);
@@ -957,6 +972,7 @@ export function createTilingStage(options) {
             documentObject.removeEventListener("pointerover", handleDocumentPointerOver, true);
             documentObject.removeEventListener("keydown", handleActionMenuKeyDown, true);
             globalObject.removeEventListener?.("blur", handleWindowBlur);
+            globalObject.removeEventListener?.("resize", handleWindowResize);
             for (const shell of mountedShells.values()) {
                 shell.dispose();
             }

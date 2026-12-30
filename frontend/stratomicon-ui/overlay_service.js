@@ -14,8 +14,10 @@ import {
     buildConfirmDialog,
     buildPromptDialog,
     buildShortcutsList,
+    collectModalFocusableElements,
     normalizeDialogWidth,
     positionPopover,
+    restoreElementFocusSafely,
     selectInputStemOrAll,
 } from "./overlay_builders.js";
 
@@ -34,6 +36,7 @@ export function createOverlayService(options) {
     /** @type {(() => void) | null} */
     let activePopoverClose = null;
     let disposed = false;
+    let nextDialogTitleId = 0;
     let pendingDelegatedModalCount = 0;
 
     const closeActivePopover = () => {
@@ -67,11 +70,27 @@ export function createOverlayService(options) {
 
     const openLocalModal = (dialogElement, onDismiss) => {
         closeActivePopover();
+        const previouslyFocusedElement = /** @type {HTMLElement | null} */ (
+            documentObject.activeElement ?? null
+        );
         const modalController = new AbortController();
+        if (dialogElement.getAttribute?.("tabindex") === null) {
+            dialogElement.tabIndex = -1;
+        }
         const backdrop = createElement(documentObject, "div", {
             attrs: { "aria-modal": "true", role: "dialog" },
             className: "skit-modal-backdrop",
         });
+        const titleElement = dialogElement.querySelector?.(".skit-dialog-title") ?? null;
+        if (titleElement !== null) {
+            const existingId = titleElement.getAttribute?.("id") || titleElement.id || "";
+            const titleId =
+                typeof existingId === "string" && existingId.length > 0
+                    ? existingId
+                    : `skit-dialog-title-${++nextDialogTitleId}`;
+            titleElement.id = titleId;
+            backdrop.setAttribute("aria-labelledby", titleId);
+        }
         backdrop.appendChild(dialogElement);
         if (documentObject.body) {
             documentObject.body.appendChild(backdrop);
@@ -88,6 +107,7 @@ export function createOverlayService(options) {
             if (backdrop.parentNode) {
                 backdrop.parentNode.removeChild(backdrop);
             }
+            restoreElementFocusSafely(previouslyFocusedElement);
             onDismiss?.();
         };
 
@@ -104,16 +124,42 @@ export function createOverlayService(options) {
             "keydown",
             (event) => {
                 if (
-                    event.key !== "Escape" ||
+                    event.defaultPrevented ||
                     activePopoverClose !== null ||
                     !isTopMostModal(activeModalClosers, close)
                 ) {
                     return;
                 }
-                event.preventDefault();
-                event.stopPropagation();
-                event.stopImmediatePropagation?.();
-                close();
+                if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    event.stopImmediatePropagation?.();
+                    close();
+                    return;
+                }
+                if (event.key === "Tab") {
+                    const focusable = collectModalFocusableElements(dialogElement);
+                    if (focusable.length === 0) {
+                        event.preventDefault();
+                        dialogElement.focus?.();
+                        return;
+                    }
+                    const firstElement = focusable[0];
+                    const lastElement = focusable[focusable.length - 1];
+                    const activeElement = /** @type {Node | null} */ (
+                        documentObject.activeElement ?? null
+                    );
+                    const insideDialog = dialogElement.contains?.(activeElement) ?? false;
+                    if (event.shiftKey) {
+                        if (activeElement === firstElement || !insideDialog) {
+                            event.preventDefault();
+                            lastElement.focus?.();
+                        }
+                    } else if (activeElement === lastElement || !insideDialog) {
+                        event.preventDefault();
+                        firstElement.focus?.();
+                    }
+                }
             },
             { capture: true, signal: modalController.signal }
         );
@@ -532,6 +578,9 @@ function openLocalPopover(
     getActivePopoverClose,
     setActivePopoverClose
 ) {
+    const previouslyFocusedElement = /** @type {HTMLElement | null} */ (
+        documentObject.activeElement ?? null
+    );
     const popoverController = new AbortController();
     const ariaLabel =
         typeof spec.ariaLabel === "string" && spec.ariaLabel.trim() ? spec.ariaLabel : "Popover";
@@ -541,9 +590,25 @@ function openLocalPopover(
     });
     const placement = spec.placement === "top" ? "top" : "bottom";
     const align = spec.align === "end" ? "end" : "start";
+    const onCloseCallback = /** @type {{ onClose?: () => void }} */ (spec).onClose;
     /** @type {(() => void) | null} */
     let mountCleanup = null;
     let closed = false;
+
+    const handleViewportUpdate = (event) => {
+        if (closed) {
+            return;
+        }
+        const eventTarget = /** @type {Node | null} */ (event?.target ?? null);
+        if (event?.type === "scroll" && eventTarget !== null && popover.contains(eventTarget)) {
+            return;
+        }
+        if (spec.anchor && spec.anchor.isConnected === false) {
+            close();
+            return;
+        }
+        positionPopover(popover, spec.anchor, placement, align, globalObject);
+    };
 
     const close = () => {
         if (closed) {
@@ -554,6 +619,9 @@ function openLocalPopover(
             setActivePopoverClose(null);
         }
         popoverController.abort();
+        if (typeof globalObject?.removeEventListener === "function") {
+            globalObject.removeEventListener("resize", handleViewportUpdate);
+        }
         if (typeof mountCleanup === "function") {
             const cleanup = mountCleanup;
             mountCleanup = null;
@@ -561,6 +629,10 @@ function openLocalPopover(
         }
         if (popover.parentNode) {
             popover.parentNode.removeChild(popover);
+        }
+        restoreElementFocusSafely(previouslyFocusedElement);
+        if (typeof onCloseCallback === "function") {
+            onCloseCallback();
         }
     };
 
@@ -610,6 +682,17 @@ function openLocalPopover(
         },
         { capture: true, signal: popoverController.signal }
     );
+    documentObject.addEventListener("scroll", handleViewportUpdate, {
+        capture: true,
+        passive: true,
+        signal: popoverController.signal,
+    });
+    if (typeof globalObject?.addEventListener === "function") {
+        globalObject.addEventListener("resize", handleViewportUpdate, {
+            passive: true,
+            signal: popoverController.signal,
+        });
+    }
 
     setActivePopoverClose(close);
     return { close };

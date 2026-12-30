@@ -42,7 +42,9 @@ import {
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import { SANDBOX_BASE_STYLES } from "../../frontend/plugin-host/sandbox_crypto.js";
 import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
+import { createSandboxOverlayService } from "../../frontend/plugin-host/sandbox_ui_overlays.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
+import { MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN } from "../../frontend/shared/data_transfer.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
 import { createTilingStage } from "../../frontend/tiling/stage.js";
 import { createWindowShell } from "../../frontend/tiling/window_shell.js";
@@ -3421,4 +3423,596 @@ test("shell.openSystemFile RPC enforces interactive focus, approved system_fs:re
             options: { mimeType: "image/webp", newWindow: true },
         },
     ]);
+});
+
+test("systemFs destructive and external-launch RPCs enforce focus and userActivation for non-Core plugins", async () => {
+    let interactiveAuthorized = false;
+    let userActivationActive = false;
+    const executedCalls = [];
+    const scopedSystemFs = {
+        deletePermanently: (paths, options) => {
+            executedCalls.push({ method: "deletePermanently", options, paths });
+            return { ok: true };
+        },
+        emptyTrash: () => {
+            executedCalls.push({ method: "emptyTrash" });
+            return { ok: true };
+        },
+        openTerminal: (directoryPath) => {
+            executedCalls.push({ directoryPath, method: "openTerminal" });
+            return true;
+        },
+        openWithApp: (targetPath, appId) => {
+            executedCalls.push({ appId, method: "openWithApp", targetPath });
+            return true;
+        },
+        setExecutable: (targetPath, executable) => {
+            executedCalls.push({ executable, method: "setExecutable", targetPath });
+            return true;
+        },
+    };
+
+    const makeDispatcher = (origin) =>
+        createPluginBridgeRpcDispatcher({
+            globalObject: {
+                navigator: {
+                    get userActivation() {
+                        return { isActive: userActivationActive };
+                    },
+                },
+            },
+            isAlive: () => true,
+            isAuthorizedInteractive: () => interactiveAuthorized,
+            plugin: {
+                approvedHostPermissions: [
+                    "os:launch",
+                    "system_fs:delete",
+                    "system_fs:trash",
+                    "system_fs:write",
+                ],
+                id: origin === "core" ? "app-files" : "ext-files",
+                origin,
+                permissions: [
+                    "os:launch",
+                    "system_fs:delete",
+                    "system_fs:trash",
+                    "system_fs:write",
+                ],
+            },
+            scopedConfig: {},
+            scopedLog: { event: () => Promise.resolve() },
+            scopedSystemFs,
+            scopedTransport: {},
+        });
+
+    const externalDispatcher = makeDispatcher("external");
+    const send = (dispatcher, id, method, params) =>
+        dispatcher.handleRequest({
+            id,
+            method,
+            params,
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+
+    // Without active focus, all 5 privileged non-Core systemFs RPCs must fail closed.
+    interactiveAuthorized = false;
+    userActivationActive = false;
+    for (const [index, [method, params]] of [
+        ["systemFs.openWithApp", { appId: "editor", path: "/tmp/a.txt" }],
+        ["systemFs.openTerminal", { directoryPath: "/tmp" }],
+        ["systemFs.deletePermanently", { paths: ["/tmp/a.txt"] }],
+        ["systemFs.emptyTrash", {}],
+        ["systemFs.setExecutable", { executable: true, path: "/tmp/run.sh" }],
+    ].entries()) {
+        const resp = await send(externalDispatcher, index + 1, method, params);
+        assert.equal(resp.ok, false, `${method} must fail without focus`);
+        assert.equal(resp.error.code, "permission_denied");
+    }
+
+    // With focus but WITHOUT userActivation: destructive ops succeed, external launch ops still fail!
+    interactiveAuthorized = true;
+    userActivationActive = false;
+    for (const [index, [method, params]] of [
+        ["systemFs.openWithApp", { appId: "editor", path: "/tmp/a.txt" }],
+        ["systemFs.openTerminal", { directoryPath: "/tmp" }],
+    ].entries()) {
+        const resp = await send(externalDispatcher, 10 + index, method, params);
+        assert.equal(resp.ok, false, `${method} must require active userActivation`);
+        assert.equal(resp.error.code, "permission_denied");
+    }
+    for (const [index, [method, params]] of [
+        ["systemFs.deletePermanently", { paths: ["/tmp/a.txt"] }],
+        ["systemFs.emptyTrash", {}],
+        ["systemFs.setExecutable", { executable: true, path: "/tmp/run.sh" }],
+    ].entries()) {
+        const resp = await send(externalDispatcher, 20 + index, method, params);
+        assert.equal(resp.ok, true, `${method} must succeed when interactively focused`);
+    }
+
+    // With both focus and userActivation, external launch ops succeed.
+    userActivationActive = true;
+    const openAppResp = await send(externalDispatcher, 30, "systemFs.openWithApp", {
+        appId: "editor",
+        path: "/tmp/a.txt",
+    });
+    const openTermResp = await send(externalDispatcher, 31, "systemFs.openTerminal", {
+        directoryPath: "/tmp",
+    });
+    assert.equal(openAppResp.ok, true);
+    assert.equal(openTermResp.ok, true);
+
+    // Core origin plugins remain exempt from external focus/userActivation gating.
+    interactiveAuthorized = false;
+    userActivationActive = false;
+    const coreDispatcher = makeDispatcher("core");
+    const coreOpenResp = await send(coreDispatcher, 40, "systemFs.openTerminal", {
+        directoryPath: "/tmp",
+    });
+    const coreDeleteResp = await send(coreDispatcher, 41, "systemFs.deletePermanently", {
+        paths: ["/tmp/core.txt"],
+    });
+    assert.equal(coreOpenResp.ok, true);
+    assert.equal(coreDeleteResp.ok, true);
+    assert.equal(executedCalls.length, 7);
+});
+
+test("sharedClipboardActionState enforces plugin-wide cap and protects replacement ownership across frames", async () => {
+    const sharedClipboardActionState = { activeCount: 0, owners: new Map() };
+    const hostActions = new Map();
+    const makeShellApi = () => ({
+        clipboard: {
+            registerAction(spec) {
+                hostActions.set(spec.actionId, spec);
+                return () => {
+                    // Simulate a host disposer that deletes by actionId unconditionally.
+                    hostActions.delete(spec.actionId);
+                };
+            },
+        },
+    });
+    const plugin = {
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        id: "ext-multi-clip",
+        origin: "external",
+        permissions: ["clipboard:read", "clipboard:write"],
+    };
+    const makeFrameDispatcher = (frameTag) =>
+        createPluginBridgeRpcDispatcher({
+            isAlive: () => true,
+            plugin,
+            requestClipboardAction: async (actionId) => ({
+                accepted: true,
+                consumeCut: false,
+                effect: "copy",
+                message: `${frameTag}:${actionId}`,
+            }),
+            scopedConfig: {},
+            scopedLog: { event: () => Promise.resolve() },
+            scopedTransport: {},
+            sharedClipboardActionState,
+            shellApi: makeShellApi(),
+        });
+
+    const frameA = makeFrameDispatcher("frameA");
+    const frameB = makeFrameDispatcher("frameB");
+
+    const registerIn = (dispatcher, id, actionId) =>
+        dispatcher.handleRequest({
+            id,
+            method: "shell.clipboard.registerAction",
+            params: {
+                accepts: ["text/plain"],
+                id: actionId,
+                label: `Action ${actionId}`,
+                surfaces: ["global"],
+            },
+            protocol: PLUGIN_BRIDGE_PROTOCOL,
+            type: "rpc:request",
+        });
+
+    // Frame A registers 10 actions, Frame B registers 6 actions -> full plugin cap (16).
+    const frameACount = 10;
+    for (let index = 1; index <= frameACount; index += 1) {
+        const resp = await registerIn(frameA, index, `act-${index}`);
+        assert.equal(resp.ok, true, `Frame A act-${index} should succeed`);
+    }
+    for (let index = frameACount + 1; index <= MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN; index += 1) {
+        const resp = await registerIn(frameB, index, `act-${index}`);
+        assert.equal(resp.ok, true, `Frame B act-${index} should succeed`);
+    }
+    assert.equal(sharedClipboardActionState.activeCount, MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN);
+
+    // Next distinct action in Frame B must be rejected by shared cap.
+    const capOverflow = await registerIn(frameB, 100, "act-overflow");
+    assert.equal(capOverflow.ok, false);
+    assert.equal(capOverflow.error.code, "too_many_requests");
+    assert.equal(sharedClipboardActionState.activeCount, MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN);
+
+    // Frame B replaces Frame A's act-1 -> succeeds at cap and transfers ownership to Frame B.
+    const replaced = await registerIn(frameB, 101, "act-1");
+    assert.equal(replaced.ok, true);
+    assert.equal(sharedClipboardActionState.activeCount, MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN);
+
+    // Frame A attempting explicit unregister on act-1 must NOT remove Frame B's replacement.
+    const staleUnregister = await frameA.handleRequest({
+        id: 102,
+        method: "shell.clipboard.unregisterAction",
+        params: { actionId: "act-1" },
+        protocol: PLUGIN_BRIDGE_PROTOCOL,
+        type: "rpc:request",
+    });
+    assert.equal(staleUnregister.ok, true);
+    assert.equal(staleUnregister.result, false);
+    assert.equal(hostActions.has("ext-multi-clip:act-1"), true);
+
+    // Unmounting Frame A releases act-2..act-10 (9 actions) but MUST keep Frame B's act-1 intact!
+    frameA.dispose();
+    assert.equal(
+        sharedClipboardActionState.activeCount,
+        MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN - (frameACount - 1)
+    );
+    assert.equal(hostActions.has("ext-multi-clip:act-1"), true);
+    const runResult = await hostActions.get("ext-multi-clip:act-1").run({}, {});
+    assert.equal(runResult.message, "frameB:ext-multi-clip:act-1");
+
+    frameB.dispose();
+    assert.equal(sharedClipboardActionState.activeCount, 0);
+    assert.equal(hostActions.size, 0);
+});
+
+test("external sandboxed window onCaptureCloseState returns captured state on close and restores on reopen", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const restoredSnapshots = [];
+    let coreShell = null;
+    let mountedExternalWindowId = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-reopen": {
+                activate(context) {
+                    context.shell.registerWindowType({
+                        id: "ext-reopen:main",
+                        mount(windowContext) {
+                            mountedExternalWindowId = windowContext.windowId;
+                            if (windowContext.restoredState !== null) {
+                                restoredSnapshots.push(windowContext.restoredState);
+                            }
+                            windowContext.windowShell.onCaptureCloseState(() => ({ tab: "b" }));
+                            return () => {};
+                        },
+                        title: "External Reopen",
+                    });
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: ["config:read", "file:read"],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "main",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Documents",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+                {
+                    active: true,
+                    approvedHostPermissions: [],
+                    enabled: true,
+                    id: "ext-reopen",
+                    name: "External Reopen",
+                    origin: "external",
+                    permissions: [],
+                    required: false,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/ext-reopen.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: false,
+                            id: "main",
+                            order: 20,
+                            placement: "top",
+                            region: "window",
+                            title: "External Reopen",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+    });
+
+    const app = mountApp({
+        documentObject,
+        fetchPluginAssetText: harness.fetchPluginAssetText,
+        globalObject: harness.globalObject,
+        importPluginModule: async (url) => {
+            if (url.includes("app-docs")) {
+                return {
+                    activate(context) {
+                        coreShell = context.shell;
+                        context.shell.registerWindowType({
+                            default: true,
+                            id: "app-docs:main",
+                            mount() {},
+                            order: 10,
+                            title: "Documents",
+                            windowMode: "multi",
+                        });
+                    },
+                };
+            }
+            throw new Error(`Unexpected import: ${url}`);
+        },
+        onSandboxIframeMounted: harness.onSandboxIframeMounted,
+        transport,
+    });
+    t.after(async () => {
+        app.dispose();
+        await settleSandboxMessages(20);
+    });
+
+    await app.ready;
+    await settleSandboxMessages(25);
+
+    const extWindowId = coreShell.spawnWindow("ext-reopen:main");
+    await waitForSandboxCondition(() => mountedExternalWindowId === extWindowId);
+    await settleSandboxMessages(25);
+
+    // 1. Direct host WindowShell contract: canClose() captures bounded close state synchronously available to captureCloseState().
+    let directRegisteredType = null;
+    const directDoc = createMockDocument();
+    const directPlugin = {
+        active: true,
+        approvedHostPermissions: [],
+        enabled: true,
+        id: "ext-reopen",
+        name: "External Reopen",
+        origin: "external",
+        permissions: [],
+        status: "active",
+        ui: { entry: "ui/ext-reopen.js", styles: null, tagName: null },
+        uiSlots: [
+            {
+                default: false,
+                id: "main",
+                order: 20,
+                placement: "top",
+                region: "window",
+                title: "External Reopen",
+                windowMode: "multi",
+            },
+        ],
+    };
+    const directDisposers = new Set();
+    const directActivation = activateSandboxedExternalPlugin(
+        {
+            documentObject: directDoc,
+            fetchPluginAssetText: harness.fetchPluginAssetText,
+            globalObject: harness.globalObject,
+            on: () => () => {},
+            onSandboxIframeMounted: harness.onSandboxIframeMounted,
+            state: {
+                activeVaultEpoch: 1,
+                disposed: false,
+                pluginDescriptors: new Map([[directPlugin.id, directPlugin]]),
+                restoreWorkspaceState: true,
+                transport,
+                vaultSnapshot: { vaultPath: "/tmp/v" },
+            },
+        },
+        directPlugin,
+        () => ({
+            registerWindowType(spec) {
+                directRegisteredType = spec;
+                return () => {};
+            },
+        }),
+        directDisposers,
+        new AbortController(),
+        () => true
+    );
+    t.after(() => directActivation.dispose());
+    assert.ok(directRegisteredType !== null);
+    const directWindowShell = createWindowShell({
+        callbacks: {
+            onClose() {},
+            onDrawerStateChange() {},
+            onFocus() {},
+            onOpenActionMenu() {},
+            onStartDrawerResize() {},
+            onStartWindowDrag() {},
+            onToggleMaximize() {},
+            onUpdateMeta() {},
+        },
+        documentObject: directDoc,
+        record: {
+            drawerState: {},
+            pluginId: directPlugin.id,
+            title: "External Reopen",
+            typeId: "ext-reopen:main",
+            windowId: "win-direct-capture",
+        },
+    });
+    directDoc.body.appendChild(directWindowShell.root);
+    directWindowShell.mountPlugin(directRegisteredType, 1);
+    t.after(() => directWindowShell.dispose());
+    await settleSandboxMessages(25);
+    const directAllowed = await directWindowShell.canClose();
+    assert.equal(directAllowed, true);
+    assert.deepEqual(
+        directWindowShell.captureCloseState(),
+        { tab: "b" },
+        "host WindowShell.captureCloseState() must synchronously return sandbox captured state after canClose()"
+    );
+
+    // 2. Full close via Shell + undo reopen toast must deliver { tab: "b" } to windowContext.restoredState.
+    const closed = await coreShell.closeWindow(extWindowId);
+    assert.equal(closed, true);
+    await settleSandboxMessages(20);
+
+    const undoButton = documentObject.querySelector(".tile-toast-undo");
+    assert.ok(undoButton !== null, "closing window must display undo toast");
+    undoButton.click();
+    await waitForSandboxCondition(() => restoredSnapshots.length === 1);
+    assert.deepEqual(restoredSnapshots[0], { tab: "b" });
+});
+
+test("sandbox_ui_overlays enforces modal aria-labelledby, Tab wrap, Escape focus restore, and popover scroll/resize/onClose", () => {
+    const doc = createMockDocument();
+    const resizeListeners = new Set();
+    const sandboxWindow = {
+        addEventListener(type, handler) {
+            if (type === "resize") {
+                resizeListeners.add(handler);
+            }
+        },
+        innerHeight: 800,
+        innerWidth: 1200,
+        removeEventListener(type, handler) {
+            if (type === "resize") {
+                resizeListeners.delete(handler);
+            }
+        },
+    };
+    const domAndTheme = createSandboxDomAndTheme({
+        documentObject: doc,
+        getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
+    });
+    const overlaysApi = createSandboxOverlayService({
+        activeLocalOverlayServices: new Set(),
+        defaultShell: null,
+        documentObject: doc,
+        domHelpers: domAndTheme.helpers,
+        windowObject: sandboxWindow,
+    });
+    const overlay = overlaysApi.createOverlayService({
+        documentObject: doc,
+        globalObject: sandboxWindow,
+        shell: null,
+    });
+
+    const triggerButton = doc.createElement("button");
+    triggerButton.textContent = "Open";
+    doc.body.appendChild(triggerButton);
+    triggerButton.focus();
+    assert.ok(doc.activeElement === triggerButton);
+
+    const firstInput = doc.createElement("input");
+    const lastButton = doc.createElement("button");
+    lastButton.textContent = "Done";
+    const modalHandle = overlay.showCustomModal({
+        body(container) {
+            container.append(firstInput, lastButton);
+            lastButton.focus();
+        },
+        title: "Sandbox settings",
+    });
+
+    const dialogNode = doc.body.querySelector('[role="dialog"]');
+    const titleNode = doc.body.querySelector(".skit-dialog-title");
+    assert.ok(dialogNode !== null && titleNode !== null);
+    assert.ok(titleNode.id.length > 0, "modal title must receive a generated id");
+    assert.equal(dialogNode.getAttribute("aria-labelledby"), titleNode.id);
+
+    // Tab on last focusable element wraps to first; Shift+Tab on first wraps to last.
+    const tabForward = doc.dispatchEvent({ key: "Tab", shiftKey: false, type: "keydown" });
+    assert.equal(tabForward.defaultPrevented, true);
+    assert.ok(doc.activeElement === firstInput, "Tab on last control must wrap to first control");
+
+    const tabBackward = doc.dispatchEvent({ key: "Tab", shiftKey: true, type: "keydown" });
+    assert.equal(tabBackward.defaultPrevented, true);
+    assert.ok(doc.activeElement === lastButton, "Shift+Tab on first control must wrap to last control");
+
+    // Escape closes modal and restores focus to previously focused triggerButton.
+    doc.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(overlay.isModalOpen(), false);
+    assert.ok(doc.activeElement === triggerButton, "Escape must restore focus to triggerButton");
+    modalHandle.close();
+
+    // Popover repositions on resize/scroll, closes if anchor detaches, restores focus, and invokes onClose.
+    const anchor = doc.createElement("button");
+    anchor.setBoundingRect({ bottom: 100, height: 30, left: 40, right: 120, top: 70, width: 80 });
+    doc.body.appendChild(anchor);
+    anchor.focus();
+    let onCloseCount = 0;
+    const innerPopBtn = doc.createElement("button");
+    overlay.showPopover({
+        anchor,
+        ariaLabel: "Menu",
+        mount(container) {
+            container.appendChild(innerPopBtn);
+            innerPopBtn.focus();
+        },
+        onClose() {
+            onCloseCount += 1;
+        },
+    });
+    const popoverNode = doc.body.querySelector(".skit-popover");
+    assert.ok(popoverNode !== null);
+    assert.equal(popoverNode.style.top, "106px");
+
+    anchor.setBoundingRect({ bottom: 200, height: 30, left: 80, right: 160, top: 170, width: 80 });
+    doc.dispatchEvent({ type: "scroll" });
+    assert.equal(popoverNode.style.top, "206px", "scroll must reposition sandbox popover");
+
+    anchor.setBoundingRect({ bottom: 260, height: 30, left: 100, right: 180, top: 230, width: 80 });
+    for (const listener of [...resizeListeners]) {
+        listener({ type: "resize" });
+    }
+    assert.equal(popoverNode.style.top, "266px", "resize must reposition sandbox popover");
+
+    anchor.remove();
+    doc.dispatchEvent({ type: "scroll" });
+    assert.equal(overlay.isPopoverOpen(), false, "scroll with detached anchor must close popover");
+    assert.equal(onCloseCount, 1, "onClose must run once when popover closes");
+    assert.equal(resizeListeners.size, 0, "resize listener must be cleaned up on close");
+    overlay.dispose();
+});
+
+test("SANDBOX_BASE_STYLES uses tokenized scrim fallback and disables drawer resize transition under reduced motion", () => {
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("background: var(--scrim, rgba(0, 0, 0, 0.36))"),
+        true,
+        "SANDBOX_BASE_STYLES must style .tile-sandbox-scrim via var(--scrim, rgba(0, 0, 0, 0.36))"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("background: rgba(0, 0, 0, 0.34)"),
+        false,
+        "SANDBOX_BASE_STYLES must not retain hardcoded raw rgba scrim literal"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes("@media (prefers-reduced-motion: reduce)"),
+        true,
+        "SANDBOX_BASE_STYLES must include prefers-reduced-motion rule"
+    );
+    assert.equal(
+        SANDBOX_BASE_STYLES.includes('html[data-motion="reduce"] .tile-sandbox-drawer-resize { transition: none; }'),
+        true,
+        "SANDBOX_BASE_STYLES must disable .tile-sandbox-drawer-resize transition under html[data-motion=\"reduce\"]"
+    );
 });

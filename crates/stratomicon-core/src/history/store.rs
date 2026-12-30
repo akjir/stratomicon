@@ -298,7 +298,8 @@ impl HistoryStore {
     /// Captures one pre-write snapshot at explicit UTC instant `now` and enforces `policy` retention.
     ///
     /// Returns `Ok(None)` when disabled, excluded by `policy.excluded_paths`, larger than
-    /// `policy.max_total_bytes` / `MAX_HISTORY_SNAPSHOT_BYTES`, or immediately evicted by retention.
+    /// `policy.max_total_bytes` / `MAX_HISTORY_SNAPSHOT_BYTES`, or immediately evicted by retention
+    /// or [`MAX_HISTORY_MANIFEST_BYTES`].
     ///
     /// # Errors
     ///
@@ -308,6 +309,18 @@ impl HistoryStore {
         input: HistoryCaptureInput,
         policy: &HistoryRetentionPolicy,
         now: NomUtcTimestamp,
+    ) -> Result<Option<HistoryEntryMeta>, CoreError> {
+        self.record_snapshot_at_with_manifest_cap(input, policy, now, MAX_HISTORY_MANIFEST_BYTES)
+    }
+
+    /// Captures one pre-write snapshot while enforcing `policy` retention and an explicit
+    /// `max_manifest_bytes` ceiling via bounded oldest-entry manifest eviction.
+    fn record_snapshot_at_with_manifest_cap(
+        &mut self,
+        input: HistoryCaptureInput,
+        policy: &HistoryRetentionPolicy,
+        now: NomUtcTimestamp,
+        max_manifest_bytes: usize,
     ) -> Result<Option<HistoryEntryMeta>, CoreError> {
         if !policy.enabled || policy.is_path_excluded(&input.path) {
             return Ok(None);
@@ -340,14 +353,19 @@ impl HistoryStore {
             resulting_revision: input.resulting_revision,
         };
         entries.push(entry.clone());
-        let evicted_count = prune_entries_deterministic(&mut entries, policy, now);
+        let mut evicted_count = prune_entries_deterministic(&mut entries, policy, now);
+        let (serialized_manifest, manifest_evicted) = evict_oldest_entries_to_fit_manifest_cap(
+            &mut entries,
+            next_sequence,
+            max_manifest_bytes,
+        )?;
+        evicted_count = evicted_count.saturating_add(manifest_evicted);
         let entry_survived = entries.iter().any(|item| item.entry_id == entry.entry_id);
 
         if entries.is_empty() {
             let _ = self.remove_all_storage_files()?;
             return Ok(None);
         }
-        let serialized_manifest = serialize_manifest(&entries, next_sequence)?;
 
         self.ensure_storage_directories()?;
         let wrote_new_blob =
@@ -853,9 +871,77 @@ fn prune_entries_deterministic(
     initial_len.saturating_sub(entries.len())
 }
 
-/// Serializes `entries` and `next_sequence` into pretty JSON while enforcing
+/// Evicts oldest entries from chronologically sorted `entries` (oldest-first) until the compact
+/// serialized manifest fits within `max_manifest_bytes`, returning `(serialized_json, evicted_count)`.
+fn evict_oldest_entries_to_fit_manifest_cap(
+    entries: &mut Vec<HistoryEntryMeta>,
+    next_sequence: u64,
+    max_manifest_bytes: usize,
+) -> Result<(String, usize), CoreError> {
+    let serialized = serialize_manifest_raw(entries, next_sequence)?;
+    if serialized.len() <= max_manifest_bytes {
+        return Ok((serialized, 0));
+    }
+
+    let empty_overhead = serialize_manifest_raw(&[], next_sequence)?.len();
+    let mut entry_lengths = Vec::with_capacity(entries.len());
+    let mut remaining_entries_bytes: usize = 0;
+    for meta in entries.iter() {
+        let entry_json = serde_json::to_string(&entry_meta_to_json(meta))
+            .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))?;
+        let length = entry_json.len();
+        remaining_entries_bytes = remaining_entries_bytes.saturating_add(length);
+        entry_lengths.push(length);
+    }
+
+    let mut remaining_count = entries.len();
+    let mut drop_count: usize = 0;
+    while drop_count < entries.len() {
+        let commas = remaining_count.saturating_sub(1);
+        let projected = empty_overhead
+            .saturating_add(remaining_entries_bytes)
+            .saturating_add(commas);
+        if projected <= max_manifest_bytes {
+            break;
+        }
+        remaining_entries_bytes = remaining_entries_bytes.saturating_sub(entry_lengths[drop_count]);
+        remaining_count = remaining_count.saturating_sub(1);
+        drop_count = drop_count.saturating_add(1);
+    }
+
+    if drop_count > 0 {
+        entries.drain(0..drop_count);
+    }
+    let mut bounded = serialize_manifest_raw(entries, next_sequence)?;
+    if bounded.len() > max_manifest_bytes && !entries.is_empty() {
+        let mut extra_drop: usize = 0;
+        while extra_drop < entries.len() && bounded.len() > max_manifest_bytes {
+            extra_drop = extra_drop.saturating_add(1);
+            bounded = serialize_manifest_raw(&entries[extra_drop..], next_sequence)?;
+        }
+        if extra_drop > 0 {
+            entries.drain(0..extra_drop);
+            drop_count = drop_count.saturating_add(extra_drop);
+        }
+    }
+    Ok((bounded, drop_count))
+}
+
+/// Serializes `entries` and `next_sequence` into compact JSON while enforcing
 /// [`MAX_HISTORY_MANIFEST_BYTES`].
 fn serialize_manifest(
+    entries: &[HistoryEntryMeta],
+    next_sequence: u64,
+) -> Result<String, CoreError> {
+    let serialized = serialize_manifest_raw(entries, next_sequence)?;
+    if serialized.len() > MAX_HISTORY_MANIFEST_BYTES {
+        return Err(CoreError::HistorySnapshotCorrupt);
+    }
+    Ok(serialized)
+}
+
+/// Serializes `entries` and `next_sequence` into compact single-line JSON without enforcing a cap.
+fn serialize_manifest_raw(
     entries: &[HistoryEntryMeta],
     next_sequence: u64,
 ) -> Result<String, CoreError> {
@@ -869,12 +955,8 @@ fn serialize_manifest(
         "schema_version".to_owned(),
         JsonValue::from(HISTORY_MANIFEST_SCHEMA_VERSION),
     );
-    let serialized = serde_json::to_string_pretty(&JsonValue::Object(root))
-        .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))?;
-    if serialized.len() > MAX_HISTORY_MANIFEST_BYTES {
-        return Err(CoreError::HistorySnapshotCorrupt);
-    }
-    Ok(serialized)
+    serde_json::to_string(&JsonValue::Object(root))
+        .map_err(|error| CoreError::Io(IoError::new(ErrorKind::InvalidData, error)))
 }
 
 #[cfg(test)]
@@ -1679,6 +1761,96 @@ mod tests {
             .get_snapshot(&first.entry_id)
             .expect("previously recorded snapshot sharing digest must also be healed");
         assert_eq!(first_loaded.bytes, valid_bytes);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn manifest_uses_compact_json_and_evicts_oldest_entries_when_exceeding_cap() {
+        let directory = unique_temp_dir("compact-manifest-cap");
+        let mut store = HistoryStore::new(&directory);
+        let policy = HistoryRetentionPolicy {
+            enabled: true,
+            excluded_paths: Vec::new(),
+            max_age_days: 30,
+            max_entries_per_document: 50,
+            max_total_bytes: 1024 * 1024,
+        };
+        let t1 = "2026-12-26T12:00:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t1");
+        let t2 = "2026-12-26T12:01:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t2");
+        let t3 = "2026-12-26T12:02:00Z"
+            .parse::<NomUtcTimestamp>()
+            .expect("t3");
+
+        let e1 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"snap-one"),
+                &policy,
+                t1,
+            )
+            .expect("record 1")
+            .expect("captured 1");
+        let e2 = store
+            .record_snapshot_at(
+                make_input("a.nom", Some("ent0000001"), b"snap-two"),
+                &policy,
+                t2,
+            )
+            .expect("record 2")
+            .expect("captured 2");
+
+        // Verify manifest.json is compact single-line JSON (no pretty-print newlines).
+        let raw_two = fs::read_to_string(&store.manifest_path).expect("read compact manifest");
+        assert!(
+            !raw_two.contains('\n'),
+            "manifest.json must use compact JSON serialization"
+        );
+
+        // Cap sized to fit 2 entries cleanly while forcing eviction when a 3rd entry is appended.
+        let two_entry_cap = raw_two.len().saturating_add(16);
+        let e3 = store
+            .record_snapshot_at_with_manifest_cap(
+                make_input("a.nom", Some("ent0000001"), b"snap-three"),
+                &policy,
+                t3,
+                two_entry_cap,
+            )
+            .expect("record 3 under tight manifest cap")
+            .expect("newest entry must survive manifest cap eviction");
+
+        let raw_after = fs::read_to_string(&store.manifest_path).expect("read capped manifest");
+        assert!(
+            raw_after.len() <= two_entry_cap,
+            "manifest length ({}) must stay within cap ({two_entry_cap})",
+            raw_after.len()
+        );
+        let (listed, total, _) = store.list_entries(None, None, None, 10).expect("list");
+        assert_eq!(total, 2, "oldest entry e1 must be evicted to satisfy cap");
+        assert_eq!(listed[0].entry_id, e3.entry_id);
+        assert_eq!(listed[1].entry_id, e2.entry_id);
+
+        let e1_hex = extract_revision_hex(&e1.previous_revision).expect("e1 hex");
+        assert!(
+            !store.blob_path(e1_hex).exists(),
+            "orphan blob for manifest-evicted oldest entry must be deleted"
+        );
+
+        // A cap too small for even a single entry must clear storage cleanly and return Ok(None).
+        let tiny_cap = 32;
+        let evicted_all = store
+            .record_snapshot_at_with_manifest_cap(
+                make_input("a.nom", Some("ent0000001"), b"snap-four"),
+                &policy,
+                t3,
+                tiny_cap,
+            )
+            .expect("record under tiny cap");
+        assert!(evicted_all.is_none());
+        assert!(!store.manifest_path.exists());
 
         let _ = fs::remove_dir_all(&directory);
     }

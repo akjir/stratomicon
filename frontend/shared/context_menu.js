@@ -5,6 +5,7 @@
  * Reusable safe-DOM custom context menu controller with cascading submenus owned by the App Shell.
  */
 
+import { restoreFocusSafely } from "./dom.js";
 import { createShellIcon } from "./icons.js";
 
 const ESTIMATED_ITEM_HEIGHT_PX = 30;
@@ -31,10 +32,11 @@ export function createContextMenu(options) {
         documentObject.body.appendChild(rootMenuElement);
     }
 
-    /** @type {{ ownerPluginId: string | null, panels: Array<{ actionEntries: Array<{ button: HTMLButtonElement, children: Array<ContextMenuItem> | null, item: ContextMenuItem }>, activeIndex: number, element: HTMLElement, parentButton: HTMLButtonElement | null }> }} */
+    /** @type {{ ownerPluginId: string | null, panels: Array<{ actionEntries: Array<{ button: HTMLButtonElement, children: Array<ContextMenuItem> | null, item: ContextMenuItem }>, activeIndex: number, element: HTMLElement, parentButton: HTMLButtonElement | null }>, previousActiveElement: HTMLElement | null }} */
     const state = {
         ownerPluginId: null,
         panels: [],
+        previousActiveElement: null,
     };
 
     const closeSubmenusFrom = (startDepth) => {
@@ -52,12 +54,20 @@ export function createContextMenu(options) {
         }
     };
 
-    const close = () => {
+    const closeInternal = (restoreFocus) => {
+        const wasOpen = !rootMenuElement.hidden;
         closeSubmenusFrom(0);
         state.ownerPluginId = null;
         rootMenuElement.hidden = true;
         rootMenuElement.replaceChildren();
+        const restoreTarget = state.previousActiveElement;
+        state.previousActiveElement = null;
+        if (wasOpen && restoreFocus && restoreTarget !== null) {
+            restoreFocusSafely(restoreTarget);
+        }
     };
+
+    const close = () => closeInternal(true);
 
     const closeForOwner = (ownerPluginId) => {
         if (
@@ -199,10 +209,17 @@ export function createContextMenu(options) {
     const open = (clientX, clientY, rawItems, ownerPluginId = null) => {
         const cleanedItems = normalizeMenuItems(rawItems);
         if (cleanedItems.length === 0) {
-            close();
+            closeInternal(false);
             return;
         }
 
+        if (rootMenuElement.hidden) {
+            const activeElement = /** @type {HTMLElement | null} */ (
+                documentObject.activeElement ?? null
+            );
+            state.previousActiveElement =
+                activeElement !== null && !containsNode(activeElement) ? activeElement : null;
+        }
         closeSubmenusFrom(0);
         state.ownerPluginId =
             typeof ownerPluginId === "string" && ownerPluginId.length > 0 ? ownerPluginId : null;
@@ -233,22 +250,28 @@ export function createContextMenu(options) {
         if (event.defaultPrevented || rootMenuElement.hidden || state.panels.length === 0) {
             return;
         }
-        const activeDepth = state.panels.length - 1;
-        const activePanel = state.panels[activeDepth];
-        if (event.key === "Escape") {
+        if (event.ctrlKey || event.altKey || event.metaKey) {
+            return;
+        }
+        const stopHandledEvent = () => {
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation?.();
-            close();
+        };
+        const activeDepth = state.panels.length - 1;
+        const activePanel = state.panels[activeDepth];
+        if (event.key === "Escape" || event.key === "Tab") {
+            stopHandledEvent();
+            closeInternal(true);
             return;
         }
         if (event.key === "ArrowDown" && activePanel.actionEntries.length > 0) {
-            event.preventDefault();
+            stopHandledEvent();
             highlightPanelIndex(activePanel, (activePanel.activeIndex + 1) % activePanel.actionEntries.length);
             return;
         }
         if (event.key === "ArrowUp" && activePanel.actionEntries.length > 0) {
-            event.preventDefault();
+            stopHandledEvent();
             const nextIndex =
                 activePanel.activeIndex <= 0
                     ? activePanel.actionEntries.length - 1
@@ -266,13 +289,13 @@ export function createContextMenu(options) {
             const activeEntry = activePanel.actionEntries[activeIndex] ?? null;
             if (activeEntry && activeEntry.children) {
                 activePanel.activeIndex = activeIndex;
-                event.preventDefault();
+                stopHandledEvent();
                 openSubmenu(activeDepth, activeEntry.button, activeEntry.children, true);
             }
             return;
         }
         if (event.key === "ArrowLeft" && activeDepth > 0) {
-            event.preventDefault();
+            stopHandledEvent();
             const parentButton = activePanel.parentButton;
             closeSubmenusFrom(activeDepth);
             if (parentButton && typeof parentButton.focus === "function") {
@@ -285,7 +308,7 @@ export function createContextMenu(options) {
             if (!activeEntry) {
                 return;
             }
-            event.preventDefault();
+            stopHandledEvent();
             triggerButtonActivation(activeEntry.button);
         }
     };
@@ -316,7 +339,7 @@ export function createContextMenu(options) {
         closeForOwner,
         containsNode,
         dispose() {
-            close();
+            closeInternal(false);
             documentObject.removeEventListener("mousedown", handlePointerDown, true);
             documentObject.removeEventListener("keydown", handleKeyDown, true);
             documentObject.removeEventListener("scroll", handleScrollDismiss, true);

@@ -16,6 +16,7 @@ import test from "node:test";
 
 import { resolveContextMenuItems } from "../../plugins/core/app-docs/ui/context_menu_items.js";
 import {
+    findBlockRuleForEntityNode,
     getBlockDirectFields,
     getBlockFieldString,
     getDirectFieldString,
@@ -1005,4 +1006,203 @@ test("template engine audit regressions: segment trimming, nested sub-block fres
         "{{date}}",
         "Blur after placeholder chip click must persist updated title_pattern without native change event"
     );
+});
+
+test("templates targeting plugin entities support adding, inline-editing, context-menu editing, and pasting target-entity-only blocks", async (t) => {
+    const baseSchema = createDefaultActiveSchema();
+    const acmeBadgeRule = {
+        anyField: null,
+        appliesTo: { directives: ["acme::card"], kind: "explicit" },
+        description: "Badge block exclusive to acme::card entities.",
+        directive: "acme::badge",
+        fields: [
+            {
+                description: "Badge status label.",
+                fixedArgs: [
+                    {
+                        defaultValue: { type: "string", value: "ready" },
+                        description: null,
+                        enumValues: [],
+                        floatRange: null,
+                        intRange: null,
+                        kind: "fixed",
+                        lengthRange: null,
+                        maxArgs: null,
+                        minArgs: null,
+                        optional: false,
+                        position: 1,
+                        primitiveType: "string",
+                    },
+                ],
+                maxOccurrences: 1,
+                minOccurrences: 1,
+                name: "status",
+                restArg: null,
+            },
+        ],
+        maxStmts: 8,
+        namespace: "acme",
+        origin: "external",
+        ruleId: "aCmE01",
+        rulesetId: "aCmERulE01",
+        subBlockRefs: [],
+        subBlocksMode: "closed",
+        unknownFields: "preserve",
+        unknownSubBlocks: "preserve",
+    };
+    const customSchema = {
+        ...baseSchema,
+        blockRules: [...baseSchema.blockRules, acmeBadgeRule],
+        entityRules: [
+            ...baseSchema.entityRules,
+            {
+                allowBlocks: [],
+                blocksMode: "open",
+                description: "Custom Acme card entity.",
+                directive: "acme::card",
+                fields: [],
+                namespace: "acme",
+                origin: "external",
+                ruleId: "aCmEC0",
+                rulesetId: "aCmERulE01",
+                unknownFields: "preserve",
+            },
+        ],
+    };
+
+    const cardTemplateEntity = {
+        blocks: [],
+        directive: "template",
+        fields: [
+            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+            { arguments: [{ kind: "bare", value: "acme::card" }], name: "target_entity" },
+        ],
+        id: "7aCmETpL01",
+        modified: "2026-12-30T00:00:00Z",
+    };
+    const docEntity = {
+        blocks: [],
+        directive: "document",
+        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+        id: "7dOcEnT001",
+        modified: "2026-12-30T00:00:00Z",
+    };
+    assert.equal(
+        findBlockRuleForEntityNode(customSchema, cardTemplateEntity, "acme::badge")?.directive,
+        "acme::badge",
+        "findBlockRuleForEntityNode must resolve target_entity block rules on template entities"
+    );
+    assert.equal(
+        findBlockRuleForEntityNode(customSchema, docEntity, "acme::badge"),
+        null,
+        "findBlockRuleForEntityNode must reject acme::card-only block on plain document entities"
+    );
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    const baseTransport = createFakeTransport({ enableEntityPatches: true, enforceOcc: true });
+    const transport = {
+        ...baseTransport,
+        async getActiveSchema() {
+            return structuredClone(customSchema);
+        },
+        async readClipboardFingerprint() {
+            return { fingerprint: "empty", itemCount: 0, kind: "empty" };
+        },
+        async readClipboardSnapshot() {
+            return { fingerprint: "empty", kind: "empty", paths: [], text: null };
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    };
+    const createdTpl = await transport.createEntity({
+        blocks: [],
+        directive: "template",
+        fields: [
+            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+            { arguments: [{ kind: "bare", value: "acme::card" }], name: "target_entity" },
+        ],
+        relativePath: "templates/Acme Card Template.nom",
+        title: "Acme Card Template",
+    });
+
+    const app = mountApp({
+        documentObject,
+        globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = documentObject.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    const tplRow = firstWin.querySelector(`.tree-file-item[data-entity-id="${createdTpl.file.entity.id}"]`);
+    assert.equal(Boolean(tplRow), true);
+    tplRow.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    firstWin.querySelector("#mode-toggle-button").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    // 1. Add acme::badge block inside the template targeting acme::card.
+    const addBadgeBtn = firstWin.querySelector('[data-display-add-block="acme::badge"]');
+    assert.equal(Boolean(addBadgeBtn), true, "Add block bar must offer target_entity-only acme::badge");
+    addBadgeBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    // 2. Inline-edit acme::badge field and commit via Done button.
+    const badgeInput = firstWin.querySelector(".block-card-editing input, .block-card-editing textarea");
+    assert.equal(Boolean(badgeInput), true, "acme::badge must open an inline schema form editor");
+    badgeInput.value = "in_review";
+    badgeInput.dispatchEvent({ type: "input" });
+    firstWin.querySelector(".inline-editor-footer .btn-primary").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const afterAdd = await transport.getEntity(createdTpl.file.entity.id);
+    assert.equal(afterAdd.file.entity.blocks.length, 1);
+    assert.equal(afterAdd.file.entity.blocks[0].directive, "acme::badge");
+    assert.equal(getBlockFieldString(afterAdd.file.entity.blocks[0], "status", ""), "in_review");
+
+    // 3. Rendered resting card must NOT be marked unsupported and must expose Edit block, Copy block, and Paste block below!
+    const badgeCard = firstWin.querySelector(`[data-block-id="${afterAdd.file.entity.blocks[0].id}"]`);
+    assert.equal(Boolean(badgeCard), true);
+    assert.equal(
+        badgeCard.classList.contains("block-card-unsupported"),
+        false,
+        "target_entity-only plugin block inside matching template must not render as unsupported"
+    );
+
+    const findMenuItem = (label) =>
+        Array.from(documentObject.querySelectorAll(".context-menu-item")).find(
+            (item) => (item.querySelector(".context-menu-label, .context-menu-item-label")?.textContent ?? item.textContent ?? "").trim() === label
+        ) ?? null;
+
+    badgeCard.dispatchEvent({ clientX: 80, clientY: 90, type: "contextmenu" });
+    await flushMicrotasks();
+    assert.equal(Boolean(findMenuItem("Edit block")), true, "Context menu must expose Edit block");
+    const copyItem = findMenuItem("Copy block");
+    assert.equal(Boolean(copyItem), true);
+    copyItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    // 4. Paste copied acme::badge block back into the template!
+    badgeCard.dispatchEvent({ clientX: 80, clientY: 110, type: "contextmenu" });
+    await flushMicrotasks();
+    const pasteBelowItem = findMenuItem("Paste block below");
+    assert.equal(Boolean(pasteBelowItem), true);
+    pasteBelowItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const afterPaste = await transport.getEntity(createdTpl.file.entity.id);
+    assert.equal(
+        afterPaste.file.entity.blocks.length,
+        2,
+        "Pasting target_entity-only plugin block inside matching template must succeed"
+    );
+    assert.equal(afterPaste.file.entity.blocks[1].directive, "acme::badge");
+    assert.equal(getBlockFieldString(afterPaste.file.entity.blocks[1], "status", ""), "in_review");
+    assert.notEqual(afterPaste.file.entity.blocks[0].id, afterPaste.file.entity.blocks[1].id);
 });

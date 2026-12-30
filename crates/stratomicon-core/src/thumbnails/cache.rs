@@ -8,22 +8,26 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_library::{
-    is_valid_sha256_hex, sanitize_png_thumbnail, SanitizedPng, ThumbnailBucket,
+    crc32_ieee, is_valid_sha256_hex, SanitizedPng, ThumbnailBucket, MAX_THUMBNAIL_BYTES,
+    MAX_THUMBNAIL_OUTPUT_EDGE_PX,
 };
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
-    write_bytes_atomically,
+    ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
+    read_regular_file_bounded_bytes, strip_path_prefix_with_case, write_bytes_atomically,
 };
 
 use super::types::{ThumbnailCacheStats, ThumbnailClearReport, ThumbnailDomain};
+
+/// Number of cache writes between forced disk-quota reconciliation walks when below quota.
+const EVICTION_RECONCILE_CADENCE: u64 = 64;
 
 /// Maximum concurrent thumbnail generation jobs permitted on Android.
 #[cfg(target_os = "android")]
@@ -32,6 +36,20 @@ const MAX_CONCURRENT_THUMBNAIL_JOBS: usize = 2;
 /// Maximum concurrent thumbnail generation jobs permitted on desktop.
 #[cfg(not(target_os = "android"))]
 const MAX_CONCURRENT_THUMBNAIL_JOBS: usize = 4;
+
+/// Minimum byte length of a valid PNG containing signature, 13-byte `IHDR`, and 0-byte `IEND`.
+const MIN_CACHED_PNG_BYTES: usize = 8 + 25 + 12;
+
+/// Canonical 12-byte terminating PNG `IEND` chunk (length `0`, type `IEND`, IEEE CRC32).
+const PNG_IEND_CHUNK: [u8; 12] = [
+    0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Canonical 8-byte `IHDR` chunk prefix (length `13`, type `IHDR`).
+const PNG_IHDR_PREFIX: [u8; 8] = [0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R'];
+
+/// Canonical 8-byte PNG file signature.
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// Relative subdirectory inside the cache root holding short-lived staging output PNGs.
 const STAGING_SUBDIRECTORY: &str = ".tmp";
@@ -45,6 +63,121 @@ const VAULT_PARTITION_SUBDIRECTORY: &str = "vault";
 /// Monotonic sequence counter for collision-free staging filenames.
 static STAGING_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Lock-free approximate byte counter paired with an eviction mutex so routine cache writes avoid
+/// full-directory LRU scans unless crossing quota or reaching [`EVICTION_RECONCILE_CADENCE`].
+pub(crate) struct CacheQuotaTracker {
+    approx_bytes: AtomicU64,
+    eviction_lock: Mutex<()>,
+    #[cfg(test)]
+    eviction_walks: AtomicU64,
+    initialized: AtomicBool,
+    writes_since_reconcile: AtomicU64,
+}
+
+impl CacheQuotaTracker {
+    /// Creates an uninitialized cache quota tracker that reconciles on its first bounded write.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self {
+            approx_bytes: AtomicU64::new(0),
+            eviction_lock: Mutex::new(()),
+            #[cfg(test)]
+            eviction_walks: AtomicU64::new(0),
+            initialized: AtomicBool::new(false),
+            writes_since_reconcile: AtomicU64::new(0),
+        }
+    }
+
+    /// Reconciles exact disk usage and evicts oldest entries under `eviction_lock` only when
+    /// uninitialized, crossing `max_cache_bytes`, or reaching [`EVICTION_RECONCILE_CADENCE`].
+    pub(crate) fn maybe_evict_after_write(
+        &self,
+        cache_root: &Path,
+        max_cache_bytes: u64,
+        written_bytes: u64,
+        protect_path: &Path,
+    ) {
+        let approx = self
+            .approx_bytes
+            .fetch_add(written_bytes, Ordering::AcqRel)
+            .saturating_add(written_bytes);
+        let writes = self
+            .writes_since_reconcile
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if max_cache_bytes == 0 {
+            return;
+        }
+        if self.initialized.load(Ordering::Acquire)
+            && approx <= max_cache_bytes
+            && writes < EVICTION_RECONCILE_CADENCE
+        {
+            return;
+        }
+
+        let _eviction_guard = self
+            .eviction_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..2 {
+            let current_approx = self.approx_bytes.load(Ordering::Acquire);
+            let current_writes = self.writes_since_reconcile.load(Ordering::Acquire);
+            if self.initialized.load(Ordering::Acquire)
+                && current_approx <= max_cache_bytes
+                && current_writes < EVICTION_RECONCILE_CADENCE
+            {
+                break;
+            }
+            let before_walk = self.approx_bytes.load(Ordering::Acquire);
+            #[cfg(test)]
+            self.eviction_walks.fetch_add(1, Ordering::Relaxed);
+            let remaining_bytes =
+                evict_lru_if_over_quota(cache_root, max_cache_bytes, protect_path);
+            let after_walk = self.approx_bytes.load(Ordering::Acquire);
+            let concurrent_delta = after_walk.saturating_sub(before_walk);
+            let next_approx = remaining_bytes.saturating_add(concurrent_delta);
+            self.approx_bytes.store(next_approx, Ordering::Release);
+            self.writes_since_reconcile.store(0, Ordering::Release);
+            self.initialized.store(true, Ordering::Release);
+            if next_approx <= max_cache_bytes || concurrent_delta == 0 {
+                break;
+            }
+        }
+    }
+
+    /// Marks the cache empty after a full cache clear.
+    pub(crate) fn record_clear_all(&self) {
+        self.approx_bytes.store(0, Ordering::Release);
+        self.writes_since_reconcile.store(0, Ordering::Release);
+        self.initialized.store(true, Ordering::Release);
+    }
+
+    /// Subtracts `removed_bytes` from the approximate byte counter with saturation at zero.
+    pub(crate) fn record_removed_bytes(&self, removed_bytes: u64) {
+        if removed_bytes == 0 {
+            return;
+        }
+        let _ = self
+            .approx_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some(current.saturating_sub(removed_bytes))
+            });
+    }
+
+    /// Resets cached accounting when the configured cache root directory changes.
+    pub(crate) fn reset(&self) {
+        self.initialized.store(false, Ordering::Release);
+        self.approx_bytes.store(0, Ordering::Release);
+        self.writes_since_reconcile.store(0, Ordering::Release);
+    }
+
+    /// Returns the number of full LRU directory walks executed (unit tests only).
+    #[cfg(test)]
+    fn eviction_walk_count(&self) -> u64 {
+        self.eviction_walks.load(Ordering::Relaxed)
+    }
+}
+
 /// RAII staging file path under `<cache_root>/.tmp/` that deletes itself on drop.
 pub(crate) struct StagingFileGuard {
     path: PathBuf,
@@ -57,9 +190,12 @@ impl StagingFileGuard {
     ///
     /// Returns [`CoreError`] when staging directory creation or symlink validation fails.
     pub(crate) fn allocate(cache_root: &Path) -> Result<Self, CoreError> {
-        ensure_safe_directory(cache_root)?;
+        ensure_cache_root_directory(cache_root)?;
         let tmp_dir = cache_root.join(STAGING_SUBDIRECTORY);
-        ensure_safe_directory(&tmp_dir)?;
+        ensure_non_symlink_directory(
+            &tmp_dir,
+            "thumbnail cache staging directory must not be a symlink",
+        )?;
         let sequence = STAGING_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let path = tmp_dir.join(format!("thumb-{pid}-{sequence}.png"));
@@ -262,8 +398,16 @@ struct CachedDiskFile {
 /// # Errors
 ///
 /// Returns [`CoreError`] if directory inspection fails on an existing symlinked root.
-pub(crate) fn clear_all_cache(cache_root: &Path) -> Result<ThumbnailClearReport, CoreError> {
+pub(crate) fn clear_all_cache(
+    cache_root: &Path,
+    quota_tracker: &CacheQuotaTracker,
+) -> Result<ThumbnailClearReport, CoreError> {
+    let _eviction_guard = quota_tracker
+        .eviction_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if !cache_root.exists() {
+        quota_tracker.record_clear_all();
         return Ok(ThumbnailClearReport::default());
     }
     ensure_dir_not_symlinked(cache_root, "thumbnail cache root must not be a symlink")?;
@@ -271,17 +415,27 @@ pub(crate) fn clear_all_cache(cache_root: &Path) -> Result<ThumbnailClearReport,
     remove_partition_files(&cache_root.join(VAULT_PARTITION_SUBDIRECTORY), &mut report);
     remove_partition_files(&cache_root.join(SYSTEM_PARTITION_SUBDIRECTORY), &mut report);
     remove_partition_files(&cache_root.join(STAGING_SUBDIRECTORY), &mut report);
+    quota_tracker.record_clear_all();
     Ok(report)
 }
 
 /// Removes all cached thumbnails belonging strictly to `vault_id`.
-pub(crate) fn clear_vault_cache(cache_root: &Path, vault_id: &str) -> ThumbnailClearReport {
+pub(crate) fn clear_vault_cache(
+    cache_root: &Path,
+    vault_id: &str,
+    quota_tracker: &CacheQuotaTracker,
+) -> ThumbnailClearReport {
+    let _eviction_guard = quota_tracker
+        .eviction_lock
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut report = ThumbnailClearReport::default();
     if !is_safe_partition_segment(vault_id) || !cache_root.exists() {
         return report;
     }
     let vault_dir = cache_root.join(VAULT_PARTITION_SUBDIRECTORY).join(vault_id);
     remove_partition_files(&vault_dir, &mut report);
+    quota_tracker.record_removed_bytes(report.removed_bytes);
     report
 }
 
@@ -320,8 +474,8 @@ pub(crate) fn collect_cache_stats(cache_root: &Path, max_cache_bytes: u64) -> Th
     stats
 }
 
-/// Reads and re-verifies a cached sanitized PNG thumbnail from disk, returning `None` on miss
-/// or deleting any corrupted/tampered entry cleanly.
+/// Reads and lightly validates a cached PNG thumbnail from disk, verifying ancestor non-symlink
+/// containment and deleting only confirmed corrupt or oversized regular cache files.
 #[must_use]
 pub(crate) fn read_cached_png(
     cache_root: &Path,
@@ -330,26 +484,34 @@ pub(crate) fn read_cached_png(
     cache_key: &str,
 ) -> Option<SanitizedPng> {
     let path = resolve_cache_file_path(cache_root, domain, bucket, cache_key)?;
-    let bytes = match read_regular_file_bounded_bytes(&path, bucket.max_output_bytes(), |_, _| {
+    if !verify_safe_cache_ancestors(cache_root, &path) {
+        return None;
+    }
+    let max_bytes = bucket.max_output_bytes();
+    let bytes = match read_regular_file_bounded_bytes(&path, max_bytes, |_, _| {
         CoreError::ThumbnailInvalidOutput
     }) {
         Ok(data) => data,
-        Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => return None,
-        Err(_) => {
-            let _ = fs::remove_file(&path);
+        Err(CoreError::ThumbnailInvalidOutput) => {
+            remove_regular_cache_file(&path);
             return None;
         }
+        Err(_) => return None,
     };
-    if let Ok(valid) = sanitize_png_thumbnail(&bytes, bucket.max_output_bytes()) {
-        Some(valid)
+    if let Some((width, height)) = validate_cached_png_header(&bytes, max_bytes) {
+        Some(SanitizedPng {
+            bytes,
+            height,
+            width,
+        })
     } else {
-        let _ = fs::remove_file(&path);
+        remove_regular_cache_file(&path);
         None
     }
 }
 
-/// Atomically writes validated PNG bytes into the segregated disk cache and evicts oldest entries
-/// if cumulative cache size exceeds `max_cache_bytes`.
+/// Atomically writes validated PNG bytes into the segregated disk cache and triggers bounded LRU
+/// eviction via `quota_tracker` only when crossing `max_cache_bytes` or reconcile cadence.
 ///
 /// # Errors
 ///
@@ -361,11 +523,12 @@ pub(crate) fn write_cached_png(
     cache_key: &str,
     png_bytes: &[u8],
     max_cache_bytes: u64,
+    quota_tracker: &CacheQuotaTracker,
 ) -> Result<(), CoreError> {
     let Some(target_path) = resolve_cache_file_path(cache_root, domain, bucket, cache_key) else {
         return Err(CoreError::ThumbnailInvalidOutput);
     };
-    ensure_safe_directory(cache_root)?;
+    ensure_cache_root_directory(cache_root)?;
     if let Some(parent) = target_path.parent() {
         ensure_safe_ancestor_chain(cache_root, parent)?;
     }
@@ -377,11 +540,13 @@ pub(crate) fn write_cached_png(
         true,
         CoreError::ThumbnailInvalidOutput,
     )?;
-    evict_lru_if_over_quota(cache_root, max_cache_bytes, &target_path);
+    let written_bytes = u64::try_from(png_bytes.len()).unwrap_or(u64::MAX);
+    quota_tracker.maybe_evict_after_write(cache_root, max_cache_bytes, written_bytes, &target_path);
     Ok(())
 }
 
-/// Collects regular non-symlink `.png` files recursively beneath `root` without following symlinks.
+/// Collects regular non-symlink `.png` files recursively beneath `root` without following symlinks
+/// or Windows reparse points.
 fn collect_png_files(root: &Path, output: &mut Vec<CachedDiskFile>) {
     if !root.exists() || path_is_symlink(root) {
         return;
@@ -396,7 +561,7 @@ fn collect_png_files(root: &Path, output: &mut Vec<CachedDiskFile>) {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -422,21 +587,18 @@ fn collect_png_files(root: &Path, output: &mut Vec<CachedDiskFile>) {
     }
 }
 
-/// Creates `directory` if absent and verifies it is a real non-symlinked directory.
-fn ensure_safe_directory(directory: &Path) -> Result<(), CoreError> {
-    if directory.exists() {
-        ensure_dir_not_symlinked(directory, "thumbnail cache directory must not be a symlink")?;
-        if !directory.is_dir() {
-            return Err(CoreError::Io(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "thumbnail cache path is not a directory",
-            )));
+/// Creates missing parent directories of `cache_root` and verifies `cache_root` is a real
+/// non-symlink, non-reparse-point directory.
+fn ensure_cache_root_directory(cache_root: &Path) -> Result<(), CoreError> {
+    if let Some(parent) = cache_root
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
         }
-        return Ok(());
     }
-    fs::create_dir_all(directory)?;
-    ensure_dir_not_symlinked(directory, "thumbnail cache directory must not be a symlink")?;
-    Ok(())
+    ensure_non_symlink_directory(cache_root, "thumbnail cache root must not be a symlink")
 }
 
 /// Creates and symlink-verifies every directory segment from `base` down to `target`.
@@ -450,16 +612,14 @@ fn ensure_safe_ancestor_chain(base: &Path, target: &Path) -> Result<(), CoreErro
     let mut current = base.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
-        ensure_safe_directory(&current)?;
+        ensure_non_symlink_directory(&current, "thumbnail cache directory must not be a symlink")?;
     }
     Ok(())
 }
 
-/// Evicts oldest cached PNGs across both partitions when cumulative bytes exceed `max_cache_bytes`.
-fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path: &Path) {
-    if max_cache_bytes == 0 {
-        return;
-    }
+/// Evicts oldest cached PNGs across both partitions when cumulative bytes exceed `max_cache_bytes`,
+/// returning the remaining cumulative byte total on disk.
+fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path: &Path) -> u64 {
     let mut entries = Vec::new();
     collect_png_files(&cache_root.join(VAULT_PARTITION_SUBDIRECTORY), &mut entries);
     collect_png_files(
@@ -469,8 +629,8 @@ fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path
     let mut total_bytes: u64 = entries
         .iter()
         .fold(0_u64, |acc, item| acc.saturating_add(item.size_bytes));
-    if total_bytes <= max_cache_bytes {
-        return;
+    if max_cache_bytes == 0 || total_bytes <= max_cache_bytes {
+        return total_bytes;
     }
 
     let target_bytes = max_cache_bytes.saturating_mul(9) / 10;
@@ -486,6 +646,7 @@ fn evict_lru_if_over_quota(cache_root: &Path, max_cache_bytes: u64, protect_path
             total_bytes = total_bytes.saturating_sub(entry.size_bytes);
         }
     }
+    total_bytes
 }
 
 /// Returns true when `segment` is a safe single alphanumeric/hyphen/underscore directory name.
@@ -518,7 +679,7 @@ fn remove_partition_files(partition_dir: &Path, report: &mut ThumbnailClearRepor
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -532,6 +693,15 @@ fn remove_partition_files(partition_dir: &Path, report: &mut ThumbnailClearRepor
     }
     for dir in dirs_to_prune.into_iter().rev() {
         let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Removes `path` only after confirming it is a regular non-symlink file.
+fn remove_regular_cache_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -560,6 +730,133 @@ fn resolve_cache_file_path(
         }
     };
     Some(bucket_dir.join(format!("{cache_key}.png")))
+}
+
+/// Lightly validates PNG signature, `IHDR` header/CRC/dimensions, and trailing `IEND` on cached
+/// PNG bytes without re-serializing chunks or re-hashing `IDAT` payloads.
+fn validate_cached_png_header(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32)> {
+    let effective_limit = max_bytes.min(MAX_THUMBNAIL_BYTES);
+    if bytes.len() < MIN_CACHED_PNG_BYTES || bytes.len() > effective_limit {
+        return None;
+    }
+    if bytes.get(..8)? != PNG_SIGNATURE {
+        return None;
+    }
+    if bytes.get(8..16)? != PNG_IHDR_PREFIX {
+        return None;
+    }
+    let ihdr_crc_slice = bytes.get(29..33)?;
+    let expected_crc = u32::from_be_bytes([
+        ihdr_crc_slice[0],
+        ihdr_crc_slice[1],
+        ihdr_crc_slice[2],
+        ihdr_crc_slice[3],
+    ]);
+    if crc32_ieee(bytes.get(12..29)?) != expected_crc {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0
+        || height == 0
+        || width > MAX_THUMBNAIL_OUTPUT_EDGE_PX
+        || height > MAX_THUMBNAIL_OUTPUT_EDGE_PX
+    {
+        return None;
+    }
+    let bit_depth = bytes[24];
+    let color_type = bytes[25];
+    let compression = bytes[26];
+    let filter = bytes[27];
+    let interlace = bytes[28];
+    if compression != 0 || filter != 0 || !matches!(interlace, 0 | 1) {
+        return None;
+    }
+    let valid_depth = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        2 | 4 | 6 => matches!(bit_depth, 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => false,
+    };
+    if !valid_depth {
+        return None;
+    }
+    let tail_start = bytes.len().checked_sub(PNG_IEND_CHUNK.len())?;
+    if bytes.get(tail_start..)? != PNG_IEND_CHUNK {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Returns `true` when `actual` and `expected` contain the exact same sequence of
+/// [`Component::Normal`] segments (case-insensitively on Windows).
+fn relative_normal_components_match(
+    actual: &Path,
+    expected: &Path,
+    case_insensitive: bool,
+) -> bool {
+    let mut actual_iter = actual.components();
+    let mut expected_iter = expected.components();
+    loop {
+        match (actual_iter.next(), expected_iter.next()) {
+            (None, None) => return true,
+            (Some(Component::Normal(left)), Some(Component::Normal(right))) => {
+                let matched = if case_insensitive {
+                    left.to_str().zip(right.to_str()).is_some_and(|(a, b)| {
+                        a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
+                    })
+                } else {
+                    left == right
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Verifies `cache_root` and every directory ancestor of `target_path` are real non-symlink
+/// directories canonically contained at the exact expected relative location inside `cache_root`.
+fn verify_safe_cache_ancestors(cache_root: &Path, target_path: &Path) -> bool {
+    let Ok(root_meta) = fs::symlink_metadata(cache_root) else {
+        return false;
+    };
+    if is_symlink_or_reparse_point(&root_meta) || !root_meta.file_type().is_dir() {
+        return false;
+    }
+    let Some(parent) = target_path.parent() else {
+        return false;
+    };
+    let Ok(relative) = parent.strip_prefix(cache_root) else {
+        return false;
+    };
+    let mut current = cache_root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return false;
+        };
+        current.push(segment);
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    let Ok(canonical_root) = fs::canonicalize(cache_root) else {
+        return false;
+    };
+    let Ok(canonical_parent) = fs::canonicalize(&current) else {
+        return false;
+    };
+    let Some(canonical_relative) =
+        strip_path_prefix_with_case(&canonical_parent, &canonical_root, cfg!(windows))
+    else {
+        return false;
+    };
+    relative_normal_components_match(&canonical_relative, relative, cfg!(windows))
 }
 
 /// Converts a file's `SystemTime` modified timestamp to `(unix_secs, unix_nanos)`.
@@ -601,6 +898,7 @@ mod tests {
     #[test]
     fn cache_segregates_vault_and_system_partitions_and_evicts_lru_over_quota() {
         let cache_root = unique_cache_dir("lru");
+        let tracker = CacheQuotaTracker::new();
         let png = valid_png_bytes();
         let key_one = "a".repeat(64);
         let key_two = "b".repeat(64);
@@ -616,8 +914,14 @@ mod tests {
             &key_one,
             &png,
             10_000,
+            &tracker,
         )
         .expect("write first entry");
+        assert_eq!(
+            tracker.eviction_walk_count(),
+            1,
+            "first write initializes quota tracking via one walk"
+        );
         thread::sleep(Duration::from_millis(15));
         write_cached_png(
             &cache_root,
@@ -626,8 +930,14 @@ mod tests {
             &key_sys,
             &png,
             10_000,
+            &tracker,
         )
         .expect("write system entry");
+        assert_eq!(
+            tracker.eviction_walk_count(),
+            1,
+            "below-quota write must skip redundant LRU directory walk"
+        );
 
         let stats_before = collect_cache_stats(&cache_root, 10_000);
         assert_eq!(stats_before.vault_entries, 1);
@@ -648,8 +958,14 @@ mod tests {
             &key_two,
             &png,
             tight_quota,
+            &tracker,
         )
         .expect("write third entry triggering lru eviction");
+        assert_eq!(
+            tracker.eviction_walk_count(),
+            2,
+            "crossing quota must trigger an LRU eviction walk"
+        );
 
         assert!(
             read_cached_png(&cache_root, &vault_domain, ThumbnailBucket::Sm, &key_one).is_none(),
@@ -661,7 +977,7 @@ mod tests {
         );
 
         // Vault-scoped clear must not touch system partition.
-        let cleared = clear_vault_cache(&cache_root, "vault-one");
+        let cleared = clear_vault_cache(&cache_root, "vault-one", &tracker);
         assert_eq!(cleared.removed_entries, 1);
         assert!(
             read_cached_png(
@@ -674,7 +990,7 @@ mod tests {
             "system partition must remain intact after vault clear"
         );
 
-        let cleared_all = clear_all_cache(&cache_root).expect("clear all cache");
+        let cleared_all = clear_all_cache(&cache_root, &tracker).expect("clear all cache");
         assert_eq!(cleared_all.removed_entries, 1);
         let _ = fs::remove_dir_all(cache_root);
     }
@@ -692,5 +1008,153 @@ mod tests {
         assert!(read_cached_png(&cache_root, &domain, ThumbnailBucket::Sm, &key).is_none());
         assert!(!path.exists(), "corrupt cache entry must be removed");
         let _ = fs::remove_dir_all(cache_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_skips_symlinks_on_collect_clear_and_rejects_symlinked_ancestors_without_unlinking() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_cache_dir("symlink-skip");
+        let cache_root = base.join("cache");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("create outside");
+        let outside_png = outside.join("external.png");
+        let png = valid_png_bytes();
+        fs::write(&outside_png, &png).expect("write outside png");
+
+        let tracker = CacheQuotaTracker::new();
+        let sys_sm = cache_root.join("system").join("sm");
+        fs::create_dir_all(&sys_sm).expect("create system/sm");
+        let key = "e".repeat(64);
+        let linked_entry = sys_sm.join(format!("{key}.png"));
+        symlink(&outside_png, &linked_entry).expect("symlink cached png");
+        let linked_dir = cache_root.join("system").join("escaped");
+        symlink(&outside, &linked_dir).expect("symlink cached subdir");
+
+        // collect_cache_stats must skip both symlinked file and symlinked dir.
+        let stats = collect_cache_stats(&cache_root, 10_000);
+        assert_eq!(stats.total_entries, 0);
+
+        // read_cached_png must miss on symlinked entry without unlinking it or external target.
+        assert!(read_cached_png(
+            &cache_root,
+            &ThumbnailDomain::System,
+            ThumbnailBucket::Sm,
+            &key
+        )
+        .is_none());
+        assert!(
+            fs::symlink_metadata(&linked_entry).is_ok(),
+            "symlinked cache entry must not be unlinked on read miss"
+        );
+        assert!(outside_png.exists(), "external file must stay intact");
+
+        // Symlinked ancestor directory must also reject reads without unlinking external target.
+        let vault_domain = ThumbnailDomain::Vault {
+            vault_id: "linked-vault".to_owned(),
+        };
+        let vault_parent = cache_root.join("vault");
+        fs::create_dir_all(&vault_parent).expect("create vault partition");
+        symlink(&outside, vault_parent.join("linked-vault")).expect("symlink vault dir");
+        fs::create_dir_all(outside.join("sm")).expect("create outside sm");
+        let escaped_key = "f".repeat(64);
+        let escaped_png = outside.join("sm").join(format!("{escaped_key}.png"));
+        fs::write(&escaped_png, b"corrupt-outside").expect("write outside corrupt file");
+        assert!(read_cached_png(
+            &cache_root,
+            &vault_domain,
+            ThumbnailBucket::Sm,
+            &escaped_key
+        )
+        .is_none());
+        assert!(
+            escaped_png.exists(),
+            "read_cached_png must not unlink files reached via symlinked ancestor"
+        );
+
+        // clear_all_cache must skip symlinks and preserve external files.
+        let report = clear_all_cache(&cache_root, &tracker).expect("clear all");
+        assert_eq!(report.removed_entries, 0);
+        assert!(outside_png.exists());
+        assert!(escaped_png.exists());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn concurrent_cache_writes_enforce_disk_quota_via_eviction_lock() {
+        let cache_root = Arc::new(unique_cache_dir("concurrent-quota"));
+        let tracker = Arc::new(CacheQuotaTracker::new());
+        let png = Arc::new(valid_png_bytes());
+        let single_size = u64::try_from(png.len()).unwrap_or(1);
+        let max_quota = single_size.saturating_mul(4);
+
+        let mut handles = Vec::new();
+        for worker in 0..4_u64 {
+            let root = Arc::clone(&cache_root);
+            let shared_tracker = Arc::clone(&tracker);
+            let bytes = Arc::clone(&png);
+            handles.push(thread::spawn(move || {
+                for item in 0..8_u64 {
+                    let key = format!("{:064x}", worker * 100 + item + 1);
+                    write_cached_png(
+                        &root,
+                        &ThumbnailDomain::System,
+                        ThumbnailBucket::Sm,
+                        &key,
+                        &bytes,
+                        max_quota,
+                        &shared_tracker,
+                    )
+                    .expect("concurrent cache write");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("join writer thread");
+        }
+
+        let stats = collect_cache_stats(&cache_root, max_quota);
+        assert!(
+            stats.total_bytes <= max_quota,
+            "concurrent writes must keep disk usage ({}) within quota ({max_quota})",
+            stats.total_bytes
+        );
+        assert!(
+            stats.total_entries >= 1,
+            "at least one cached thumbnail must remain after eviction"
+        );
+        let _ = fs::remove_dir_all(cache_root.as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_safe_cache_ancestors_rejects_cross_partition_internal_symlink_redirect() {
+        use std::os::unix::fs::symlink;
+
+        let cache_root = unique_cache_dir("cross-partition-ancestor");
+        let system_sm = cache_root.join("system").join("sm");
+        let vault_parent = cache_root.join("vault").join("4vAuLt0001");
+        fs::create_dir_all(&system_sm).expect("create system sm dir");
+        fs::create_dir_all(&vault_parent).expect("create vault partition dir");
+
+        let linked_bucket = vault_parent.join("sm");
+        symlink(&system_sm, &linked_bucket).expect("symlink vault bucket to system bucket");
+        let target = linked_bucket.join("a".repeat(64) + ".png");
+        assert!(
+            !verify_safe_cache_ancestors(&cache_root, &target),
+            "internal cross-partition symlink must be rejected by verify_safe_cache_ancestors"
+        );
+        assert!(
+            !relative_normal_components_match(
+                Path::new("system/sm"),
+                Path::new("vault/4vAuLt0001/sm"),
+                false,
+            ),
+            "mismatched canonical relative path must fail exact component parity"
+        );
+
+        let _ = fs::remove_dir_all(cache_root.as_path());
     }
 }

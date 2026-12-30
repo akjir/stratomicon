@@ -1439,3 +1439,225 @@ test("loadUiPlugins prefetches eligible Core ES modules concurrently while activ
         "Core plugins must still activate in strict topological order despite out-of-order concurrent module resolution"
     );
 });
+
+test("regression: plugin_api deep-freezes getVaultSnapshot, revokes disabled optional Core handler clipboard, and isolates external clipboard calls", async () => {
+    const doc = createMockDocumentFromIndexHtml();
+    const optionalCoreHandler = {
+        active: true,
+        blockHandlers: [
+            { appliesTo: ["document"], directive: "app-images::image", priority: 100, tagName: "x-opt-img-block" },
+        ],
+        enabled: true,
+        id: "app-images",
+        name: "Images",
+        origin: "core",
+        permissions: ["clipboard:read", "clipboard:write"],
+        required: false,
+        status: "active",
+        ui: { entry: "ui/images.js", styles: null, tagName: null },
+    };
+    const corePlugin = {
+        active: true,
+        enabled: true,
+        id: "app-docs",
+        name: "Docs",
+        origin: "core",
+        permissions: ["clipboard:read", "clipboard:write", "file:read"],
+        required: true,
+        status: "active",
+    };
+    const extPlugin = {
+        active: true,
+        approvedHostPermissions: ["clipboard:read", "clipboard:write"],
+        enabled: true,
+        id: "ext-alpha",
+        name: "Ext Alpha",
+        origin: "external",
+        permissions: ["clipboard:read", "clipboard:write", "file:read"],
+        required: false,
+        status: "active",
+    };
+
+    const state = {
+        activeVaultEpoch: 1,
+        disposed: false,
+        pluginDescriptors: new Map([
+            [corePlugin.id, corePlugin],
+            [extPlugin.id, extPlugin],
+            [optionalCoreHandler.id, optionalCoreHandler],
+        ]),
+        theme: "dark",
+        transport: {
+            kind: "http",
+            resolvePluginAssetUrl: (pluginId, assetPath) => `mock-plugin://${pluginId}/${assetPath}`,
+        },
+        vaultSnapshot: {
+            entities: [{ entityId: "ent1", tags: ["alpha"], title: "Alpha" }],
+            files: [{ relativePath: "notes/alpha.nom", sizeBytes: 12 }],
+            folders: ["notes"],
+            stats: { blockCount: 2, entityCount: 1 },
+            vaultPath: "/tmp/vault-deep",
+        },
+    };
+
+    const capturedClipboardCalls = [];
+    const mockClipboardController = {
+        clear: () => true,
+        consumeCut: () => true,
+        dispatchPasteToFocusedWindow: async (ctx, callerOpts) => {
+            capturedClipboardCalls.push({ callerOpts, ctx, method: "paste" });
+            return { accepted: true, consumeCut: false, effect: "copy", message: null };
+        },
+        executeAction: async (actionId, ctx, callerOpts) => {
+            capturedClipboardCalls.push({ actionId, callerOpts, ctx, method: "executeAction" });
+            return { accepted: false, consumeCut: false, effect: "none", message: null };
+        },
+        getInfo: () => ({
+            createdAtMs: 1,
+            effect: "copy",
+            hasContent: true,
+            hints: {},
+            id: "clip-1",
+            itemCount: 1,
+            preview: { count: 1, icon: null, label: "Clip" },
+            revision: 1,
+            sourceOrigin: "internal",
+            sourcePluginId: "app-docs",
+            sourceWindowId: "win-1",
+            types: ["text/plain"],
+        }),
+        read: async () => ({ id: "clip-1", text: "secret" }),
+        registerAction: () => () => {},
+        resolvePasteMenu: async (ctx, callerOpts) => {
+            capturedClipboardCalls.push({ callerOpts, ctx, method: "resolvePasteMenu" });
+            return [];
+        },
+        resolvePasteMenuSync: (ctx, callerOpts) => {
+            capturedClipboardCalls.push({ callerOpts, ctx, method: "resolvePasteMenuSync" });
+            return [];
+        },
+        syncFromOs: async () => mockClipboardController.getInfo(),
+        write: async () => mockClipboardController.getInfo(),
+    };
+
+    let capturedHandlerClipboard = null;
+    if (!doc.customElements.get("x-opt-img-block")) {
+        class OptImgBlock extends doc.createElement("div").constructor {
+            setPluginContext(ctx) {
+                capturedHandlerClipboard = ctx.clipboard;
+            }
+        }
+        doc.customElements.define("x-opt-img-block", OptImgBlock);
+    }
+
+    const baseContext = {
+        clipboardController: mockClipboardController,
+        closeWindowById: async () => true,
+        commandRegistry: null,
+        contextMenu: { containsNode: () => false, isOpen: () => false, open() {} },
+        copyText: async () => true,
+        documentObject: doc,
+        emit() {},
+        focusWindowById: () => true,
+        getFocusedPluginId: () => extPlugin.id,
+        globalObject: { navigator: { userActivation: { isActive: true } } },
+        importPluginModule: async () => ({
+            registerNomComponents() {},
+        }),
+        isModalOpen: () => false,
+        notify() {},
+        on: () => () => {},
+        openEntity: () => false,
+        overlayController: null,
+        setTheme() {},
+        settingsController: { closeSettings() {}, openSettings() {}, registerPluginSection: () => () => {}, setFileHandlers() {} },
+        spawnWindowByType: () => null,
+        state,
+        toggleTheme() {},
+        triggerRebuildIndex: async () => null,
+        vaultController: { openQuickSwitcher() {} },
+        workspaceStore: {
+            getActiveWorkspace: () => ({ focusedWindowId: "win-1" }),
+            getAllWindows: () => [],
+            getWindow: () => null,
+            getWindowType: () => null,
+        },
+    };
+
+    const coreApi = createShellApiForPlugin(baseContext, corePlugin);
+    const extApi = createShellApiForPlugin(baseContext, extPlugin);
+
+    // 1. shell.getVaultSnapshot() deep-clones and freezes nested entities, files, folders, and stats.
+    const snap = extApi.getVaultSnapshot();
+    assert.ok(snap !== null);
+    assert.equal(Object.isFrozen(snap), true);
+    assert.equal(Object.isFrozen(snap.entities), true);
+    assert.equal(Object.isFrozen(snap.entities[0]), true);
+    assert.equal(Object.isFrozen(snap.entities[0].tags), true);
+    assert.equal(Object.isFrozen(snap.files), true);
+    assert.equal(Object.isFrozen(snap.files[0]), true);
+    assert.equal(Object.isFrozen(snap.folders), true);
+    assert.equal(Object.isFrozen(snap.stats), true);
+    assert.throws(() => {
+        snap.entities.push({ entityId: "evil", title: "Evil" });
+    });
+    assert.throws(() => {
+        snap.entities[0].title = "Tampered";
+    });
+    assert.throws(() => {
+        snap.files[0].relativePath = "evil.nom";
+    });
+    assert.throws(() => {
+        snap.folders.push("evil");
+    });
+    assert.throws(() => {
+        snap.stats.entityCount = 999;
+    });
+    assert.equal(state.vaultSnapshot.entities.length, 1);
+    assert.equal(state.vaultSnapshot.entities[0].title, "Alpha");
+    assert.equal(state.vaultSnapshot.stats.entityCount, 1);
+
+    // 2. External clipboard API forwards { callerIsCore: false, callerPluginId } to broker methods.
+    await extApi.clipboard.executeAction("app-docs:paste", { surface: "global" });
+    await extApi.clipboard.resolvePasteMenu({ surface: "global" });
+    extApi.clipboard.resolvePasteMenuSync({ surface: "global" });
+    await extApi.clipboard.paste({ surface: "global" });
+    assert.deepEqual(
+        capturedClipboardCalls.map((entry) => [entry.method, entry.callerOpts.callerIsCore, entry.callerOpts.callerPluginId]),
+        [
+            ["executeAction", false, "ext-alpha"],
+            ["resolvePasteMenu", false, "ext-alpha"],
+            ["resolvePasteMenuSync", false, "ext-alpha"],
+            ["paste", false, "ext-alpha"],
+        ]
+    );
+
+    // 3. Disabling optional Core handler immediately revokes its scoped handler clipboard handle.
+    const hostContainer = doc.createElement("div");
+    doc.body.appendChild(hostContainer);
+    const mounted = await coreApi.nomViews.mountBlockView(
+        hostContainer,
+        "document",
+        "app-images::image",
+        { vaultEpoch: 1 }
+    );
+    assert.ok(mounted !== null);
+    assert.ok(capturedHandlerClipboard !== null);
+    assert.equal(capturedHandlerClipboard.getInfo().hasContent, true);
+    assert.equal(await capturedHandlerClipboard.read() !== null, true);
+
+    // Disable optional Core plugin -> retained clipboard handle immediately becomes inert!
+    state.pluginDescriptors.set("app-images", {
+        ...optionalCoreHandler,
+        active: false,
+        enabled: false,
+        status: "disabled",
+    });
+    assert.equal(capturedHandlerClipboard.getInfo().hasContent, false);
+    assert.equal(capturedHandlerClipboard.clear(), false);
+    assert.equal(capturedHandlerClipboard.consumeCut("clip-1"), false);
+    assert.equal(await capturedHandlerClipboard.read(), null);
+    assert.equal(await capturedHandlerClipboard.write({ payload: "x", types: ["text/plain"] }), null);
+    assert.equal((await capturedHandlerClipboard.syncFromOs()).hasContent, false);
+    mounted.dispose();
+});

@@ -1242,6 +1242,7 @@ test("sanitizeIncomingEntityFile preserves and validates entity and block header
 
     const preserved = sanitizeIncomingEntityFile(baseFile, {
         entity: {
+            attributes: { fixed: "all" },
             blocks: baseFile.entity.blocks,
             directive: "document",
             fields: [],
@@ -1250,6 +1251,16 @@ test("sanitizeIncomingEntityFile preserves and validates entity and block header
     });
     assert.deepEqual(preserved?.entity.attributes, { fixed: "all" });
     assert.deepEqual(preserved?.entity.blocks[0].attributes, { fixed: "top" });
+
+    const clearedByOmission = sanitizeIncomingEntityFile(baseFile, {
+        entity: {
+            blocks: baseFile.entity.blocks,
+            directive: "document",
+            fields: [],
+            id: "8jKaCdOkD2",
+        },
+    });
+    assert.equal("attributes" in (clearedByOmission?.entity ?? {}), false);
 
     const cleared = sanitizeIncomingEntityFile(baseFile, {
         entity: {
@@ -1261,6 +1272,8 @@ test("sanitizeIncomingEntityFile preserves and validates entity and block header
         },
     });
     assert.equal("attributes" in (cleared?.entity ?? {}), false);
+    const clearedIdempotent = sanitizeIncomingEntityFile(baseFile, cleared);
+    assert.equal("attributes" in (clearedIdempotent?.entity ?? {}), false);
 
     const polluted = sanitizeIncomingEntityFile(baseFile, {
         entity: {

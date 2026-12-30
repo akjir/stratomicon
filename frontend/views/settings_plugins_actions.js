@@ -87,6 +87,10 @@ export function createSettingsPluginsActionsController(context) {
     const hostPermissionChains = new Map();
     /** @type {Map<string, number>} */
     const hostPermissionSequence = new Map();
+    /** @type {Set<string>} */
+    const inFlightEnableToggleIds = new Set();
+    /** @type {Set<string>} */
+    const inFlightWasmApprovalIds = new Set();
     let pluginsListGeneration = 0;
     let reloadingPlugins = false;
 
@@ -216,6 +220,8 @@ export function createSettingsPluginsActionsController(context) {
         formatError,
         getPluginsListGeneration,
         hostPermissionSequence,
+        inFlightEnableToggleIds,
+        inFlightWasmApprovalIds,
         nextPluginsListGeneration,
         onConfirmAction,
         onNotify,
@@ -572,30 +578,39 @@ async function runSerializedPolicyToggle(deps, policySpec, desired, requestSeque
  * @param {boolean} approved Desired approval flag.
  */
 async function runToggleExternalWasmApproval(deps, pluginId, approved) {
-    const { formatError, onConfirmAction, onNotify, onPluginsChanged, refreshPluginsList, state } =
-        deps;
+    const {
+        formatError,
+        inFlightWasmApprovalIds,
+        onConfirmAction,
+        onNotify,
+        onPluginsChanged,
+        refreshPluginsList,
+        state,
+    } = deps;
     if (
         state.disposed ||
+        inFlightWasmApprovalIds.has(pluginId) ||
         !state.transport ||
         typeof state.transport.setPluginWasmApproval !== "function"
     ) {
         return;
     }
-    if (approved && typeof onConfirmAction === "function") {
-        const plugin = findPluginById(state.plugins, pluginId);
-        const displayName = plugin?.name || pluginId;
-        const confirmed = await onConfirmAction({
-            body: `Approve compiled WebAssembly execution for ${displayName}? Its WASM module runs in an isolated sandbox with controlled host functions, but binary code cannot be audited as plain text. Approval is pinned to the current package SHA-256 hash.`,
-            cancelLabel: "Cancel",
-            confirmDanger: false,
-            confirmLabel: "Approve WASM",
-            title: `Approve WASM for ${displayName}?`,
-        });
-        if (!confirmed || state.disposed) {
-            return;
-        }
-    }
+    inFlightWasmApprovalIds.add(pluginId);
     try {
+        if (approved && typeof onConfirmAction === "function") {
+            const plugin = findPluginById(state.plugins, pluginId);
+            const displayName = plugin?.name || pluginId;
+            const confirmed = await onConfirmAction({
+                body: `Approve compiled WebAssembly execution for ${displayName}? Its WASM module runs in an isolated sandbox with controlled host functions, but binary code cannot be audited as plain text. Approval is pinned to the current package SHA-256 hash.`,
+                cancelLabel: "Cancel",
+                confirmDanger: false,
+                confirmLabel: "Approve WASM",
+                title: `Approve WASM for ${displayName}?`,
+            });
+            if (!confirmed || state.disposed) {
+                return;
+            }
+        }
         const updated = await state.transport.setPluginWasmApproval(pluginId, approved);
         if (state.disposed) {
             return;
@@ -615,6 +630,8 @@ async function runToggleExternalWasmApproval(deps, pluginId, approved) {
         if (!state.disposed) {
             onNotify(formatError(error), "error");
         }
+    } finally {
+        inFlightWasmApprovalIds.delete(pluginId);
     }
 }
 
@@ -625,36 +642,45 @@ async function runToggleExternalWasmApproval(deps, pluginId, approved) {
  * @param {boolean} enabled Desired enabled flag.
  */
 async function runTogglePluginEnabled(deps, pluginId, enabled) {
-    const { formatError, onConfirmAction, onNotify, onPluginsChanged, refreshPluginsList, state } =
-        deps;
+    const {
+        formatError,
+        inFlightEnableToggleIds,
+        onConfirmAction,
+        onNotify,
+        onPluginsChanged,
+        refreshPluginsList,
+        state,
+    } = deps;
     if (
         state.disposed ||
+        inFlightEnableToggleIds.has(pluginId) ||
         !state.transport ||
         typeof state.transport.setPluginEnabled !== "function"
     ) {
         return;
     }
-    if (enabled && typeof onConfirmAction === "function") {
-        const plugin = findPluginById(state.plugins, pluginId);
-        const trustProfile = plugin ? resolvePluginTrustProfile(plugin) : null;
-        if (
-            plugin?.origin === "external" &&
-            trustProfile?.executionModel === "isolated_iframe_context"
-        ) {
-            const displayName = plugin.name || pluginId;
-            const confirmed = await onConfirmAction({
-                body: `${displayName} is an external JavaScript UI plugin. It runs inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC with no direct access to the host DOM, session tokens, or Tauri IPC. It can still exercise its declared permissions and control content inside its own panel. Only enable plugins from sources you trust.`,
-                cancelLabel: "Cancel",
-                confirmDanger: false,
-                confirmLabel: "Enable plugin",
-                title: `Enable ${displayName}?`,
-            });
-            if (!confirmed || state.disposed) {
-                return;
+    inFlightEnableToggleIds.add(pluginId);
+    try {
+        if (enabled && typeof onConfirmAction === "function") {
+            const plugin = findPluginById(state.plugins, pluginId);
+            const trustProfile = plugin ? resolvePluginTrustProfile(plugin) : null;
+            if (
+                plugin?.origin === "external" &&
+                trustProfile?.executionModel === "isolated_iframe_context"
+            ) {
+                const displayName = plugin.name || pluginId;
+                const confirmed = await onConfirmAction({
+                    body: `${displayName} is an external JavaScript UI plugin. It runs inside a sandboxed iframe over permission-checked plugin-bridge/1 RPC with no direct access to the host DOM, session tokens, or Tauri IPC. It can still exercise its declared permissions and control content inside its own panel. Only enable plugins from sources you trust.`,
+                    cancelLabel: "Cancel",
+                    confirmDanger: false,
+                    confirmLabel: "Enable plugin",
+                    title: `Enable ${displayName}?`,
+                });
+                if (!confirmed || state.disposed) {
+                    return;
+                }
             }
         }
-    }
-    try {
         const updated = await state.transport.setPluginEnabled(pluginId, Boolean(enabled));
         if (state.disposed) {
             return;
@@ -678,5 +704,7 @@ async function runTogglePluginEnabled(deps, pluginId, enabled) {
         if (!state.disposed) {
             onNotify(formatError(error), "error");
         }
+    } finally {
+        inFlightEnableToggleIds.delete(pluginId);
     }
 }

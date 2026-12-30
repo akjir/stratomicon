@@ -26,6 +26,7 @@ import {
     createPluginBridgeRpcDispatcher,
     createSlidingWindowRateLimiter,
     extractValidRequestId,
+    inspectUntrustedPayloadBounds,
 } from "./iframe_rpc.js";
 import {
     SANDBOX_IFRAME_ATTRIBUTE,
@@ -55,12 +56,14 @@ import {
 } from "./thumbnails.js";
 
 const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
+const DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS = 500;
 const DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS = 15_000;
 const DEFAULT_CLIPBOARD_PROBE_TIMEOUT_MS = 250;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_TRANSFER_DROP_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSFER_OVER_TIMEOUT_MS = 250;
 export const DEFAULT_UNMOUNT_TIMEOUT_MS = 120;
+const MAX_CAPTURED_CLOSE_STATE_BYTES = 65_536;
 const MAX_PLUGIN_ERRORS_PER_SECOND = 20;
 const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
@@ -115,8 +118,15 @@ export function activateSandboxedExternalPlugin(
  * Creates, mounts, and wires one isolated `<iframe sandbox="allow-scripts">` hosting an external
  * plugin UI surface.
  * @param {HTMLElement} container Host DOM mount container.
- * @param {MountSandboxedPluginIframeOptions & { sharedCommandState?: { activeCount: number } | null }} options Mount configuration and host capabilities.
- * @returns {SandboxedIframeMountHandle}
+ * @param {MountSandboxedPluginIframeOptions & {
+ *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
+ *   sharedCommandState?: { activeCount: number } | null,
+ *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
+ *     setCaptureCloseStateActive?: (active: boolean) => void,
+ *     setCapturedCloseState?: (state: unknown) => void,
+ *   }) | null,
+ * }} options Mount configuration and host capabilities.
+ * @returns {SandboxedIframeMountHandle & { getCapturedCloseState: () => unknown, requestCaptureCloseState: (timeoutMs?: number) => Promise<unknown> }}
  */
 export function mountSandboxedPluginIframe(container, options) {
     const documentObject = options.documentObject ?? container.ownerDocument;
@@ -175,14 +185,20 @@ export function mountSandboxedPluginIframe(container, options) {
 
     let disposed = false;
     let hasBeforeCloseGuard = false;
+    let hasCaptureCloseStateHandler = false;
+    /** @type {unknown} */
+    let latestCapturedCloseState = null;
     let unmounting = false;
     let initialized = false;
     let sessionGeneration = 0;
     let nextBeforeCloseRequestId = 1;
+    let nextCaptureCloseStateRequestId = 1;
     let nextClipboardRequestId = 1;
     let nextTransferRequestId = 1;
     /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingBeforeCloseChecks = new Map();
+    /** @type {Map<number, { resolve: (captured: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingCaptureCloseStateChecks = new Map();
     /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingClipboardActionChecks = new Map();
     /** @type {Map<number, { fallback: unknown, resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
@@ -275,6 +291,14 @@ export function mountSandboxedPluginIframe(container, options) {
               }
             : null;
 
+    const sanitizeCapturedCloseState = (rawState) => {
+        if (rawState === undefined || rawState === null) {
+            return null;
+        }
+        const inspected = inspectUntrustedPayloadBounds(rawState, MAX_CAPTURED_CLOSE_STATE_BYTES);
+        return inspected.ok ? rawState : null;
+    };
+
     const resolvedWindowShellCallbacks = options.windowShellCallbacks
         ? {
               ...options.windowShellCallbacks,
@@ -282,10 +306,31 @@ export function mountSandboxedPluginIframe(container, options) {
                   hasBeforeCloseGuard = Boolean(active);
                   options.windowShellCallbacks?.setBeforeCloseGuardActive?.(Boolean(active));
               },
+              setCaptureCloseStateActive(active) {
+                  hasCaptureCloseStateHandler = Boolean(active);
+                  if (!hasCaptureCloseStateHandler) {
+                      latestCapturedCloseState = null;
+                  }
+                  options.windowShellCallbacks?.setCaptureCloseStateActive?.(Boolean(active));
+              },
+              setCapturedCloseState(nextState) {
+                  const sanitized = sanitizeCapturedCloseState(nextState);
+                  latestCapturedCloseState = sanitized;
+                  options.windowShellCallbacks?.setCapturedCloseState?.(sanitized);
+              },
           }
         : {
               setBeforeCloseGuardActive(active) {
                   hasBeforeCloseGuard = Boolean(active);
+              },
+              setCaptureCloseStateActive(active) {
+                  hasCaptureCloseStateHandler = Boolean(active);
+                  if (!hasCaptureCloseStateHandler) {
+                      latestCapturedCloseState = null;
+                  }
+              },
+              setCapturedCloseState(nextState) {
+                  latestCapturedCloseState = sanitizeCapturedCloseState(nextState);
               },
           };
 
@@ -336,6 +381,7 @@ export function mountSandboxedPluginIframe(container, options) {
             scopedTransport,
             sendEvent: (eventName, payload) =>
                 sessionId === sessionGeneration ? sendEvent(eventName, payload) : false,
+            sharedClipboardActionState: options.sharedClipboardActionState ?? null,
             sharedCommandState: options.sharedCommandState ?? null,
             sharedModalState: options.sharedModalState ?? null,
             shellApi: options.shellApi ?? null,
@@ -373,6 +419,13 @@ export function mountSandboxedPluginIframe(container, options) {
                 clearTimeout(pending.timerId);
             }
             pending.resolve(allowed);
+        }
+        for (const [checkId, pending] of [...pendingCaptureCloseStateChecks.entries()]) {
+            pendingCaptureCloseStateChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve(latestCapturedCloseState);
         }
     };
 
@@ -421,6 +474,8 @@ export function mountSandboxedPluginIframe(container, options) {
         options.windowShellCallbacks?.setDropTargetConfig?.({ accepts: [], active: false });
         options.onTransferChannelClosed?.();
         hasBeforeCloseGuard = false;
+        hasCaptureCloseStateHandler = false;
+        latestCapturedCloseState = null;
         initialized = false;
         pendingPreMountEvents.length = 0;
         errorLogRateLimiter.reset();
@@ -569,6 +624,53 @@ export function mountSandboxedPluginIframe(container, options) {
                     clearTimeout(entry.timerId);
                 }
                 resolve(true);
+            }
+        });
+    };
+
+    const requestCaptureCloseState = (explicitTimeoutMs = DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS) => {
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null || !hasCaptureCloseStateHandler) {
+            return Promise.resolve(latestCapturedCloseState);
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(
+            explicitTimeoutMs,
+            DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS
+        );
+        const requestId = nextCaptureCloseStateRequestId;
+        nextCaptureCloseStateRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve: (captured) => resolve(captured),
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            entry.timerId = setTimeout(() => {
+                if (!pendingCaptureCloseStateChecks.has(requestId)) {
+                    return;
+                }
+                pendingCaptureCloseStateChecks.delete(requestId);
+                entry.timerId = null;
+                resolve(latestCapturedCloseState);
+            }, effectiveTimeoutMs);
+            const timerHandle = /** @type {{ unref?: () => void }} */ (
+                /** @type {unknown} */ (entry.timerId)
+            );
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
+            pendingCaptureCloseStateChecks.set(requestId, entry);
+            try {
+                port.postMessage({
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    type: "host:capture-close-state",
+                });
+            } catch {
+                pendingCaptureCloseStateChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(latestCapturedCloseState);
             }
         });
     };
@@ -1003,6 +1105,23 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:capture-close-state-result"
+            ) {
+                const pending = pendingCaptureCloseStateChecks.get(payload.requestId);
+                if (pending) {
+                    pendingCaptureCloseStateChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    const sanitized = sanitizeCapturedCloseState(payload.state);
+                    latestCapturedCloseState = sanitized;
+                    options.windowShellCallbacks?.setCapturedCloseState?.(sanitized);
+                    pending.resolve(sanitized);
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:clipboard-action-result"
             ) {
                 const pending = pendingClipboardActionChecks.get(payload.requestId);
@@ -1155,6 +1274,8 @@ export function mountSandboxedPluginIframe(container, options) {
         const sessionId = sessionGeneration;
         initialized = false;
         hasBeforeCloseGuard = false;
+        hasCaptureCloseStateHandler = false;
+        latestCapturedCloseState = null;
         lastSentTheme = null;
         pendingNomSync = false;
         if (isRetry) {
@@ -1308,6 +1429,7 @@ export function mountSandboxedPluginIframe(container, options) {
         get element() {
             return currentIframe;
         },
+        getCapturedCloseState: () => latestCapturedCloseState,
         get isInitialized() {
             return initialized;
         },
@@ -1316,6 +1438,7 @@ export function mountSandboxedPluginIframe(container, options) {
             return currentReady;
         },
         requestBeforeClose,
+        requestCaptureCloseState,
         requestClipboardAction,
         requestClipboardTarget,
         requestTransferDrop,

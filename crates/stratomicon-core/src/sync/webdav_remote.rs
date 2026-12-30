@@ -42,6 +42,9 @@ use crate::sync::webdav_xml::{
 /// Maximum collection nesting depth traversed during `PROPFIND` `Depth: 1` BFS discovery.
 const MAX_COLLECTION_DEPTH: usize = 64;
 
+/// Maximum full-BFS restarts when a child collection disappears mid-listing (`HTTP 404`).
+const MAX_LIST_DRIFT_RETRIES: usize = 1;
+
 /// Maximum total collections visited during a single `PROPFIND` `Depth: 1` BFS traversal.
 const MAX_REMOTE_COLLECTIONS: usize = 50_000;
 
@@ -259,10 +262,8 @@ impl WebDavRemote {
         let status = response.status().as_u16();
         let mut dav_header = extract_sanitized_header(&response, "dav");
         if status == 207 || status == 200 {
-            if status == 207 {
-                if let Err(error) = read_and_validate_propfind_xml(response) {
-                    return self.build_test_error_result(started, Some(status), &error);
-                }
+            if let Err(error) = read_and_validate_propfind_xml(response) {
+                return self.build_test_error_result(started, Some(status), &error);
             }
             if dav_header.is_none() {
                 if let Ok(options_resp) = self.send_with_retry("OPTIONS", &root_url, &[], &[], true)
@@ -498,7 +499,7 @@ impl WebDavRemote {
         };
         let status = response.status().as_u16();
         let dav_header = extract_sanitized_header(&response, "dav");
-        if (200..300).contains(&status) {
+        if (200..300).contains(&status) && dav_header.is_some() {
             return WebDavConnectionTestResult {
                 base_collection_exists: false,
                 base_path: self.endpoint.base_path().to_owned(),
@@ -511,6 +512,49 @@ impl WebDavRemote {
                     .to_owned(),
                 ok: true,
             };
+        }
+        if (200..300).contains(&status) || matches!(status, 405 | 501) {
+            let propfind_response = match self.send_with_retry(
+                "PROPFIND",
+                &root_endpoint,
+                &[
+                    ("Content-Type", "application/xml; charset=utf-8"),
+                    ("Depth", "0"),
+                ],
+                PROPFIND_REQUEST_BODY,
+                true,
+            ) {
+                Ok(resp) => resp,
+                Err(error) => return self.build_test_error_result(started, None, &error),
+            };
+            let propfind_status = propfind_response.status().as_u16();
+            let propfind_dav = extract_sanitized_header(&propfind_response, "dav");
+            if propfind_status == 207 || propfind_status == 200 {
+                if let Err(error) = read_and_validate_propfind_xml(propfind_response) {
+                    return self.build_test_error_result(started, Some(propfind_status), &error);
+                }
+                return WebDavConnectionTestResult {
+                    base_collection_exists: false,
+                    base_path: self.endpoint.base_path().to_owned(),
+                    dav_header: propfind_dav,
+                    endpoint_url: self.endpoint.endpoint_url(),
+                    error_code: None,
+                    http_status: Some(propfind_status),
+                    latency_ms: elapsed_ms(started),
+                    message: "WebDAV server is reachable; the configured vault base folder will be created on first sync."
+                        .to_owned(),
+                    ok: true,
+                };
+            }
+            if matches!(propfind_status, 401 | 403) {
+                let mapped = self.map_http_error_status(propfind_status, "<endpoint-root>");
+                return self.build_test_error_result(started, Some(propfind_status), &mapped);
+            }
+            let error = RemoteError::InvalidConfiguration {
+                reason: "Endpoint did not advertise WebDAV support (missing DAV header and valid PROPFIND response)."
+                    .to_owned(),
+            };
+            return self.build_test_error_result(started, Some(status), &error);
         }
         let mapped = self.map_http_error_status(status, "<endpoint-root>");
         self.build_test_error_result(started, Some(status), &mapped)
@@ -647,114 +691,136 @@ impl Debug for WebDavRemote {
 
 impl SyncRemote for WebDavRemote {
     fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
-        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
-        queue.push_back((String::new(), 0));
-        visited.insert(String::new());
+        'drift_retry: for drift_attempt in 0..=MAX_LIST_DRIFT_RETRIES {
+            let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+            let mut visited: BTreeSet<String> = BTreeSet::new();
+            let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
+            queue.push_back((String::new(), 0));
+            visited.insert(String::new());
 
-        while let Some((current_collection, depth)) = queue.pop_front() {
-            let url = self.endpoint.collection_url(&current_collection)?;
-            let response = self.send_with_retry(
-                "PROPFIND",
-                &url,
-                &[
-                    ("Content-Type", "application/xml; charset=utf-8"),
-                    ("Depth", "1"),
-                ],
-                PROPFIND_REQUEST_BODY,
-                true,
-            )?;
-            let status = response.status().as_u16();
-            if status == 404 {
-                if current_collection.is_empty() {
-                    let missing_path = if self.endpoint.base_path().is_empty() {
-                        "/".to_owned()
-                    } else {
-                        self.endpoint.base_path().to_owned()
-                    };
-                    return Err(RemoteError::NotFound { path: missing_path });
-                }
-                continue;
-            }
-            if status != 207 && status != 200 {
-                let path_label = if current_collection.is_empty() {
-                    "/"
-                } else {
-                    current_collection.as_str()
-                };
-                return Err(self.map_http_error_status(status, path_label));
-            }
-
-            let entries = read_and_validate_propfind_xml(response)?;
-            for entry in entries {
-                let Some(relative_path) = self.endpoint.relative_path_from_href(&entry.href)?
-                else {
-                    continue;
-                };
-                if relative_path == current_collection {
-                    continue;
-                }
-                // Strictly exclude local metadata (.stratomicon/) and any hidden files/folders.
-                if is_hidden_or_metadata_path(&relative_path) {
-                    continue;
-                }
-
-                if entry.is_collection {
-                    let segment_depth = relative_path.split('/').count();
-                    if depth >= MAX_COLLECTION_DEPTH || segment_depth > MAX_COLLECTION_DEPTH {
-                        return Err(RemoteError::LimitExceeded {
-                            limit: MAX_COLLECTION_DEPTH,
-                            path: relative_path,
-                        });
+            while let Some((current_collection, depth)) = queue.pop_front() {
+                let url = self.endpoint.collection_url(&current_collection)?;
+                let response = self.send_with_retry(
+                    "PROPFIND",
+                    &url,
+                    &[
+                        ("Content-Type", "application/xml; charset=utf-8"),
+                        ("Depth", "1"),
+                    ],
+                    PROPFIND_REQUEST_BODY,
+                    true,
+                )?;
+                let status = response.status().as_u16();
+                if status == 404 {
+                    if current_collection.is_empty() {
+                        let missing_path = if self.endpoint.base_path().is_empty() {
+                            "/".to_owned()
+                        } else {
+                            self.endpoint.base_path().to_owned()
+                        };
+                        return Err(RemoteError::NotFound { path: missing_path });
                     }
-                    if !is_direct_child_path(&current_collection, &relative_path) {
+                    if drift_attempt < MAX_LIST_DRIFT_RETRIES {
+                        self.record_retry_diagnostic(
+                            "PROPFIND",
+                            drift_attempt + 1,
+                            0,
+                            Some(404),
+                            "tree_drift_404",
+                        );
+                        continue 'drift_retry;
+                    }
+                    return Err(RemoteError::Unavailable {
+                        message: "WebDAV directory tree changed concurrently during listing (HTTP 404 on child collection)."
+                            .to_owned(),
+                    });
+                }
+                if status != 207 && status != 200 {
+                    let path_label = if current_collection.is_empty() {
+                        "/"
+                    } else {
+                        current_collection.as_str()
+                    };
+                    return Err(self.map_http_error_status(status, path_label));
+                }
+
+                let entries = read_and_validate_propfind_xml(response)?;
+                for entry in entries {
+                    let Some(relative_path) = self.endpoint.relative_path_from_href(&entry.href)?
+                    else {
+                        continue;
+                    };
+                    if relative_path == current_collection {
                         continue;
                     }
-                    if !visited.contains(&relative_path) {
-                        if visited.len() >= MAX_REMOTE_COLLECTIONS {
+                    // Strictly exclude local metadata (.stratomicon/) and any hidden files/folders.
+                    if is_hidden_or_metadata_path(&relative_path) {
+                        continue;
+                    }
+
+                    if entry.is_collection {
+                        let segment_depth = relative_path.split('/').count();
+                        if depth >= MAX_COLLECTION_DEPTH || segment_depth > MAX_COLLECTION_DEPTH {
                             return Err(RemoteError::LimitExceeded {
-                                limit: MAX_REMOTE_COLLECTIONS,
+                                limit: MAX_COLLECTION_DEPTH,
                                 path: relative_path,
                             });
                         }
-                        visited.insert(relative_path.clone());
-                        queue.push_back((relative_path, depth + 1));
+                        if !is_direct_child_path(&current_collection, &relative_path) {
+                            continue;
+                        }
+                        if !visited.contains(&relative_path) {
+                            if visited.len() >= MAX_REMOTE_COLLECTIONS {
+                                return Err(RemoteError::LimitExceeded {
+                                    limit: MAX_REMOTE_COLLECTIONS,
+                                    path: relative_path,
+                                });
+                            }
+                            visited.insert(relative_path.clone());
+                            queue.push_back((relative_path, depth + 1));
+                        }
+                        continue;
                     }
-                    continue;
-                }
 
-                if !is_direct_child_path(&current_collection, &relative_path) {
-                    continue;
-                }
+                    if !is_direct_child_path(&current_collection, &relative_path) {
+                        continue;
+                    }
 
-                let normalized_file = validate_webdav_object_path(&relative_path)?;
-                let etag =
-                    if let Some(parsed) = entry.etag.as_deref().and_then(normalize_webdav_etag) {
+                    let normalized_file = validate_webdav_object_path(&relative_path)?;
+                    let etag = if let Some(parsed) =
+                        entry.etag.as_deref().and_then(normalize_webdav_etag)
+                    {
                         parsed
                     } else {
                         let file_url = self.endpoint.object_url(&normalized_file)?;
                         self.fetch_etag_fallback(&file_url, &normalized_file)?
                     };
-                if !objects.contains_key(&normalized_file) && objects.len() >= MAX_REMOTE_OBJECTS {
-                    return Err(RemoteError::LimitExceeded {
-                        limit: MAX_REMOTE_OBJECTS,
-                        path: normalized_file,
-                    });
+                    if !objects.contains_key(&normalized_file)
+                        && objects.len() >= MAX_REMOTE_OBJECTS
+                    {
+                        return Err(RemoteError::LimitExceeded {
+                            limit: MAX_REMOTE_OBJECTS,
+                            path: normalized_file,
+                        });
+                    }
+                    objects.insert(
+                        normalized_file.clone(),
+                        RemoteObjectMeta {
+                            etag,
+                            modified_utc: entry.last_modified,
+                            path: normalized_file,
+                            size_bytes: entry.content_length.unwrap_or(0),
+                        },
+                    );
                 }
-                objects.insert(
-                    normalized_file.clone(),
-                    RemoteObjectMeta {
-                        etag,
-                        modified_utc: entry.last_modified,
-                        path: normalized_file,
-                        size_bytes: entry.content_length.unwrap_or(0),
-                    },
-                );
             }
+
+            return Ok(objects.into_values().collect());
         }
 
-        Ok(objects.into_values().collect())
+        Err(RemoteError::Unavailable {
+            message: "WebDAV directory listing exceeded concurrent tree-drift retries.".to_owned(),
+        })
     }
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
@@ -1636,5 +1702,118 @@ mod tests {
             escape_remote.get_object("Notes/Target.nom"),
             Err(RemoteError::InvalidPath { .. })
         ));
+    }
+
+    #[test]
+    fn list_objects_restarts_bfs_on_mid_traversal_child_404_and_returns_consistent_tree() {
+        let initial_root_xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/OldDir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let restarted_root_xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/NewDir/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let new_dir_xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/NewDir/Note.nom</d:href><d:propstat><d:prop><d:getetag>\"e9\"</d:getetag><d:getcontentlength>10</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let server = ScriptedHttpServer::start(vec![
+            http_response("207 Multi-Status", &[], initial_root_xml),
+            http_response("404 Not Found", &[], ""),
+            http_response("207 Multi-Status", &[], restarted_root_xml),
+            http_response("207 Multi-Status", &[], new_dir_xml),
+        ]);
+        let mut config = WebDavConfig::new(server.endpoint_url());
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+
+        let objects = remote
+            .list_objects()
+            .expect("list_objects must restart BFS on child 404 and return consistent listing");
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].path, "NewDir/Note.nom");
+        assert_eq!(server.requests().len(), 4);
+        let retries = remote.take_retry_diagnostics();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].reason, "tree_drift_404");
+        assert_eq!(retries[0].status, Some(404));
+    }
+
+    #[test]
+    fn list_objects_returns_unavailable_after_repeated_mid_traversal_child_404() {
+        let root_xml = "<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/Ghost/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>";
+        let server = ScriptedHttpServer::start(vec![
+            http_response("207 Multi-Status", &[], root_xml),
+            http_response("404 Not Found", &[], ""),
+            http_response("207 Multi-Status", &[], root_xml),
+            http_response("404 Not Found", &[], ""),
+        ]);
+        let mut config = WebDavConfig::new(server.endpoint_url());
+        config.allow_insecure_local_http = true;
+        config.max_retries = 0;
+        let remote = WebDavRemote::new(config, WebDavAuth::None).expect("valid config");
+
+        let result = remote.list_objects();
+        assert!(
+            matches!(result, Err(RemoteError::Unavailable { .. })),
+            "repeated mid-BFS child 404 must fail with Unavailable instead of returning a torn listing, got {result:?}"
+        );
+        assert_eq!(server.requests().len(), 4);
+    }
+
+    #[test]
+    fn test_connection_rejects_plain_html_200_and_non_dav_options_endpoints() {
+        // 1. Plain HTML 200 OK on PROPFIND must return ok: false.
+        let html_server = ScriptedHttpServer::start(vec![http_response(
+            "200 OK",
+            &[("Content-Type", "text/html")],
+            "<html><body>Welcome</body></html>",
+        )]);
+        let mut html_config = WebDavConfig::new(html_server.endpoint_url());
+        html_config.allow_insecure_local_http = true;
+        html_config.max_retries = 0;
+        let html_remote =
+            WebDavRemote::new(html_config, WebDavAuth::None).expect("valid html config");
+        let html_result = html_remote.test_connection();
+        assert!(
+            !html_result.ok,
+            "plain HTML 200 OK response to PROPFIND must fail connection test: {html_result:?}"
+        );
+        assert_eq!(html_result.http_status, Some(200));
+
+        // 2. Missing base_path + plain HTTP OPTIONS 200 without DAV header + non-DAV PROPFIND must fail.
+        let non_dav_server = ScriptedHttpServer::start(vec![
+            http_response("404 Not Found", &[], ""),
+            http_response("200 OK", &[("Allow", "GET, HEAD, OPTIONS")], ""),
+            http_response("405 Method Not Allowed", &[], ""),
+        ]);
+        let mut non_dav_config = WebDavConfig::new(non_dav_server.endpoint_url());
+        non_dav_config.allow_insecure_local_http = true;
+        non_dav_config.base_path = "vault".to_owned();
+        non_dav_config.max_retries = 0;
+        let non_dav_remote =
+            WebDavRemote::new(non_dav_config, WebDavAuth::None).expect("valid non-dav config");
+        let non_dav_result = non_dav_remote.test_connection();
+        assert!(
+            !non_dav_result.ok,
+            "non-DAV OPTIONS 200 without DAV header or valid PROPFIND must fail: {non_dav_result:?}"
+        );
+
+        // 3. Missing base_path + OPTIONS 200 without DAV header + valid PROPFIND Depth: 0 XML succeeds.
+        let propfind_fallback_server = ScriptedHttpServer::start(vec![
+            http_response("404 Not Found", &[], ""),
+            http_response("200 OK", &[], ""),
+            http_response(
+                "207 Multi-Status",
+                &[("DAV", "1")],
+                "<d:multistatus xmlns:d=\"DAV:\"></d:multistatus>",
+            ),
+        ]);
+        let mut fallback_config = WebDavConfig::new(propfind_fallback_server.endpoint_url());
+        fallback_config.allow_insecure_local_http = true;
+        fallback_config.base_path = "vault".to_owned();
+        fallback_config.max_retries = 0;
+        let fallback_remote =
+            WebDavRemote::new(fallback_config, WebDavAuth::None).expect("valid fallback config");
+        let fallback_result = fallback_remote.test_connection();
+        assert!(
+            fallback_result.ok,
+            "missing base_path with valid root PROPFIND fallback should succeed: {fallback_result:?}"
+        );
+        assert!(!fallback_result.base_collection_exists);
+        assert_eq!(fallback_result.dav_header.as_deref(), Some("1"));
     }
 }

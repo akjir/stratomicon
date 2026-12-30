@@ -459,3 +459,161 @@ async fn http_vault_thumbnails_support_etag_304_strict_errors_exclusions_and_cac
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn http_thumbnail_cors_preserves_error_code_and_all_thumbnail_expose_headers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_guard = TempDirGuard::create("cors-vault")?;
+    let cache_guard = TempDirGuard::create("cors-cache")?;
+    let vault_dir = vault_guard.path();
+    fs::create_dir_all(vault_dir.join("media"))?;
+    fs::write(vault_dir.join("media/anim.gif"), minimal_animated_gif())?;
+    fs::write(vault_dir.join("media/notes.txt"), "plain text")?;
+
+    let state = ServerState::new(RuntimeMode::LocalVault);
+    {
+        let mut core = state.core().lock_core()?;
+        core.configure_config_path(&cache_guard.path().join("config.nom"))?;
+        core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
+        core.set_os_thumbnail_backend(Arc::new(FakeOsBackend {
+            behavior: FakeBackendBehavior::ValidPng(minimal_valid_png_1x1()),
+        }));
+        core.open_vault(&vault_dir.to_string_lossy(), false)?;
+    }
+
+    let router = build_router(state.clone());
+    let origin = "http://localhost:5173";
+    let required_exposed = [
+        "X-Stratomicon-Error-Code",
+        "X-Stratomicon-Thumbnail-Animated",
+        "X-Stratomicon-Thumbnail-Width",
+        "X-Stratomicon-Thumbnail-Height",
+        "X-Stratomicon-Thumbnail-Source-Width",
+        "X-Stratomicon-Thumbnail-Source-Height",
+        "X-Stratomicon-Thumbnail-Provider",
+        "X-Stratomicon-Thumbnail-Cache-Hit",
+    ];
+
+    // 1. 200 OK thumbnail response preserves full thumbnail expose header list under CORS origin.
+    let ok_response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(ok_response.status(), StatusCode::OK);
+    assert_eq!(
+        ok_response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|value| value.to_str().ok()),
+        Some(origin)
+    );
+    let ok_expose = ok_response
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing Access-Control-Expose-Headers on 200 thumbnail")?;
+    for expected_header in required_exposed {
+        assert!(
+            ok_expose.contains(expected_header),
+            "200 thumbnail Access-Control-Expose-Headers `{ok_expose}` missing `{expected_header}`"
+        );
+    }
+    let etag = ok_response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing ETag header")?
+        .to_owned();
+
+    // 2. 304 Not Modified preserves the thumbnail expose header list under CORS origin.
+    let not_modified = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::ORIGIN, origin)
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    let not_modified_expose = not_modified
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing Access-Control-Expose-Headers on 304 thumbnail")?;
+    for expected_header in required_exposed {
+        assert!(
+            not_modified_expose.contains(expected_header),
+            "304 thumbnail Access-Control-Expose-Headers `{not_modified_expose}` missing `{expected_header}`"
+        );
+    }
+
+    // 3. HEAD error response preserves X-Stratomicon-Error-Code and thumbnail expose headers.
+    {
+        let core = state.core().lock_core()?;
+        core.set_os_thumbnail_backend(Arc::new(FakeOsBackend {
+            behavior: FakeBackendBehavior::Unsupported,
+        }));
+    }
+    let unsupported_head = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/thumbnails/vault/md/media/notes.txt")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(unsupported_head.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        unsupported_head
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|value| value.to_str().ok()),
+        Some(origin)
+    );
+    let error_expose = unsupported_head
+        .headers()
+        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing Access-Control-Expose-Headers on thumbnail error")?;
+    for expected_header in required_exposed {
+        assert!(
+            error_expose.contains(expected_header),
+            "error thumbnail Access-Control-Expose-Headers `{error_expose}` missing `{expected_header}`"
+        );
+    }
+
+    // 4. Non-thumbnail route still receives the default expose headers from middleware.
+    let stats_response = router
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/thumbnails/stats")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::ORIGIN, origin)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stats_response.status(), StatusCode::OK);
+    assert_eq!(
+        stats_response
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|value| value.to_str().ok()),
+        Some("ETag, Accept-Ranges, Content-Range, Content-Length")
+    );
+    Ok(())
+}

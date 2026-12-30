@@ -13,8 +13,7 @@ use stratomicon_core::{
     DEFAULT_SERVER_BIND_ADDRESS,
 };
 use stratomicon_protocol::{
-    ConditionalBinaryResponse, ConditionalThumbnailResponse, CoreBridge, FilePreviewDto,
-    ThumbnailResolutionDto,
+    ConditionalBinaryResponse, CoreBridge, FilePreviewDto, ThumbnailResolutionDto,
 };
 
 use crate::dto::{
@@ -23,6 +22,8 @@ use crate::dto::{
 };
 use crate::server_manager::EmbeddedServerManager;
 use crate::system_fs::{self, JobLease, SystemFsRuntime};
+#[cfg(not(target_os = "android"))]
+use crate::thumbnails_system::SystemThumbnailProtocolResponse;
 use crate::thumbnails_system::{
     self, ResolvedSystemThumbnailTokenDto, SystemThumbnailGrantRegistry,
 };
@@ -458,21 +459,24 @@ impl AppState {
         )
     }
 
-    /// Reads conditional bytes for `stratomicon-plugin://thumb/system/<token>` verifying grant validity.
+    /// Reads conditional bytes or bodyless `HEAD` metadata for `stratomicon-plugin://thumb/system/<token>`.
     ///
     /// # Errors
     ///
     /// Returns [`IpcError`] when the token is invalid, revoked, unauthorized, or generation fails.
+    #[cfg(not(target_os = "android"))]
     pub(crate) fn read_system_thumbnail_grant_conditional(
         &self,
         token: &str,
         if_none_match: Option<&str>,
-    ) -> Result<ConditionalThumbnailResponse, IpcError> {
+        is_head: bool,
+    ) -> Result<SystemThumbnailProtocolResponse, IpcError> {
         thumbnails_system::read_system_thumbnail_grant_conditional(
             &self.bridge,
             &self.thumbnail_grants,
             token,
             if_none_match,
+            is_head,
         )
     }
 
@@ -560,20 +564,7 @@ impl AppState {
         allowed: bool,
     ) -> Result<Vec<PluginDescriptorDto>, IpcError> {
         let descriptors = self.bridge.set_allow_external_plugins(allowed)?;
-        let revoked_plugin_ids: Vec<String> = descriptors
-            .iter()
-            .filter(|descriptor| {
-                !descriptor.active
-                    || !descriptor
-                        .approved_host_permissions
-                        .contains(&PluginPermission::SystemFsRead.as_str())
-            })
-            .map(|descriptor| descriptor.id.clone())
-            .collect();
-        self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
-        self.system_fs.cancel_jobs_for_descriptors(&descriptors);
-        self.system_fs.revoke_grants_for_descriptors(&descriptors);
-        self.thumbnail_grants.revoke_for_descriptors(&descriptors);
+        self.reconcile_system_fs_for_descriptors(&descriptors);
         Ok(descriptors)
     }
 
@@ -584,7 +575,9 @@ impl AppState {
         self.window_frame_native.store(is_native, Ordering::Release);
     }
 
-    /// Enables or disables a registered plugin, stopping watchers and cancelling active jobs when inactive.
+    /// Enables or disables a registered plugin, stopping watchers, cancelling active jobs, and
+    /// revoking capability grants across all deactivated descriptors (including transitive
+    /// `DisabledByDependency` dependents).
     ///
     /// # Errors
     ///
@@ -596,10 +589,14 @@ impl AppState {
     ) -> Result<PluginDescriptorDto, IpcError> {
         let descriptor = self.bridge.set_plugin_enabled(plugin_id, enabled)?;
         if !descriptor.active {
-            self.system_fs.unwatch_all_for_plugin(&descriptor.id);
-            self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
-            self.system_fs.revoke_grants_for_plugin(&descriptor.id);
-            self.thumbnail_grants.revoke_for_caller(&descriptor.id);
+            if let Ok(descriptors) = self.bridge.list_plugins() {
+                self.reconcile_system_fs_for_descriptors(&descriptors);
+            } else {
+                self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+                self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
+                self.system_fs.revoke_grants_for_plugin(&descriptor.id);
+                self.thumbnail_grants.revoke_for_caller(&descriptor.id);
+            }
         }
         Ok(descriptor)
     }
@@ -870,16 +867,58 @@ impl AppState {
         Ok(lease)
     }
 
+    /// Returns the number of live desktop system thumbnail capability grants (tests).
+    #[cfg(all(test, not(target_os = "android")))]
+    #[must_use]
+    pub fn active_thumbnail_grant_count(&self) -> usize {
+        self.thumbnail_grants.len()
+    }
+
+    /// Returns true when the desktop live vault watcher currently holds an OS watch handle (tests).
+    #[cfg(all(test, not(target_os = "android")))]
+    #[must_use]
+    pub fn is_vault_watcher_active(&self) -> bool {
+        self.vault_watcher.is_watching()
+    }
+
     /// Notifies the desktop live vault watcher that the main window regained OS focus.
     #[cfg(not(target_os = "android"))]
     pub fn notify_vault_watcher_window_focused(&self) {
         self.vault_watcher.notify_window_focused();
     }
 
-    /// Stops the desktop live vault watcher and releases any OS directory handles.
-    #[cfg(not(target_os = "android"))]
-    pub fn shutdown_vault_watcher(&self) {
+    /// Tears down the embedded server, active `system_fs` jobs and directory watches, capability
+    /// grants, live vault watcher, and thumbnail workers cleanly on process exit.
+    pub fn shutdown_for_exit(&self) {
+        if let Ok(mut server) = self.server.lock() {
+            let _ = server.stop();
+        }
+        self.system_fs.cancel_all_jobs();
+        self.system_fs.unwatch_all();
+        self.system_fs.revoke_all_grants();
+        self.thumbnail_grants.revoke_all();
+        #[cfg(not(target_os = "android"))]
         self.vault_watcher.shutdown();
+        self.bridge.shutdown_thumbnail_workers();
+    }
+
+    /// Reconciles active `system_fs` watches, jobs, single-file grants, and thumbnail grants
+    /// against an updated full plugin descriptor snapshot.
+    fn reconcile_system_fs_for_descriptors(&self, descriptors: &[PluginDescriptorDto]) {
+        let revoked_plugin_ids: Vec<String> = descriptors
+            .iter()
+            .filter(|descriptor| {
+                !descriptor.active
+                    || !descriptor
+                        .approved_host_permissions
+                        .contains(&PluginPermission::SystemFsRead.as_str())
+            })
+            .map(|descriptor| descriptor.id.clone())
+            .collect();
+        self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
+        self.system_fs.cancel_jobs_for_descriptors(descriptors);
+        self.system_fs.revoke_grants_for_descriptors(descriptors);
+        self.thumbnail_grants.revoke_for_descriptors(descriptors);
     }
 
     /// Returns a cloned handle to the desktop window geometry and startup state tracker.
@@ -1065,7 +1104,13 @@ fn handle_system_fs_revocation_event(
         CoreEvent::PluginsChanged => {
             let needs_watch_check = runtime.has_active_watches();
             let needs_job_check = runtime.has_active_jobs();
-            if !needs_watch_check && !needs_job_check {
+            let needs_grant_check = runtime.has_active_grants();
+            let needs_thumb_grant_check = thumbnail_grants.has_active_grants();
+            if !needs_watch_check
+                && !needs_job_check
+                && !needs_grant_check
+                && !needs_thumb_grant_check
+            {
                 return;
             }
             if let Some(core) = weak_core.upgrade() {
@@ -1073,7 +1118,13 @@ fn handle_system_fs_revocation_event(
                     runtime.schedule_plugin_revocation_check(Arc::clone(&core));
                 }
                 if needs_job_check {
-                    runtime.schedule_job_revocation_check(core);
+                    runtime.schedule_job_revocation_check(Arc::clone(&core));
+                }
+                if needs_grant_check {
+                    runtime.schedule_grant_revocation_check(Arc::clone(&core));
+                }
+                if needs_thumb_grant_check {
+                    thumbnail_grants.schedule_plugin_revocation_check(core);
                 }
             }
         }

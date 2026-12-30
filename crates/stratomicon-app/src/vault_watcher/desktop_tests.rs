@@ -522,3 +522,401 @@ fn live_watcher_tracks_non_nom_files_dynamic_exclusions_and_focus_catchup() {
     watcher.shutdown();
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[test]
+fn in_app_folder_rename_copy_and_delete_preserve_watch_counts_with_zero_watcher_events() {
+    let WatcherTestHarness {
+        bridge,
+        recorded,
+        vault_dir,
+        watcher,
+        workspace,
+    } = open_test_vault_with_watcher("in-app-folder-ops").expect("open watcher harness");
+
+    let _ = bridge
+        .create_folder("Alpha/Nested")
+        .expect("create nested folder via CoreBridge");
+    let _ = bridge
+        .create_entity(CreateEntityRequestDto {
+            attributes: std::collections::BTreeMap::new(),
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Alpha/Nested/Note.nom".to_owned()),
+            title: "Note".to_owned(),
+        })
+        .expect("create nested entity via CoreBridge");
+    let _ = bridge
+        .create_raw_text_file("Alpha/Nested/extra.txt", "nested text")
+        .expect("create nested text file via CoreBridge");
+
+    #[cfg(not(windows))]
+    assert!(
+        wait_until(WAIT_TIMEOUT, || watcher.watched_dir_count() == 3),
+        "Linux watcher must attach root + Alpha + Alpha/Nested watches, got {}",
+        watcher.watched_dir_count()
+    );
+    thread::sleep(TEST_DEBOUNCE * 3);
+
+    // 1. In-app rename_folder("Alpha", "Beta") must emit zero FileWatcher events and leak zero watches.
+    let count_before_rename = recorded.lock().expect("lock").len();
+    let _ = bridge
+        .rename_folder("Alpha", "Beta")
+        .expect("rename Alpha to Beta");
+    #[cfg(not(windows))]
+    assert!(
+        wait_until(WAIT_TIMEOUT, || watcher.watched_dir_count() == 3),
+        "Linux watcher must replace Alpha subtree watches with Beta subtree (count 3), got {}",
+        watcher.watched_dir_count()
+    );
+    thread::sleep(TEST_DEBOUNCE * 4);
+    let rename_watcher_events: Vec<CoreEventEnvelope> = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(count_before_rename)
+        .filter(|env| env.source == MutationSource::FileWatcher)
+        .cloned()
+        .collect();
+    assert_eq!(
+        rename_watcher_events.len(),
+        0,
+        "in-app rename_folder must emit zero FileWatcher events: {rename_watcher_events:?}"
+    );
+
+    // 2. In-app copy_folder("Beta", "Gamma") must emit zero FileWatcher events and watch new subtree.
+    let count_before_copy = recorded.lock().expect("lock").len();
+    let _ = bridge
+        .copy_folder("Beta", "Gamma")
+        .expect("copy Beta to Gamma");
+    #[cfg(not(windows))]
+    assert!(
+        wait_until(WAIT_TIMEOUT, || watcher.watched_dir_count() == 5),
+        "Linux watcher must watch root + Beta/Nested + Gamma/Nested (count 5), got {}",
+        watcher.watched_dir_count()
+    );
+    thread::sleep(TEST_DEBOUNCE * 4);
+    let copy_watcher_events: Vec<CoreEventEnvelope> = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(count_before_copy)
+        .filter(|env| env.source == MutationSource::FileWatcher)
+        .cloned()
+        .collect();
+    assert_eq!(
+        copy_watcher_events.len(),
+        0,
+        "in-app copy_folder must emit zero FileWatcher events: {copy_watcher_events:?}"
+    );
+
+    // Verify renamed nested folder is actively watched for subsequent external edits.
+    fs::write(
+        vault_dir.join("Beta").join("Nested").join("External.nom"),
+        "NOM 1.0.0\n\ndocument 8rEnAmE001 2026-12-30T00:00:00Z {\n}\n",
+    )
+    .expect("write external file inside renamed nested dir");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge
+                .get_entity("8rEnAmE001")
+                .is_ok_and(|detail| detail.relative_path == "Beta/Nested/External.nom")
+        }),
+        "external file written inside renamed nested folder must be indexed live"
+    );
+
+    // 3. In-app recursive folder deletion must unwatch all Linux dirs and emit zero FileWatcher events.
+    let count_before_delete = recorded.lock().expect("lock").len();
+    let _ = bridge
+        .delete_folder("Gamma", true)
+        .expect("delete Gamma recursively");
+    let _ = bridge
+        .delete_folder("Beta", true)
+        .expect("delete Beta recursively");
+    #[cfg(not(windows))]
+    assert!(
+        wait_until(WAIT_TIMEOUT, || watcher.watched_dir_count() == 1),
+        "Linux watcher must unwatch deleted subtrees back to vault root only (count 1), got {}",
+        watcher.watched_dir_count()
+    );
+    thread::sleep(TEST_DEBOUNCE * 4);
+    let delete_watcher_events: Vec<CoreEventEnvelope> = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(count_before_delete)
+        .filter(|env| env.source == MutationSource::FileWatcher)
+        .cloned()
+        .collect();
+    assert_eq!(
+        delete_watcher_events.len(),
+        0,
+        "in-app recursive delete_folder must emit zero FileWatcher events: {delete_watcher_events:?}"
+    );
+
+    watcher.shutdown();
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn watcher_closing_and_shutdown_reject_stale_off_lock_driver_installs() {
+    let WatcherTestHarness {
+        bridge,
+        vault_dir,
+        watcher,
+        workspace,
+        ..
+    } = open_test_vault_with_watcher("close-attach-race").expect("open watcher harness");
+
+    let generation_before_close = watcher.detach_generation();
+    assert!(!watcher.is_degraded());
+    let _ = bridge.close_vault().expect("close vault");
+    assert!(
+        !watcher.is_watching(),
+        "close_vault must synchronously detach OS watcher"
+    );
+    assert!(
+        watcher.detach_generation() > generation_before_close,
+        "VaultClosing/VaultClosed must advance detach_generation"
+    );
+    assert!(
+        !watcher.try_install_driver_for_generation(generation_before_close),
+        "superseded off-lock attach must drop its driver instead of installing after close"
+    );
+    assert!(!watcher.is_watching());
+    assert_eq!(watcher.watched_dir_count(), 0);
+
+    // Rapid open + immediate close must never leave handles blocking directory rename.
+    let vault_str = vault_dir.to_str().expect("utf8 vault path");
+    for _ in 0..3_usize {
+        let _ = bridge.open_vault(vault_str, false).expect("reopen vault");
+        let _ = bridge.close_vault().expect("close immediately");
+        assert!(!watcher.is_watching());
+    }
+    let renamed_vault = workspace.join("vault-moved-after-race");
+    fs::rename(&vault_dir, &renamed_vault).expect("vault rename after rapid close must succeed");
+
+    let generation_before_shutdown = watcher.detach_generation();
+    watcher.shutdown();
+    assert!(
+        watcher.detach_generation() > generation_before_shutdown,
+        "shutdown must advance detach_generation"
+    );
+    assert!(
+        !watcher.try_install_driver_for_generation(generation_before_shutdown),
+        "superseded driver install after shutdown must be rejected"
+    );
+    assert!(!watcher.is_watching());
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_unreadable_subdir_continues_watching_siblings_and_rebinds_degraded_watcher_on_focus() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissionsGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let workspace = unique_temp_dir("unreadable-subdir-focus").expect("create temp dir");
+    let config_path = workspace.join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let locked_dir = vault_dir.join("A_Locked");
+    let readable_dir = vault_dir.join("Z_Readable");
+    fs::create_dir_all(&locked_dir).expect("create locked dir");
+    fs::create_dir_all(&readable_dir).expect("create readable dir");
+    let restore_guard = RestorePermissionsGuard {
+        path: locked_dir.clone(),
+    };
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let _ = bridge
+        .configure_config_path(&config_path)
+        .expect("configure config");
+    let _ = bridge
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    // Strip permissions after open_vault so VaultWatcherRuntime initial watch attachment hits
+    // EACCES on A_Locked while still attaching vault root and Z_Readable.
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))
+        .expect("strip permissions from A_Locked");
+    let permission_denied_enforced = fs::read_dir(&locked_dir).is_err();
+
+    let watcher = VaultWatcherRuntime::new_with_debounce(&bridge, TEST_DEBOUNCE);
+    assert!(wait_until(WAIT_TIMEOUT, || watcher.is_watching()));
+
+    // Z_Readable sorts after A_Locked and must still be watched even if A_Locked fails with EACCES.
+    fs::write(
+        readable_dir.join("SiblingLive.nom"),
+        "NOM 1.0.0\n\ndocument 8sIbLiNg01 2026-12-30T00:05:00Z {\n}\n",
+    )
+    .expect("write sibling file");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge
+                .get_entity("8sIbLiNg01")
+                .is_ok_and(|detail| detail.relative_path == "Z_Readable/SiblingLive.nom")
+        }),
+        "unreadable earlier directory must not stop remaining sibling directories from being watched"
+    );
+
+    if permission_denied_enforced {
+        assert!(
+            watcher.is_degraded(),
+            "single-entry PermissionDenied must mark watcher degraded while continuing watch loop"
+        );
+        assert_eq!(
+            watcher.watched_dir_count(),
+            2,
+            "vault root + Z_Readable must both be attached while A_Locked is unreadable"
+        );
+
+        // Restore A_Locked permissions and verify window focus rebinds and clears degraded state.
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))
+            .expect("restore A_Locked permissions");
+        watcher.notify_window_focused();
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                watcher.is_watching() && !watcher.is_degraded() && watcher.watched_dir_count() == 3
+            }),
+            "window focus must rebind degraded watcher and attach recovered A_Locked directory"
+        );
+
+        fs::write(
+            locked_dir.join("Recovered.nom"),
+            "NOM 1.0.0\n\ndocument 8rEcOvEr01 2026-12-30T00:06:00Z {\n}\n",
+        )
+        .expect("write recovered file");
+        assert!(
+            wait_until(WAIT_TIMEOUT, || {
+                bridge
+                    .get_entity("8rEcOvEr01")
+                    .is_ok_and(|detail| detail.relative_path == "A_Locked/Recovered.nom")
+            }),
+            "rebound watcher must detect live external writes inside recovered directory"
+        );
+    }
+
+    watcher.shutdown();
+    drop(restore_guard);
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_swap() {
+    use std::fs::OpenOptions;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+
+    use crate::fs_open_flags::apply_nonblock_open_flags;
+
+    let workspace = unique_temp_dir("watcher-fifo-nonblock").expect("create temp dir");
+    let vault = workspace.join("vault");
+    fs::create_dir_all(&vault).expect("create vault dir");
+    let canonical_vault = fs::canonicalize(&vault).expect("canonicalize vault");
+
+    let direct_fifo = vault.join("direct.nom");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&direct_fifo)
+            .status()
+            .expect("mkfifo direct")
+            .success(),
+        "mkfifo must create direct FIFO"
+    );
+    assert!(
+        super::platform::hash_regular_file_if_bounded(&canonical_vault, "direct.nom").is_none(),
+        "FIFO entry must return None immediately without blocking"
+    );
+
+    let regular_template = workspace.join("regular.template");
+    let fifo_anchor = workspace.join("fifo.anchor");
+    let stage_swap = workspace.join(".stage-swap");
+    let target = vault.join("swap.nom");
+    fs::write(&regular_template, b"regular-content").expect("write regular template");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo_anchor)
+            .status()
+            .expect("mkfifo anchor")
+            .success(),
+        "mkfifo must create anchor FIFO"
+    );
+    fs::hard_link(&regular_template, &target).expect("seed swap target");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swap = Arc::clone(&stop);
+    let regular_swap = regular_template.clone();
+    let fifo_swap = fifo_anchor.clone();
+    let target_swap = target.clone();
+    let swapper = thread::spawn(move || {
+        let mut use_fifo = true;
+        while !stop_swap.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&stage_swap);
+            let source = if use_fifo { &fifo_swap } else { &regular_swap };
+            if fs::hard_link(source, &stage_swap).is_ok() {
+                let _ = fs::rename(&stage_swap, &target_swap);
+            }
+            use_fifo = !use_fifo;
+        }
+    });
+
+    let progress = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let progress_reader = Arc::clone(&progress);
+    let finished_reader = Arc::clone(&finished);
+    let stop_reader = Arc::clone(&stop);
+    let root_reader = canonical_vault.clone();
+    let reader = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..20_000_usize {
+            if stop_reader.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                break;
+            }
+            let _ = super::platform::hash_regular_file_if_bounded(&root_reader, "swap.nom");
+            progress_reader.fetch_add(1, Ordering::Relaxed);
+        }
+        finished_reader.store(true, Ordering::Release);
+    });
+
+    let mut last_progress = progress.load(Ordering::Relaxed);
+    let mut last_advance = Instant::now();
+    let mut hung = false;
+    while !finished.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(10));
+        let current = progress.load(Ordering::Relaxed);
+        if current != last_progress {
+            last_progress = current;
+            last_advance = Instant::now();
+        } else if last_advance.elapsed() >= Duration::from_millis(500) {
+            hung = true;
+            break;
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    swapper.join().expect("join swapper thread");
+    if hung {
+        let mut wake_options = OpenOptions::new();
+        wake_options.write(true);
+        apply_nonblock_open_flags(&mut wake_options);
+        let _ = wake_options.open(&fifo_anchor);
+    }
+    reader.join().expect("join reader thread");
+    let _ = fs::remove_dir_all(&workspace);
+
+    assert!(
+        !hung,
+        "hash_regular_file_if_bounded hung indefinitely on concurrent FIFO swap"
+    );
+}

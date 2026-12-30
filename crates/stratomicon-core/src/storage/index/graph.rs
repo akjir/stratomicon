@@ -2,11 +2,12 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Entity-blind vault link-graph and local `N`-hop neighborhood queries over the disposable
-//! `SQLite` v6 index (`entities`, `entity_fields`, and `links`).
+//! `SQLite` v7 index (`entities`, `entity_fields`, and `links`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Display, Formatter, Result as FmtResult, Write as _};
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
@@ -15,6 +16,7 @@ use stratomicon_library::{is_valid_directive_name, is_valid_entity_id};
 
 use crate::error::CoreError;
 use crate::index_health::IndexHealthStatus;
+use crate::nom::IndexStats;
 
 use super::query::{collect_rows, query_count};
 use super::schema::{wrap_sqlite_error, ReadSnapshotGuard};
@@ -191,6 +193,20 @@ pub struct LinkGraphUnresolvedLink {
     pub target_entity_id: String,
 }
 
+/// Cached vault-wide link-graph aggregate totals keyed by `SQLite` `PRAGMA data_version`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct VaultGraphTotals {
+    pub(super) edges: usize,
+    pub(super) entities: usize,
+    pub(super) unresolved_links: usize,
+}
+
+/// Borrowed write-invalidated / `data_version`-keyed caches passed from [`super::store::VaultIndex`].
+pub(super) struct GraphQueryCaches<'a> {
+    pub(super) graph_totals: &'a Mutex<Option<(i64, VaultGraphTotals)>>,
+    pub(super) stats: &'a Mutex<Option<(i64, IndexStats)>>,
+}
+
 /// Single decoded row returned by the batched `entity_fields` projection query.
 struct EntityFieldRow {
     entity_id: String,
@@ -211,7 +227,8 @@ struct ValidatedGraphRequest {
 }
 
 /// Executes an entity-blind global or local `N`-hop link-graph query inside one atomic
-/// `SQLite` WAL read snapshot.
+/// `SQLite` WAL read snapshot, reusing cached vault-wide totals when valid for the current
+/// `SQLite` `PRAGMA data_version` and filtering/limiting edges inside `SQLite`.
 ///
 /// # Errors
 ///
@@ -221,18 +238,60 @@ pub(super) fn query_link_graph(
     connection: &Connection,
     request: &LinkGraphRequest,
     index_status: IndexHealthStatus,
+    caches: &GraphQueryCaches<'_>,
+) -> Result<LinkGraph, CoreError> {
+    query_link_graph_with_edge_limit(connection, request, index_status, caches, MAX_GRAPH_EDGES)
+}
+
+/// Internal parameterized link-graph implementation allowing unit tests to exercise `max_edges`
+/// SQLite `LIMIT` truncation deterministically without building 20,000+ fixtures.
+fn query_link_graph_with_edge_limit(
+    connection: &Connection,
+    request: &LinkGraphRequest,
+    index_status: IndexHealthStatus,
+    caches: &GraphQueryCaches<'_>,
+    max_edges: usize,
 ) -> Result<LinkGraph, CoreError> {
     let validated = validate_graph_request(request)?;
     let snapshot = ReadSnapshotGuard::begin(connection)?;
+    let data_version: i64 = connection
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .map_err(wrap_sqlite_error)?;
 
-    let total_entity_count = query_count(connection, "SELECT COUNT(*) FROM entities")?;
-    let unresolved_link_count = query_count(
-        connection,
-        "SELECT COUNT(*) FROM links l
-         WHERE NOT EXISTS (
-             SELECT 1 FROM entities dst WHERE dst.id = l.target_entity_id
-         )",
-    )?;
+    let cached_totals = {
+        let guard = caches
+            .graph_totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .filter(|(version, _)| *version == data_version)
+            .map(|(_, totals)| totals)
+    };
+    let cached_stats_counts = if cached_totals.is_none() {
+        let guard = caches.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .filter(|(version, _)| *version == data_version)
+            .map(|(_, stats)| (stats.entity_count, stats.broken_link_count))
+    } else {
+        None
+    };
+
+    let (total_entity_count, unresolved_link_count) = if let Some(totals) = cached_totals {
+        (totals.entities, totals.unresolved_links)
+    } else if let Some((entity_count, broken_count)) = cached_stats_counts {
+        (entity_count, broken_count)
+    } else {
+        let entities = query_count(connection, "SELECT COUNT(*) FROM entities")?;
+        let broken = query_count(
+            connection,
+            "SELECT COUNT(*) FROM links l
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM entities dst WHERE dst.id = l.target_entity_id
+             )",
+        )?;
+        (entities, broken)
+    };
 
     let (mut nodes, nodes_truncated) = match validated.center_entity_id.as_deref() {
         Some(center_id) => {
@@ -252,7 +311,15 @@ pub(super) fn query_link_graph(
     };
 
     attach_fields_to_graph_nodes(connection, &mut nodes, validated.select_fields.as_deref())?;
-    let (edges, edges_truncated, loaded_edge_count) = load_graph_edges(connection, &nodes)?;
+    let is_complete_global_node_set = validated.center_entity_id.is_none() && !nodes_truncated;
+    let (edges, edges_truncated) = if nodes.len() < 2 {
+        (Vec::new(), false)
+    } else if is_complete_global_node_set {
+        load_global_graph_edges_with_limit(connection, max_edges)?
+    } else {
+        load_subgraph_edges_with_limit(connection, &nodes, max_edges)?
+    };
+
     let unresolved_links = if unresolved_link_count == 0 {
         Vec::new()
     } else if validated.center_entity_id.is_some() {
@@ -262,11 +329,11 @@ pub(super) fn query_link_graph(
     };
     let truncated = nodes_truncated || edges_truncated;
 
-    // In non-truncated global queries, every entity with at least one resolved link is present
-    // in `nodes` (regardless of `include_orphans`), so `loaded_edge_count` already equals the
-    // exact vault-wide distinct resolved edge count without a second full-table `links` scan.
-    let total_edge_count = if validated.center_entity_id.is_none() && !nodes_truncated {
-        loaded_edge_count
+    // Reuse cached vault-wide edge count or non-truncated global edges before running a full scan.
+    let total_edge_count = if let Some(totals) = cached_totals {
+        totals.edges
+    } else if is_complete_global_node_set && !edges_truncated {
+        edges.len()
     } else {
         query_count(
             connection,
@@ -279,6 +346,21 @@ pub(super) fn query_link_graph(
              )",
         )?
     };
+
+    if cached_totals.is_none() {
+        let mut guard = caches
+            .graph_totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((
+            data_version,
+            VaultGraphTotals {
+                edges: total_edge_count,
+                entities: total_entity_count,
+                unresolved_links: unresolved_link_count,
+            },
+        ));
+    }
 
     snapshot.finish()?;
 
@@ -608,21 +690,15 @@ fn load_global_unresolved_links(
     collect_rows(rows)
 }
 
-/// Loads all deduplicated resolved directed edges strictly connecting entities in `nodes`.
-///
-/// Returns `(edges, truncated, total_loaded_before_truncation)`.
-fn load_graph_edges(
+/// Loads up to `max_edges` globally ordered resolved inter-document edges directly inside `SQLite`
+/// using `ORDER BY weight DESC, source_entity_id ASC, target_entity_id ASC LIMIT (max_edges + 1)`.
+fn load_global_graph_edges_with_limit(
     connection: &Connection,
-    nodes: &[LinkGraphNode],
-) -> Result<(Vec<LinkGraphEdge>, bool, usize), CoreError> {
-    if nodes.len() < 2 {
-        return Ok((Vec::new(), false, 0));
-    }
-    let selected_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
-    let mut edges = Vec::new();
-    for chunk in nodes.chunks(GRAPH_SQL_CHUNK_SIZE) {
-        let placeholders = build_placeholder_list(chunk.len());
-        let sql = format!(
+    max_edges: usize,
+) -> Result<(Vec<LinkGraphEdge>, bool), CoreError> {
+    let fetch_limit = i64::try_from(max_edges.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut statement = connection
+        .prepare(
             "SELECT
                  l.source_entity_id,
                  l.target_entity_id,
@@ -630,38 +706,69 @@ fn load_graph_edges(
                  MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
                  MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
              FROM links l
-             WHERE l.source_entity_id IN ({placeholders})
-               AND l.target_entity_id != l.source_entity_id
-             GROUP BY l.source_entity_id, l.target_entity_id"
-        );
-        let parameters: Vec<SqlValue> = chunk
-            .iter()
-            .map(|node| SqlValue::Text(node.id.clone()))
-            .collect();
-        let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
-        let rows = statement
-            .query_map(params_from_iter(parameters), map_link_graph_edge_row)
-            .map_err(wrap_sqlite_error)?;
-        for edge in collect_rows(rows)? {
-            if selected_ids.contains(edge.target_id.as_str()) {
-                edges.push(edge);
-            }
-        }
-    }
-
-    edges.sort_unstable_by(|left, right| {
-        right
-            .weight
-            .cmp(&left.weight)
-            .then_with(|| left.source_id.cmp(&right.source_id))
-            .then_with(|| left.target_id.cmp(&right.target_id))
-    });
-    let total_loaded = edges.len();
-    let truncated = total_loaded > MAX_GRAPH_EDGES;
+             INNER JOIN entities dst ON dst.id = l.target_entity_id
+             WHERE l.target_entity_id != l.source_entity_id
+             GROUP BY l.source_entity_id, l.target_entity_id
+             ORDER BY weight DESC, l.source_entity_id ASC, l.target_entity_id ASC
+             LIMIT ?1",
+        )
+        .map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(params![fetch_limit], map_link_graph_edge_row)
+        .map_err(wrap_sqlite_error)?;
+    let mut edges = collect_rows(rows)?;
+    let truncated = edges.len() > max_edges;
     if truncated {
-        edges.truncate(MAX_GRAPH_EDGES);
+        edges.truncate(max_edges);
     }
-    Ok((edges, truncated, total_loaded))
+    Ok((edges, truncated))
+}
+
+/// Loads up to `max_edges` deduplicated directed edges strictly connecting entities in `nodes`,
+/// filtering BOTH endpoints and applying `ORDER BY weight DESC LIMIT (max_edges + 1)` inside
+/// `SQLite` so hub-heavy graphs never materialize millions of Rust edge rows.
+fn load_subgraph_edges_with_limit(
+    connection: &Connection,
+    nodes: &[LinkGraphNode],
+    max_edges: usize,
+) -> Result<(Vec<LinkGraphEdge>, bool), CoreError> {
+    if nodes.len() < 2 {
+        return Ok((Vec::new(), false));
+    }
+    let numbered_placeholders = build_numbered_placeholder_list(nodes.len());
+    let limit_param_index = nodes.len().saturating_add(1);
+    let sql = format!(
+        "SELECT
+             l.source_entity_id,
+             l.target_entity_id,
+             COUNT(*) AS weight,
+             MAX(CASE WHEN l.link_kind = 'inline' THEN 1 ELSE 0 END) AS has_inline,
+             MAX(CASE WHEN l.link_kind = 'field_ref' THEN 1 ELSE 0 END) AS has_field_ref
+         FROM links l
+         WHERE l.source_entity_id IN ({numbered_placeholders})
+           AND l.target_entity_id IN ({numbered_placeholders})
+           AND l.target_entity_id != l.source_entity_id
+         GROUP BY l.source_entity_id, l.target_entity_id
+         ORDER BY weight DESC, l.source_entity_id ASC, l.target_entity_id ASC
+         LIMIT ?{limit_param_index}"
+    );
+    let fetch_limit = i64::try_from(max_edges.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut parameters: Vec<SqlValue> = Vec::with_capacity(nodes.len().saturating_add(1));
+    for node in nodes {
+        parameters.push(SqlValue::Text(node.id.clone()));
+    }
+    parameters.push(SqlValue::Integer(fetch_limit));
+
+    let mut statement = connection.prepare(&sql).map_err(wrap_sqlite_error)?;
+    let rows = statement
+        .query_map(params_from_iter(parameters), map_link_graph_edge_row)
+        .map_err(wrap_sqlite_error)?;
+    let mut edges = collect_rows(rows)?;
+    let truncated = edges.len() > max_edges;
+    if truncated {
+        edges.truncate(max_edges);
+    }
+    Ok((edges, truncated))
 }
 
 /// Runs a bounded BFS from `center_id` up to `max_hops` over `links` indexes honoring `direction`.
@@ -988,4 +1095,199 @@ fn validate_graph_request(request: &LinkGraphRequest) -> Result<ValidatedGraphRe
         max_nodes,
         select_fields,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use stratomicon_library::nom_base::parse_nom_base_str;
+    use stratomicon_ruleset::CompiledRegistry;
+
+    use crate::fs_util::FileStatSignature;
+    use crate::runtime::RelativeNomPath;
+
+    use super::super::schema::INDEX_FILE_NAME;
+    use super::super::store::{ReadOnlyVaultIndex, VaultIndex};
+    use super::*;
+
+    static GRAPH_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_graph_db(label: &str) -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let seq = GRAPH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "stratomicon-graph-unit-{label}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db = dir.join(INDEX_FILE_NAME);
+        (dir, db)
+    }
+
+    #[test]
+    fn sqlite_filtered_subgraph_edges_enforce_weight_order_limit_and_exact_totals() {
+        let (dir, db_path) = temp_graph_db("edge-limit-scaling");
+        let mut index = VaultIndex::open(&db_path).expect("open index");
+        let registry = CompiledRegistry::empty();
+
+        // Build 220 nodes (> GRAPH_SQL_CHUNK_SIZE): 2 hubs linking to 218 spokes + weighted hub-to-hub.
+        let primary_hub = "4hUbGrPh01";
+        let secondary_hub = "4hUbGrPh02";
+        let mut primary_links = String::from("[[4hUbGrPh02]] [[4hUbGrPh02]] [[4hUbGrPh02]]");
+        let mut secondary_links = String::from("[[4hUbGrPh01]] [[4hUbGrPh01]]");
+        for idx in 0..218_u32 {
+            let spoke_id = format!("4sPk{idx:06}");
+            let _ = write!(primary_links, " [[{spoke_id}]]");
+            if idx < 50 {
+                let _ = write!(secondary_links, " [[{spoke_id}]]");
+            }
+            let spoke_body = if idx < 10 {
+                format!("[[{primary_hub}]] [[{secondary_hub}]]")
+            } else {
+                String::new()
+            };
+            let source = format!(
+                "NOM 1.0.0\n\ndocument {spoke_id} 2026-12-28T00:00:00Z {{\n    text b1 2026-12-28T00:00:00Z {{\n        body \"{spoke_body}\"\n    }}\n}}\n"
+            );
+            let file = parse_nom_base_str(&source).expect("parse spoke");
+            let rel = RelativeNomPath::parse(&format!("spokes/S{idx:03}.nom")).expect("path");
+            index
+                .upsert_entity(
+                    &rel,
+                    &file,
+                    &registry,
+                    FileStatSignature::default(),
+                    "sha256:spoke",
+                )
+                .expect("upsert spoke");
+        }
+        for (id, name, links) in [
+            (primary_hub, "HubA.nom", primary_links),
+            (secondary_hub, "HubB.nom", secondary_links),
+        ] {
+            let source = format!(
+                "NOM 1.0.0\n\ndocument {id} 2026-12-28T00:00:00Z {{\n    text b1 2026-12-28T00:00:00Z {{\n        body \"{links}\"\n    }}\n}}\n"
+            );
+            let file = parse_nom_base_str(&source).expect("parse hub");
+            let rel = RelativeNomPath::parse(name).expect("hub path");
+            index
+                .upsert_entity(
+                    &rel,
+                    &file,
+                    &registry,
+                    FileStatSignature::default(),
+                    "sha256:hub",
+                )
+                .expect("upsert hub");
+        }
+
+        // Exact distinct edges: HubA->(HubB + 218 spokes) = 219; HubB->(HubA + 50 spokes) = 51;
+        // 10 spokes->(HubA + HubB) = 20 => 290 total distinct edges across 220 entities.
+        let full_global = index
+            .get_link_graph(&LinkGraphRequest::default(), IndexHealthStatus::Current)
+            .expect("full global graph");
+        assert_eq!(full_global.total_entity_count, 220);
+        assert_eq!(full_global.total_edge_count, 290);
+        assert_eq!(full_global.edges.len(), 290);
+        assert!(!full_global.truncated);
+        assert_eq!(full_global.edges[0].source_id, primary_hub);
+        assert_eq!(full_global.edges[0].target_id, secondary_hub);
+        assert_eq!(full_global.edges[0].weight, 3);
+        assert_eq!(full_global.edges[1].source_id, secondary_hub);
+        assert_eq!(full_global.edges[1].target_id, primary_hub);
+        assert_eq!(full_global.edges[1].weight, 2);
+
+        // Verify SQLite edge LIMIT truncation preserves exact vault-wide total_edge_count (290)
+        // and returns the top-weighted edges in deterministic order on both global and local queries.
+        let totals_cache = Mutex::new(None);
+        let stats_cache = Mutex::new(None);
+        let caches = GraphQueryCaches {
+            graph_totals: &totals_cache,
+            stats: &stats_cache,
+        };
+        let limited_global = query_link_graph_with_edge_limit(
+            index.connection_for_test(),
+            &LinkGraphRequest::default(),
+            IndexHealthStatus::Current,
+            &caches,
+            25,
+        )
+        .expect("edge-limited global graph");
+        assert!(limited_global.truncated);
+        assert_eq!(limited_global.edges.len(), 25);
+        assert_eq!(limited_global.total_edge_count, 290);
+        assert_eq!(limited_global.edges, full_global.edges[..25]);
+
+        let limited_local = query_link_graph_with_edge_limit(
+            index.connection_for_test(),
+            &LinkGraphRequest {
+                center_entity_id: Some(primary_hub.to_owned()),
+                max_hops: Some(1),
+                ..LinkGraphRequest::default()
+            },
+            IndexHealthStatus::Current,
+            &caches,
+            25,
+        )
+        .expect("edge-limited local graph reusing cached totals");
+        assert!(limited_local.truncated);
+        assert_eq!(limited_local.nodes.len(), 220);
+        assert_eq!(limited_local.edges.len(), 25);
+        assert_eq!(limited_local.total_edge_count, 290);
+        assert_eq!(limited_local.edges, full_global.edges[..25]);
+
+        // Verify ReadOnlyVaultIndex (PRAGMA query_only = ON) executes the 220-node subgraph query
+        // cleanly and invalidates cached totals after a writer mutation.
+        let read_only = ReadOnlyVaultIndex::open(&db_path).expect("open read-only index");
+        let ro_local = read_only
+            .get_link_graph(
+                &LinkGraphRequest {
+                    center_entity_id: Some(secondary_hub.to_owned()),
+                    max_hops: Some(1),
+                    ..LinkGraphRequest::default()
+                },
+                IndexHealthStatus::Current,
+            )
+            .expect("read-only local graph");
+        assert_eq!(ro_local.total_entity_count, 220);
+        assert_eq!(ro_local.total_edge_count, 290);
+        assert_eq!(ro_local.nodes.len(), 52);
+
+        // Writer adds a new orphan entity -> ReadOnlyVaultIndex must observe 221 via data_version.
+        let orphan_file =
+            parse_nom_base_str("NOM 1.0.0\n\ndocument 4oRpHn9999 2026-12-28T00:00:00Z {\n}\n")
+                .expect("parse orphan");
+        let orphan_path = RelativeNomPath::parse("Orphan.nom").expect("orphan path");
+        index
+            .upsert_entity(
+                &orphan_path,
+                &orphan_file,
+                &registry,
+                FileStatSignature::default(),
+                "sha256:orphan",
+            )
+            .expect("upsert orphan");
+        let ro_local_after = read_only
+            .get_link_graph(
+                &LinkGraphRequest {
+                    center_entity_id: Some(secondary_hub.to_owned()),
+                    max_hops: Some(1),
+                    ..LinkGraphRequest::default()
+                },
+                IndexHealthStatus::Current,
+            )
+            .expect("read-only local graph after writer commit");
+        assert_eq!(ro_local_after.total_entity_count, 221);
+        assert_eq!(ro_local_after.total_edge_count, 290);
+
+        drop(read_only);
+        drop(index);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

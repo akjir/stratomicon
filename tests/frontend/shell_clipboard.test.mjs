@@ -838,3 +838,102 @@ test("validateClipboardFilePaths and writeClipboardFilesWithFallback enforce pat
         false
     );
 });
+
+test("regression: Shell host clears vault-scoped clipboard on core:vault:closed even when vaultEpoch is unchanged", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    let coreShell = null;
+    let coreEventHandler = null;
+
+    const transport = createSkeletonTransport({
+        async listPlugins() {
+            return [
+                {
+                    active: true,
+                    enabled: true,
+                    id: "app-docs",
+                    name: "Documents",
+                    origin: "core",
+                    permissions: ["clipboard:read", "clipboard:write", "config:read", "file:read"],
+                    required: true,
+                    riskLevel: "low",
+                    status: "active",
+                    ui: { entry: "ui/app-docs.js", styles: null, tagName: null },
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "main-vp",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Documents",
+                            windowMode: "multi",
+                        },
+                    ],
+                    wasmMode: "none",
+                },
+            ];
+        },
+        async readClipboardFingerprint() {
+            return { fingerprint: "empty-fp", itemCount: 0, kind: "empty" };
+        },
+        subscribeEvents(handler) {
+            coreEventHandler = handler;
+            return () => {};
+        },
+        async writeClipboardText() {
+            return true;
+        },
+    });
+
+    const app = mountApp({
+        documentObject,
+        globalObject: {
+            addEventListener() {},
+            innerHeight: 800,
+            innerWidth: 1200,
+            navigator: {},
+            removeEventListener() {},
+        },
+        importPluginModule: async () => ({
+            activate(context) {
+                coreShell = context.shell;
+                context.shell.registerWindowType({
+                    default: true,
+                    id: "app-docs:main-vp",
+                    mount() {},
+                    order: 10,
+                    title: "Documents",
+                    windowMode: "multi",
+                });
+            },
+        }),
+        transport,
+    });
+    t.after(() => app.dispose());
+
+    await app.ready;
+    assert.ok(coreShell && typeof coreEventHandler === "function");
+
+    const written = await coreShell.clipboard.write({
+        effect: "copy",
+        payload: { entries: [{ isFolder: false, relativePath: "notes/a.nom" }] },
+        syncToOs: false,
+        types: ["stratomicon/vault-files"],
+    });
+    assert.equal(written?.hasContent, true);
+    assert.equal(coreShell.clipboard.getInfo().hasContent, true);
+
+    // Emit vault_closed at the SAME vaultEpoch (epoch 1) -> host core:vault:closed listener must clear vault-scoped item.
+    const activeVaultPath = coreShell.getVaultSnapshot()?.vaultPath ?? "/tmp/demo-vault";
+    coreEventHandler({
+        event: { previousVaultPath: activeVaultPath, type: "vault_closed" },
+        seq: 2,
+        source: "core",
+        vaultEpoch: coreShell.getVaultEpoch(),
+    });
+    assert.equal(
+        coreShell.clipboard.getInfo().hasContent,
+        false,
+        "core:vault:closed must clear vault-scoped clipboard item unconditionally"
+    );
+});

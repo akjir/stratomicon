@@ -188,6 +188,11 @@
     outline: none;
 }
 
+.tree-rename-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .tree-file-dragging {
     opacity: 0.45;
 }
@@ -401,7 +406,7 @@ body.is-dragging-file {
 }
 
 .is-clipboard-cut {
-    opacity: 0.52;
+    opacity: 0.5;
 }
 
 .outline-headings-toggle[aria-pressed="true"] {
@@ -1364,7 +1369,11 @@ body.is-dragging-file {
     background: var(--surface-hover);
     border-color: var(--border);
     color: var(--text);
-    outline: none;
+}
+
+.block-reorder-handle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 .block-reorder-handle:active,
@@ -1435,7 +1444,11 @@ body.is-dragging-block .block-insert-gutter,
     background: var(--surface-hover);
     border-color: var(--border);
     color: var(--text);
-    outline: none;
+}
+
+.block-insert-handle:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 .block-insert-handle:active,
@@ -3156,6 +3169,11 @@ body.is-dragging-block {
     outline: none;
 }
 
+.quick-switcher-input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+}
+
 .quick-switcher-list {
     max-height: 300px;
     overflow-y: auto;
@@ -3366,7 +3384,11 @@ body.is-dragging-block {
 .hover-preview-title-btn:hover,
 .hover-preview-title-btn:focus-visible {
     color: var(--accent);
-    outline: none;
+}
+
+.hover-preview-title-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
 }
 
 .hover-preview-title-broken {
@@ -4211,18 +4233,7 @@ body.is-dragging-block {
     height: 100%;
 }
 
-/* Unified OCC & multi-device Sync Conflict Center */
-.conflict-status-pill {
-    color: var(--warn);
-    background: var(--warn-soft);
-    border-color: var(--warn);
-    font-weight: 600;
-}
-
-.conflict-status-pill:hover {
-    filter: brightness(1.06);
-}
-
+/* Editor OCC conflict resolution dialog and sidebar indicator */
 .sidebar-conflict-indicator {
     display: flex;
     align-items: center;
@@ -4300,12 +4311,6 @@ body.is-dragging-block {
     font-weight: 600;
     color: var(--text);
     word-break: break-all;
-}
-
-.conflict-overview-time {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    color: var(--text-muted);
 }
 
 .conflict-overview-detail {
@@ -4430,19 +4435,6 @@ body.is-dragging-block {
     color: var(--text);
 }
 
-.conflict-block-choice-group {
-    display: inline-flex;
-    flex-wrap: wrap;
-    gap: 4px;
-}
-
-.conflict-choice-btn.is-selected {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-}
-
 .conflict-compare-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -4476,16 +4468,6 @@ body.is-dragging-block {
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
-}
-
-.conflict-base-details {
-    font-size: 12px;
-    color: var(--text-muted);
-}
-
-.conflict-base-details summary {
-    cursor: pointer;
-    margin-bottom: 6px;
 }
 
 .conflict-manual-merge-panel {
@@ -4672,32 +4654,32 @@ body.is-dragging-block {
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .tree-folder-row,
-    .tree-file-item,
-    .tree-show-more-btn,
-    .doc-item,
-    .link-card,
-    .outline-item,
-    .history-entry-item,
-    .empty-window-action-button,
-    .tag-chip-remove,
-    .tag-chip-add,
-    .alias-chip-remove,
-    .alias-chip-add,
-    .tag-chip-clickable,
-    .tag-search-trigger,
-    .block-card,
-    .block-reorder-handle,
-    .block-insert-handle,
-    .block-insert-picker-pos-btn,
-    .block-insert-picker-option,
-    .inline-editable-surface,
-    .inline-editable-cell,
-    .raw-metric-button,
-    .unlinked-mention-snippet,
-    .add-block-bar-quiet,
-    .hover-preview-title-btn,
-    .hover-preview-action-btn {
+    html:not([data-motion="no-preference"]) .tree-folder-row,
+    html:not([data-motion="no-preference"]) .tree-file-item,
+    html:not([data-motion="no-preference"]) .tree-show-more-btn,
+    html:not([data-motion="no-preference"]) .doc-item,
+    html:not([data-motion="no-preference"]) .link-card,
+    html:not([data-motion="no-preference"]) .outline-item,
+    html:not([data-motion="no-preference"]) .history-entry-item,
+    html:not([data-motion="no-preference"]) .empty-window-action-button,
+    html:not([data-motion="no-preference"]) .tag-chip-remove,
+    html:not([data-motion="no-preference"]) .tag-chip-add,
+    html:not([data-motion="no-preference"]) .alias-chip-remove,
+    html:not([data-motion="no-preference"]) .alias-chip-add,
+    html:not([data-motion="no-preference"]) .tag-chip-clickable,
+    html:not([data-motion="no-preference"]) .tag-search-trigger,
+    html:not([data-motion="no-preference"]) .block-card,
+    html:not([data-motion="no-preference"]) .block-reorder-handle,
+    html:not([data-motion="no-preference"]) .block-insert-handle,
+    html:not([data-motion="no-preference"]) .block-insert-picker-pos-btn,
+    html:not([data-motion="no-preference"]) .block-insert-picker-option,
+    html:not([data-motion="no-preference"]) .inline-editable-surface,
+    html:not([data-motion="no-preference"]) .inline-editable-cell,
+    html:not([data-motion="no-preference"]) .raw-metric-button,
+    html:not([data-motion="no-preference"]) .unlinked-mention-snippet,
+    html:not([data-motion="no-preference"]) .add-block-bar-quiet,
+    html:not([data-motion="no-preference"]) .hover-preview-title-btn,
+    html:not([data-motion="no-preference"]) .hover-preview-action-btn {
         transition: none;
     }
 }

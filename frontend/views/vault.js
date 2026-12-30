@@ -165,7 +165,10 @@ export function createVaultViewController(options) {
                 void switchToVaultAction({ closeQuickSwitcher, closeVaultManager, onOpenVault, state }, entry),
         });
 
-    const renderSwitcher = () =>
+    const renderSwitcher = () => {
+        const preservedFocus = state.popoverOpen
+            ? captureQuickSwitcherFocus(elements.vaultSwitcherPopover, documentObject)
+            : null;
         renderQuickSwitcherList(documentObject, elements.vaultSwitcherPopover, state, {
             onManage: () => {
                 closeQuickSwitcher(true);
@@ -174,6 +177,10 @@ export function createVaultViewController(options) {
             onSelect: (entry) =>
                 void switchToVaultAction({ closeQuickSwitcher, closeVaultManager, onOpenVault, state }, entry),
         });
+        if (preservedFocus !== null) {
+            focusQuickSwitcherItem(elements.vaultSwitcherPopover, preservedFocus);
+        }
+    };
 
     const syncVaultLists = () => {
         syncRibbonTooltip(elements, state, findActiveVault);
@@ -263,6 +270,7 @@ export function createVaultViewController(options) {
         elements.vaultSwitcherPopover.hidden = false;
         state.popoverOpen = true;
         elements.ribbonVaultButton?.setAttribute("aria-expanded", "true");
+        focusQuickSwitcherItem(elements.vaultSwitcherPopover);
         void refreshVaults();
     };
 
@@ -442,6 +450,9 @@ function bindVaultViewListeners(context) {
             closeVaultManager();
         }
     });
+    bindListener(elements.vaultSwitcherPopover, "keydown", (event) => {
+        handleQuickSwitcherKeyDown(event, elements.vaultSwitcherPopover, documentObject, state);
+    });
     bindListener(documentObject, "mousedown", (event) => {
         if (state.disposed || !state.popoverOpen) {
             return;
@@ -522,6 +533,45 @@ async function browseVaultFolderIntoInput(
 }
 
 /**
+ * Captures the focused quick-switcher menuitem descriptor before re-rendering popover children.
+ * @param {HTMLElement | null | undefined} popoverElement Quick vault switcher popover container.
+ * @param {Document} documentObject Owning DOM document.
+ * @returns {{ manage: boolean, vaultId: string | null } | null}
+ */
+function captureQuickSwitcherFocus(popoverElement, documentObject) {
+    const activeElement = /** @type {HTMLElement | null} */ (
+        documentObject?.activeElement ?? null
+    );
+    if (!popoverElement || popoverElement.hidden || !popoverElement.contains?.(activeElement)) {
+        return null;
+    }
+    return {
+        manage: activeElement?.id === "vault-switcher-manage-button",
+        vaultId: activeElement?.getAttribute?.("data-vault-id") ?? null,
+    };
+}
+
+/**
+ * Collects visible enabled `[role="menuitem"]` controls inside `#vault-switcher-popover`.
+ * @param {HTMLElement | null | undefined} popoverElement Quick vault switcher popover container.
+ * @returns {Array<HTMLElement>}
+ */
+function collectQuickSwitcherMenuItems(popoverElement) {
+    if (!popoverElement || typeof popoverElement.querySelectorAll !== "function") {
+        return [];
+    }
+    /** @type {Array<HTMLElement>} */
+    const items = [];
+    for (const candidate of popoverElement.querySelectorAll('[role="menuitem"]')) {
+        const element = /** @type {HTMLElement & { disabled?: boolean }} */ (candidate);
+        if (!element.disabled && !element.hidden) {
+            items.push(element);
+        }
+    }
+    return items;
+}
+
+/**
  * Applies a rename/move mutation result, activates the updated vault if needed, and returns to overview.
  * @param {Record<string, any>} deps Mutation completion dependencies.
  * @param {VaultMutationResult} result Vault mutation DTO.
@@ -594,6 +644,78 @@ function ensureVaultSubviewFocus(documentObject, elements) {
     if (focusable.length > 0) {
         restoreFocusSafely(focusable[0]);
     }
+}
+
+/**
+ * Moves focus to the matching, active, or first menuitem inside `#vault-switcher-popover`.
+ * @param {HTMLElement | null | undefined} popoverElement Quick vault switcher popover container.
+ * @param {{ manage: boolean, vaultId: string | null } | null} [preferredFocus] Previously focused item descriptor.
+ */
+function focusQuickSwitcherItem(popoverElement, preferredFocus = null) {
+    const items = collectQuickSwitcherMenuItems(popoverElement);
+    if (items.length === 0) {
+        return;
+    }
+    /** @type {HTMLElement | null} */
+    let target = null;
+    if (preferredFocus?.manage) {
+        target = items.find((item) => item.id === "vault-switcher-manage-button") ?? null;
+    } else if (typeof preferredFocus?.vaultId === "string" && preferredFocus.vaultId.length > 0) {
+        target =
+            items.find((item) => item.getAttribute("data-vault-id") === preferredFocus.vaultId) ??
+            null;
+    }
+    if (target === null) {
+        target =
+            items.find((item) => item.classList?.contains?.("vault-switcher-item-active")) ??
+            items[0];
+    }
+    restoreFocusSafely(target);
+}
+
+/**
+ * Handles `ArrowDown`, `ArrowUp`, `Home`, and `End` menu keyboard navigation inside `#vault-switcher-popover`.
+ * @param {KeyboardEvent} event Keydown event fired inside the quick switcher popover.
+ * @param {HTMLElement | null | undefined} popoverElement Quick vault switcher popover container.
+ * @param {Document} documentObject Owning DOM document.
+ * @param {Record<string, any>} state Vault controller state.
+ */
+function handleQuickSwitcherKeyDown(event, popoverElement, documentObject, state) {
+    if (state.disposed || !state.popoverOpen || event.defaultPrevented) {
+        return;
+    }
+    const key = event.key;
+    if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") {
+        return;
+    }
+    const items = collectQuickSwitcherMenuItems(popoverElement);
+    if (items.length === 0) {
+        return;
+    }
+    const eventTarget = /** @type {HTMLElement | null} */ (event.target ?? null);
+    const targetItem =
+        typeof eventTarget?.closest === "function"
+            ? /** @type {HTMLElement | null} */ (eventTarget.closest('[role="menuitem"]'))
+            : eventTarget && items.includes(eventTarget)
+              ? eventTarget
+              : null;
+    const currentIndex = targetItem
+        ? items.indexOf(targetItem)
+        : items.indexOf(/** @type {HTMLElement} */ (documentObject?.activeElement));
+    const nextIndex =
+        key === "ArrowDown"
+            ? currentIndex === -1
+                ? 0
+                : (currentIndex + 1) % items.length
+            : key === "ArrowUp"
+              ? currentIndex === -1
+                  ? items.length - 1
+                  : (currentIndex - 1 + items.length) % items.length
+              : key === "Home"
+                ? 0
+                : items.length - 1;
+    event.preventDefault();
+    restoreFocusSafely(items[nextIndex]);
 }
 
 /**
@@ -774,7 +896,7 @@ function syncRibbonTooltip(elements, state, findActiveVault) {
     }
     const currentName = findActiveVault()?.name ?? formatVaultShortName(state.activeVaultPath);
     const label =
-        currentName.length > 0 ? `Switch vault (Current: ${currentName})` : "Switch vault";
+        currentName.length > 0 ? `Switch vault (current: ${currentName})` : "Switch vault";
     elements.ribbonVaultButton.title = label;
     elements.ribbonVaultButton.setAttribute("aria-label", label);
 }

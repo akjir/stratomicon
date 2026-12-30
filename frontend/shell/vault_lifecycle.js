@@ -25,6 +25,7 @@ const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
  *   openingVaultOpenedEpoch?: number | null,
  *   openingVaultRpcPending?: boolean,
  *   openingVaultToken?: symbol | null,
+ *   vaultSnapshotEpoch?: number | null,
  *   vaultTransitionGeneration?: number,
  * }} VaultLifecycleHostState
  */
@@ -57,6 +58,8 @@ export function createShellVaultLifecycle(context) {
         notify,
         state,
     } = context;
+
+    let latestOpenAttemptToken = 0;
 
     const ensureAllWindowsCanClose = async () => {
         const stage = typeof getTilingStage === "function" ? getTilingStage() : null;
@@ -169,6 +172,7 @@ export function createShellVaultLifecycle(context) {
             ) {
                 eventController?.applyConfigSnapshotToShell(config, { capturedWriteState });
             }
+            state.vaultSnapshotEpoch = state.activeVaultEpoch;
             vaultController.setVaultPath(snapshot.vaultPath);
 
             const isCurrentPluginsFetch =
@@ -244,7 +248,12 @@ export function createShellVaultLifecycle(context) {
         if (!state.transport || state.disposed) {
             return null;
         }
+        latestOpenAttemptToken += 1;
+        const currentToken = latestOpenAttemptToken;
         if (state.vaultSnapshot !== null && !(await ensureAllWindowsCanClose())) {
+            return null;
+        }
+        if (!state.transport || state.disposed || currentToken !== latestOpenAttemptToken) {
             return null;
         }
         const transitionGeneration = advanceVaultTransitionGeneration(state);
@@ -311,6 +320,7 @@ export function createShellVaultLifecycle(context) {
                 setTargetPath() {},
             });
         }
+        latestOpenAttemptToken += 1;
         const transitionGeneration = advanceVaultTransitionGeneration(state);
         getEventController()?.resetActivatingVaultBarrier?.();
         state.activatingVaultPath = null;

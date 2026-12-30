@@ -34,6 +34,7 @@ import {
     createWindowTypeRegistrar,
 } from "./plugin_registrars.js";
 
+const MAX_VAULT_SNAPSHOT_FREEZE_DEPTH = 8;
 const MAX_WINDOWS_PER_EXTERNAL_PLUGIN = 8;
 
 /**
@@ -132,35 +133,44 @@ export function createShellApiForPlugin(
         return !userActivation || Boolean(userActivation.isActive);
     };
 
+    const clipboardCallerContext = Object.freeze({
+        callerIsCore: isCore,
+        callerPluginId: pluginId,
+    });
+    const scopedClipboardController =
+        /** @type {(Omit<ShellClipboardController, "dispatchPasteToFocusedWindow" | "executeAction" | "resolvePasteMenu" | "resolvePasteMenuSync"> & { dispatchPasteToFocusedWindow: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, executeAction: (actionId: string, surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<Readonly<ClipboardPasteResult>>, resolvePasteMenu: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => Promise<ReadonlyArray<Readonly<ClipboardPasteMenuItem>>>, resolvePasteMenuSync: (surfaceContext?: Record<string, any>, callerOptions?: { callerIsCore?: boolean, callerPluginId?: string | null } | null) => ReadonlyArray<Readonly<ClipboardPasteMenuItem>> }) | null} */ (
+            clipboardController ?? null
+        );
+
     const clipboardApi = Object.freeze({
         clear() {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:write") ||
                 !isAuthorizedInteractive() ||
                 !hasExternalUserActivation()
             ) {
                 return false;
             }
-            return clipboardController.clear();
+            return scopedClipboardController.clear();
         },
         /** @param {string | null} [expectedItemId] */
         consumeCut(expectedItemId = null) {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:read") ||
                 !isAuthorizedInteractive()
             ) {
                 return false;
             }
-            return clipboardController.consumeCut(pluginId, expectedItemId);
+            return scopedClipboardController.consumeCut(pluginId, expectedItemId);
         },
         executeAction(actionId, surfaceContext = {}) {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:read") ||
                 !isAuthorizedInteractive() ||
                 !hasExternalUserActivation()
@@ -169,10 +179,14 @@ export function createShellApiForPlugin(
                     Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
                 );
             }
-            return clipboardController.executeAction(actionId, surfaceContext);
+            return scopedClipboardController.executeAction(
+                actionId,
+                surfaceContext,
+                clipboardCallerContext
+            );
         },
         getInfo() {
-            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
                 return Object.freeze({
                     createdAtMs: 0,
                     effect: /** @type {"copy"} */ ("copy"),
@@ -188,12 +202,12 @@ export function createShellApiForPlugin(
                     types: Object.freeze([]),
                 });
             }
-            return clipboardController.getInfo();
+            return scopedClipboardController.getInfo();
         },
         paste(surfaceContext = {}) {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:read") ||
                 !isAuthorizedInteractive() ||
                 !hasExternalUserActivation()
@@ -202,48 +216,57 @@ export function createShellApiForPlugin(
                     Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
                 );
             }
-            return clipboardController.dispatchPasteToFocusedWindow(surfaceContext);
+            return scopedClipboardController.dispatchPasteToFocusedWindow(
+                surfaceContext,
+                clipboardCallerContext
+            );
         },
         read() {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:read") ||
                 !isAuthorizedInteractive() ||
                 !hasExternalUserActivation()
             ) {
                 return Promise.resolve(null);
             }
-            return clipboardController.read(pluginId);
+            return scopedClipboardController.read(pluginId);
         },
         registerAction(spec) {
-            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
                 return () => {};
             }
-            return trackDisposer(clipboardController.registerAction(pluginId, isCore, spec));
+            return trackDisposer(scopedClipboardController.registerAction(pluginId, isCore, spec));
         },
         resolvePasteMenu(surfaceContext = {}) {
-            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
                 return Promise.resolve(Object.freeze([]));
             }
-            return clipboardController.resolvePasteMenu(surfaceContext);
+            return scopedClipboardController.resolvePasteMenu(
+                surfaceContext,
+                clipboardCallerContext
+            );
         },
         resolvePasteMenuSync(surfaceContext = {}) {
-            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
                 return Object.freeze([]);
             }
-            return clipboardController.resolvePasteMenuSync(surfaceContext);
+            return scopedClipboardController.resolvePasteMenuSync(
+                surfaceContext,
+                clipboardCallerContext
+            );
         },
         syncFromOs() {
-            if (!isAlive() || !clipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
                 return Promise.resolve(clipboardApi.getInfo());
             }
-            return clipboardController.syncFromOs();
+            return scopedClipboardController.syncFromOs();
         },
         write(spec) {
             if (
                 !isAlive() ||
-                !clipboardController ||
+                !scopedClipboardController ||
                 !hasClipboardPermission("clipboard:write") ||
                 !isAuthorizedInteractive() ||
                 !hasExternalUserActivation()
@@ -251,7 +274,7 @@ export function createShellApiForPlugin(
                 return Promise.resolve(null);
             }
             const focusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
-            return clipboardController.write(spec, {
+            return scopedClipboardController.write(spec, {
                 sourcePluginId: pluginId,
                 sourceWindowId: focusedWindowId,
             });
@@ -380,7 +403,7 @@ export function createShellApiForPlugin(
             ) {
                 return null;
             }
-            return state.vaultSnapshot ? Object.freeze({ ...state.vaultSnapshot }) : null;
+            return state.vaultSnapshot ? cloneFrozenVaultSnapshot(state.vaultSnapshot) : null;
         },
         isContextMenuOpen: () => contextMenu.isOpen(),
         isModalOpen: () => (typeof isModalOpen === "function" ? Boolean(isModalOpen()) : false),
@@ -940,7 +963,7 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
                 ? createScopedHandlerClipboardApi(
                       context.clipboardController,
                       match.plugin,
-                      isAlive,
+                      () => isAlive() && isPluginActiveNow(match.plugin.id),
                       isAuthorizedInteractive,
                       context.workspaceStore
                   )
@@ -1105,6 +1128,16 @@ function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
     );
 }
 
+/**
+ * Deeply clones and freezes a `VaultSnapshot` so plugins cannot mutate host `state.vaultSnapshot`
+ * or its nested `entities`, `files`, `folders`, and `stats` collections.
+ * @param {VaultSnapshot} snapshot Active shell vault snapshot.
+ * @returns {VaultSnapshot}
+ */
+function cloneFrozenVaultSnapshot(snapshot) {
+    return /** @type {VaultSnapshot} */ (deepCloneAndFreezeValue(snapshot, 0));
+}
+
 function createCapabilityGuards(
     plugin,
     registrationDisposers,
@@ -1185,6 +1218,21 @@ function createEnclosingWindowFocusHandler(container, context) {
             context.focusWindowFromSandbox(ownerWindowId);
         }
     };
+}
+
+function deepCloneAndFreezeValue(value, depth) {
+    if (value === null || typeof value !== "object" || depth > MAX_VAULT_SNAPSHOT_FREEZE_DEPTH) {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return Object.freeze(value.map((entry) => deepCloneAndFreezeValue(entry, depth + 1)));
+    }
+    /** @type {Record<string, unknown>} */
+    const cloned = {};
+    for (const [key, entryValue] of Object.entries(value)) {
+        cloned[key] = deepCloneAndFreezeValue(entryValue, depth + 1);
+    }
+    return Object.freeze(cloned);
 }
 
 function freezeNomHandlerSpec(handler) {

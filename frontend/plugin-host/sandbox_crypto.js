@@ -45,7 +45,7 @@ const SANDBOX_LAYOUT_STYLES = Object.freeze([
     '.tile-sandbox-window-body[data-drawer-mode="overlay"] .tile-sandbox-drawer-left { position: absolute; top: 0; bottom: 0; left: 0; z-index: 10; width: min(var(--tile-sandbox-left-width, 224px), 84%); box-shadow: var(--shadow-popover); }',
     '.tile-sandbox-window-body[data-drawer-mode="overlay"] .tile-sandbox-drawer-right { position: absolute; top: 0; bottom: 0; right: 0; z-index: 10; width: min(var(--tile-sandbox-right-width, 232px), 84%); box-shadow: var(--shadow-popover); }',
     '.tile-sandbox-window-body[data-drawer-mode="overlay"] .tile-sandbox-drawer-resize-left, .tile-sandbox-window-body[data-drawer-mode="overlay"] .tile-sandbox-drawer-resize-right { display: none; }',
-    ".tile-sandbox-scrim { position: absolute; inset: 0; z-index: 9; background: rgba(0, 0, 0, 0.34); }",
+    ".tile-sandbox-scrim { position: absolute; inset: 0; z-index: 9; background: var(--scrim, rgba(0, 0, 0, 0.36)); }",
     ".tile-sandbox-drawer-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; min-height: 38px; padding: 4px 6px; border-bottom: 1px solid var(--border-subtle); background: var(--surface); flex-shrink: 0; }",
     ".tile-sandbox-drawer-tab { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 28px; max-width: 100%; padding: 3px 8px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--text-muted); font: inherit; font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 0 auto; }",
     ".tile-sandbox-drawer-bottom .tile-sandbox-drawer-tab { flex: 0 0 auto; }",
@@ -64,6 +64,10 @@ const SANDBOX_LAYOUT_STYLES = Object.freeze([
     ".btn:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--accent); }",
     ".btn-primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }",
     ".btn-xs { padding: 3px 8px; font-size: 11.5px; }",
+    "@media (prefers-reduced-motion: reduce) {",
+    '    html:not([data-motion="no-preference"]) .tile-sandbox-drawer-resize { transition: none; }',
+    "}",
+    'html[data-motion="reduce"] .tile-sandbox-drawer-resize { transition: none; }',
 ]);
 const SHA256_INITIAL_HASH = Object.freeze([
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,

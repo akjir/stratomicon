@@ -72,9 +72,7 @@ pub(super) fn compress_entries(
         return Err(IpcError::SystemFsConflict);
     }
     let parent_directory = target_path.parent().ok_or(IpcError::SystemFsInvalidPath)?;
-    if !parent_directory.is_dir() {
-        return Err(IpcError::SystemFsNotFound);
-    }
+    let verified_parent = open_verified_directory(parent_directory)?;
     let format = resolve_archive_format(&target_path, raw_format)?;
     let entries = collect_archive_entries(source_paths, cancel_flag)?;
 
@@ -90,14 +88,11 @@ pub(super) fn compress_entries(
         let _ = fs::remove_file(&temporary_path);
         return Err(error);
     }
-    if path_exists_no_follow(&target_path) {
+    if let Err(error) = verified_parent.verify_path_unchanged() {
         let _ = fs::remove_file(&temporary_path);
-        return Err(IpcError::SystemFsConflict);
+        return Err(error);
     }
-    if let Err(io_error) = fs::rename(&temporary_path, &target_path) {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(map_io_error(&io_error));
-    }
+    publish_archive_no_overwrite(&temporary_path, &target_path)?;
     build_system_fs_entry(&target_path, false)
 }
 
@@ -232,6 +227,69 @@ fn process_archive_node(
             kind: CollectedEntryKind::Directory,
         });
         push_directory_archive_children(current_path, &archive_name, state)?;
+    }
+    Ok(())
+}
+
+/// Publishes `temporary_path` to `target_path` without overwriting an existing destination.
+fn publish_archive_no_overwrite(temporary_path: &Path, target_path: &Path) -> Result<(), IpcError> {
+    #[cfg(unix)]
+    {
+        publish_archive_no_overwrite_with_linker(temporary_path, target_path, |src, dst| {
+            fs::hard_link(src, dst)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        publish_archive_via_rename_fallback(temporary_path, target_path)
+    }
+}
+
+/// Publishes a staged Unix archive atomically using `link_fn` (`fs::hard_link`) + temp unlink,
+/// falling back to `fs::rename` strictly on `CrossesDevices` or `Unsupported` filesystems.
+#[cfg(any(unix, test))]
+fn publish_archive_no_overwrite_with_linker<L>(
+    temporary_path: &Path,
+    target_path: &Path,
+    link_fn: L,
+) -> Result<(), IpcError>
+where
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match link_fn(temporary_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temporary_path);
+            return Ok(());
+        }
+        Err(io_error) if io_error.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(temporary_path);
+            return Err(IpcError::SystemFsConflict);
+        }
+        Err(io_error)
+            if matches!(
+                io_error.kind(),
+                ErrorKind::CrossesDevices | ErrorKind::Unsupported
+            ) => {}
+        Err(io_error) => {
+            let _ = fs::remove_file(temporary_path);
+            return Err(map_io_error(&io_error));
+        }
+    }
+    publish_archive_via_rename_fallback(temporary_path, target_path)
+}
+
+/// Publishes a staged archive via absence check + `fs::rename`, cleaning up `temporary_path` on failure.
+fn publish_archive_via_rename_fallback(
+    temporary_path: &Path,
+    target_path: &Path,
+) -> Result<(), IpcError> {
+    if path_exists_no_follow(target_path) {
+        let _ = fs::remove_file(temporary_path);
+        return Err(IpcError::SystemFsConflict);
+    }
+    if let Err(io_error) = fs::rename(temporary_path, target_path) {
+        let _ = fs::remove_file(temporary_path);
+        return Err(map_io_error(&io_error));
     }
     Ok(())
 }
@@ -536,6 +594,98 @@ mod tests {
             assert!(
                 matches!(forbidden_result, Err(IpcError::SystemFsInvalidPath)),
                 "forbidden Windows archive name `{forbidden_name}` must fail with SystemFsInvalidPath, got: {forbidden_result:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn publish_archive_no_overwrite_preserves_existing_target_and_limits_rename_fallback() {
+        let root = unique_archive_temp_dir("publish-no-overwrite");
+
+        // 1. Atomic hard-link path succeeds and unlinks temp file.
+        let temp_ok = root.join("temp-ok.tmp");
+        let target_ok = root.join("ok.zip");
+        fs::write(&temp_ok, "zip-ok").expect("write temp ok");
+        publish_archive_no_overwrite_with_linker(&temp_ok, &target_ok, |src, dst| {
+            fs::hard_link(src, dst)
+        })
+        .expect("hard-link publish must succeed");
+        assert!(!path_exists_no_follow(&temp_ok));
+        assert_eq!(
+            fs::read_to_string(&target_ok).expect("read target"),
+            "zip-ok"
+        );
+
+        // 2. Concurrent target creation fails with SystemFsConflict without overwriting target.
+        let temp_conflict = root.join("temp-conflict.tmp");
+        fs::write(&temp_conflict, "new-data").expect("write temp conflict");
+        let conflict =
+            publish_archive_no_overwrite_with_linker(&temp_conflict, &target_ok, |src, dst| {
+                fs::hard_link(src, dst)
+            });
+        assert!(
+            matches!(conflict, Err(IpcError::SystemFsConflict)),
+            "existing target must trigger SystemFsConflict, got: {conflict:?}"
+        );
+        assert!(!path_exists_no_follow(&temp_conflict));
+        assert_eq!(
+            fs::read_to_string(&target_ok).expect("existing target preserved"),
+            "zip-ok"
+        );
+
+        // 3. CrossesDevices / Unsupported fall back cleanly to rename when target is absent.
+        for fallback_kind in [ErrorKind::CrossesDevices, ErrorKind::Unsupported] {
+            let temp_fb = root.join(format!("temp-{fallback_kind:?}.tmp"));
+            let target_fb = root.join(format!("target-{fallback_kind:?}.zip"));
+            fs::write(&temp_fb, "fallback-ok").expect("write temp fallback");
+            publish_archive_no_overwrite_with_linker(&temp_fb, &target_fb, |_, _| {
+                Err(std::io::Error::from(fallback_kind))
+            })
+            .expect("fallback rename must succeed");
+            assert!(!path_exists_no_follow(&temp_fb));
+            assert_eq!(
+                fs::read_to_string(&target_fb).expect("read fallback target"),
+                "fallback-ok"
+            );
+        }
+
+        // 4. PermissionDenied does not fall back to rename and cleans up temp.
+        let temp_denied = root.join("temp-denied.tmp");
+        let target_denied = root.join("denied.zip");
+        fs::write(&temp_denied, "denied").expect("write temp denied");
+        let denied =
+            publish_archive_no_overwrite_with_linker(&temp_denied, &target_denied, |_, _| {
+                Err(std::io::Error::from(ErrorKind::PermissionDenied))
+            });
+        assert!(matches!(denied, Err(IpcError::SystemFsOperationFailed)));
+        assert!(!path_exists_no_follow(&temp_denied));
+        assert!(!path_exists_no_follow(&target_denied));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real_dir = root.join("real-out");
+            let linked_parent = root.join("linked-out");
+            let source_file = root.join("src.txt");
+            fs::create_dir_all(&real_dir).expect("create real out dir");
+            fs::write(&source_file, "payload").expect("write src");
+            symlink(&real_dir, &linked_parent).expect("create symlink parent");
+
+            let cancel = AtomicBool::new(false);
+            let symlink_parent_result = compress_entries(
+                &[source_file.to_string_lossy().into_owned()],
+                linked_parent
+                    .join("out.zip")
+                    .to_str()
+                    .expect("utf8 symlink target"),
+                Some("zip"),
+                &cancel,
+            );
+            assert!(
+                matches!(symlink_parent_result, Err(IpcError::SystemFsInvalidPath)),
+                "symlinked archive parent directory must be rejected via open_verified_directory"
             );
         }
 

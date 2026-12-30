@@ -420,6 +420,7 @@ export function createWindowShell(options) {
             const nextWidth = Math.max(0, Math.round(rect.width));
             const nextHeight = Math.max(0, Math.round(rect.height));
             const widthChanged = nextWidth !== lastWidthPx;
+            const heightChanged = nextHeight !== lastHeightPx;
 
             currentWidthPx = nextWidth;
             currentHeightPx = nextHeight;
@@ -436,7 +437,7 @@ export function createWindowShell(options) {
                 lastWidthPx = nextWidth;
                 root.style.width = `${nextWidth}px`;
             }
-            if (nextHeight !== lastHeightPx) {
+            if (heightChanged) {
                 lastHeightPx = nextHeight;
                 root.style.height = `${nextHeight}px`;
             }
@@ -458,7 +459,7 @@ export function createWindowShell(options) {
             }
             headerController.syncMaximizeState(optionsSnapshot?.isMaximized);
 
-            if (!hasAppliedGeometry || widthChanged) {
+            if (!hasAppliedGeometry || widthChanged || heightChanged) {
                 hasAppliedGeometry = true;
                 drawersController.syncDrawerLayoutMode();
             }

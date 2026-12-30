@@ -70,7 +70,7 @@ const WORKSPACE_SWAP_KEYS = Object.freeze(["focusedWindowId", "label", "layoutMo
 /**
  * Creates a reactive multi-workspace tiling state store with zero DOM dependencies.
  * @param {{ windowTypes?: Array<Record<string, any>> }} [options] Initial configuration.
- * @returns {TileWorkspaceStore & { applyLayoutPreset: (presetIdOrName: string, workspaceId?: number) => boolean, canRedo: () => boolean, deleteLayoutPreset: (presetIdOrName: string) => boolean, getLayoutPresets: () => Array<Record<string, any>>, getWorkspaceWindowIds: (workspaceId?: number) => Array<string>, redoLastLayoutAction: () => boolean, resizeFocusedWindow: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean, saveLayoutPreset: (name: string, workspaceId?: number) => Record<string, any> | null, shrinkWorkspaces: () => boolean, swapWorkspaces: (workspaceIdA: number, workspaceIdB: number) => boolean }}
+ * @returns {TileWorkspaceStore & { applyLayoutPreset: (presetIdOrName: string, workspaceId?: number, applyOptions?: { capturedStates?: Map<string, unknown> | null }) => boolean, canRedo: () => boolean, deleteLayoutPreset: (presetIdOrName: string) => boolean, getLayoutPresetEvictedWindowIds: (presetIdOrName: string, workspaceId?: number) => Array<string> | null, getLayoutPresets: () => Array<Record<string, any>>, getWorkspaceWindowIds: (workspaceId?: number) => Array<string>, redoLastLayoutAction: () => boolean, resizeFocusedWindow: (direction: "down" | "left" | "right" | "up", delta?: number) => boolean, saveLayoutPreset: (name: string, workspaceId?: number) => Record<string, any> | null, shrinkWorkspaces: () => boolean, swapWorkspaces: (workspaceIdA: number, workspaceIdB: number) => boolean }}
  */
 export function createWorkspaceStore(options = {}) {
     /** @type {Map<string, TileWindowTypeRegistration>} */
@@ -349,7 +349,7 @@ export function createWorkspaceStore(options = {}) {
     };
 
     const store = {
-        applyLayoutPreset(presetIdOrName, workspaceId = activeWorkspaceId) {
+        applyLayoutPreset(presetIdOrName, workspaceId = activeWorkspaceId, applyOptions = {}) {
             const presetIndex = findLayoutPresetIndex(layoutPresets, presetIdOrName);
             const targetWorkspaceId = normalizeWorkspaceId(workspaceId);
             const targetWorkspace = targetWorkspaceId !== null ? workspaces.get(targetWorkspaceId) : null;
@@ -366,7 +366,11 @@ export function createWorkspaceStore(options = {}) {
             if (!plan) {
                 return false;
             }
-            pushUndoSnapshot();
+            const restoredStates =
+                applyOptions?.capturedStates instanceof Map && applyOptions.capturedStates.size > 0
+                    ? new Map(applyOptions.capturedStates)
+                    : null;
+            pushUndoSnapshot(restoredStates);
             for (const record of [...windows.values()]) {
                 if (record.workspaceId === targetWorkspaceId && !plan.reusedSingletonIds.has(record.windowId)) {
                     windows.delete(record.windowId);
@@ -488,6 +492,35 @@ export function createWorkspaceStore(options = {}) {
             createDrawerOpenState(
                 typeof typeId === "string" ? (lastDrawerOpenStateByType.get(typeId) ?? null) : null
             ),
+        getLayoutPresetEvictedWindowIds(presetIdOrName, workspaceId = activeWorkspaceId) {
+            const presetIndex = findLayoutPresetIndex(layoutPresets, presetIdOrName);
+            const targetWorkspaceId = normalizeWorkspaceId(workspaceId);
+            const targetWorkspace = targetWorkspaceId !== null ? workspaces.get(targetWorkspaceId) : null;
+            if (presetIndex < 0 || targetWorkspaceId === null || !targetWorkspace) {
+                return null;
+            }
+            const plan = prepareLayoutPresetApplication({
+                nextWindowSequence,
+                preset: layoutPresets[presetIndex],
+                targetWorkspaceId,
+                windowTypes,
+                windows,
+            });
+            if (!plan) {
+                return null;
+            }
+            /** @type {Array<string>} */
+            const evictedIds = [];
+            for (const record of windows.values()) {
+                if (
+                    record.workspaceId === targetWorkspaceId &&
+                    !plan.reusedSingletonIds.has(record.windowId)
+                ) {
+                    evictedIds.push(record.windowId);
+                }
+            }
+            return evictedIds;
+        },
         getLayoutPresets: () => serializeLayoutPresets(layoutPresets),
         getMinSizeMap,
         getVisibleWorkspaceCount: () => visibleWorkspaceCount,

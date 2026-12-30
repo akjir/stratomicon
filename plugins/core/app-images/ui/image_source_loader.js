@@ -50,6 +50,7 @@ export function clearImagePreviewCache() {
  * `readVaultFileBase64` (`bytesBase64`) Blob URLs with monotonic generation cancellation and
  * automatic `trimPluginMemory()` / `visibilitychange` recovery.
  * @param {{
+ *   canRestore?: (() => boolean) | null,
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
  *   onError?: (message: string) => void,
@@ -59,6 +60,7 @@ export function clearImagePreviewCache() {
  * }} options Controller dependencies.
  */
 export function createManagedImageLoader(options) {
+    const canRestore = typeof options.canRestore === "function" ? options.canRestore : null;
     const globalObject = options.globalObject ?? globalThis;
     const imageElement = options.imageElement;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
@@ -230,6 +232,9 @@ export function createManagedImageLoader(options) {
 
     const restoreIfTrimmed = () => {
         if (disposed || !trimmed || currentSource === null) {
+            return;
+        }
+        if (canRestore !== null && !canRestore()) {
             return;
         }
         load(currentSource, { cacheBustToken: lastCacheBustToken });

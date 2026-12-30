@@ -161,6 +161,7 @@ export function createShellSettingsController(options) {
         state,
     });
     const serverPane = createSettingsServerPaneController({
+        documentObject,
         elements,
         formatError: formatSettingsError,
         onNotify,
@@ -239,6 +240,7 @@ export function createShellSettingsController(options) {
 
     const closeSettingsInternal = (restoreFocus) => {
         pluginsActions.closeExternalPluginsWarning(false);
+        radialMenuEditor.discardChanges();
         if (elements.settingsModal) {
             elements.settingsModal.hidden = true;
         }

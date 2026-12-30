@@ -54,6 +54,20 @@ impl VaultWatcherRuntime {
         Arc::new(Self { inner })
     }
 
+    /// Returns the current monotonic detach generation counter (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn detach_generation(&self) -> u64 {
+        self.inner.detach_generation()
+    }
+
+    /// Returns true when the attached watcher is currently marked degraded (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.inner.is_degraded()
+    }
+
     /// Returns true when an active OS filesystem watcher is currently attached to an open vault.
     #[cfg(test)]
     #[must_use]
@@ -70,6 +84,14 @@ impl VaultWatcherRuntime {
     /// Stops any active OS watcher handles and joins/shuts down the background worker cleanly.
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+
+    /// Exercises generation-guarded OS driver installation against a stale detach generation (tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn try_install_driver_for_generation(&self, expected_generation: u64) -> bool {
+        self.inner
+            .try_install_driver_for_generation(expected_generation)
     }
 
     /// Returns the count of currently attached OS watch directories (tests).

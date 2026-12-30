@@ -2273,3 +2273,183 @@ fn plugin_protocol_parses_vault_and_system_thumbnail_routes_with_webview_only_co
         }
     }
 }
+
+#[test]
+fn protocol_downgrades_javascript_mimes_on_untrusted_routes_while_preserving_plugins() {
+    let root = unique_temp_dir("js-mime-protocol");
+    let vault_dir = root.join("vault");
+    let external_dir = root.join("external");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-host");
+    std::fs::create_dir_all(&plugin_dir).expect("create external plugin dir");
+    std::fs::create_dir_all(&external_dir).expect("create external dir");
+    std::fs::write(
+        plugin_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7jSmImEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+    )
+    .expect("write plugin.nom");
+    std::fs::write(vault_dir.join("script.js"), b"alert('vault-js');").expect("write script.js");
+    std::fs::write(vault_dir.join("module.mjs"), b"export default 1;").expect("write module.mjs");
+
+    let core_plugins_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("plugins")
+        .join("core");
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    state
+        .core()
+        .configure_core_plugins_dir(&core_plugins_dir)
+        .expect("load core plugins");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    // 1. Untrusted /vault/*.js and /vault/*.mjs must downgrade to text/plain; charset=utf-8 + nosniff.
+    for untrusted_uri in ["/vault/script.js", "/vault/module.mjs"] {
+        for (method, range) in [
+            (HttpMethod::GET, None),
+            (HttpMethod::HEAD, None),
+            (HttpMethod::GET, Some("bytes=0-3")),
+        ] {
+            let response = build_plugin_protocol_http_response(
+                &state,
+                &method,
+                untrusted_uri,
+                Some("tauri://localhost"),
+                None,
+                range,
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("Content-Type")
+                    .and_then(|value| value.to_str().ok()),
+                Some("text/plain; charset=utf-8"),
+                "{method} {untrusted_uri} (range={range:?}) must downgrade JS MIME to text/plain"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("X-Content-Type-Options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff")
+            );
+            if method == HttpMethod::HEAD {
+                assert_eq!(response.body().as_slice(), b"");
+            }
+        }
+    }
+
+    // 2. Untrusted /system-file/<token> serving .js and .mjs must downgrade to text/plain + nosniff.
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let _ = state
+            .set_allow_external_plugins(true)
+            .expect("allow external");
+        let _ = state
+            .set_plugin_host_permissions("files-host", &["system_fs:read".to_owned()])
+            .expect("approve system_fs:read");
+        let epoch = state
+            .core()
+            .get_runtime_status()
+            .expect("runtime status")
+            .vault_epoch;
+
+        for (file_name, content_type) in [
+            ("outside.js", "text/javascript; charset=utf-8"),
+            ("outside.mjs", "application/javascript"),
+        ] {
+            let outside_path = external_dir.join(file_name);
+            std::fs::write(&outside_path, b"console.log('untrusted');")
+                .expect("write outside script");
+            let canonical_path = std::fs::canonicalize(&outside_path).expect("canonicalize");
+            #[cfg(unix)]
+            let meta = std::fs::metadata(&canonical_path).expect("metadata");
+            let token = state
+                .system_fs_runtime()
+                .mint_grant(crate::system_fs::grants::SystemFileGrant {
+                    caller_plugin_id: "files-host".to_owned(),
+                    canonical_path,
+                    content_type,
+                    #[cfg(unix)]
+                    device: meta.dev(),
+                    explicit_siblings: None,
+                    file_name: file_name.to_owned(),
+                    #[cfg(unix)]
+                    inode: meta.ino(),
+                    target_plugin_id: "app-pdf".to_owned(),
+                    vault_epoch: epoch,
+                    window_slot: "viewer".to_owned(),
+                })
+                .expect("mint system file grant");
+            let uri = format!("/system-file/{token}");
+            for (method, range) in [
+                (HttpMethod::GET, None),
+                (HttpMethod::HEAD, None),
+                (HttpMethod::GET, Some("bytes=0-3")),
+            ] {
+                let response = build_plugin_protocol_http_response(
+                    &state,
+                    &method,
+                    &uri,
+                    Some("tauri://localhost"),
+                    None,
+                    range,
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("Content-Type")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("text/plain; charset=utf-8"),
+                    "{method} /system-file/* ({file_name}) must downgrade JS MIME to text/plain"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("X-Content-Type-Options")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("nosniff")
+                );
+            }
+        }
+    }
+
+    // 3. Verified /plugins/* ES modules must strictly preserve text/javascript.
+    let plugin_js = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/plugins/app-pdf/ui/app-pdf.js",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(plugin_js.status().as_u16(), 200);
+    assert_eq!(
+        plugin_js
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/javascript; charset=utf-8"),
+        "/plugins/* JavaScript modules must preserve text/javascript"
+    );
+    assert_eq!(
+        plugin_js
+            .headers()
+            .get("X-Content-Type-Options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

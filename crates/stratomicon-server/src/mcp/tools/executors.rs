@@ -684,7 +684,14 @@ pub(super) fn execute_query_vault(
 ) -> Result<JsonValue, ServerError> {
     validation::ensure_allowed_object_keys(
         &arguments,
-        &["filter", "pagination", "selectFields", "sort", "target"],
+        &[
+            "filter",
+            "pagination",
+            "selectBlockFields",
+            "selectFields",
+            "sort",
+            "target",
+        ],
     )?;
     if let Some(filter) = arguments
         .as_object()
@@ -697,6 +704,11 @@ pub(super) fn execute_query_vault(
         &arguments,
         "pagination",
         &["cursor", "limit", "offset"],
+    )?;
+    validation::ensure_optional_array_object_keys(
+        &arguments,
+        "selectBlockFields",
+        &["blockDirective", "fields"],
     )?;
     validation::ensure_optional_array_object_keys(
         &arguments,

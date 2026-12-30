@@ -482,3 +482,200 @@ test("query_table_model compiles properties.* block projections, self links, vie
         { blockDirective: "properties", fields: ["status"] },
     ]);
 });
+
+test("query_table_model preserves quoted scalar provenance and keeps mixed in-lists uniformly typed as string", () => {
+    const queryBlock = {
+        children: [
+            { arguments: [{ kind: "bare", value: "entities" }], kind: "field", name: "target" },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.tier" },
+                    { kind: "bare", value: "in" },
+                    { kind: "quoted", value: "1" },
+                    { kind: "quoted", value: "2" },
+                    { kind: "quoted", value: "A" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.bare_mixed" },
+                    { kind: "bare", value: "in" },
+                    { kind: "bare", value: "1" },
+                    { kind: "bare", value: "2" },
+                    { kind: "bare", value: "A" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.mixed_prov" },
+                    { kind: "bare", value: "in" },
+                    { kind: "quoted", value: "1" },
+                    { kind: "bare", value: "2" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.rank" },
+                    { kind: "bare", value: "in" },
+                    { kind: "bare", value: "1" },
+                    { kind: "bare", value: "2" },
+                    { kind: "bare", value: "3" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.flag_quoted" },
+                    { kind: "bare", value: "eq" },
+                    { kind: "quoted", value: "true" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.year_quoted" },
+                    { kind: "bare", value: "eq" },
+                    { kind: "quoted", value: "2026" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.code_quoted" },
+                    { kind: "bare", value: "eq" },
+                    { kind: "quoted", value: "1" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+            {
+                arguments: [
+                    { kind: "bare", value: "properties.flag_bare" },
+                    { kind: "bare", value: "eq" },
+                    { kind: "bare", value: "true" },
+                ],
+                kind: "field",
+                name: "where",
+            },
+        ],
+        directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+        id: "qryProv",
+        modified: "2026-12-27T00:00:00Z",
+    };
+
+    const parsed = parseQueryTableBlock(queryBlock);
+    const compiled = compileQueryTableSpec(parsed);
+    assert.equal(compiled.warnings.length, 0);
+    assert.equal(compiled.query.filter?.kind, "and");
+    const filters = compiled.query.filter?.kind === "and" ? compiled.query.filter.filters : [];
+    const byField = (fieldName) =>
+        filters.find((clause) => clause.kind === "field" && clause.field === fieldName);
+
+    const quotedIn = byField("tier");
+    assert.deepEqual(quotedIn?.values, ["1", "2", "A"]);
+    assert.ok(quotedIn?.values?.every((item) => typeof item === "string"));
+
+    const bareMixedIn = byField("bare_mixed");
+    assert.deepEqual(bareMixedIn?.values, ["1", "2", "A"]);
+    assert.ok(bareMixedIn?.values?.every((item) => typeof item === "string"));
+
+    const mixedProvIn = byField("mixed_prov");
+    assert.deepEqual(mixedProvIn?.values, ["1", "2"]);
+    assert.ok(mixedProvIn?.values?.every((item) => typeof item === "string"));
+
+    const uniformBareNumbers = byField("rank");
+    assert.deepEqual(uniformBareNumbers?.values, [1, 2, 3]);
+    assert.ok(uniformBareNumbers?.values?.every((item) => typeof item === "number"));
+
+    const flagQuoted = byField("flag_quoted");
+    assert.equal(flagQuoted?.value, "true");
+    assert.equal(typeof flagQuoted?.value, "string");
+
+    const yearQuoted = byField("year_quoted");
+    assert.equal(yearQuoted?.value, "2026");
+    assert.equal(typeof yearQuoted?.value, "string");
+
+    const codeQuoted = byField("code_quoted");
+    assert.equal(codeQuoted?.value, "1");
+    assert.equal(typeof codeQuoted?.value, "string");
+
+    const flagBare = byField("flag_bare");
+    assert.equal(flagBare?.value, true);
+    assert.equal(typeof flagBare?.value, "boolean");
+
+    // Round-trip serialization preserves quoted token provenance cleanly.
+    const serialized = serializeQueryTableBlock(queryBlock, parsed);
+    const recompiled = compileQueryTableSpec(parseQueryTableBlock(serialized));
+    const reFilters =
+        recompiled.query.filter?.kind === "and" ? recompiled.query.filter.filters : [];
+    const reFlagQuoted = reFilters.find(
+        (clause) => clause.kind === "field" && clause.field === "flag_quoted"
+    );
+    const reYearQuoted = reFilters.find(
+        (clause) => clause.kind === "field" && clause.field === "year_quoted"
+    );
+    assert.equal(reFlagQuoted?.value, "true");
+    assert.equal(typeof reFlagQuoted?.value, "string");
+    assert.equal(reYearQuoted?.value, "2026");
+    assert.equal(typeof reYearQuoted?.value, "string");
+});
+
+test("table_markdown preserves consecutive backslash escape parity and backtick code spans across GFM round-trips", () => {
+    assert.deepEqual(
+        splitMarkdownTableRow("| C:\\dir\\\\ | next |"),
+        ["C:\\dir\\\\", "next"],
+        "even trailing backslashes with spaces must not merge adjacent columns"
+    );
+    assert.deepEqual(
+        splitMarkdownTableRow("|C:\\dir\\\\|next|"),
+        ["C:\\dir\\\\", "next"],
+        "even consecutive backslashes directly before pipe must split columns"
+    );
+    assert.deepEqual(
+        splitMarkdownTableRow("| C:\\dir\\|next |"),
+        ["C:\\dir\\|next"],
+        "odd backslash immediately before pipe keeps the escaped pipe inside the cell"
+    );
+
+    const sourceModel = {
+        align: ["left", "left", "left"],
+        caption: "",
+        hasHeader: true,
+        header: ["Code", "Path", "Escaped"],
+        rows: [
+            ["`a | b`", "C:\\dir\\", "a \\| b"],
+            ["a | b", "C:\\dir\\\\", "a \\\\| b"],
+        ],
+        unknownMembers: [],
+    };
+
+    const exported = serializeMarkdownTable(sourceModel);
+    assert.ok(
+        exported.includes("`a | b`"),
+        "escapeMarkdownCell must keep pipes inside backtick code spans unescaped"
+    );
+    assert.equal(
+        exported.includes("`a \\| b`"),
+        false,
+        "escapeMarkdownCell must not corrupt backtick code spans with backslash-escaped pipes"
+    );
+
+    const roundTripped = parseMarkdownTable(exported);
+    assert.ok(roundTripped, "exported GFM table must parse back cleanly");
+    assert.equal(roundTripped.rows.length, 2);
+    assert.equal(roundTripped.rows[0][0], "`a | b`");
+    assert.equal(roundTripped.rows[0][1], "C:\\dir\\");
+    assert.equal(roundTripped.rows[0][2], "a \\| b");
+    assert.equal(roundTripped.rows[1][0], "a | b");
+    assert.equal(roundTripped.rows[1][1], "C:\\dir\\\\");
+    assert.equal(roundTripped.rows[1][2], "a \\\\| b");
+});

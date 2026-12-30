@@ -6,11 +6,11 @@
 
 #[cfg(target_os = "linux")]
 use std::borrow::Cow;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::fs::File;
@@ -25,6 +25,10 @@ use super::dto::{SystemFsEntryDto, SystemPlaceEntryDto};
 #[cfg(target_os = "linux")]
 use super::shared::validate_system_path;
 use super::shared::{build_system_fs_entry, read_bounded_follow_symlinks, MAX_RECENTS};
+
+/// Maximum entries scanned inside `%APPDATA%\Microsoft\Windows\Recent` on Windows.
+#[cfg(any(target_os = "windows", test))]
+const MAX_WINDOWS_RECENT_SCAN_ENTRIES: usize = 4_096;
 
 /// Maximum bytes read from `recently-used.xbel`, `/proc/mounts`, or `user-dirs.dirs` metadata files (8 MiB).
 const MAX_XDG_METADATA_BYTES: usize = 8 * 1024 * 1024;
@@ -266,11 +270,21 @@ fn collect_recent_paths(limit: usize) -> Vec<PathBuf> {
         return Vec::new();
     };
     let recent_directory = appdata.join("Microsoft").join("Windows").join("Recent");
+    collect_recent_paths_from_directory(&recent_directory, limit, MAX_WINDOWS_RECENT_SCAN_ENTRIES)
+}
+
+/// Scans at most `max_scan_entries` items inside `recent_directory` and returns the newest `limit` paths.
+#[cfg(any(target_os = "windows", test))]
+fn collect_recent_paths_from_directory(
+    recent_directory: &Path,
+    limit: usize,
+    max_scan_entries: usize,
+) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(recent_directory) else {
         return Vec::new();
     };
-    let mut items = Vec::new();
-    for entry_result in entries {
+    let mut items = Vec::with_capacity(limit.min(max_scan_entries));
+    for entry_result in entries.take(max_scan_entries) {
         let Ok(entry) = entry_result else {
             continue;
         };
@@ -620,7 +634,6 @@ fn unescape_xml_entities(raw: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -767,6 +780,40 @@ mod tests {
         assert_eq!(
             normalize_place_path(Path::new(r"C:\")),
             PathBuf::from(r"C:\")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_recent_paths_from_directory_caps_scanned_entries_and_output_limit() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = PLACES_TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-recents-cap-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).expect("create temp recents dir");
+        for index in 0..8_usize {
+            fs::write(root.join(format!("item-{index}.lnk")), "lnk").expect("write recent file");
+        }
+
+        let scan_capped = collect_recent_paths_from_directory(&root, 10, 3);
+        assert_eq!(
+            scan_capped.len(),
+            3,
+            "collect_recent_paths_from_directory must cap directory scan at max_scan_entries"
+        );
+
+        let limit_capped =
+            collect_recent_paths_from_directory(&root, 2, MAX_WINDOWS_RECENT_SCAN_ENTRIES);
+        assert_eq!(
+            limit_capped.len(),
+            2,
+            "collect_recent_paths_from_directory must honor caller limit"
         );
 
         let _ = fs::remove_dir_all(&root);

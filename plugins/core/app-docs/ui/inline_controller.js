@@ -23,6 +23,7 @@ import {
     commitInlineAliases,
     commitInlineEdit,
     commitInlineTags,
+    ensureInlineCommitted,
     handleCapturePointerDown,
     handleCapturePointerUp,
     handleInlineFocusOut,
@@ -52,6 +53,12 @@ export function createInlineController(runtime, controllers) {
         commitInlineEdit: (paneId) => commitInlineEdit(runtime, controllers, paneId),
         commitInlineTags: (rawTags, fromBlur = false, paneId) =>
             commitInlineTags(runtime, controllers, rawTags, fromBlur, paneId),
+        ensureInlineCommitted: (paneId) => {
+            const pane = runtime.getPane(paneId);
+            return pane !== null
+                ? ensureInlineCommitted(runtime, controllers, pane)
+                : Promise.resolve(false);
+        },
         handleCapturePointerDown: (event) => handleCapturePointerDown(runtime, event),
         handleCapturePointerUp: () => handleCapturePointerUp(runtime),
         handleDisplayAddBlock: (blockDirective, insertAfterIndex = null, paneId) =>

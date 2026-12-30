@@ -112,7 +112,7 @@
     height: 100%;
     min-height: 180px;
     border: 0;
-    background: #ffffff;
+    background: var(--surface);
 }
 
 .app-pdf-inline-panel {

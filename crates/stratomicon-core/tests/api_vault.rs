@@ -2188,6 +2188,94 @@ fn overlapping_rebuild_swap_failure_keeps_rebuilding_while_peer_in_flight() {
 }
 
 #[test]
+fn stale_rebuild_below_committed_watermark_is_discarded_even_when_content_changed() {
+    let vault_dir = common::unique_temp_vault("stale-rebuild-watermark-catchup");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+    fs::write(
+        vault_dir.join("Alpha.nom"),
+        "NOM 1.0.0\n\nrecord 4aLpHa0001 2026-12-23T09:00:00Z {\n}\n",
+    )
+    .expect("write Alpha.nom");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+
+    // Start rebuild A before a new entity is created so rebuild A has a stale content_revision.
+    let prepared_a = core.begin_index_rebuild().expect("begin rebuild A");
+    let built_a = prepared_a.build_staging().expect("build staging A");
+
+    let _ = core
+        .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
+            blocks: Vec::new(),
+            directive: "record".to_owned(),
+            fields: Vec::new(),
+            relative_path: Some("Beta.nom".to_owned()),
+            title: "Beta".to_owned(),
+        })
+        .expect("create Beta.nom advancing content_revision");
+
+    // Start and commit rebuild B (advancing committed_rebuild_watermark past A and marking Current).
+    let prepared_b = core.begin_index_rebuild().expect("begin rebuild B");
+    let built_b = prepared_b.build_staging().expect("build staging B");
+    let stats_b = core
+        .commit_index_rebuild(built_b)
+        .expect("commit rebuild B");
+    assert_eq!(stats_b.entity_count, 2);
+    assert_eq!(
+        core.get_index_health().expect("health").status,
+        IndexHealthStatus::Current
+    );
+
+    let seq_after_b = core.current_event_seq();
+
+    // Committing stale rebuild A must discard it unconditionally instead of swapping or syncing.
+    let stats_after_stale = core
+        .commit_index_rebuild(built_a)
+        .expect("stale rebuild A must return current stats cleanly");
+    assert_eq!(stats_after_stale.entity_count, 2);
+    assert_eq!(
+        core.get_index_health()
+            .expect("health after stale A")
+            .status,
+        IndexHealthStatus::Current
+    );
+    match core.events_since(seq_after_b) {
+        EventReplay::Events(events) => {
+            assert!(
+                !events
+                    .iter()
+                    .any(|envelope| matches!(envelope.event, CoreEvent::IndexRebuilt { .. })),
+                "discarded stale rebuild must not emit a duplicate IndexRebuilt event: {events:?}"
+            );
+        }
+        EventReplay::ResyncRequired { reason, .. } => {
+            assert_eq!(reason, "", "unexpected resync required");
+        }
+    }
+
+    // Staging file from discarded rebuild A must have been cleaned up on drop.
+    let remaining_staging = fs::read_dir(vault_dir.join(".stratomicon"))
+        .expect("read metadata dir")
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("rebuild-staging-"))
+        })
+        .count();
+    assert_eq!(
+        remaining_staging, 0,
+        "discarded rebuild A staging files must be cleaned up on drop"
+    );
+
+    let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
 fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
     let workspace = common::unique_temp_vault("rename-preserves-vault-shared");
     let vault_dir = workspace.join("vault-a");

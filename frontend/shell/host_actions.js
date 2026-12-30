@@ -29,7 +29,7 @@ import { createShellLinkRouter } from "./link_routing.js";
 
 /**
  * Creates the Tile App Shell action, routing, appearance, command, shortcut, and config handlers.
- * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
+ * @param {{ clipboardController?: ShellClipboardController | null, closeShortcutsModal: () => void, commandRegistry?: ShellCommandRegistry | null, contextMenu?: ContextMenuController | null, documentObject: Document, elements?: Record<string, any> | null, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: () => MediaQueryList | null, getFastSwitcher: () => any, getLatestPolicy: () => TilePresentationPolicy | null, getPluginManager: () => ShellPluginManager | null, getSettingsController: () => ShellSettingsController | null, getStageRect: () => TileRect, getTilingStage: () => any, getVaultController?: () => ShellVaultController | null, globalObject?: StratomiconGlobalObject, isModalOpen: () => boolean, isShortcutsModalOpen: () => boolean, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, openShortcutsModal: () => void, overlayController: any, rebuildIndex?: (() => Promise<unknown> | void) | null, reconcileShellView: (liveSplitOverride?: any) => void, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Action dependencies.
  */
 export function createShellHostActions(context) {
     const {
@@ -38,6 +38,7 @@ export function createShellHostActions(context) {
         commandRegistry = null,
         contextMenu = null,
         documentObject,
+        elements = null,
         emit,
         ensureColorSchemeObserver = null,
         getFastSwitcher,
@@ -445,12 +446,95 @@ export function createShellHostActions(context) {
         getFastSwitcher()?.open({ initialScope: "commands" });
     };
 
-    const applyLayoutPresetById = (
+    const applyLayoutPresetById = async (
         presetId,
         presetName,
         workspaceId = workspaceStore.getActiveWorkspaceId()
     ) => {
-        if (workspaceStore.applyLayoutPreset?.(presetId, workspaceId)) {
+        if (state.disposed) {
+            return false;
+        }
+        const initialEpoch = state.activeVaultEpoch;
+        const presetStore =
+            /** @type {Omit<TileWorkspaceStore, "applyLayoutPreset"> & { applyLayoutPreset?: (presetIdOrName: string, workspaceId?: number, applyOptions?: { capturedStates?: Map<string, unknown> | null }) => boolean, getLayoutPresetEvictedWindowIds?: (presetIdOrName: string, workspaceId?: number) => Array<string> | null }} */ (
+                workspaceStore
+            );
+        const getEvictedWindowIds =
+            typeof presetStore.getLayoutPresetEvictedWindowIds === "function"
+                ? (id, targetWsId) => presetStore.getLayoutPresetEvictedWindowIds?.(id, targetWsId) ?? null
+                : null;
+        const initialEvictedIds = getEvictedWindowIds
+            ? getEvictedWindowIds(presetId, workspaceId)
+            : [];
+        if (initialEvictedIds === null) {
+            notify(`Could not apply layout preset "${presetName}".`, "warn");
+            return false;
+        }
+        /** @type {Set<string>} */
+        const approvedWindowIds = new Set();
+        const verifyEvictedWindows = async (candidateIds) => {
+            for (const windowId of candidateIds) {
+                if (approvedWindowIds.has(windowId)) {
+                    continue;
+                }
+                if (state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                    return false;
+                }
+                if (closingWindowIds.has(windowId)) {
+                    return false;
+                }
+                const record = workspaceStore.getWindow(windowId);
+                const shell = getTilingStage()?.getWindowShell(windowId) ?? null;
+                if (!record || !shell) {
+                    approvedWindowIds.add(windowId);
+                    continue;
+                }
+                closingWindowIds.add(windowId);
+                try {
+                    const allowed = await shell.canClose();
+                    if (
+                        !allowed ||
+                        state.disposed ||
+                        state.activeVaultEpoch !== initialEpoch ||
+                        workspaceStore.getWindow(windowId) !== record ||
+                        getTilingStage()?.getWindowShell(windowId) !== shell
+                    ) {
+                        return false;
+                    }
+                    approvedWindowIds.add(windowId);
+                } finally {
+                    closingWindowIds.delete(windowId);
+                }
+            }
+            return !state.disposed && state.activeVaultEpoch === initialEpoch;
+        };
+
+        if (!(await verifyEvictedWindows(initialEvictedIds))) {
+            return false;
+        }
+        const finalEvictedIds = getEvictedWindowIds
+            ? getEvictedWindowIds(presetId, workspaceId)
+            : initialEvictedIds;
+        if (finalEvictedIds === null) {
+            notify(`Could not apply layout preset "${presetName}".`, "warn");
+            return false;
+        }
+        if (!(await verifyEvictedWindows(finalEvictedIds))) {
+            return false;
+        }
+
+        /** @type {Map<string, unknown>} */
+        const capturedStates = new Map();
+        const tilingStage = getTilingStage();
+        for (const windowId of finalEvictedIds) {
+            const shell = tilingStage?.getWindowShell(windowId) ?? null;
+            const captured = shell?.captureCloseState?.() ?? null;
+            if (captured !== null && captured !== undefined) {
+                capturedStates.set(windowId, captured);
+            }
+        }
+
+        if (presetStore.applyLayoutPreset?.(presetId, workspaceId, { capturedStates })) {
             notify(`Applied layout preset "${presetName}".`, "success");
             return true;
         }
@@ -666,7 +750,7 @@ export function createShellHostActions(context) {
     const builtInCommands = commandRegistry
         ? registerBuiltInShellCommands(commandRegistry, {
               applyLayoutPreset: (presetId, presetName) => {
-                  applyLayoutPresetById(presetId, presetName);
+                  void applyLayoutPresetById(presetId, presetName);
               },
               balanceSplits: () => balanceSplits(),
               clipboardClear: () => {
@@ -680,27 +764,65 @@ export function createShellHostActions(context) {
                   clipboardController?.dispatchCopyToFocusedWindow("cut") ?? false,
               clipboardPaste: () => clipboardController?.dispatchPasteToFocusedWindow({ surface: "global" }),
               clipboardPasteAs: async () => {
-                  if (!clipboardController || !contextMenu) {
+                  if (!clipboardController || !contextMenu || state.disposed || isModalOpen()) {
                       return;
                   }
                   const pasteActions = await clipboardController.resolvePasteMenu({
                       surface: "global",
                   });
+                  if (state.disposed || isModalOpen()) {
+                      return;
+                  }
                   if (pasteActions.length === 0) {
                       notify("No clipboard paste actions available.", "info");
                       return;
                   }
-                  const stageRect = getStageRect();
+                  const stageBounds = elements?.stage?.getBoundingClientRect?.() ?? null;
+                  const hasStageBounds =
+                      stageBounds !== null &&
+                      Number.isFinite(stageBounds.left) &&
+                      Number.isFinite(stageBounds.top) &&
+                      Number.isFinite(stageBounds.width) &&
+                      Number.isFinite(stageBounds.height) &&
+                      stageBounds.width > 0 &&
+                      stageBounds.height > 0;
+                  const viewportWidth =
+                      typeof globalObject?.innerWidth === "number" &&
+                      Number.isFinite(globalObject.innerWidth) &&
+                      globalObject.innerWidth > 0
+                          ? globalObject.innerWidth
+                          : 1024;
+                  const viewportHeight =
+                      typeof globalObject?.innerHeight === "number" &&
+                      Number.isFinite(globalObject.innerHeight) &&
+                      globalObject.innerHeight > 0
+                          ? globalObject.innerHeight
+                          : 768;
+                  const anchorX = hasStageBounds
+                      ? Math.round(stageBounds.left + stageBounds.width / 2)
+                      : Math.round(viewportWidth / 2);
+                  const anchorY = hasStageBounds
+                      ? Math.round(stageBounds.top + Math.min(80, stageBounds.height / 2))
+                      : Math.round(viewportHeight / 2);
                   contextMenu.open(
-                      Math.round((stageRect?.x ?? 0) + (stageRect?.width ?? 400) / 2),
-                      Math.round((stageRect?.y ?? 0) + 80),
+                      anchorX,
+                      anchorY,
                       pasteActions.map((action) => ({
                           icon: action.icon ?? undefined,
                           label: action.label,
                           onSelect: () => {
                               void action.run();
                           },
-                      }))
+                      })),
+                      null,
+                      {
+                          altKey: false,
+                          buttons: 0,
+                          ctrlKey: false,
+                          metaKey: false,
+                          shiftKey: false,
+                          source: "keyboard",
+                      }
                   );
               },
               closeAllWindowsInWorkspace,
@@ -773,6 +895,7 @@ export function createShellHostActions(context) {
 
     return {
         ...appearance,
+        applyLayoutPresetById,
         balanceSplits,
         closeWindowById,
         commitDrawerWidth,

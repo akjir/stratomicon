@@ -54,6 +54,9 @@ import { ROOT_FOLDER_SENTINEL, hasActiveGraphFilters } from "./graph_state.js";
  * @typedef {{
  *   colorByFieldHost: HTMLDivElement,
  *   colorByFieldInput: HTMLInputElement,
+ *   colorByLegendHost: HTMLDivElement,
+ *   colorBySection: HTMLDivElement,
+ *   colorBySelect: HTMLSelectElement,
  *   dynamicHost: HTMLDivElement,
  *   groupsAndPresets: MountedGroupsAndPresetsState,
  *   latestOptions: FiltersDrawerRenderOptions,
@@ -120,25 +123,28 @@ export function renderFiltersAndGroupsDrawer(options) {
         if (mounted.searchInput.value !== windowState.searchQuery) {
             mounted.searchInput.value = windowState.searchQuery;
         }
-        if (mounted.colorByFieldInput.value !== windowState.colorByField) {
+        if (
+            documentObject.activeElement !== mounted.colorByFieldInput &&
+            mounted.colorByFieldInput.value !== windowState.colorByField
+        ) {
             mounted.colorByFieldInput.value = windowState.colorByField;
         }
     }
 
     syncSearchControls(mounted, viewModel, windowState, options.searchMatchCursor ?? -1);
+    mounted.colorBySelect.value = windowState.colorBy;
     mounted.colorByFieldHost.hidden = windowState.colorBy !== "field";
 
     mounted.dynamicHost.replaceChildren(
         buildVisibilityTogglesSection(documentObject, viewModel, windowState, options.onPatchState),
-        buildFacetFiltersSection(documentObject, viewModel, windowState, options.onPatchState),
-        buildColorByAndLegendSection(
-            documentObject,
-            viewModel,
-            windowState,
-            options.onPatchState,
-            options.onLegendClick,
-            mounted.colorByFieldHost
-        )
+        buildFacetFiltersSection(documentObject, viewModel, windowState, options.onPatchState)
+    );
+    syncColorByLegend(
+        documentObject,
+        mounted.colorByLegendHost,
+        viewModel,
+        windowState,
+        (item) => mounted.latestOptions.onLegendClick(item)
     );
 
     syncGroupsAndPresetsSection(documentObject, mounted.groupsAndPresets, options);
@@ -155,66 +161,48 @@ export function renderFiltersAndGroupsDrawer(options) {
     }
 }
 
-function buildColorByAndLegendSection(
+function syncColorByLegend(
     documentObject,
+    legendHost,
     viewModel,
     windowState,
-    onPatchState,
-    onLegendClick,
-    colorByFieldHost
+    onLegendClick
 ) {
-    const section = buildDrawerSection(documentObject, "Color by");
-
-    const colorBySelect = documentObject.createElement("select");
-    colorBySelect.className = "select-input app-graph-drawer-select";
-    colorBySelect.setAttribute("aria-label", "Color nodes by");
-    for (const [value, label] of COLOR_BY_OPTIONS) {
-        const option = documentObject.createElement("option");
-        option.value = value;
-        option.textContent = label;
-        colorBySelect.appendChild(option);
+    if (viewModel.legend.length === 0) {
+        legendHost.replaceChildren();
+        return;
     }
-    colorBySelect.value = windowState.colorBy;
-    colorBySelect.addEventListener("change", () => {
-        onPatchState({ colorBy: /** @type {GraphColorByMode} */ (colorBySelect.value) });
-    });
-    section.append(colorBySelect, colorByFieldHost);
-
-    if (viewModel.legend.length > 0) {
-        const legendList = documentObject.createElement("div");
-        legendList.className = "app-graph-legend-list";
-        for (const item of viewModel.legend.slice(0, 16)) {
-            const rowButton = documentObject.createElement("button");
-            rowButton.type = "button";
-            rowButton.className = "app-graph-legend-item";
-            rowButton.dataset.graphColor = item.colorSlot;
-            if (!item.visible) {
-                rowButton.classList.add("is-muted");
-            }
-            if (isLegendItemActiveFilter(item, windowState)) {
-                rowButton.classList.add("is-active");
-            }
-
-            const swatch = documentObject.createElement("span");
-            swatch.className = "app-graph-swatch";
-            swatch.dataset.graphColor = item.colorSlot;
-
-            const label = documentObject.createElement("span");
-            label.className = "app-graph-legend-label";
-            label.textContent = item.label;
-
-            const count = documentObject.createElement("span");
-            count.className = "app-graph-count-pill";
-            count.textContent = String(item.count);
-
-            rowButton.append(swatch, label, count);
-            rowButton.addEventListener("click", () => onLegendClick(item));
-            legendList.appendChild(rowButton);
+    const legendList = documentObject.createElement("div");
+    legendList.className = "app-graph-legend-list";
+    for (const item of viewModel.legend.slice(0, 16)) {
+        const rowButton = documentObject.createElement("button");
+        rowButton.type = "button";
+        rowButton.className = "app-graph-legend-item";
+        rowButton.dataset.graphColor = item.colorSlot;
+        if (!item.visible) {
+            rowButton.classList.add("is-muted");
         }
-        section.appendChild(legendList);
-    }
+        if (isLegendItemActiveFilter(item, windowState)) {
+            rowButton.classList.add("is-active");
+        }
 
-    return section;
+        const swatch = documentObject.createElement("span");
+        swatch.className = "app-graph-swatch";
+        swatch.dataset.graphColor = item.colorSlot;
+
+        const label = documentObject.createElement("span");
+        label.className = "app-graph-legend-label";
+        label.textContent = item.label;
+
+        const count = documentObject.createElement("span");
+        count.className = "app-graph-count-pill";
+        count.textContent = String(item.count);
+
+        rowButton.append(swatch, label, count);
+        rowButton.addEventListener("click", () => onLegendClick(item));
+        legendList.appendChild(rowButton);
+    }
+    legendHost.replaceChildren(legendList);
 }
 
 function buildDrawerSection(documentObject, title) {
@@ -460,6 +448,18 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     searchControlsRow.append(modeGroup, searchMatchBar);
     searchSection.append(searchInput, searchControlsRow);
 
+    const colorBySection = buildDrawerSection(documentObject, "Color by");
+    const colorBySelect = documentObject.createElement("select");
+    colorBySelect.className = "select-input app-graph-drawer-select";
+    colorBySelect.setAttribute("aria-label", "Color nodes by");
+    for (const [value, label] of COLOR_BY_OPTIONS) {
+        const option = documentObject.createElement("option");
+        option.value = value;
+        option.textContent = label;
+        colorBySelect.appendChild(option);
+    }
+    colorBySelect.value = initialOptions.windowState.colorBy;
+
     const colorByFieldHost = documentObject.createElement("div");
     colorByFieldHost.className = "app-graph-color-field-host";
     colorByFieldHost.hidden = initialOptions.windowState.colorBy !== "field";
@@ -472,6 +472,9 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     colorByFieldInput.setAttribute("aria-label", "Entity field name for coloring");
     colorByFieldHost.appendChild(colorByFieldInput);
 
+    const colorByLegendHost = documentObject.createElement("div");
+    colorBySection.append(colorBySelect, colorByFieldHost, colorByLegendHost);
+
     const dynamicHost = documentObject.createElement("div");
     dynamicHost.className = "app-graph-drawer-dynamic";
 
@@ -483,6 +486,7 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     root.append(
         searchSection,
         dynamicHost,
+        colorBySection,
         groupsAndPresets.groupsSection,
         groupsAndPresets.presetsSection,
         resetHost
@@ -492,6 +496,9 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
     const state = {
         colorByFieldHost,
         colorByFieldInput,
+        colorByLegendHost,
+        colorBySection,
+        colorBySelect,
         dynamicHost,
         groupsAndPresets,
         latestOptions: initialOptions,
@@ -505,6 +512,12 @@ function mountPersistentDrawerShell(documentObject, initialOptions) {
         searchNextBtn,
         searchPrevBtn,
     };
+
+    colorBySelect.addEventListener("change", () => {
+        state.latestOptions.onPatchState({
+            colorBy: /** @type {GraphColorByMode} */ (colorBySelect.value),
+        });
+    });
 
     searchInput.addEventListener("input", () => {
         state.latestOptions.onPatchState({ searchQuery: searchInput.value });

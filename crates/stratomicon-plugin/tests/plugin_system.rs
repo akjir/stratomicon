@@ -410,7 +410,7 @@ fn end_to_end_core_pdf_wasm_module_inspects_minimal_pdf_inside_wasmi_sandbox() {
         .expect("stratomicon_plugin_info must execute inside wasmi sandbox");
     assert_eq!(info.abi_version, WASM_ABI_VERSION);
     assert_eq!(info.plugin_id, "app-pdf");
-    assert_eq!(info.version, "0.11.0");
+    assert_eq!(info.version, "0.12.0");
     assert_eq!(info.commands, vec!["inspect_pdf", "plan_pdf_transform"]);
 
     let minimal_pdf = concat!(
@@ -770,7 +770,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.42.0");
+    assert_eq!(app_docs.version, "0.43.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
@@ -838,7 +838,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-sync")
         .expect("bundled core app-sync plugin must be discovered");
     assert!(app_sync.required);
-    assert_eq!(app_sync.version, "0.2.0");
+    assert_eq!(app_sync.version, "0.3.0");
     assert_eq!(app_sync.config_modules, vec!["sync".to_owned()]);
     assert!(app_sync.permissions.contains(&PluginPermission::SyncManage));
     assert!(app_sync
@@ -855,7 +855,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.22.0");
+    assert_eq!(app_images.version, "0.23.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -905,7 +905,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.9.0");
+    assert_eq!(app_gallery.version, "0.10.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -935,7 +935,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.16.0");
+    assert_eq!(app_pdf.version, "0.17.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
@@ -989,7 +989,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-table")
         .expect("bundled optional core app-table plugin must be discovered");
     assert_eq!(app_table.name, "Tables");
-    assert_eq!(app_table.version, "0.2.0");
+    assert_eq!(app_table.version, "0.3.0");
     assert_eq!(app_table.origin, PluginOrigin::Core);
     assert!(!app_table.required, "app-table must be optional Core");
     assert!(app_table.active);
@@ -3542,7 +3542,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Graph");
-    assert_eq!(app_graph.version, "0.10.0");
+    assert_eq!(app_graph.version, "0.11.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

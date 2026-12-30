@@ -40,6 +40,11 @@
     color: var(--text);
 }
 
+.icon-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .icon-btn:disabled {
     opacity: 0.35;
     cursor: default;
@@ -183,6 +188,11 @@
     border-color: var(--accent);
 }
 
+.btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 .btn:disabled {
     opacity: 0.42;
     cursor: default;
@@ -204,16 +214,33 @@
 }
 
 .btn-accent-solid:hover:not(:disabled) {
-    filter: brightness(0.92);
+    filter: brightness(1.08);
     border-color: var(--accent);
     background: var(--accent);
     color: var(--on-accent);
+}
+
+html[data-theme="light"] .btn-accent-solid:hover:not(:disabled) {
+    filter: brightness(0.92);
 }
 
 .btn-danger {
     border-color: var(--danger);
     color: var(--danger);
     background: var(--danger-soft);
+}
+
+.btn.btn-danger:hover:not(:disabled),
+.btn-danger:hover:not(:disabled) {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+    filter: brightness(1.08);
+}
+
+html[data-theme="light"] .btn.btn-danger:hover:not(:disabled),
+html[data-theme="light"] .btn-danger:hover:not(:disabled) {
+    filter: brightness(0.92);
 }
 
 .btn-ghost {

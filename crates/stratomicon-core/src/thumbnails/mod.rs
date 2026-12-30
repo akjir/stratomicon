@@ -28,3 +28,7 @@ pub use self::types::{
     MIN_THUMBNAIL_MAX_SOURCE_MB, THUMBNAIL_JOB_TIMEOUT_SECS, THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
 };
 pub use self::worker::{default_os_thumbnail_backend, ThumbnailRuntime};
+
+pub(crate) use self::preview::{
+    build_folder_preview_with_exclusions, build_nom_entity_preview_with_exclusions,
+};

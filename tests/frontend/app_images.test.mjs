@@ -1573,3 +1573,181 @@ test("app-images:viewer navigates out-of-vault system folder siblings via Prev/N
     await flushMicrotasks();
     assert.deepEqual(lateRevoked, [lateToken], "late sibling resolution after unmount must revoke its grant");
 });
+
+test("app-images revokes rejected/aborted system grants, busts cache on sync/index/resync, gates hidden visibility restore, and observes stage resize for rotated fit", async (t) => {
+    const harness = createFakeImagesShellHarness([makeImageEntry("assets/sync.png", 4096, 1000)]);
+    const activation = await activateAppImages(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const windowType = harness.getRegisteredWindowType();
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountPane = windowType.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "assets/sync.png" },
+        restoredState: null,
+        windowId: "win-img-bust",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    const img = paneContainer.querySelector("img.image-viewer-img");
+    assert.ok(img !== null);
+    assert.equal(img.src, "stratomicon-plugin://localhost/vault/assets/sync.png");
+
+    // 1. core:sync:completed, core:index:rebuilt, core:resync bust cache on mounted vault image viewports.
+    for (const topic of ["core:sync:completed", "core:index:rebuilt", "core:resync"]) {
+        const previousSrc = img.src;
+        harness.emitShellEvent(topic, { seq: 1, vaultEpoch: 1 });
+        await flushMicrotasks();
+        assert.ok(
+            img.src.includes("?v=") && img.src !== previousSrc,
+            `${topic} must force mounted vault image viewport to reload with cache-bust token`
+        );
+    }
+
+    // 2. Hidden-tile trimmed image pane must NOT reload on document visibilitychange while still hidden.
+    const workspace = createImageViewerWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({
+            defaultBackdrop: "theme",
+            defaultFitMode: "fit",
+            pixelatedRendering: false,
+        }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 15,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+
+    const hiddenContainer = harness.doc.createElement("div");
+    const hiddenWinShell = harness.createWindowShell();
+    const unmountHidden = workspace.mount({
+        container: hiddenContainer,
+        launchParams: { relativePath: "assets/sync.png" },
+        restoredState: null,
+        windowId: "win-img-hidden-vis",
+        windowShell: hiddenWinShell.api,
+    });
+    t.after(() => unmountHidden());
+    await flushMicrotasks();
+
+    const hiddenImg = hiddenContainer.querySelector("img.image-viewer-img");
+    assert.ok(hiddenImg !== null);
+    hiddenContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(hiddenImg.getAttribute("src"), null, "hidden tile must trim image src");
+
+    harness.doc.visibilityState = "visible";
+    harness.doc.dispatchEvent({ type: "visibilitychange" });
+    await flushMicrotasks();
+    assert.equal(
+        hiddenImg.getAttribute("src"),
+        null,
+        "visibilitychange while tile is still hidden must NOT reload trimmed image"
+    );
+
+    hiddenContainer.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        hiddenImg.src,
+        "stratomicon-plugin://localhost/vault/assets/sync.png",
+        "becoming visible must restore trimmed image"
+    );
+
+    // 3. openSystemFile for missing pane / disposed controller and aborted mount immediately revoke system grants.
+    const revokedGrants = [];
+    const makeOrphanGrant = (token) =>
+        Object.freeze({
+            displayPath: `/tmp/${token}.png`,
+            fileName: `${token}.png`,
+            fileUrl: `stratomicon-plugin://localhost/system-file/${token}`,
+            grantToken: token,
+            mimeType: "image/png",
+            async revoke() {
+                revokedGrants.push(token);
+                return true;
+            },
+            sizeBytes: 64,
+        });
+    workspace.openSystemFile({
+        systemFile: makeOrphanGrant("missing-img-pane"),
+        windowId: "no-such-window",
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    workspace.mount({
+        container: harness.doc.createElement("div"),
+        launchParams: { systemFile: makeOrphanGrant("aborted-img-mount") },
+        restoredState: null,
+        signal: aborted.signal,
+        windowId: "win-img-aborted",
+        windowShell: harness.createWindowShell().api,
+    });
+    workspace.dispose();
+    workspace.openSystemFile({
+        systemFile: makeOrphanGrant("disposed-img-workspace"),
+        windowId: "win-img-hidden-vis",
+    });
+    await flushMicrotasks();
+    assert.deepEqual(revokedGrants, [
+        "missing-img-pane",
+        "aborted-img-mount",
+        "disposed-img-workspace",
+    ]);
+
+    // 4. ResizeObserver on dom.stage recomputes rotated 90-degree fit dimensions and disconnects on dispose.
+    let resizeCallback = null;
+    let observedTarget = null;
+    let disconnected = false;
+    class FakeResizeObserver {
+        constructor(callback) {
+            resizeCallback = callback;
+        }
+        disconnect() {
+            disconnected = true;
+        }
+        observe(target) {
+            observedTarget = target;
+        }
+    }
+    const resizeHost = harness.doc.createElement("div");
+    const viewport = createImageViewportController({
+        container: resizeHost,
+        documentObject: harness.doc,
+        file: makeImageEntry("assets/sync.png", 1024),
+        globalObject: { ResizeObserver: FakeResizeObserver, document: harness.doc },
+        preferences: normalizeImagePreferences({
+            default_backdrop: "theme",
+            default_fit_mode: "fit",
+            pixelated_rendering: false,
+        }),
+        transport: harness.context.transport,
+    });
+    const stage = resizeHost.querySelector(".image-viewer-stage");
+    const canvas = resizeHost.querySelector(".image-viewer-canvas");
+    const resizeImg = resizeHost.querySelector("img.image-viewer-img");
+    assert.ok(observedTarget === stage, "ResizeObserver must observe dom.stage");
+
+    stage.clientWidth = 432;
+    stage.clientHeight = 432;
+    resizeImg.naturalWidth = 1000;
+    resizeImg.naturalHeight = 500;
+    resizeImg.dispatchEvent({ type: "load" });
+    resizeHost.querySelector('[data-action="rotate-cw"]').click();
+    assert.equal(canvas.style.width, "200px");
+    assert.equal(canvas.style.height, "400px");
+
+    stage.clientWidth = 232;
+    stage.clientHeight = 232;
+    resizeCallback();
+    assert.equal(canvas.style.width, "100px", "ResizeObserver must recompute rotated fit width");
+    assert.equal(canvas.style.height, "200px", "ResizeObserver must recompute rotated fit height");
+
+    viewport.dispose();
+    assert.equal(disconnected, true, "dispose must disconnect stage ResizeObserver");
+});

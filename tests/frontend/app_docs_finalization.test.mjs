@@ -2,19 +2,24 @@
 // Copyright (C) 2026 Stefan Stark
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { createLinkAutocomplete } from "../../plugins/core/app-docs/ui/autocomplete.js";
+import { registerCoreEventHandlers } from "../../plugins/core/app-docs/ui/core_event_handlers.js";
 import {
     extractLinkTrigger,
     filterLinkCandidates,
+    sanitizeRestoredFileAgainstTombstones,
 } from "../../plugins/core/app-docs/ui/editor_model.js";
 import {
     classifySingleEntityPatch,
     tryExecuteStructuredPatch,
 } from "../../plugins/core/app-docs/ui/entity_patch_diff.js";
 import { computeLineDiff } from "../../plugins/core/app-docs/ui/history_drawer_view.js";
+import { openVaultFileByPath } from "../../plugins/core/app-docs/ui/pane_loader.js";
 import { formatRawNomText } from "../../plugins/core/app-docs/ui/raw_editor_editing.js";
+import { createUndoHistoryController } from "../../plugins/core/app-docs/ui/undo_history_controller.js";
 import { APP_BASE_STATE_VERSION } from "../../plugins/core/app-docs/ui/workspace_session_state.js";
 import * as appSyncPluginModule from "../../plugins/core/app-sync/ui/app-sync.js";
 import {
@@ -967,5 +972,696 @@ test("legacy app-base session state transparently migrates into app-docs on vaul
         assert.ok(TASK_TEMPLATE_ENTITY_ID.length === 10);
     } finally {
         app.dispose();
+    }
+});
+
+test("tombstone-enforcing Undo restores deleted blocks under fresh Base62 IDs across Toast Undo, Apply template (Replace) Ctrl+Z, and Redo/Undo", async (t) => {
+    // 1. Direct helper check for sanitizeRestoredFileAgainstTombstones.
+    const candidateSnapshot = {
+        deleted: [{ blockId: "oldDel", deletedAt: "2026-12-20T00:00:00Z" }],
+        entity: {
+            blocks: [
+                makeBlock("text", "keep01", [{ arguments: [{ kind: "quoted", value: "Keep" }], name: "body" }]),
+                makeBlock("text", "delB01", [{ arguments: [{ kind: "quoted", value: "Restored" }], name: "body" }]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-29T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+    const onDiskWithTombstone = {
+        deleted: [{ blockId: "delB01", deletedAt: "2026-12-30T00:00:00Z" }],
+        entity: {
+            blocks: [
+                makeBlock("text", "keep01", [{ arguments: [{ kind: "quoted", value: "Keep" }], name: "body" }]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: WELCOME_ENTITY_ID,
+            modified: "2026-12-30T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    };
+    const sanitized = sanitizeRestoredFileAgainstTombstones(candidateSnapshot, onDiskWithTombstone);
+    assert.equal(sanitized.deleted.some((rec) => rec.blockId === "delB01"), true);
+    assert.equal(sanitized.deleted.some((rec) => rec.blockId === "oldDel"), true);
+    assert.equal(sanitized.entity.blocks[0].id, "keep01");
+    assert.notEqual(sanitized.entity.blocks[1].id, "delB01");
+    assert.equal(sanitized.entity.blocks[1].id.length, 6);
+
+    // 2. End-to-end mountApp test with strict Rust NOM-SYNC-008 tombstone enforcement!
+    const doc = createMockDocumentFromIndexHtml();
+    const globalObject = createWindowFocusMockGlobal(doc);
+    const baseTransport = createFakeTransport({ enableEntityPatches: true, enforceOcc: true });
+    /** @type {Map<string, Map<string, string>>} */
+    const tombstonesByEntity = new Map();
+    const getEntityTombstones = (entityId) => {
+        let map = tombstonesByEntity.get(entityId);
+        if (!map) {
+            map = new Map();
+            tombstonesByEntity.set(entityId, map);
+        }
+        return map;
+    };
+    const attachTombstones = (detail) => {
+        const map = getEntityTombstones(detail.file.entity.id);
+        detail.file.deleted = Array.from(map.entries(), ([blockId, deletedAt]) => ({
+            blockId,
+            deletedAt,
+        }));
+        return detail;
+    };
+    const assertNoTombstoneCollision = (entityId, blocks) => {
+        const active = getEntityTombstones(entityId);
+        for (const block of blocks ?? []) {
+            if (active.has(block.id)) {
+                throw new Error(`NOM-SYNC-008 DuplicateIdentifier: reused active tombstone ${block.id}`);
+            }
+        }
+    };
+    const transport = {
+        ...baseTransport,
+        async appendBlock(request) {
+            if (request.block?.id) {
+                assertNoTombstoneCollision(request.entityId, [request.block]);
+            }
+            return baseTransport.appendBlock(request);
+        },
+        async deleteBlock(request) {
+            const res = await baseTransport.deleteBlock(request);
+            getEntityTombstones(request.entityId).set(request.blockId, "2026-12-30T01:00:00Z");
+            return res;
+        },
+        async getEntity(entityId) {
+            return attachTombstones(await baseTransport.getEntity(entityId));
+        },
+        async insertBlockAfter(request) {
+            if (request.block?.id) {
+                assertNoTombstoneCollision(request.entityId, [request.block]);
+            }
+            return baseTransport.insertBlockAfter(request);
+        },
+        async saveEntity(file, expectedRevision) {
+            const entityId = file.entity.id;
+            const prev = await baseTransport.getEntity(entityId);
+            assertNoTombstoneCollision(entityId, file.entity.blocks);
+            const active = getEntityTombstones(entityId);
+            const nextIds = new Set(file.entity.blocks.map((b) => b.id));
+            for (const prevBlock of prev.file.entity.blocks) {
+                if (!nextIds.has(prevBlock.id)) {
+                    active.set(prevBlock.id, "2026-12-30T01:05:00Z");
+                }
+            }
+            const nextPayload = JSON.parse(JSON.stringify(file));
+            nextPayload.deleted = Array.from(active.entries(), ([blockId, deletedAt]) => ({
+                blockId,
+                deletedAt,
+            }));
+            return attachTombstones(await baseTransport.saveEntity(nextPayload, expectedRevision));
+        },
+    };
+
+    const app = mountApp({ documentObject: doc, globalObject, transport });
+    t.after(() => app.dispose());
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = doc.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    firstWin.querySelector("#mode-toggle-button").dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    // 2a. Remove block -> Toast Undo must succeed against NOM-SYNC-008 with fresh Base62 ID!
+    const beforeRemove = await transport.getEntity(WELCOME_ENTITY_ID);
+    const removedBlockId = beforeRemove.file.entity.blocks[0].id;
+    firstWin.querySelector(`[data-block-id="${removedBlockId}"]`).dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const removeBtn = Array.from(firstWin.querySelectorAll(".block-editor-tools button")).find(
+        (btn) => btn.textContent === "Remove"
+    );
+    assert.equal(Boolean(removeBtn), true);
+    removeBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(
+        getEntityTombstones(WELCOME_ENTITY_ID).has(removedBlockId),
+        true,
+        "Removing a block must record an active tombstone"
+    );
+    const toastUndoBtn = doc.querySelectorAll(".tile-toast-undo").at(-1);
+    assert.equal(Boolean(toastUndoBtn), true, "Remove block must expose Toast Undo");
+    toastUndoBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const afterToastUndo = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(
+        afterToastUndo.file.entity.blocks.length,
+        beforeRemove.file.entity.blocks.length,
+        "Toast Undo must restore the deleted block even under NOM-SYNC-008 tombstone enforcement"
+    );
+    assert.notEqual(
+        afterToastUndo.file.entity.blocks[0].id,
+        removedBlockId,
+        "Restored block must allocate a fresh Base62 ID disjoint from the active tombstone"
+    );
+    assert.equal(
+        afterToastUndo.file.deleted.some((rec) => rec.blockId === removedBlockId),
+        true,
+        "Active tombstone must be retained after Toast Undo"
+    );
+
+    // 2b. Apply template (Replace) -> Ctrl+Z Undo -> Ctrl+Shift+Z Redo -> Ctrl+Z Undo!
+    const beforeReplace = await transport.getEntity(WELCOME_ENTITY_ID);
+    const replacedIds = beforeReplace.file.entity.blocks.map((b) => b.id);
+    const workspaceScroll = firstWin.querySelector("#workspace-scroll");
+    workspaceScroll.dispatchEvent({ clientX: 500, clientY: 300, type: "contextmenu" });
+    await flushMicrotasks();
+    const applyTplMenu = Array.from(doc.querySelectorAll(".context-menu-item")).find(
+        (item) => (item.textContent ?? "").trim() === "Apply template..."
+    );
+    assert.equal(Boolean(applyTplMenu), true, "Workspace menu must expose Apply template...");
+    applyTplMenu.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const replaceBtn = doc.querySelector('[data-apply-mode="replace"]');
+    assert.equal(Boolean(replaceBtn), true, "Apply template dialog must expose Replace mode");
+    replaceBtn.dispatchEvent({ type: "click" });
+    const applyForm = doc.querySelector(".template-dialog-form");
+    applyForm.dispatchEvent({ type: "submit" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const afterReplace = await transport.getEntity(WELCOME_ENTITY_ID);
+    for (const oldId of replacedIds) {
+        assert.equal(
+            afterReplace.file.deleted.some((rec) => rec.blockId === oldId),
+            true,
+            `Apply template (Replace) must tombstone replaced block ${oldId}`
+        );
+    }
+
+    // Ctrl+Z undoes Replace -> restores all replaced blocks with fresh IDs while keeping tombstones!
+    doc.dispatchEvent({ ctrlKey: true, key: "z", type: "keydown" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const afterCtrlZ = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(
+        afterCtrlZ.file.entity.blocks.length,
+        beforeReplace.file.entity.blocks.length,
+        "Ctrl+Z after Apply template (Replace) must restore replaced block count"
+    );
+    for (const restoredBlock of afterCtrlZ.file.entity.blocks) {
+        assert.equal(
+            replacedIds.includes(restoredBlock.id),
+            false,
+            "Restored blocks must receive fresh IDs avoiding active tombstones"
+        );
+    }
+
+    // Ctrl+Shift+Z Redo -> re-applies template blocks under fresh IDs (no tombstone collision)!
+    doc.dispatchEvent({ ctrlKey: true, key: "Z", shiftKey: true, type: "keydown" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const afterRedo = await transport.getEntity(WELCOME_ENTITY_ID);
+    assert.equal(
+        afterRedo.file.entity.blocks.length,
+        afterReplace.file.entity.blocks.length,
+        "Ctrl+Shift+Z Redo must succeed cleanly against NOM-SYNC-008 tombstones"
+    );
+});
+
+test("createUndoHistoryController serializes concurrent undo() calls FIFO, flushes inline edits, and enforces a 20-entity LRU bound", async () => {
+    const makeDocFile = (entityId, body) => ({
+        deleted: [],
+        entity: {
+            blocks: [
+                makeBlock("text", "b00001", [{ arguments: [{ kind: "quoted", value: body }], name: "body" }]),
+            ],
+            directive: "document",
+            fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+            id: entityId,
+            modified: "2026-12-30T00:00:00Z",
+        },
+        nomVersion: "1.0.0",
+    });
+
+    const saveOrder = [];
+    let activeEntityId = "e000000001";
+    const filesByEntity = new Map([
+        [activeEntityId, makeDocFile(activeEntityId, "v3")],
+    ]);
+    let inFlightSaves = 0;
+    let maxConcurrentSaves = 0;
+    let flushedInlineCount = 0;
+
+    const pane = {
+        get activeDetail() {
+            return {
+                file: filesByEntity.get(activeEntityId),
+                revision: "rev-1",
+            };
+        },
+        editMode: true,
+        inlineTarget: { blockId: "b00001", focusHint: null, kind: "block" },
+        paneId: "win-1",
+        rawMode: false,
+    };
+    const runtime = /** @type {any} */ ({
+        disposed: false,
+        getPane: () => pane,
+        state: { inFlightSavePromise: null, vaultGeneration: 1 },
+        transport: {},
+    });
+    const controllers = /** @type {any} */ ({
+        inline: {
+            async ensureInlineCommitted() {
+                flushedInlineCount += 1;
+                pane.inlineTarget = null;
+                return true;
+            },
+        },
+        save: {
+            isAliasesDirty: () => false,
+            isStructuredDirty: () => false,
+            isTagsDirty: () => false,
+            isTitleDirty: () => false,
+            async saveStructuredEntity(nextFile) {
+                inFlightSaves += 1;
+                maxConcurrentSaves = Math.max(maxConcurrentSaves, inFlightSaves);
+                const nextBody = nextFile.entity.blocks[0].children[0].arguments[0].value;
+                await new Promise((resolve) => setTimeout(resolve, 10));
+                saveOrder.push(nextBody);
+                filesByEntity.set(nextFile.entity.id, JSON.parse(JSON.stringify(nextFile)));
+                inFlightSaves -= 1;
+                return true;
+            },
+            async waitForInFlightSave() {},
+        },
+    });
+
+    const undoController = createUndoHistoryController(runtime, controllers);
+    undoController.recordMutation({
+        afterFile: makeDocFile(activeEntityId, "v2"),
+        beforeFile: makeDocFile(activeEntityId, "v1"),
+        entityId: activeEntityId,
+        label: "edit 1",
+    });
+    undoController.recordMutation({
+        afterFile: makeDocFile(activeEntityId, "v3"),
+        beforeFile: makeDocFile(activeEntityId, "v2"),
+        entityId: activeEntityId,
+        label: "edit 2",
+    });
+
+    // Fire two concurrent undo() calls -> must flush inline edit and execute strictly FIFO (v2 then v1)!
+    const [firstOk, secondOk] = await Promise.all([
+        undoController.undo("win-1"),
+        undoController.undo("win-1"),
+    ]);
+    assert.equal(firstOk, true);
+    assert.equal(secondOk, true);
+    assert.equal(flushedInlineCount, 1, "Active inline edit must be flushed before stepping");
+    assert.equal(maxConcurrentSaves, 1, "Concurrent undo() calls must serialize without overlapping saves");
+    assert.deepEqual(saveOrder, ["v2", "v1"], "Concurrent undo() calls must restore strictly in FIFO order");
+
+    // 20-entity LRU eviction: record 20 entities, refresh e000000001, then record entity 21 -> e000000002 is evicted!
+    undoController.clearAll();
+    for (let index = 1; index <= 20; index += 1) {
+        const id = `e${String(index).padStart(9, "0")}`;
+        filesByEntity.set(id, makeDocFile(id, "after"));
+        undoController.recordMutation({
+            afterFile: makeDocFile(id, "after"),
+            beforeFile: makeDocFile(id, "before"),
+            entityId: id,
+            label: `edit ${index}`,
+        });
+    }
+    // Touch e000000001 so e000000002 becomes least recently used.
+    undoController.recordMutation({
+        afterFile: makeDocFile("e000000001", "after-2"),
+        beforeFile: makeDocFile("e000000001", "after"),
+        entityId: "e000000001",
+        label: "refresh 1",
+    });
+    const entity21 = "e000000021";
+    filesByEntity.set(entity21, makeDocFile(entity21, "after"));
+    undoController.recordMutation({
+        afterFile: makeDocFile(entity21, "after"),
+        beforeFile: makeDocFile(entity21, "before"),
+        entityId: entity21,
+        label: "edit 21",
+    });
+
+    activeEntityId = "e000000001";
+    assert.equal(undoController.canUndo("win-1"), true, "Recently refreshed entity 1 must survive LRU eviction");
+    activeEntityId = "e000000002";
+    assert.equal(undoController.canUndo("win-1"), false, "Least-recently-used entity 2 must be evicted at >20 entities");
+    activeEntityId = entity21;
+    assert.equal(undoController.canUndo("win-1"), true, "Newest entity 21 must be retained");
+});
+
+test("core_event_handlers deduplicates core:index:rebuilt and index:rebuilt into one catalog reload and one clean-pane reload", async (t) => {
+    const runOrderCheck = async (order) => {
+        const listeners = new Map();
+        let catalogReloadCount = 0;
+        let getEntityCount = 0;
+        const pane = {
+            activeDetail: {
+                file: {
+                    deleted: [],
+                    entity: {
+                        blocks: [],
+                        directive: "document",
+                        fields: [{ arguments: [{ kind: "bare", value: "0.1.0" }], name: "doc_spec" }],
+                        id: WELCOME_ENTITY_ID,
+                        modified: "2026-12-30T00:00:00Z",
+                    },
+                    nomVersion: "1.0.0",
+                },
+                rawNom: "NOM 1.0.0\n",
+                relativePath: "Welcome.nom",
+                revision: "rev-1",
+            },
+            activeInvalidNom: null,
+            activeVaultFile: null,
+            document: null,
+            draftFile: null,
+            editMode: false,
+            externalChangeConflict: null,
+            paneId: "win-1",
+            rawMode: false,
+            viewport: null,
+        };
+        const runtime = /** @type {any} */ ({
+            autocomplete: { close() {} },
+            disposed: false,
+            getPane: () => pane,
+            getVisiblePanes: () => [pane],
+            ownedContainers: new Set(),
+            shell: {
+                on(topic, handler) {
+                    listeners.set(topic, handler);
+                    return () => listeners.delete(topic);
+                },
+            },
+            state: {
+                allEntities: [],
+                catalogResyncInFlight: null,
+                catalogResyncQueued: false,
+                entityLookup: new Map(),
+                entityPathLookup: new Map(),
+                entityRevisions: new Map(),
+                inFlightSavePromise: null,
+                indexRebuildSyncInFlight: null,
+                lastHandledRebuildSeq: 0,
+                lastObservedEventSeq: 0,
+                pendingActiveEntityRefresh: false,
+                pendingActiveFileRefresh: false,
+                pendingActiveLinksRefresh: false,
+                pendingFullCatalogResync: false,
+                pendingHydrateEntityIds: new Set(),
+                reactiveRefreshTimerId: null,
+                vaultFiles: [],
+                vaultFolders: [],
+                vaultGeneration: 1,
+            },
+            transport: {
+                async getEntity() {
+                    getEntityCount += 1;
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                    return JSON.parse(JSON.stringify(pane.activeDetail));
+                },
+            },
+        });
+        const controllers = /** @type {any} */ ({
+            explorer: {
+                rebuildLookupAndSelectors() {},
+                renderFileTree() {},
+                syncRightPanelViews() {},
+            },
+            navigation: { syncWindowShellMeta() {} },
+            reactive: { hideExternalChangeBanner() {} },
+            renderer: { renderActiveWorkspace() {} },
+            save: {
+                clearAutoSaveTimer() {},
+                clearRawValidationTimer() {},
+                isPaneNomDirty: () => false,
+                async refreshCatalogAndStats() {
+                    catalogReloadCount += 1;
+                    await new Promise((resolve) => setTimeout(resolve, 10));
+                },
+                setNotice() {},
+            },
+        });
+        const disposers = [];
+        registerCoreEventHandlers(runtime, controllers, disposers);
+        t.after(() => {
+            if (runtime.state.reactiveRefreshTimerId !== null) {
+                clearTimeout(runtime.state.reactiveRefreshTimerId);
+            }
+            for (const dispose of disposers) {
+                dispose();
+            }
+        });
+
+        const coreHandler = listeners.get("core:index:rebuilt");
+        const shellHandler = listeners.get("index:rebuilt");
+        if (order === "core-first") {
+            coreHandler({ event: { type: "index_rebuilt" }, seq: 7 });
+            await shellHandler({ snapshot: null });
+        } else {
+            const shellPromise = shellHandler({ snapshot: null });
+            coreHandler({ event: { type: "index_rebuilt" }, seq: 8 });
+            await shellPromise;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 90));
+
+        assert.equal(
+            catalogReloadCount,
+            1,
+            `Order ${order} must trigger at most 1 catalog reload`
+        );
+        assert.equal(
+            getEntityCount,
+            1,
+            `Order ${order} must trigger at most 1 clean-pane reload`
+        );
+    };
+
+    await runOrderCheck("core-first");
+    await runOrderCheck("shell-first");
+});
+
+test("openVaultFileByPath delegates non-.nom files to authoritative shell.openVaultFile while keeping .nom and preloaded opened payloads intact", async () => {
+    const shellOpenCalls = [];
+    const focusedWindowIds = [];
+    const transportOpenCalls = [];
+    const openedEntities = [];
+    const displayedVaultFiles = [];
+    const pane = {
+        activeDetail: null,
+        activeInvalidNom: null,
+        activeVaultFile: null,
+        document: null,
+        draftFile: null,
+        editMode: false,
+        paneId: "win-2",
+        rawMode: false,
+        viewId: "win:win-2",
+        viewport: null,
+    };
+    const runtime = /** @type {any} */ ({
+        autocomplete: { close() {} },
+        disposed: false,
+        getPane: (id) => (id === "win-2" || id === null || id === undefined ? pane : null),
+        markSessionStateDirty() {},
+        shell: {
+            focusWindow(windowId) {
+                focusedWindowIds.push(windowId);
+            },
+            async openVaultFile(relativePath, options) {
+                shellOpenCalls.push({ options, relativePath });
+                return true;
+            },
+        },
+        state: {
+            collapsedFolders: new Set(),
+            vaultGeneration: 1,
+            workspace: {
+                focusedPaneId: "win-2",
+                panes: {
+                    "win-2": {
+                        editMode: false,
+                        entityId: null,
+                        highlightedBlockId: null,
+                        history: [],
+                        historyIndex: -1,
+                        rawMode: false,
+                        scrollTop: 0,
+                        vaultFilePath: null,
+                    },
+                },
+            },
+        },
+        transport: {
+            async openVaultFile(relativePath) {
+                transportOpenCalls.push(relativePath);
+                return {
+                    detail: {
+                        file: {
+                            deleted: [],
+                            entity: {
+                                blocks: [],
+                                directive: "document",
+                                fields: [],
+                                id: WELCOME_ENTITY_ID,
+                                modified: "2026-12-30T00:00:00Z",
+                            },
+                            nomVersion: "1.0.0",
+                        },
+                        relativePath,
+                    },
+                    kind: "nom_entity",
+                    relativePath,
+                };
+            },
+        },
+        windows: new Map([["win-2", pane]]),
+    });
+    const controllers = /** @type {any} */ ({
+        navigation: {
+            openEntityInNewWindow() {},
+        },
+        reactive: { hideExternalChangeBanner() {} },
+        renderer: {
+            disposeActiveDisplayView() {},
+            renderActiveVaultFilePane() {
+                displayedVaultFiles.push(pane.activeVaultFile?.relativePath ?? null);
+            },
+        },
+        save: {
+            clearAutoSaveTimer() {},
+            clearRawValidationTimer() {},
+            ensureActiveChangesSaved: async () => true,
+            setNotice() {},
+        },
+    });
+
+    // 1. Non-.nom vault file with opened === null delegates to shell.openVaultFile!
+    await openVaultFileByPath(runtime, controllers, "assets/photo.png", {
+        inNewWindow: true,
+        paneId: "win-2",
+        placement: "right",
+    });
+    assert.deepEqual(shellOpenCalls, [
+        {
+            options: { newWindow: true, placement: "right", targetWindowId: "win-2" },
+            relativePath: "assets/photo.png",
+        },
+    ]);
+    assert.equal(transportOpenCalls.length, 0);
+
+    // 2. Non-.nom vault file with preloaded opened !== null renders directly without re-entering shell.openVaultFile!
+    await openVaultFileByPath(runtime, controllers, "notes/readme.txt", {
+        opened: /** @type {any} */ ({
+            content: "Hello",
+            fileName: "readme.txt",
+            folderPath: "notes",
+            kind: "raw_text",
+            relativePath: "notes/readme.txt",
+            revision: "rev-txt-1",
+            sizeBytes: 5,
+        }),
+        paneId: "win-2",
+    });
+    assert.equal(shellOpenCalls.length, 1, "Preloaded opened payload must not re-delegate to shell.openVaultFile");
+    assert.deepEqual(displayedVaultFiles, ["notes/readme.txt"]);
+
+    // 3. .nom file stays handled locally without delegating to shell.openVaultFile!
+    runtime.transport.getEntity = async () => {
+        openedEntities.push(WELCOME_ENTITY_ID);
+        return {
+            file: {
+                deleted: [],
+                entity: {
+                    blocks: [],
+                    directive: "document",
+                    fields: [],
+                    id: WELCOME_ENTITY_ID,
+                    modified: "2026-12-30T00:00:00Z",
+                },
+                nomVersion: "1.0.0",
+            },
+            rawNom: "NOM 1.0.0\n",
+            relativePath: "Welcome.nom",
+            revision: "rev-nom-1",
+        };
+    };
+    await openVaultFileByPath(runtime, controllers, "Welcome.nom", { paneId: "win-2" });
+    assert.equal(shellOpenCalls.length, 1, ".nom file opening must remain direct");
+    assert.deepEqual(transportOpenCalls, ["Welcome.nom"]);
+    assert.ok(focusedWindowIds.includes("win-2"));
+});
+
+test("app-docs.css enforces explicit :focus-visible accent rings, .is-clipboard-cut opacity, dead conflict pruning, and scoped reduced motion", () => {
+    const css = readFileSync(
+        new URL("../../plugins/core/app-docs/ui/app-docs.css", import.meta.url),
+        "utf8"
+    );
+    assert.equal(
+        /\.is-clipboard-cut\s*\{\s*opacity:\s*0\.5;\s*\}/.test(css),
+        true,
+        "app-docs.css must define .is-clipboard-cut { opacity: 0.5; }"
+    );
+    for (const selector of [
+        ".block-reorder-handle:focus-visible",
+        ".block-insert-handle:focus-visible",
+        ".hover-preview-title-btn:focus-visible",
+        ".tree-rename-input:focus-visible",
+        ".quick-switcher-input:focus-visible",
+    ]) {
+        const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const blockPattern = new RegExp(`${escaped}\\s*\\{[^}]*outline:\\s*2px solid var\\(--accent\\);`);
+        assert.equal(
+            blockPattern.test(css),
+            true,
+            `app-docs.css must define explicit accent :focus-visible outline for ${selector}`
+        );
+    }
+    for (const prunedSelector of [
+        ".conflict-status-pill",
+        ".conflict-overview-time",
+        ".conflict-block-choice-group",
+        ".conflict-choice-btn",
+        ".conflict-base-details",
+    ]) {
+        assert.equal(
+            css.includes(prunedSelector),
+            false,
+            `app-docs.css must prune dead sync conflict selector ${prunedSelector}`
+        );
+    }
+    assert.equal(css.includes(".conflict-dialog-root"), true);
+    assert.equal(css.includes(".conflict-inline-error"), true);
+
+    const reducedMotionMatch = css.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*?)\n\}/);
+    assert.equal(Boolean(reducedMotionMatch), true, "app-docs.css must define reduced-motion media query");
+    const reducedBody = reducedMotionMatch[1];
+    const selectorLines = reducedBody
+        .split("{")[0]
+        .split(",")
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+    assert.equal(selectorLines.length > 0, true);
+    for (const selectorLine of selectorLines) {
+        assert.equal(
+            selectorLine.startsWith('html:not([data-motion="no-preference"]) '),
+            true,
+            `Reduced-motion selector must scope with html:not([data-motion="no-preference"]): ${selectorLine}`
+        );
     }
 });

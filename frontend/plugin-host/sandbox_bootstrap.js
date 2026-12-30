@@ -768,7 +768,14 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         },
         unmount: () => performUnmount(),
         "vault:epoch": (payload) => syncVaultEpoch(payload),
-        "window:captureCloseState": () => runtime.activeWindowController?.captureCloseState(),
+        "window:captureCloseState": () => {
+            const captured = runtime.activeWindowController?.captureCloseState();
+            if (captured !== undefined) {
+                void sendRpcRequest("windowShell.setCapturedCloseState", {
+                    state: captured,
+                }).catch(() => {});
+            }
+        },
         "window:drawer-command": (payload) => runtime.activeWindowController?.handleDrawerCommand(payload),
         "window:external-file-drop": (payload) => {
             runtime.activeWindowController?.deliverExternalFileDrop(payload);
@@ -864,6 +871,37 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             Promise.resolve()
                 .then(() => runtime.activeWindowController?.checkBeforeClose() ?? true)
                 .then((allowed) => reply(allowed !== false), () => reply(false));
+            return;
+        }
+        if (message.type === "host:capture-close-state") {
+            /** @type {unknown} */
+            let captured = null;
+            try {
+                captured = runtime.activeWindowController?.captureCloseState() ?? null;
+            } catch (error) {
+                reportPluginError(error, false);
+                captured = null;
+            }
+            const activePort = runtime.activePort;
+            if (!runtime.disposed && activePort !== null) {
+                try {
+                    activePort.postMessage({
+                        protocol: PROTOCOL,
+                        requestId: message.requestId,
+                        state: captured,
+                        type: "sandbox:capture-close-state-result",
+                    });
+                } catch {
+                    runIsolated(() =>
+                        activePort.postMessage({
+                            protocol: PROTOCOL,
+                            requestId: message.requestId,
+                            state: null,
+                            type: "sandbox:capture-close-state-result",
+                        })
+                    );
+                }
+            }
             return;
         }
         if (message.type === "host:transfer-over") {

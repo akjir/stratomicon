@@ -136,7 +136,7 @@
   <rect x="436" y="630" width="176" height="74" rx="5" class="z-ext" />
   <text x="524" y="650" text-anchor="middle" class="label-md">&lt; 520px (Narrow)</text>
   <text x="524" y="668" text-anchor="middle" class="mono-purple">Window-only overlay</text>
-  <text x="524" y="686" text-anchor="middle" class="label-muted">Local .tile-drawer-scrim</text>
+  <text x="524" y="686" text-anchor="middle" class="label-muted">Local scrim (--scrim)</text>
 
   <!-- ================= RIGHT COLUMN: TOKENS, context.ui, Z-INDEX ================= -->
   <!-- Card 1: STRAT-UI Tokens -->
@@ -167,7 +167,8 @@
   <rect x="934" y="204" width="16" height="14" rx="3" fill="#2260c4" />
   <text x="956" y="215" class="label-dark-muted">--accent       #2260c4</text>
 
-  <text x="676" y="260" class="label-muted">Rule: Plugins use Tier 2 CSS vars or readThemeSnapshot(); zero hardcoded UI hex colors.</text>
+  <text x="676" y="253" class="label-muted">Overlays: polarity-aware --backdrop &amp; --scrim tokens; consistent :focus-visible rings.</text>
+  <text x="676" y="269" class="label-muted">Rule: Plugins use Tier 2 CSS vars or readThemeSnapshot(); zero hardcoded UI hex colors.</text>
 
   <!-- Card 2: context.ui 7 Namespaces -->
   <rect x="660" y="294" width="512" height="222" rx="8" class="panel" />

@@ -4,10 +4,15 @@
 //! Off-lock central thumbnail resolution, cache management, and Tier B structured file previews
 //! on [`CoreBridge`].
 
-use std::time::Instant;
+use std::fs;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path};
+use std::time::{Instant, UNIX_EPOCH};
 
 use stratomicon_core::{
-    if_none_match_matches, CoreError, LogLevel, LogSubsystem, ThumbnailResolution,
+    if_none_match_matches, CoreError, LogLevel, LogSubsystem, PreparedThumbnailJob, Revision,
+    ThumbnailResolution, ThumbnailRuntime, CONTENT_REVISION_PREFIX,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -15,6 +20,13 @@ use crate::thumbnails::{
     parse_thumbnail_bucket, ConditionalThumbnailResponse, FilePreviewDto, SystemThumbnailContext,
     ThumbnailCacheStatsDto, ThumbnailClearReportDto, ThumbnailResolutionDto,
 };
+
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bit identifying symlinks and junctions.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Domain separation prefix matching `stratomicon_library::compute_thumbnail_cache_key`.
+const THUMBNAIL_CACHE_KEY_DOMAIN: &[u8] = b"stratomicon-thumbnail-cache-v1";
 
 impl CoreBridge {
     /// Clears every cached thumbnail file across both `vault/` and `system/` partitions on disk.
@@ -148,6 +160,10 @@ impl CoreBridge {
     /// Resolves a vault thumbnail off-lock with HTTP/protocol conditional `If-None-Match` (`304`)
     /// handling for `GET /api/thumbnails/vault/{bucket}/{*relative_path}` and `stratomicon-plugin://`.
     ///
+    /// Checks `If-None-Match` against the deterministic cache `ETag` before reading cached PNG
+    /// bytes or invoking thumbnail generation whenever the client supplies a non-wildcard validator
+    /// and the target remains a bounded regular non-symlink file inside the vault root.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreBridgeError`] on invalid bucket, exclusion, missing file, stale vault epoch,
@@ -158,24 +174,16 @@ impl CoreBridge {
         bucket_name: &str,
         if_none_match: Option<&str>,
     ) -> Result<ConditionalThumbnailResponse, CoreBridgeError> {
-        match self.execute_vault_thumbnail_resolution(relative_path, bucket_name, None)? {
-            ThumbnailResolution::Ready(artifact) => {
-                if if_none_match_matches(if_none_match, &artifact.etag) {
-                    Ok(ConditionalThumbnailResponse::NotModified {
-                        etag: artifact.etag,
-                    })
-                } else {
-                    Ok(ConditionalThumbnailResponse::Ready(artifact))
-                }
-            }
-            ThumbnailResolution::Unsupported {
-                animated,
-                mime_type,
-            } => Ok(ConditionalThumbnailResponse::Unsupported {
-                animated,
-                mime_type,
-            }),
+        let started = Instant::now();
+        let outcome = self.resolve_vault_thumbnail_conditional_inner(
+            relative_path,
+            bucket_name,
+            if_none_match,
+        );
+        if let Err(ref error) = outcome {
+            self.log_vault_thumbnail_failure(bucket_name, None, error, started);
         }
+        outcome
     }
 
     /// Shuts down any idle OS thumbnailer helper workers cleanly without blocking if core is poisoned.
@@ -204,34 +212,233 @@ impl CoreBridge {
                 Ok((prepared, core.thumbnail_runtime()))
             })?;
             let resolution = runtime.execute_job(&job)?;
-            let current_epoch =
-                self.read_core(
-                    "verify_thumbnail_vault_epoch",
-                    |core| Ok(core.vault_epoch()),
-                )?;
-            if current_epoch != job.vault_epoch {
-                return Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch));
-            }
+            self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
             Ok(resolution)
         })();
         if let Err(ref error) = outcome {
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let _ = self.log_event_lazy(
-                LogLevel::Warn,
-                LogSubsystem::Core,
-                "thumbnail.failed",
-                Some(error.public_message()),
-                |fields| {
-                    fields.insert("domain".to_owned(), "vault".to_owned());
-                    fields.insert("bucket".to_owned(), bucket_name.to_owned());
-                    fields.insert("error_code".to_owned(), error.code().to_owned());
-                    fields.insert("duration_ms".to_owned(), duration_ms.to_string());
-                    if let Some(plugin_id) = caller_plugin_id {
-                        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
-                    }
-                },
-            );
+            self.log_vault_thumbnail_failure(bucket_name, caller_plugin_id, error, started);
         }
         outcome
     }
+
+    /// Records a sanitized `thumbnail.failed` warning for vault thumbnail failures.
+    fn log_vault_thumbnail_failure(
+        &self,
+        bucket_name: &str,
+        caller_plugin_id: Option<&str>,
+        error: &CoreBridgeError,
+        started: Instant,
+    ) {
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let _ = self.log_event_lazy(
+            LogLevel::Warn,
+            LogSubsystem::Core,
+            "thumbnail.failed",
+            Some(error.public_message()),
+            |fields| {
+                fields.insert("domain".to_owned(), "vault".to_owned());
+                fields.insert("bucket".to_owned(), bucket_name.to_owned());
+                fields.insert("error_code".to_owned(), error.code().to_owned());
+                fields.insert("duration_ms".to_owned(), duration_ms.to_string());
+                if let Some(plugin_id) = caller_plugin_id {
+                    fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                }
+            },
+        );
+    }
+
+    /// Executes conditional vault thumbnail resolution, attempting deterministic `ETag` matching
+    /// prior to reading cached PNG bytes or invoking a thumbnail provider.
+    fn resolve_vault_thumbnail_conditional_inner(
+        &self,
+        relative_path: &str,
+        bucket_name: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalThumbnailResponse, CoreBridgeError> {
+        let bucket = parse_thumbnail_bucket(bucket_name)?;
+        let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
+            let prepared = core.prepare_vault_thumbnail(relative_path, bucket, None)?;
+            Ok((prepared, core.thumbnail_runtime()))
+        })?;
+        if let Some(etag) = try_match_conditional_thumbnail_etag(&job, &runtime, if_none_match) {
+            self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
+            return Ok(ConditionalThumbnailResponse::NotModified { etag });
+        }
+        let resolution = runtime.execute_job(&job)?;
+        self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
+        match resolution {
+            ThumbnailResolution::Ready(artifact) => {
+                if if_none_match_matches(if_none_match, &artifact.etag) {
+                    Ok(ConditionalThumbnailResponse::NotModified {
+                        etag: artifact.etag,
+                    })
+                } else {
+                    Ok(ConditionalThumbnailResponse::Ready(artifact))
+                }
+            }
+            ThumbnailResolution::Unsupported {
+                animated,
+                mime_type,
+            } => Ok(ConditionalThumbnailResponse::Unsupported {
+                animated,
+                mime_type,
+            }),
+        }
+    }
+
+    /// Confirms the active vault epoch did not advance while thumbnail work ran off-lock.
+    fn verify_thumbnail_vault_epoch(&self, expected_epoch: u64) -> Result<(), CoreBridgeError> {
+        let current_epoch =
+            self.read_core(
+                "verify_thumbnail_vault_epoch",
+                |core| Ok(core.vault_epoch()),
+            )?;
+        if current_epoch != expected_epoch {
+            return Err(CoreBridgeError::Core(CoreError::StaleVaultEpoch));
+        }
+        Ok(())
+    }
+}
+
+/// Verifies every intermediate ancestor directory of `canonical_path` inside `canonical_root`
+/// remains a non-hidden, non-symlink directory before allowing a conditional `304` short-circuit.
+fn ancestors_non_symlink_in_root(canonical_path: &Path, canonical_root: &Path) -> bool {
+    let Ok(relative) = canonical_path.strip_prefix(canonical_root) else {
+        return false;
+    };
+    let mut current = canonical_root.to_path_buf();
+    let mut components = relative.components().peekable();
+    let mut leaf_seen = false;
+    while let Some(component) = components.next() {
+        let Component::Normal(segment) = component else {
+            return false;
+        };
+        let Some(segment_str) = segment.to_str() else {
+            return false;
+        };
+        if segment_str.starts_with('.') {
+            return false;
+        }
+        if components.peek().is_none() {
+            leaf_seen = true;
+            break;
+        }
+        current.push(segment);
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+            return false;
+        }
+    }
+    leaf_seen
+}
+
+/// Appends a little-endian `u64` byte-length prefix followed by `bytes` into `buffer`.
+fn append_length_prefixed(buffer: &mut Vec<u8>, bytes: &[u8]) {
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    buffer.extend_from_slice(&byte_len.to_le_bytes());
+    buffer.extend_from_slice(bytes);
+}
+
+/// Computes the exact strong RFC 9110 `ETag` matching `ThumbnailRuntime::execute_job`.
+fn compute_deterministic_thumbnail_etag(
+    job: &PreparedThumbnailJob,
+    size_bytes: u64,
+    mtime_ns: u128,
+    provider_id: &str,
+    provider_version: &str,
+) -> String {
+    let domain_tag = job.domain.key_tag();
+    let bucket_name = job.bucket.as_str();
+    let capacity = THUMBNAIL_CACHE_KEY_DOMAIN.len()
+        + domain_tag.len()
+        + job.canonical_target.len()
+        + provider_id.len()
+        + provider_version.len()
+        + bucket_name.len()
+        + (6 * 8)
+        + 8
+        + 16;
+    let mut payload = Vec::with_capacity(capacity);
+    append_length_prefixed(&mut payload, THUMBNAIL_CACHE_KEY_DOMAIN);
+    append_length_prefixed(&mut payload, domain_tag.as_bytes());
+    append_length_prefixed(&mut payload, job.canonical_target.as_bytes());
+    payload.extend_from_slice(&size_bytes.to_le_bytes());
+    payload.extend_from_slice(&mtime_ns.to_le_bytes());
+    append_length_prefixed(&mut payload, provider_id.as_bytes());
+    append_length_prefixed(&mut payload, provider_version.as_bytes());
+    append_length_prefixed(&mut payload, bucket_name.as_bytes());
+
+    let revision = Revision::from_bytes(&payload);
+    let cache_key = revision
+        .as_str()
+        .strip_prefix(CONTENT_REVISION_PREFIX)
+        .unwrap_or_else(|| revision.as_str());
+    format!("\"{cache_key}\"")
+}
+
+/// Returns true when `metadata` represents a symlink (or Windows reparse point).
+#[cfg(windows)]
+fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+        || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns true when `metadata` represents a symbolic link.
+#[cfg(not(windows))]
+fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Attempts to match a non-wildcard `If-None-Match` validator against the deterministic cache
+/// `ETag` of `job` using only `symlink_metadata`, avoiding disk cache reads and provider runs.
+fn try_match_conditional_thumbnail_etag(
+    job: &PreparedThumbnailJob,
+    runtime: &ThumbnailRuntime,
+    if_none_match: Option<&str>,
+) -> Option<String> {
+    let trimmed_header = if_none_match?.trim();
+    if trimmed_header.is_empty() || trimmed_header == "*" {
+        return None;
+    }
+    if let Some(root) = job.canonical_root.as_deref() {
+        if !ancestors_non_symlink_in_root(&job.canonical_path, root) {
+            return None;
+        }
+    }
+    let metadata = fs::symlink_metadata(&job.canonical_path).ok()?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+        return None;
+    }
+    let size_bytes = metadata.len();
+    if size_bytes > job.config.max_source_bytes {
+        return None;
+    }
+    let mtime_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |duration| duration.as_nanos());
+    let (provider_tag, provider_version) = match &job.plugin_provider {
+        Some((resolved, _)) => (
+            format!("plugin:{}", resolved.plugin_id),
+            resolved
+                .package_sha256
+                .clone()
+                .unwrap_or_else(|| resolved.version.clone()),
+        ),
+        None => (
+            runtime.os_backend().backend_name().to_owned(),
+            "1".to_owned(),
+        ),
+    };
+    let etag = compute_deterministic_thumbnail_etag(
+        job,
+        size_bytes,
+        mtime_ns,
+        &provider_tag,
+        &provider_version,
+    );
+    if_none_match_matches(if_none_match, &etag).then_some(etag)
 }

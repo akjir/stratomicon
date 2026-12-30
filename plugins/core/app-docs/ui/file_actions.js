@@ -1121,13 +1121,28 @@ function allocateCopyVaultFilePathInFolder(state, sourceRelativePath, targetFold
     return `${baseTarget}.copy`;
 }
 
+function addAncestorFolderPathsLower(targetSet, relativePath, includeSelf) {
+    const normalized = normalizeVaultRelativePath(relativePath);
+    if (normalized.length === 0) {
+        return;
+    }
+    const segments = normalized.split("/");
+    const limit = includeSelf ? segments.length : segments.length - 1;
+    let current = "";
+    for (let index = 0; index < limit; index += 1) {
+        current = current.length > 0 ? `${current}/${segments[index]}` : segments[index];
+        targetSet.add(current.toLowerCase());
+    }
+}
+
 function allocateCopyFolderPathInParent(state, sourceFolderPath, targetParentFolderPath) {
     const existingFolders = new Set();
-    for (const folder of state.folders ?? []) {
-        existingFolders.add(normalizeVaultRelativePath(folder).toLowerCase());
+    for (const folder of state.vaultFolders ?? []) {
+        addAncestorFolderPathsLower(existingFolders, folder, true);
     }
     for (const filePath of collectExistingVaultFilePathsLower(state)) {
         existingFolders.add(filePath);
+        addAncestorFolderPathsLower(existingFolders, filePath, false);
     }
     const folderName = extractVaultFileName(sourceFolderPath);
     const baseTarget =

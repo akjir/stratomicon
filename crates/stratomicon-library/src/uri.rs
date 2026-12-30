@@ -267,10 +267,15 @@ fn has_supported_local_path_prefix(raw: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-/// Returns true when a decoded `file:///` path represents a bare drive-relative Windows path (`/C:`).
+/// Returns true when a decoded `file:///` path represents a bare or drive-relative Windows path
+/// (`/C:`, `/C:Windows/System32`, `/c:rel.txt`) lacking a `/` or `\` separator after `<drive>:`.
 fn is_bare_windows_drive_uri_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    bytes.len() == 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
+    bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && !matches!(bytes.get(3), Some(b'/' | b'\\'))
 }
 
 /// Returns true when `path` begins with two consecutive `/` or `\` separators in any combination
@@ -569,6 +574,9 @@ mod tests {
             "~\\C:\\Windows",
             "C:",
             "file:///C:",
+            "file:///C:Windows/System32",
+            "file:///c:rel.txt",
+            "file:///D%3Arel.txt",
             "file://host/share",
             "file:////server/share",
             "file:///%5C%5Cserver%5Cshare",
@@ -588,5 +596,37 @@ mod tests {
                 "expected invalid inline local path `{invalid}`"
             );
         }
+    }
+
+    #[test]
+    fn normalize_file_uri_rejects_drive_relative_windows_paths_and_accepts_rooted_drives() {
+        for rejected in [
+            "file:///C:",
+            "file:///c:",
+            "file:///C:Windows/System32",
+            "file:///c:rel.txt",
+            "file:///Z:nested/file.nom",
+            "file:///D%3Arel.txt",
+            "file:///C:foo\\bar",
+        ] {
+            assert_eq!(
+                normalize_file_uri_to_local_path(rejected),
+                None,
+                "expected drive-relative URI rejection for `{rejected}`"
+            );
+            assert!(
+                !is_valid_inline_local_path(rejected),
+                "expected inline local path rejection for `{rejected}`"
+            );
+        }
+
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///C:/"),
+            Some("C:/".to_owned())
+        );
+        assert_eq!(
+            normalize_file_uri_to_local_path("file:///C:%5CUsers%5CStefan"),
+            Some("C:\\Users\\Stefan".to_owned())
+        );
     }
 }

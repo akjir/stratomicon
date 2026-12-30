@@ -10,10 +10,16 @@ use std::ffi::OsStr;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::process::Child;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::process::{Command, Stdio};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use stratomicon_library::is_forbidden_control_or_bidi;
@@ -27,6 +33,10 @@ use super::dto::SystemAppInfoDto;
 #[cfg(target_os = "linux")]
 use super::linux_desktop_apps;
 use super::shared::{path_exists_no_follow, validate_system_path};
+
+/// Poll interval used by the shared Linux child reaper while detached children remain alive.
+#[cfg(target_os = "linux")]
+const CHILD_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Common desktop file extensions mapped to bare XDG MIME types beyond web asset types.
 const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
@@ -82,6 +92,10 @@ const DESKTOP_MIME_TABLE: &[(&str, &str)] = &[
     (".zip", "application/zip"),
 ];
 
+/// Maximum detached Linux child handles retained concurrently by the shared reaper queue.
+#[cfg(target_os = "linux")]
+const MAX_TRACKED_DETACHED_CHILDREN: usize = 256;
+
 /// Win32 process creation flag allocating a dedicated interactive console window (`CREATE_NEW_CONSOLE`).
 #[cfg(target_os = "windows")]
 const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -90,6 +104,85 @@ const WINDOWS_CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 /// path strings through Windows Terminal's `;` subcommand parser.
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_TERMINAL_ARGS: &[&str] = &["-d", "."];
+
+/// Lazily initialized single background reaper preventing zombie processes across detached launches.
+#[cfg(target_os = "linux")]
+static SHARED_CHILD_REAPER: OnceLock<Arc<SharedChildReaper>> = OnceLock::new();
+
+/// Single-thread shared reaper draining exited detached Linux [`Child`] handles via `try_wait`.
+#[cfg(target_os = "linux")]
+struct SharedChildReaper {
+    children: Mutex<Vec<Child>>,
+    wakeup: Condvar,
+}
+
+#[cfg(target_os = "linux")]
+impl SharedChildReaper {
+    /// Returns the lazily initialized global reaper, spawning one background thread on first use.
+    fn global() -> &'static Arc<Self> {
+        SHARED_CHILD_REAPER.get_or_init(|| {
+            let reaper = Arc::new(Self {
+                children: Mutex::new(Vec::new()),
+                wakeup: Condvar::new(),
+            });
+            let worker = Arc::clone(&reaper);
+            let _ = thread::Builder::new()
+                .name("stratomicon-child-reaper".to_owned())
+                .spawn(move || worker.run_loop());
+            reaper
+        })
+    }
+
+    /// Returns the count of currently tracked detached children (tests only).
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        self.children.lock().map_or(0, |pending| pending.len())
+    }
+
+    /// Registers one newly spawned detached child handle and wakes the reaper thread.
+    fn track(&self, mut child: Child) {
+        let Ok(mut pending) = self.children.lock() else {
+            let _ = child.try_wait();
+            return;
+        };
+        reap_finished_children(&mut pending);
+        if pending.len() < MAX_TRACKED_DETACHED_CHILDREN {
+            pending.push(child);
+            self.wakeup.notify_one();
+            return;
+        }
+        drop(pending);
+        let _ = thread::Builder::new()
+            .name("stratomicon-child-reaper-overflow".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+
+    /// Sleeps while empty and periodically reaps exited children via non-blocking `try_wait`.
+    fn run_loop(&self) {
+        let Ok(mut pending) = self.children.lock() else {
+            return;
+        };
+        loop {
+            reap_finished_children(&mut pending);
+            if pending.is_empty() {
+                let Ok(next) = self.wakeup.wait(pending) else {
+                    return;
+                };
+                pending = next;
+            } else {
+                let Ok((next, _)) = self
+                    .wakeup
+                    .wait_timeout(pending, CHILD_REAPER_POLL_INTERVAL)
+                else {
+                    return;
+                };
+                pending = next;
+            }
+        }
+    }
+}
 
 /// Lists OS applications registered to open `raw_path` based on its MIME type.
 ///
@@ -216,7 +309,13 @@ fn launch_explicit_app(_path: &Path, _app_id: &str) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnsupported)
 }
 
-/// Spawns a detached OS process directly via `Command` (never via a shell) and reaps it cleanly on Unix.
+/// Reaps all already-exited child processes in `pending` without blocking.
+#[cfg(target_os = "linux")]
+fn reap_finished_children(pending: &mut Vec<Child>) {
+    pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+/// Spawns a detached OS process directly via `Command` (never via a shell) and reaps it cleanly on Linux.
 #[cfg(target_os = "linux")]
 fn spawn_detached(
     program: &str,
@@ -227,18 +326,14 @@ fn spawn_detached(
     spawn_detached_command(command)
 }
 
-/// Spawns a prepared detached [`Command`] and reaps the child process asynchronously on Unix.
+/// Spawns a prepared detached [`Command`] and registers it with the shared reaper on Linux.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn spawn_detached_command(mut command: Command) -> Result<(), IpcError> {
-    let mut child = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
-    #[cfg(unix)]
-    let _ = thread::Builder::new()
-        .name("stratomicon-child-reaper".to_owned())
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    #[cfg(not(unix))]
-    let _ = &mut child;
+    let child = command.spawn().map_err(|_| IpcError::OsLaunchFailed)?;
+    #[cfg(target_os = "linux")]
+    SharedChildReaper::global().track(child);
+    #[cfg(not(target_os = "linux"))]
+    drop(child);
     Ok(())
 }
 
@@ -382,5 +477,32 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_child_reaper_drains_exited_children_without_spawning_per_child_threads() {
+        use std::time::Instant;
+
+        let reaper = SharedChildReaper::global();
+        for _ in 0..4_usize {
+            let child = Command::new("true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn short-lived true child");
+            reaper.track(child);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && reaper.pending_count() > 0 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            reaper.pending_count(),
+            0,
+            "shared child reaper must drain all exited detached children"
+        );
     }
 }

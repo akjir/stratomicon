@@ -823,3 +823,58 @@ test("mounted app-docs enforces fixed=top/bottom/all in documents, strips fixed 
     const afterSelectTpl = await transport.getEntity(tpl.file.entity.id);
     assert.equal(afterSelectTpl.file.entity.blocks[0].attributes?.fixed, "lock");
 });
+
+test("unchecking Lock document structure (fixed=all) on a template clears entity.attributes when fixed is the sole attribute", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createWindowFocusMockGlobal(documentObject);
+    const transport = createFakeTransport({ enableEntityPatches: true, enforceOcc: true });
+
+    const lockedTpl = await transport.createEntity({
+        attributes: { fixed: "all" },
+        blocks: [makeBlock("uTxt01", "text", undefined, "Locked template body")],
+        directive: "template",
+        fields: [
+            { arguments: [{ kind: "bare", value: "0.1.0" }], name: "template_spec" },
+            { arguments: [{ kind: "bare", value: "document" }], name: "target_entity" },
+        ],
+        relativePath: "templates/Sole Fixed Template.nom",
+        title: "Sole Fixed Template",
+    });
+
+    const app = mountApp({ documentObject, globalObject, transport });
+    t.after(() => {
+        app.dispose();
+    });
+    await app.ready;
+    await flushMicrotasks();
+
+    const firstWin = documentObject.querySelector('.tile-window[data-type-id="app-docs:documents"]');
+    assert.equal(Boolean(firstWin), true, "Expected mounted app-docs window");
+
+    const treeBtn = firstWin.querySelector(`[data-entity-id="${lockedTpl.file.entity.id}"]`);
+    assert.equal(Boolean(treeBtn), true, "Expected template row in Files tree");
+    treeBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const editToggle = firstWin.querySelector("#mode-toggle-button");
+    assert.equal(Boolean(editToggle), true, "Expected Display/Edit mode toggle");
+    editToggle.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const tplCheckbox = firstWin.querySelector(".template-fixed-all-checkbox");
+    assert.equal(Boolean(tplCheckbox), true, "Expected template fixed=all checkbox");
+    assert.equal(Boolean(tplCheckbox.checked), true, "Template must initially show fixed=all checked");
+
+    tplCheckbox.checked = false;
+    tplCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const updatedTpl = await transport.getEntity(lockedTpl.file.entity.id);
+    assert.equal(
+        updatedTpl.file.entity.attributes,
+        undefined,
+        "Unchecking fixed=all when it is the sole entity attribute must clear entity.attributes"
+    );
+});

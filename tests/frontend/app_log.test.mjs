@@ -6,7 +6,12 @@ import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
 import * as appLogPlugin from "../../plugins/core/app-log/ui/app-log.js";
+import {
+    matchesLogLine,
+    parseSearchQuery,
+} from "../../plugins/core/app-log/ui/log_filter_model.js";
 import { createLogViewerController } from "../../plugins/core/app-log/ui/log_viewer.js";
+import { renderConsoleLines } from "../../plugins/core/app-log/ui/log_virtual_console.js";
 import { createMockDocumentFromIndexHtml, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
@@ -2447,6 +2452,269 @@ test("app-log renders padded Rust [INFO ]/[WARN ] structured cells, merges canon
 
         unmountViewer();
         unmountTopBar();
+    } finally {
+        handle.dispose();
+    }
+});
+
+test("app-log handles escaped quotes in search queries, defers export Blob URL revoke, pauses/trims on tile-visibility, debounces by snapshot size, memoizes diagnostics, and windows wrapped 5000-line buffers", async () => {
+    // 1. parseSearchQuery honors \" and \\ escapes in standalone quoted strings and field="...\"..." clauses.
+    const quotedPhrase = parseSearchQuery('"say \\"hello\\" \\\\ world"', false);
+    assert.equal(quotedPhrase.tokens.length, 1);
+    assert.equal(quotedPhrase.tokens[0].kind, "text");
+    assert.equal(quotedPhrase.tokens[0].value, 'say "hello" \\ world');
+
+    const quotedField = parseSearchQuery('detail="bad \\"quote\\" value"', false);
+    assert.equal(quotedField.tokens.length, 1);
+    assert.equal(quotedField.tokens[0].kind, "field");
+    assert.equal(quotedField.tokens[0].fieldKey, "detail");
+    assert.equal(quotedField.tokens[0].value, 'bad "quote" value');
+
+    const entryWithQuotes = {
+        event: "sync.error",
+        fields: { detail: 'bad "quote" value' },
+        isHeader: false,
+        level: "error",
+        message: null,
+        seq: 1,
+        sourceLabel: "SYNC",
+        text: '2026-12-29T10:00:00.000Z [ERROR] [SYNC] sync.error | detail="bad \\"quote\\" value"',
+        timestampUtc: "2026-12-29T10:00:00.000Z",
+    };
+    assert.equal(
+        matchesLogLine(entryWithQuotes, {
+            allPluginsSelected: true,
+            allSubsystemsSelected: true,
+            minRank: 0,
+            parsedQuery: quotedField,
+            selectedPlugins: new Set(),
+            selectedSubsystems: new Set(["SYNC"]),
+        }),
+        true,
+        "escaped quoted field value must round-trip through parseSearchQuery -> matchesLogLine"
+    );
+
+    // 2. Wrapped 5,000-line buffer windows rendered DOM rows instead of building all 5,000 rows.
+    const doc = createMockDocumentFromIndexHtml();
+    const wrappedConsole = doc.createElement("div");
+    wrappedConsole.clientHeight = 600;
+    wrappedConsole.clientWidth = 720;
+    const hugeLines = [];
+    for (let index = 0; index < 5000; index += 1) {
+        hugeLines.push({
+            isHeader: false,
+            level: "info",
+            seq: index + 1,
+            sourceLabel: "CORE",
+            text: `2026-12-29T10:00:00.000Z [INFO] [CORE] wrapped.entry seq=${index} payload=${"x".repeat(160)}`,
+        });
+    }
+    const wrappedState = {
+        autoFollow: true,
+        filteredLines: [],
+        lastVirtualRange: null,
+        selectedLineKey: null,
+        timestampMode: "utc",
+        wrapLines: true,
+    };
+    renderConsoleLines(doc, wrappedConsole, wrappedState, { lines: hugeLines }, hugeLines, {});
+    const wrappedRowCount = wrappedConsole.querySelectorAll(".log-line-row").length;
+    assert.ok(
+        wrappedRowCount > 0 && wrappedRowCount <= 120,
+        `wrapped 5000-line buffer must cap rendered DOM rows, got ${wrappedRowCount}`
+    );
+    assert.ok(
+        wrappedConsole.textContent.includes("seq=4999"),
+        "wrapped autoFollow window must include tail row seq=4999"
+    );
+    assert.equal(wrappedConsole.textContent.includes("seq=0 "), false);
+
+    // 3. Direct plugin harness for tile-visibility pause/trim/restore, snapshot-based search debounce, diagnostics memoization, and deferred Blob revoke.
+    const blobCreates = [];
+    const blobRevokes = [];
+    let getLogsCalls = 0;
+    const snapshotLines = [];
+    for (let index = 0; index < 249; index += 1) {
+        snapshotLines.push({
+            event: "core.tick",
+            fields: { step: String(index) },
+            isHeader: false,
+            level: "info",
+            message: null,
+            seq: index + 1,
+            sourceLabel: "CORE",
+            text: `2026-12-29T10:00:01.000Z [INFO] [CORE] core.tick step=${index}`,
+            timestampUtc: "2026-12-29T10:00:01.000Z",
+        });
+    }
+    snapshotLines.push({ ...entryWithQuotes, seq: 250 });
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) =>
+            scope?.kind === "plugin"
+                ? { confirm_clear: false, timestamp_mode: "utc", wrap_lines: false }
+                : { enabled: true, include_plugins: true, level: "debug" },
+        pluginGetLogs: async () => {
+            getLogsCalls += 1;
+            return {
+                activeFileName: "stratomicon.log",
+                activeFilePath: null,
+                bufferBytes: 8192,
+                crashCount: 0,
+                diskWriteErrors: 0,
+                droppedRateLimitedCount: 0,
+                enabled: true,
+                errorCount: 1,
+                headerSummary: "Logs ready",
+                includePlugins: true,
+                latestSeq: 250,
+                lines: snapshotLines,
+                maxFileBytes: 1048576,
+                maxLines: 5000,
+                metadata: {
+                    appVersion: "0.10.0",
+                    includePlugins: true,
+                    minimumLevel: "debug",
+                    platform: "linux",
+                    runtimeMode: "local_vault",
+                    sessionId: "sess-vis",
+                    sessionStartUtc: "2026-12-29T10:00:00.000Z",
+                    vaultId: "vault1",
+                },
+                minimumLevel: "debug",
+                pluginSources: [],
+                prunedCount: 0,
+                rateLimitedPlugins: {},
+                revision: 20,
+                totalEntries: 250,
+                warningCount: 0,
+            };
+        },
+    });
+    harness.context.globalObject.Blob = Blob;
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            blobCreates.push(blob.type);
+            return `blob:log-export-${blobCreates.length}`;
+        },
+        revokeObjectURL(url) {
+            blobRevokes.push(url);
+        },
+    };
+    const exportMenus = [];
+    harness.shell.showContextMenu = (_x, _y, items) => {
+        exportMenus.push(items);
+    };
+
+    const handle = await appLogPlugin.activate(harness.context);
+    try {
+        await flushMicrotasks();
+        const container = harness.doc.createElement("div");
+        harness.doc.body.appendChild(container);
+        const mockShell = createMockWindowShell(harness.doc);
+        const unmountViewer = harness.getWindowTypeSpec().mount({
+            container,
+            signal: harness.abortController.signal,
+            windowId: "win-log-perf",
+            windowShell: mockShell.windowShell,
+            workspaceId: 1,
+        });
+        await flushMicrotasks();
+
+        // Click Filter button on quoted field in Event detail drawer -> round-trips cleanly.
+        const firstErrorRow = container.querySelector(".log-line-error");
+        assert.ok(firstErrorRow !== null);
+        firstErrorRow.dispatchEvent({ bubbles: true, type: "click" });
+        const fieldFilterBtn = mockShell.drawerContainers.bottom.querySelector(
+            ".log-detail-field-filter"
+        );
+        assert.ok(fieldFilterBtn !== null);
+        fieldFilterBtn.dispatchEvent({ type: "click" });
+        assert.equal(
+            container.querySelectorAll(".log-line-row").length,
+            1,
+            "clicking Filter on quoted field value must match the entry with quotes"
+        );
+
+        // Open Diagnostics drawer, capture DOM node, then type search -> memoization must NOT rebuild Diagnostics DOM.
+        mockShell.windowShell.setDrawerOpen("right", true);
+        await flushMicrotasks();
+        const diagNodeBefore = mockShell.drawerContainers.right.querySelector(".log-diag-kv-row");
+        assert.ok(diagNodeBefore !== null);
+
+        // Snapshot has 250 lines (>200), filteredLines currently has 1 line -> typing MUST still debounce!
+        mockShell.windowShell.setDrawerOpen("left", true);
+        const searchInput = mockShell.drawerContainers.left.querySelector("#log-viewer-search-input");
+        harness.activeTimeouts.clear();
+        searchInput.value = "sync.error";
+        searchInput.dispatchEvent({ type: "input" });
+        assert.equal(
+            harness.activeTimeouts.size,
+            1,
+            "search debounce must check snapshot.lines.length (>200), not narrowed filteredLines.length"
+        );
+        for (const [id, entry] of [...harness.activeTimeouts.entries()]) {
+            harness.activeTimeouts.delete(id);
+            entry.callback();
+        }
+        const diagNodeAfter = mockShell.drawerContainers.right.querySelector(".log-diag-kv-row");
+        assert.ok(
+            diagNodeAfter === diagNodeBefore,
+            "search keystrokes with unchanged snapshot/diagnostics must skip rebuilding Diagnostics drawer"
+        );
+
+        // Export defers URL.revokeObjectURL by 1000ms instead of revoking synchronously.
+        harness.activeTimeouts.clear();
+        container.querySelector("#log-viewer-export-button").dispatchEvent({ type: "click" });
+        assert.equal(exportMenus.length, 1);
+        const plainExportItem = exportMenus[0].find((item) => item.label === "Export filtered (.log)");
+        assert.ok(plainExportItem !== undefined);
+        plainExportItem.onSelect();
+        assert.equal(blobCreates.length, 1);
+        assert.equal(blobRevokes.length, 0, "export Blob URL revoke must be deferred");
+        const revokeTimer = [...harness.activeTimeouts.entries()].find(
+            ([, entry]) => entry.delayMs === 1000
+        );
+        assert.ok(revokeTimer !== undefined, "export must schedule 1000ms Blob URL revoke timer");
+        harness.activeTimeouts.delete(revokeTimer[0]);
+        revokeTimer[1].callback();
+        assert.equal(blobRevokes.length, 1);
+
+        // stratomicon:tile-visibility hidden pauses 2000ms polling, schedules 15s trim, and restores on visible.
+        assert.equal(harness.activeIntervals.size, 1, "visible tile must run 2000ms polling interval");
+        harness.activeTimeouts.clear();
+        container.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+        assert.equal(
+            harness.activeIntervals.size,
+            0,
+            "hidden log tile must pause 2000ms polling interval"
+        );
+        const trimTimer = [...harness.activeTimeouts.entries()].find(
+            ([, entry]) => entry.delayMs === 15_000
+        );
+        assert.ok(trimTimer !== undefined, "hidden log tile must schedule 15s trim timer");
+        harness.activeTimeouts.delete(trimTimer[0]);
+        trimTimer[1].callback();
+        assert.equal(
+            container.querySelector("#log-viewer-console").childNodes.length,
+            0,
+            "15s hidden-tile trim must clear rendered console DOM nodes"
+        );
+
+        const logsBeforeRestore = getLogsCalls;
+        container.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+        await flushMicrotasks();
+        assert.equal(harness.activeIntervals.size, 1, "visible tile must resume polling interval");
+        assert.equal(
+            getLogsCalls,
+            logsBeforeRestore + 1,
+            "visible tile after hidden trim must restore log snapshot"
+        );
+        assert.ok(
+            container.querySelectorAll(".log-line-row").length > 0,
+            "visible tile must re-render log lines after restore"
+        );
+
+        unmountViewer();
     } finally {
         handle.dispose();
     }

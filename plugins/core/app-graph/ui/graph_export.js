@@ -3,7 +3,7 @@
 
 /**
  * Zero-dependency XML-escaped SVG and HiDPI Canvas PNG export utilities for the optional Core
- * `app-graph` plugin. Uses immediate `URL.revokeObjectURL` cleanup and safe clipboard fallback.
+ * `app-graph` plugin. Uses deferred `URL.revokeObjectURL` cleanup and safe clipboard fallback.
  */
 
 import { computeNodeScreenRadius } from "./graph_layout.js";
@@ -17,6 +17,7 @@ import { withResolvedAlpha } from "./graph_theme.js";
 /** @typedef {import("./graph_path.js").GraphPathResult} GraphPathResult */
 /** @typedef {import("./graph_theme.js").GraphThemePalette} GraphThemePalette */
 
+const BLOB_REVOKE_DELAY_MS = 1000;
 const CURVE_OFFSET_MAX_PX = 26;
 const CURVE_OFFSET_MIN_PX = 8;
 const CURVE_OFFSET_RATIO = 0.14;
@@ -459,7 +460,25 @@ function triggerBlobDownload(documentObject, globalObject, blob, fileName) {
         anchor.href = blobUrl;
         anchor.download = fileName;
         anchor.click?.();
-        urlApi.revokeObjectURL(blobUrl);
+        const revokeBlobUrl = () => {
+            try {
+                urlApi.revokeObjectURL(blobUrl);
+            } catch {
+                // Ignore already-revoked URLs or torn-down globals.
+            }
+        };
+        if (typeof globalObject?.setTimeout === "function") {
+            globalObject.setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS);
+        } else if (typeof setTimeout === "function") {
+            const timerId = /** @type {{ unref?: () => void } | number} */ (
+                /** @type {unknown} */ (setTimeout(revokeBlobUrl, BLOB_REVOKE_DELAY_MS))
+            );
+            if (typeof timerId === "object" && timerId !== null && typeof timerId.unref === "function") {
+                timerId.unref();
+            }
+        } else {
+            revokeBlobUrl();
+        }
         return true;
     } catch {
         return false;

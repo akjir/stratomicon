@@ -5,13 +5,14 @@
 //! `.nom` entities, UTF-8 text/code files, raster/media headers, `.zip` archives (without
 //! extraction), folders, and binary files.
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use stratomicon_library::{
     has_unsafe_relative_path_pattern, inspect_image_header, sanitize_single_line_label,
-    split_file_name_stem_extension, BlockMember, BlockNode,
+    split_file_name_stem_extension, BlockMember, BlockNode, PathExclusionSet,
 };
 use stratomicon_plugin::is_probably_utf8_text;
 
@@ -256,6 +257,17 @@ pub fn build_regular_file_preview(
 /// Builds a pure-data Tier B [`FilePreview`] for a canonical `.nom` entity completely entity-blindly.
 #[must_use]
 pub fn build_nom_entity_preview(detail: &EntityDetail, size_bytes: u64) -> FilePreview {
+    build_nom_entity_preview_with_exclusions(detail, size_bytes, None)
+}
+
+/// Builds a pure-data Tier B [`FilePreview`] for a canonical `.nom` entity, filtering any
+/// discovered `cover_relative_path` against active vault `exclusions`.
+#[must_use]
+pub(crate) fn build_nom_entity_preview_with_exclusions(
+    detail: &EntityDetail,
+    size_bytes: u64,
+    exclusions: Option<&PathExclusionSet>,
+) -> FilePreview {
     let mut chips = Vec::with_capacity(MAX_PREVIEW_METADATA_ITEMS);
     push_chip(
         &mut chips,
@@ -291,7 +303,7 @@ pub fn build_nom_entity_preview(detail: &EntityDetail, size_bytes: u64) -> FileP
     let mut cover_relative_path: Option<String> = None;
     for block in &detail.file.entity.blocks {
         if cover_relative_path.is_none() {
-            cover_relative_path = find_first_cover_image_path_in_block(block);
+            cover_relative_path = find_first_cover_image_path_in_block(block, exclusions);
         }
         if excerpt_lines.len() < MAX_PREVIEW_EXCERPT_LINES {
             collect_block_excerpt_lines(block, &mut excerpt_lines);
@@ -329,6 +341,23 @@ pub fn build_folder_preview(
     canonical_dir: &Path,
     folder_name: &str,
 ) -> Result<FilePreview, CoreError> {
+    build_folder_preview_with_exclusions(canonical_dir, folder_name, None, "", false)
+}
+
+/// Builds a pure-data Tier B [`FilePreview`] summarizing a non-symlink directory while skipping
+/// symlinks/reparse points, optionally skipping dot-prefixed hidden entries, and filtering child
+/// entries against active vault `exclusions`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when the directory is symlinked, missing, or unreadable.
+pub(crate) fn build_folder_preview_with_exclusions(
+    canonical_dir: &Path,
+    folder_name: &str,
+    exclusions: Option<&PathExclusionSet>,
+    relative_prefix: &str,
+    skip_hidden: bool,
+) -> Result<FilePreview, CoreError> {
     let symlink_meta = fs::symlink_metadata(canonical_dir)?;
     if is_symlink_or_reparse_point(&symlink_meta) {
         return Err(CoreError::InvalidRelativeFolderPath);
@@ -337,6 +366,7 @@ pub fn build_folder_preview(
         return Err(CoreError::FolderNotFound);
     }
 
+    let active_exclusions = exclusions.filter(|set| !set.is_empty());
     let mut total_scanned: usize = 0;
     let mut folder_count: usize = 0;
     let mut file_count: usize = 0;
@@ -344,36 +374,55 @@ pub fn build_folder_preview(
     let mut sample_names: Vec<String> = Vec::new();
 
     for entry in fs::read_dir(canonical_dir)? {
+        let Ok(dir_entry) = entry else {
+            continue;
+        };
+        let raw_name = dir_entry.file_name();
+        let raw_name_str = raw_name.to_string_lossy();
+        if skip_hidden && raw_name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(entry_meta) = fs::symlink_metadata(dir_entry.path()) else {
+            continue;
+        };
+        if is_symlink_or_reparse_point(&entry_meta) {
+            continue;
+        }
+        let entry_type = entry_meta.file_type();
+        let is_dir = entry_type.is_dir();
+        let is_file = entry_type.is_file();
+        if !is_dir && !is_file {
+            continue;
+        }
+        if let Some(exclusion_set) = active_exclusions {
+            let entry_relative: Cow<'_, str> = if relative_prefix.is_empty() {
+                Cow::Borrowed(raw_name_str.as_ref())
+            } else {
+                Cow::Owned(format!("{relative_prefix}/{raw_name_str}"))
+            };
+            let is_excluded = if is_dir {
+                exclusion_set.is_dir_excluded(&entry_relative)
+            } else {
+                exclusion_set.is_file_excluded(&entry_relative)
+            };
+            if is_excluded {
+                continue;
+            }
+        }
         if total_scanned >= MAX_PREVIEW_FOLDER_SCAN_ENTRIES {
             truncated = true;
             break;
         }
-        let Ok(dir_entry) = entry else {
-            continue;
-        };
-        let Ok(file_type) = dir_entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
         total_scanned += 1;
-        if file_type.is_dir() {
+        if is_dir {
             folder_count += 1;
-        } else if file_type.is_file() {
+        } else {
             file_count += 1;
         }
         if sample_names.len() < MAX_PREVIEW_SAMPLE_ITEMS {
-            let name = sanitize_single_line_label(
-                &dir_entry.file_name().to_string_lossy(),
-                MAX_EXCERPT_LINE_CHARS,
-            );
+            let name = sanitize_single_line_label(raw_name_str.as_ref(), MAX_EXCERPT_LINE_CHARS);
             if !name.is_empty() {
-                sample_names.push(if file_type.is_dir() {
-                    format!("{name}/")
-                } else {
-                    name
-                });
+                sample_names.push(if is_dir { format!("{name}/") } else { name });
             }
         }
     }
@@ -472,20 +521,26 @@ fn extract_sanitized_text_lines(text: &str, max_lines: usize) -> Vec<String> {
     lines
 }
 
-/// Searches a `.nom` block tree entity-blindly for the first safe vault-relative image path field.
-fn find_first_cover_image_path_in_block(block: &BlockNode) -> Option<String> {
+/// Searches a `.nom` block tree entity-blindly for the first safe, non-excluded vault-relative
+/// image path field.
+fn find_first_cover_image_path_in_block(
+    block: &BlockNode,
+    exclusions: Option<&PathExclusionSet>,
+) -> Option<String> {
     for member in &block.children {
         match member {
             BlockMember::Field(field) => {
                 for token in &field.arguments {
                     let candidate = token.as_str().trim();
-                    if looks_like_vault_image_path(candidate) {
+                    if looks_like_vault_image_path(candidate)
+                        && !exclusions.is_some_and(|set| set.is_file_excluded(candidate))
+                    {
                         return Some(candidate.to_owned());
                     }
                 }
             }
             BlockMember::SubBlock(sub_block) => {
-                if let Some(found) = find_first_cover_image_path_in_block(sub_block) {
+                if let Some(found) = find_first_cover_image_path_in_block(sub_block, exclusions) {
                     return Some(found);
                 }
             }

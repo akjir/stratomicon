@@ -148,7 +148,7 @@ pub(super) fn parse_and_prepare_nom_file_for_index(
 
 /// Pre-extracts all bounded `SQLite` rows (`entities`, `entity_fields`, `blocks`, `block_fields`,
 /// `links`, and `entity_diagnostics`) from `file` in a single pass, inline-scanning each `QuotedString` once.
-pub(super) fn prepare_entity_rows(
+pub(crate) fn prepare_entity_rows(
     relative_path: &RelativeNomPath,
     file: &FileNode,
     registry: &CompiledRegistry,
@@ -234,6 +234,8 @@ pub(super) fn prepare_entity_rows_with_validation(
         });
     }
 
+    let relative_path_owned = relative_path.as_str().to_owned();
+    let relative_path_lower = relative_path_owned.to_lowercase();
     PreparedEntityRows {
         block_count: i64::try_from(entity.blocks.len()).unwrap_or(i64::MAX),
         block_fields,
@@ -247,7 +249,8 @@ pub(super) fn prepare_entity_rows_with_validation(
         id: entity.id.clone(),
         links,
         modified: entity.modified.to_string(),
-        relative_path: relative_path.as_str().to_owned(),
+        relative_path: relative_path_owned,
+        relative_path_lower,
         revision: revision.to_owned(),
         stat,
         title_plain: relative_path.title().to_owned(),

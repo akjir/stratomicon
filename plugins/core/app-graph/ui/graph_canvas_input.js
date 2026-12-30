@@ -215,10 +215,21 @@ export function createGraphCanvasInputController(options) {
         canvasElement.classList.remove("is-dragging", "is-panning");
     };
 
+    const handleLostPointerCapture = (event) => {
+        if (event && event.pointerId !== undefined) {
+            activeTouchPoints.delete(event.pointerId);
+            if (activeTouchPoints.size < 2) {
+                previousPinchDistance = 0;
+            }
+        }
+        clearPointerInteraction();
+    };
+
     const handlePointerDown = (event) => {
         if ((event.pointerType === "mouse" && event.button !== 0) || event.button === 2) {
             return;
         }
+        container.focus?.({ preventScroll: true });
         const localPoint = toLocalCoords(event.clientX, event.clientY);
         if (event.pointerType === "touch") {
             activeTouchPoints.set(event.pointerId, localPoint);
@@ -622,7 +633,7 @@ export function createGraphCanvasInputController(options) {
     registerListener(disposers, canvasElement, "pointermove", handlePointerMove);
     registerListener(disposers, canvasElement, "pointerup", handlePointerUp);
     registerListener(disposers, canvasElement, "pointercancel", handlePointerUp);
-    registerListener(disposers, canvasElement, "lostpointercapture", clearPointerInteraction);
+    registerListener(disposers, canvasElement, "lostpointercapture", handleLostPointerCapture);
     registerListener(disposers, canvasElement, "pointerleave", handlePointerLeave);
     registerListener(disposers, canvasElement, "wheel", handleWheel, { passive: false });
     registerListener(disposers, canvasElement, "contextmenu", handleContextMenu);

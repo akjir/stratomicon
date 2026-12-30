@@ -7,6 +7,7 @@
  * parent breadcrumb connectors, keyboard navigation, and deterministic leak-free teardown.
  */
 
+import { restoreFocusSafely } from "./dom.js";
 import { createShellIcon } from "./icons.js";
 import { createRadialGestureState } from "./radial_gesture.js";
 import { DEFAULT_RADIAL_DEADZONE_PX, buildWedgeArcPath } from "./radial_layout.js";
@@ -53,6 +54,8 @@ export function createRadialContextMenu(options) {
 
     /** @type {string | null} */
     let ownerPluginId = null;
+    /** @type {HTMLElement | null} */
+    let previousFocusElement = null;
     /** @type {ReturnType<typeof setInterval> | null} */
     let dwellIntervalId = null;
     let disposed = false;
@@ -120,6 +123,7 @@ export function createRadialContextMenu(options) {
     };
 
     const close = () => {
+        const wasOpen = !overlay.hidden;
         stopDwellTimer();
         ownerPluginId = null;
         resetRenderCache();
@@ -127,6 +131,11 @@ export function createRadialContextMenu(options) {
         overlay.hidden = true;
         svgElement.replaceChildren();
         nodesLayer.replaceChildren();
+        const restoreTarget = previousFocusElement;
+        previousFocusElement = null;
+        if (wasOpen && !disposed && restoreTarget !== null) {
+            restoreFocusSafely(restoreTarget);
+        }
     };
 
     const closeForOwner = (targetPluginId) => {
@@ -458,6 +467,13 @@ export function createRadialContextMenu(options) {
             close();
             return;
         }
+        if (overlay.hidden) {
+            const activeElement = /** @type {HTMLElement | null} */ (
+                documentObject.activeElement ?? null
+            );
+            previousFocusElement =
+                activeElement !== null && !containsNode(activeElement) ? activeElement : null;
+        }
         ownerPluginId =
             typeof nextOwnerPluginId === "string" && nextOwnerPluginId.length > 0
                 ? nextOwnerPluginId
@@ -540,6 +556,27 @@ export function createRadialContextMenu(options) {
         if (event.defaultPrevented || overlay.hidden) {
             return;
         }
+        if (event.ctrlKey || event.altKey || event.metaKey) {
+            return;
+        }
+        if (event.key === "Tab") {
+            event.preventDefault?.();
+            event.stopPropagation?.();
+            event.stopImmediatePropagation?.();
+            const viewport = readViewport();
+            const result = gesture.handleKeyDown(event.shiftKey ? "ArrowLeft" : "ArrowRight", {
+                viewportHeight: viewport.viewportHeight,
+                viewportWidth: viewport.viewportWidth,
+            });
+            if (result.action !== "none") {
+                stopDwellTimer();
+                renderSnapshot(result.snapshot);
+                if (result.snapshot.activeHit?.kind === "item") {
+                    renderedNodeButtons[result.snapshot.activeHit.index]?.focus?.();
+                }
+            }
+            return;
+        }
         const viewport = readViewport();
         const result = gesture.handleKeyDown(String(event.key ?? ""), {
             viewportHeight: viewport.viewportHeight,
@@ -570,6 +607,7 @@ export function createRadialContextMenu(options) {
 
     documentObject.addEventListener("pointermove", handlePointerMove, true);
     documentObject.addEventListener("pointerup", handlePointerUp, true);
+    documentObject.addEventListener("pointercancel", handleDismiss, true);
     documentObject.addEventListener("mousedown", handleOutsideMouseDown, true);
     documentObject.addEventListener("keydown", handleKeyDown, true);
     if (typeof globalObject.addEventListener === "function") {
@@ -586,6 +624,7 @@ export function createRadialContextMenu(options) {
             close();
             documentObject.removeEventListener("pointermove", handlePointerMove, true);
             documentObject.removeEventListener("pointerup", handlePointerUp, true);
+            documentObject.removeEventListener("pointercancel", handleDismiss, true);
             documentObject.removeEventListener("mousedown", handleOutsideMouseDown, true);
             documentObject.removeEventListener("keydown", handleKeyDown, true);
             if (typeof globalObject.removeEventListener === "function") {

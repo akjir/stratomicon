@@ -12,7 +12,7 @@ import { cloneNomFile, nomFilesEqual, parseTagsInput } from "./editor_model.js";
 import {
     MAX_ENTITY_ALIASES,
     MAX_ENTITY_ALIAS_SCALARS,
-    findBlockRule,
+    findBlockRuleForEntityNode,
     getEntityAliases,
     getEntityTags,
     setEntityAliases,
@@ -21,6 +21,7 @@ import {
 import {
     isValidNomBlockChildren,
     sanitizeIncomingEntityFile,
+    sanitizeRestoredFileAgainstTombstones,
 } from "./nom_draft_validation.js";
 
 /**
@@ -691,9 +692,9 @@ function isBlockInlineEditable(runtime, pane, blockId) {
     if (targetBlock === null) {
         return true;
     }
-    const blockRule = findBlockRule(
+    const blockRule = findBlockRuleForEntityNode(
         runtime.state.activeSchema,
-        entity.directive,
+        entity,
         targetBlock.directive
     );
     const hasBlockHandler = Boolean(
@@ -888,8 +889,12 @@ async function revertInlineEditToOrigin(runtime, controllers, pane, originFile) 
         controllers.save.setNotice("Canceled inline edit.", "info");
         return;
     }
-    await controllers.save.saveStructuredEntity(
+    const sanitizedOrigin = sanitizeRestoredFileAgainstTombstones(
         originFile,
+        pane.activeDetail.file
+    );
+    await controllers.save.saveStructuredEntity(
+        sanitizedOrigin,
         "Canceled inline edit.",
         null,
         pane.paneId

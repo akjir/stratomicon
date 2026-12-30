@@ -73,9 +73,11 @@ export function createPdfViewerWorkspaceController(options) {
     let allPdfs = [];
     /** @type {Array<string>} */
     let allVaultPaths = [];
+    let cacheBustSequence = 0;
     let disposed = false;
     let hasLoadedVaultFiles = false;
     let loadGeneration = 0;
+    let pendingForceReload = false;
     let wasmEnabled = false;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let eventRefreshTimerId = null;
@@ -103,6 +105,12 @@ export function createPdfViewerWorkspaceController(options) {
         }
     };
 
+    const revokeSystemFileDescriptor = (descriptor) => {
+        if (descriptor !== null && typeof descriptor.revoke === "function") {
+            void Promise.resolve(descriptor.revoke()).catch(() => {});
+        }
+    };
+
     const revokePaneSystemFile = (pane, exceptGrantToken = null) => {
         const activeSystemFile = pane.systemFile;
         if (
@@ -112,9 +120,7 @@ export function createPdfViewerWorkspaceController(options) {
             return;
         }
         pane.systemFile = null;
-        if (typeof activeSystemFile.revoke === "function") {
-            void Promise.resolve(activeSystemFile.revoke()).catch(() => {});
-        }
+        revokeSystemFileDescriptor(activeSystemFile);
     };
 
     const resolvePlatformActionSupport = () => {
@@ -363,6 +369,7 @@ export function createPdfViewerWorkspaceController(options) {
         pane.container.replaceChildren(host);
         const { externalOpenSupported, revealSupported } = resolvePlatformActionSupport();
         pane.viewportController = createPdfViewportController({
+            canRestore: () => !pane.isTileHidden,
             container: host,
             documentObject,
             externalOpenSupported,
@@ -468,8 +475,9 @@ export function createPdfViewerWorkspaceController(options) {
                 pane.viewportController.loadFile(activeEntry);
             } else if (
                 syncOptions.cacheBustToken &&
-                Array.isArray(syncOptions.changedPaths) &&
-                syncOptions.changedPaths.includes(activeEntry.relativePath)
+                (syncOptions.forceReload ||
+                    (Array.isArray(syncOptions.changedPaths) &&
+                        syncOptions.changedPaths.includes(activeEntry.relativePath)))
             ) {
                 pane.viewportController.reload(syncOptions.cacheBustToken);
             } else if (!pane.isTileHidden) {
@@ -505,9 +513,12 @@ export function createPdfViewerWorkspaceController(options) {
         }
     };
 
-    const refreshVaultPdfs = async () => {
+    const refreshVaultPdfs = async (refreshOptions = {}) => {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
+        }
+        if (refreshOptions?.bustCache) {
+            pendingForceReload = true;
         }
         loadGeneration += 1;
         const currentGeneration = loadGeneration;
@@ -530,9 +541,15 @@ export function createPdfViewerWorkspaceController(options) {
             hasLoadedVaultFiles = true;
             const changedPaths = [...pendingReloadPaths];
             pendingReloadPaths.clear();
-            const cacheBustToken = changedPaths.length > 0 ? Date.now() : null;
+            const forceReload = pendingForceReload;
+            pendingForceReload = false;
+            let cacheBustToken = null;
+            if (forceReload || changedPaths.length > 0) {
+                cacheBustSequence += 1;
+                cacheBustToken = cacheBustSequence;
+            }
             for (const pane of openWindows.values()) {
-                syncWindowView(pane, { cacheBustToken, changedPaths });
+                syncWindowView(pane, { cacheBustToken, changedPaths, forceReload });
             }
         } catch (error) {
             if (!disposed) {
@@ -588,6 +605,10 @@ export function createPdfViewerWorkspaceController(options) {
         const seededSystemFile = isValidSystemFileDescriptor(launch?.systemFile)
             ? launch.systemFile
             : null;
+        if (disposed || signal?.aborted || context.signal?.aborted) {
+            revokeSystemFileDescriptor(seededSystemFile);
+            return () => {};
+        }
         const seededPath =
             seededSystemFile !== null
                 ? null
@@ -844,6 +865,7 @@ export function createPdfViewerWorkspaceController(options) {
         dispose() {
             disposed = true;
             clearEventRefreshTimer();
+            pendingForceReload = false;
             pendingReloadPaths.clear();
             for (const pane of openWindows.values()) {
                 cleanupPane(pane);
@@ -868,6 +890,7 @@ export function createPdfViewerWorkspaceController(options) {
         handleVaultClosed() {
             loadGeneration += 1;
             clearEventRefreshTimer();
+            pendingForceReload = false;
             pendingReloadPaths.clear();
             allPdfs = [];
             allVaultPaths = [];
@@ -972,7 +995,8 @@ export function createPdfViewerWorkspaceController(options) {
                 ? payload.systemFile
                 : null;
             const pane = openWindows.get(windowId);
-            if (!pane || nextSystemFile === null) {
+            if (disposed || !pane || nextSystemFile === null) {
+                revokeSystemFileDescriptor(nextSystemFile);
                 return;
             }
             const unchangedGrant =

@@ -297,7 +297,7 @@ const EN_MESSAGES = new Map([
     ["settings.appearance.contextMenuMode", "Context menu style"],
     [
         "settings.appearance.contextMenuModeDesc",
-        "Use the classic list menu, replace right-click with the radial pie menu (Shift+Right-Click opens classic), or activate a custom radial menu via a dedicated trigger.",
+        "Use the classic list menu, replace right-click with the radial pie menu (Shift + Right-click opens classic), or activate a custom radial menu via a dedicated trigger.",
     ],
     ["settings.appearance.contextMenuRadialDefault", "Radial pie (replace right-click)"],
     ["settings.appearance.contextMenuRadialTrigger", "Classic + custom radial trigger"],
@@ -422,7 +422,7 @@ const EN_MESSAGES = new Map([
     ["vault.openFolderTitle", "Open folder as vault"],
     ["vault.rename", "Rename"],
     ["vault.switchVault", "Switch vault"],
-    ["vault.switchVaultCurrent", "Switch vault (Current: {name})"],
+    ["vault.switchVaultCurrent", "Switch vault (current: {name})"],
     ["vault.version", "Version {version}"],
 ]);
 const FORBIDDEN_PARAM_KEYS = new Set(["__proto__", "constructor", "prototype"]);

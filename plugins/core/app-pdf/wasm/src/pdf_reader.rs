@@ -14,8 +14,8 @@ pub const STREAM_CHUNK_BYTES: usize = 65_536;
 /// Size of each cached random-access block (`16 KiB`).
 const CACHE_BLOCK_BYTES: usize = 16 * 1024;
 
-/// Number of cached `16 KiB` blocks retained in guest memory (`64 KiB` total cache).
-const CACHE_SLOT_COUNT: usize = 4;
+/// Number of cached `16 KiB` blocks retained in guest memory (`256 KiB` total cache).
+const CACHE_SLOT_COUNT: usize = 16;
 
 /// Failure modes encountered while reading PDF slices from a caller-provided ABI v2 reader.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,7 +38,7 @@ struct CacheSlot {
     valid: bool,
 }
 
-/// Bounded random-access reader over an ABI v2 host slice callback with a 4-slot LRU block cache.
+/// Bounded random-access reader over an ABI v2 host slice callback with a 16-slot LRU block cache.
 pub(crate) struct CachedPdfReader<F>
 where
     F: FnMut(usize, &mut [u8]) -> Option<usize>,

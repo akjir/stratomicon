@@ -7,11 +7,15 @@
 
 /**
  * Creates the Local server settings pane controller with transport null checks and disposal guards.
- * @param {{ elements: Record<string, any>, formatError: (error: unknown) => string, onNotify: (message: string, tone?: string) => void, state: Record<string, any> }} context Pane dependencies.
+ * @param {{ documentObject?: Document | null, elements: Record<string, any>, formatError: (error: unknown) => string, onNotify: (message: string, tone?: string) => void, state: Record<string, any> }} context Pane dependencies.
  * @returns {{ handleSaveServerBindAddress: () => Promise<void>, handleToggleEmbeddedServer: () => Promise<void>, handleToggleRemoteVaultSwitch: (enabled: boolean) => Promise<void>, handleToggleServerAutoStart: (enabled: boolean) => Promise<void>, refreshServerStatus: () => Promise<void>, renderServerControls: () => void }}
  */
 export function createSettingsServerPaneController(context) {
-    const { elements, formatError, onNotify, state } = context;
+    const { documentObject = null, elements, formatError, onNotify, state } = context;
+    let togglingServer = false;
+
+    const resolveActiveDocument = () =>
+        documentObject ?? elements.serverBindInput?.ownerDocument ?? null;
 
     const renderServerControls = () => {
         if (state.disposed) {
@@ -37,6 +41,7 @@ export function createSettingsServerPaneController(context) {
         }
         if (elements.serverToggleButton) {
             elements.serverToggleButton.hidden = status.mode !== "embedded";
+            elements.serverToggleButton.disabled = togglingServer;
             elements.serverToggleButton.textContent = isRunning ? "Stop server" : "Start server";
             elements.serverToggleButton.className = isRunning
                 ? "btn btn-danger btn-xs"
@@ -53,7 +58,11 @@ export function createSettingsServerPaneController(context) {
                 status.allowRemoteVaultSwitch
             );
         }
-        if (elements.serverBindInput && elements.serverBindInput.value.trim().length === 0) {
+        if (
+            elements.serverBindInput &&
+            elements.serverBindInput.value.trim().length === 0 &&
+            resolveActiveDocument()?.activeElement !== elements.serverBindInput
+        ) {
             elements.serverBindInput.value = status.bindAddress || "127.0.0.1:3847";
         }
         if (elements.serverMcpUrlLabel) {
@@ -82,7 +91,11 @@ export function createSettingsServerPaneController(context) {
                 return;
             }
             state.serverStatus = nextStatus;
-            if (elements.serverBindInput && state.serverStatus?.bindAddress) {
+            if (
+                elements.serverBindInput &&
+                state.serverStatus?.bindAddress &&
+                resolveActiveDocument()?.activeElement !== elements.serverBindInput
+            ) {
                 elements.serverBindInput.value = state.serverStatus.bindAddress;
             }
         } catch {
@@ -97,6 +110,7 @@ export function createSettingsServerPaneController(context) {
     const handleToggleEmbeddedServer = async () => {
         if (
             state.disposed ||
+            togglingServer ||
             !state.transport ||
             !state.serverStatus ||
             state.serverStatus.mode !== "embedded"
@@ -110,6 +124,10 @@ export function createSettingsServerPaneController(context) {
         ) {
             return;
         }
+        togglingServer = true;
+        if (elements.serverToggleButton) {
+            elements.serverToggleButton.disabled = true;
+        }
         try {
             const nextStatus = isRunning
                 ? await state.transport.stopServer()
@@ -118,6 +136,7 @@ export function createSettingsServerPaneController(context) {
                 return;
             }
             state.serverStatus = nextStatus;
+            togglingServer = false;
             renderServerControls();
             onNotify(
                 state.serverStatus.state === "running"
@@ -128,6 +147,11 @@ export function createSettingsServerPaneController(context) {
         } catch (error) {
             if (!state.disposed) {
                 onNotify(formatError(error), "error");
+            }
+        } finally {
+            togglingServer = false;
+            if (!state.disposed && elements.serverToggleButton) {
+                elements.serverToggleButton.disabled = false;
             }
         }
     };

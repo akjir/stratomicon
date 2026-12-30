@@ -78,11 +78,17 @@ pub(crate) fn encode_optional_string(value: Option<&str>) -> String {
 /// Escapes special JSON string characters for safe serialization.
 #[must_use]
 pub(crate) fn escape_json_string(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len());
-    for character in raw.chars() {
-        push_escaped_json_char(&mut output, character);
-    }
+    let mut output = String::with_capacity(escaped_json_str_len(raw));
+    push_escaped_json_str(&mut output, raw);
     output
+}
+
+/// Returns the exact UTF-8 byte length that [`push_escaped_json_str`] writes for `raw`.
+#[must_use]
+pub(crate) fn escaped_json_str_len(raw: &str) -> usize {
+    raw.chars().fold(0_usize, |total, character| {
+        total.saturating_add(escaped_json_char_len(character))
+    })
 }
 
 /// Extracts the top-level `"command"` string from a serialized `WasmInvocationRequest` object.
@@ -139,6 +145,13 @@ pub(crate) fn extract_transform_request(source: &str) -> Result<PdfTransformRequ
     Ok(PdfTransformRequest { metadata, pages })
 }
 
+/// Appends `raw` with JSON string escaping directly into `output` without intermediate allocations.
+pub(crate) fn push_escaped_json_str(output: &mut String, raw: &str) {
+    for character in raw.chars() {
+        push_escaped_json_char(output, character);
+    }
+}
+
 /// Advances past `,` to the next JSON object key, or returns `None` at `}` or malformed input.
 fn advance_to_next_entry(bytes: &[u8], after_value: usize) -> Option<usize> {
     let delimiter_offset = skip_json_whitespace(bytes, after_value);
@@ -189,6 +202,15 @@ fn enter_json_object(bytes: &[u8], object_offset: usize) -> Option<usize> {
     }
     let first_entry = skip_json_whitespace(bytes, object_start + 1);
     (bytes.get(first_entry) != Some(&b'}')).then_some(first_entry)
+}
+
+/// Returns the exact JSON-escaped UTF-8 byte length for a single Unicode scalar.
+const fn escaped_json_char_len(character: char) -> usize {
+    match character {
+        '\\' | '"' | '\n' | '\r' | '\t' => 2,
+        control if (control as u32) < 0x20 => 6,
+        other => other.len_utf8(),
+    }
 }
 
 /// Parses a JSON `"metadata"` object into a validated [`MetadataTransform`].

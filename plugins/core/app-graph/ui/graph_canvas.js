@@ -123,6 +123,7 @@ export function createGraphCanvasController(options) {
     let animationFrameId = null;
     let lastFrameTimestampMs = 0;
     let needsAutoFit = true;
+    let pendingWarmup = false;
     /** @type {Array<() => void>} */
     const disposers = [];
     const edgeDrawBuffers = createEdgeDrawBuffers();
@@ -199,7 +200,7 @@ export function createGraphCanvasController(options) {
         });
     };
 
-    const syncCanvasDimensions = () => {
+    const syncCanvasDimensions = (syncOptions = null) => {
         if (disposed || !isTileVisible) {
             return;
         }
@@ -224,11 +225,42 @@ export function createGraphCanvasController(options) {
         }
         canvasElement.width = expectedWidth;
         canvasElement.height = expectedHeight;
+        if (syncOptions?.deferAutoFit === true) {
+            return;
+        }
         if (needsAutoFit && layout.nodes.length > 0) {
             camera = fitCameraToBounds(layout, viewport);
             needsAutoFit = false;
         }
         renderFrame();
+    };
+
+    const runDeferredWarmup = () => {
+        if (!pendingWarmup || layout.paused || layout.nodes.length === 0) {
+            pendingWarmup = false;
+            return;
+        }
+        pendingWarmup = false;
+        if (isReducedMotionActive(documentObject, globalObject) || context2d === null) {
+            settleLayoutSynchronously(layout, 90, draggedNodeId);
+            if (needsAutoFit) {
+                camera = fitCameraToBounds(layout, viewport);
+                needsAutoFit = false;
+            }
+            return;
+        }
+        if (needsAutoFit) {
+            const warmupTicks = layout.nodes.length > 400 ? 45 : 65;
+            settleLayoutSynchronously(layout, warmupTicks, draggedNodeId);
+            camera = fitCameraToBounds(layout, viewport);
+            needsAutoFit = false;
+            if (
+                layout.physicsConfig.layoutMode === "force" ||
+                layout.physicsConfig.layoutMode === "clustered"
+            ) {
+                reheatLayout(layout, 0.32);
+            }
+        }
     };
 
     const renderFrame = () => {
@@ -487,7 +519,8 @@ export function createGraphCanvasController(options) {
                 inputController.hideTooltip();
                 return;
             }
-            syncCanvasDimensions();
+            syncCanvasDimensions({ deferAutoFit: pendingWarmup });
+            runDeferredWarmup();
             renderFrame();
             if (!layout.paused && !layout.settled) {
                 requestFrame();
@@ -538,7 +571,9 @@ export function createGraphCanvasController(options) {
             if (Number.isFinite(updateOptions.labelZoomPct)) {
                 labelZoomPct = updateOptions.labelZoomPct;
             }
-            activePath = updateOptions.activePath ?? activePath;
+            if ("activePath" in updateOptions) {
+                activePath = updateOptions.activePath ?? null;
+            }
             searchHighlightActive = Boolean(updateOptions.searchHighlightActive);
             searchMatchSet = updateOptions.searchMatchSet ?? null;
             selectedNodeId = updateOptions.selectedNodeId ?? null;
@@ -576,6 +611,20 @@ export function createGraphCanvasController(options) {
             ) {
                 needsAutoFit = true;
             }
+
+            if (!isTileVisible) {
+                if (
+                    !(preservePaused || (restoredCamera !== null && layout.paused)) &&
+                    (isReducedMotionActive(documentObject, globalObject) ||
+                        context2d === null ||
+                        (needsAutoFit && layout.nodes.length > 0))
+                ) {
+                    pendingWarmup = true;
+                }
+                return;
+            }
+
+            pendingWarmup = false;
 
             if (preservePaused || (restoredCamera !== null && layout.paused)) {
                 if (needsAutoFit && layout.nodes.length > 0) {

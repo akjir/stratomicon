@@ -13,6 +13,8 @@ export const MAX_RADIAL_ITEMS_PER_RING = 8;
 export const MAX_RADIAL_SUBMENU_DEPTH = 4;
 export const RADIAL_VIEWPORT_MARGIN_PX = 24;
 
+const ANGLE_COLLISION_EPSILON_DEG = 0.5;
+const DUPLICATE_PIN_MAX_NUDGE_DEG = 15;
 const FULL_CIRCLE_DEG = 360;
 const HALF_CIRCLE_DEG = 180;
 const NORTH_ANGLE_DEG = 270;
@@ -140,8 +142,8 @@ export function computeRadialRingLayout(items, options) {
             startDeg = normalizeAngleDeg(current.angleDeg - HALF_CIRCLE_DEG);
             endDeg = normalizeAngleDeg(current.angleDeg + HALF_CIRCLE_DEG);
         } else {
-            const spanBefore = computeClockwiseSpanDeg(previous.angleDeg, current.angleDeg);
-            const spanAfter = computeClockwiseSpanDeg(current.angleDeg, next.angleDeg);
+            const spanBefore = computeAdjacentAnchorSpanDeg(previous.angleDeg, current.angleDeg);
+            const spanAfter = computeAdjacentAnchorSpanDeg(current.angleDeg, next.angleDeg);
             startDeg = normalizeAngleDeg(current.angleDeg - spanBefore / 2);
             endDeg = normalizeAngleDeg(current.angleDeg + spanAfter / 2);
         }
@@ -377,13 +379,110 @@ function assignItemAngles(items, backAngleDeg) {
     const stepDeg = FULL_CIRCLE_DEG / slotCount;
     const originDeg = backAngleDeg !== null ? backAngleDeg : NORTH_ANGLE_DEG;
 
-    return items.map((item, index) => {
-        if (typeof item.angle === "number" && Number.isFinite(item.angle)) {
-            return normalizeAngleDeg(item.angle);
+    /** @type {Array<number>} */
+    const assigned = new Array(count).fill(0);
+    /** @type {Array<number>} */
+    const autoIndices = [];
+    /** @type {Array<{ angleDeg: number, index: number }>} */
+    const pinnedEntries = [];
+
+    for (let index = 0; index < count; index += 1) {
+        const rawAngle = items[index]?.angle;
+        if (typeof rawAngle === "number" && Number.isFinite(rawAngle)) {
+            pinnedEntries.push({ angleDeg: normalizeAngleDeg(rawAngle), index });
+        } else {
+            autoIndices.push(index);
         }
-        const offsetSteps = backAngleDeg !== null ? index + 1 : index;
-        return normalizeAngleDeg(originDeg + offsetSteps * stepDeg);
-    });
+    }
+
+    if (pinnedEntries.length === 0) {
+        return items.map((_item, index) => {
+            const offsetSteps = backAngleDeg !== null ? index + 1 : index;
+            return normalizeAngleDeg(originDeg + offsetSteps * stepDeg);
+        });
+    }
+
+    /** @type {Array<number>} */
+    const reservedAngles = backAngleDeg !== null ? [backAngleDeg] : [];
+    const hasCollision = (candidateDeg) =>
+        reservedAngles.some(
+            (usedDeg) => computeShortestAngularDeltaDeg(usedDeg, candidateDeg) < ANGLE_COLLISION_EPSILON_DEG
+        );
+
+    /** @type {Array<{ angleDeg: number, index: number }>} */
+    const collidingPinnedEntries = [];
+    for (const entry of pinnedEntries) {
+        if (!hasCollision(entry.angleDeg)) {
+            assigned[entry.index] = entry.angleDeg;
+            reservedAngles.push(entry.angleDeg);
+        } else {
+            collidingPinnedEntries.push(entry);
+        }
+    }
+
+    const nudgeStepDeg = Math.max(1, Math.min(DUPLICATE_PIN_MAX_NUDGE_DEG, stepDeg / 2));
+    for (const entry of collidingPinnedEntries) {
+        let candidateDeg = entry.angleDeg;
+        for (let attempt = 1; attempt <= FULL_CIRCLE_DEG; attempt += 1) {
+            candidateDeg = normalizeAngleDeg(entry.angleDeg + attempt * nudgeStepDeg);
+            if (!hasCollision(candidateDeg)) {
+                break;
+            }
+        }
+        assigned[entry.index] = candidateDeg;
+        reservedAngles.push(candidateDeg);
+    }
+
+    if (autoIndices.length > 0) {
+        const sortedReserved = [...reservedAngles].sort((left, right) => left - right);
+        /** @type {Array<{ allocated: number, spanDeg: number, startDeg: number }>} */
+        const gaps = [];
+        for (let index = 0; index < sortedReserved.length; index += 1) {
+            const startDeg = sortedReserved[index];
+            const endDeg = sortedReserved[(index + 1) % sortedReserved.length];
+            const spanDeg =
+                sortedReserved.length === 1
+                    ? FULL_CIRCLE_DEG
+                    : computeAdjacentAnchorSpanDeg(startDeg, endDeg);
+            gaps.push({ allocated: 0, spanDeg, startDeg });
+        }
+
+        for (let countPlaced = 0; countPlaced < autoIndices.length; countPlaced += 1) {
+            let bestGapIndex = 0;
+            let bestSpacing = -1;
+            for (let gapIndex = 0; gapIndex < gaps.length; gapIndex += 1) {
+                const spacing = gaps[gapIndex].spanDeg / (gaps[gapIndex].allocated + 1);
+                if (spacing > bestSpacing) {
+                    bestSpacing = spacing;
+                    bestGapIndex = gapIndex;
+                }
+            }
+            gaps[bestGapIndex].allocated += 1;
+        }
+
+        /** @type {Array<number>} */
+        const unclaimedSlots = [];
+        for (const gap of gaps) {
+            for (let step = 1; step <= gap.allocated; step += 1) {
+                unclaimedSlots.push(
+                    normalizeAngleDeg(gap.startDeg + (gap.spanDeg * step) / (gap.allocated + 1))
+                );
+            }
+        }
+        unclaimedSlots.sort(
+            (left, right) =>
+                normalizeAngleDeg(left - originDeg) - normalizeAngleDeg(right - originDeg)
+        );
+        for (let autoPos = 0; autoPos < autoIndices.length; autoPos += 1) {
+            assigned[autoIndices[autoPos]] = unclaimedSlots[autoPos] ?? originDeg;
+        }
+    }
+
+    return assigned;
+}
+
+function computeAdjacentAnchorSpanDeg(fromDeg, toDeg) {
+    return normalizeAngleDeg(toDeg - fromDeg);
 }
 
 function computeClockwiseSpanDeg(fromDeg, toDeg) {

@@ -685,3 +685,232 @@ test("createShellHost hydrates radial context menu settings, persists changes, a
     });
     assert.equal(trailingPrevented, true, "trailing contextmenu after drag-armed radial open must be suppressed");
 });
+
+test("regression: radial_layout reserves pinned/back angles without collisions and radial_menu handles pointercancel, modified chords, Tab trap, and focus restore", (t) => {
+    // 1. Pinned angles + backAngleDeg are reserved; auto items occupy unclaimed slots with zero overlap;
+    //    duplicate pinned angles are separated deterministically; equal adjacent anchors never yield 360° spans.
+    const mixedRing = computeRadialRingLayout(
+        normalizeRadialMenuItems([
+            { actionId: "a", angle: 0, label: "Pinned East", onSelect() {} },
+            { actionId: "b", label: "Auto 1", onSelect() {} },
+            { actionId: "c", label: "Auto 2", onSelect() {} },
+            { actionId: "d", label: "Auto 3", onSelect() {} },
+        ]),
+        { centerX: 400, centerY: 400, radiusPx: 100, viewportHeight: 800, viewportWidth: 1000 }
+    );
+    const mixedAngles = mixedRing.slots.map((slot) => slot.angleDeg);
+    assert.equal(mixedAngles[0], 0, "pinned angle must stay at 0°");
+    assert.equal(new Set(mixedAngles).size, 4, "auto items must not collide with pinned item angle");
+
+    const dupAndBackRing = computeRadialRingLayout(
+        normalizeRadialMenuItems([
+            { actionId: "p1", angle: 90, label: "Pin A", onSelect() {} },
+            { actionId: "p2", angle: 90, label: "Pin B", onSelect() {} },
+            { actionId: "p3", angle: 180, label: "Collide Back", onSelect() {} },
+            { actionId: "auto", label: "Auto", onSelect() {} },
+        ]),
+        {
+            backAngleDeg: 180,
+            centerX: 400,
+            centerY: 400,
+            radiusPx: 100,
+            viewportHeight: 800,
+            viewportWidth: 1000,
+        }
+    );
+    const allAnchorAngles = [dupAndBackRing.backAngleDeg, ...dupAndBackRing.slots.map((s) => s.angleDeg)];
+    assert.equal(
+        new Set(allAnchorAngles).size,
+        5,
+        "duplicate pinned angles and backAngleDeg collisions must be separated deterministically"
+    );
+    assert.equal(dupAndBackRing.slots[0].angleDeg, 90);
+    assert.notEqual(dupAndBackRing.slots[1].angleDeg, 90);
+    assert.notEqual(dupAndBackRing.slots[2].angleDeg, 180);
+
+    // 2. radial_menu: capture-phase pointercancel dismisses & clears 60ms dwell timer; modified chords ignored;
+    //    Tab trapped; closing restores prior focus via restoreFocusSafely.
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    let activeIntervals = 0;
+    const realSetInterval = globalThis.setInterval;
+    const realClearInterval = globalThis.clearInterval;
+    globalObject.setInterval = (fn, ms) => {
+        activeIntervals += 1;
+        return realSetInterval(fn, ms);
+    };
+    globalObject.clearInterval = (id) => {
+        activeIntervals = Math.max(0, activeIntervals - 1);
+        return realClearInterval(id);
+    };
+
+    const triggerBtn = documentObject.createElement("button");
+    documentObject.body.appendChild(triggerBtn);
+    triggerBtn.focus();
+    assert.equal(documentObject.activeElement === triggerBtn, true);
+
+    const executed = [];
+    const menu = createRadialContextMenu({
+        documentObject,
+        globalObject,
+        isMarkingModeEnabled: () => true,
+    });
+    t.after(() => menu.dispose());
+
+    menu.open(
+        400,
+        400,
+        [
+            { actionId: "one", label: "One", onSelect: () => executed.push("one") },
+            { actionId: "two", label: "Two", onSelect: () => executed.push("two") },
+        ],
+        "app-docs",
+        { altKey: false, buttons: 2, ctrlKey: false, metaKey: false, shiftKey: false, source: "pointer" }
+    );
+    assert.equal(menu.isOpen(), true);
+    assert.equal(activeIntervals, 1, "marking mode opens dwell poll interval");
+
+    // pointercancel dismisses menu, clears dwell interval, and restores focus to triggerBtn.
+    documentObject.dispatchEvent({ type: "pointercancel" });
+    assert.equal(menu.isOpen(), false, "pointercancel must dismiss radial menu");
+    assert.equal(activeIntervals, 0, "pointercancel must clear 60ms dwellIntervalId");
+    assert.equal(documentObject.activeElement === triggerBtn, true, "close must restore prior focus");
+
+    // Reopen, highlight slice 0, verify Ctrl+Space / Alt+Space do NOT execute slice, Tab is trapped, Escape restores focus.
+    menu.open(
+        400,
+        400,
+        [
+            { actionId: "one", label: "One", onSelect: () => executed.push("one") },
+            { actionId: "two", label: "Two", onSelect: () => executed.push("two") },
+        ],
+        "app-docs",
+        { altKey: false, buttons: 0, ctrlKey: false, metaKey: false, shiftKey: false, source: "keyboard" }
+    );
+    documentObject.dispatchEvent({ key: "ArrowRight", type: "keydown" });
+    documentObject.dispatchEvent({ altKey: true, key: " ", type: "keydown" });
+    documentObject.dispatchEvent({ ctrlKey: true, key: " ", type: "keydown" });
+    documentObject.dispatchEvent({ metaKey: true, key: "Enter", type: "keydown" });
+    assert.deepEqual(executed, [], "modified chords (Ctrl/Alt/Meta + Space/Enter) must not activate radial slice");
+    assert.equal(menu.isOpen(), true);
+
+    const tabEvent = documentObject.dispatchEvent({ key: "Tab", type: "keydown" });
+    assert.equal(tabEvent.defaultPrevented, true, "Tab must be trapped while radial menu is open");
+    assert.equal(menu.isOpen(), true);
+
+    documentObject.dispatchEvent({ key: "Escape", type: "keydown" });
+    assert.equal(menu.isOpen(), false);
+    assert.equal(documentObject.activeElement === triggerBtn, true, "Escape must restore prior focus");
+});
+
+test("regression: context_menu_host suppresses trailing contextmenu after >400ms right-drag in capture phase while bypassing host synthetic dispatch", (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    globalObject.MouseEvent = class MockMouseEvent {
+        constructor(type, init = {}) {
+            this.type = type;
+            this.bubbles = Boolean(init.bubbles);
+            this.cancelable = Boolean(init.cancelable);
+            this.button = init.button ?? 0;
+            this.buttons = init.buttons ?? 0;
+            this.clientX = init.clientX ?? 0;
+            this.clientY = init.clientY ?? 0;
+            this.altKey = Boolean(init.altKey);
+            this.ctrlKey = Boolean(init.ctrlKey);
+            this.metaKey = Boolean(init.metaKey);
+            this.shiftKey = Boolean(init.shiftKey);
+            this.defaultPrevented = false;
+            this.immediateStopped = false;
+        }
+        preventDefault() {
+            this.defaultPrevented = true;
+        }
+        stopImmediatePropagation() {
+            this.immediateStopped = true;
+        }
+        stopPropagation() {}
+    };
+
+    const host = createShellContextMenuHost({
+        documentObject,
+        getContextMenuMode: () => "radial_default",
+        getRadialMarkingMode: () => true,
+        globalObject,
+        isModalOpen: () => false,
+    });
+    const unbind = host.bindGlobalTriggers(documentObject);
+    t.after(() => {
+        unbind();
+        host.dispose();
+    });
+
+    const targetEl = documentObject.createElement("div");
+    documentObject.body.appendChild(targetEl);
+    let targetContextMenuHits = 0;
+    targetEl.addEventListener("contextmenu", (event) => {
+        targetContextMenuHits += 1;
+        event.preventDefault?.();
+        host.open(
+            event.clientX,
+            event.clientY,
+            [{ actionId: "target:act", label: "Target Action", onSelect() {} }],
+            "app-docs",
+            { altKey: false, buttons: 2, ctrlKey: false, metaKey: false, shiftKey: false, source: "contextmenu" }
+        );
+    });
+
+    const realDateNow = Date.now;
+    let fakeNow = 10_000;
+    Date.now = () => fakeNow;
+    t.after(() => {
+        Date.now = realDateNow;
+    });
+
+    // 1. Right mousedown on targetEl + drag >= 10px -> synthetic contextmenu MUST reach targetEl listener!
+    documentObject.dispatchEvent({
+        altKey: false,
+        button: 2,
+        clientX: 300,
+        clientY: 300,
+        ctrlKey: false,
+        metaKey: false,
+        shiftKey: false,
+        target: targetEl,
+        type: "mousedown",
+    });
+    documentObject.dispatchEvent({
+        clientX: 325,
+        clientY: 300,
+        target: targetEl,
+        type: "pointermove",
+    });
+    assert.equal(targetContextMenuHits, 1, "host synthetic contextmenu must bypass capture suppressor and reach target");
+    assert.equal(host.isOpen(), true);
+
+    // 2. Simulate >400ms marking stroke (1000ms later), release right button -> pointerup rearms 400ms trailing window.
+    fakeNow += 1000;
+    documentObject.dispatchEvent({ clientX: 380, clientY: 300, target: targetEl, type: "pointerup" });
+    assert.equal(host.isOpen(), false);
+
+    // 3. WebView2 trailing native contextmenu arrives 10ms after pointerup -> capture listener suppresses it
+    //    BEFORE targetEl's bubble/target listener can run!
+    fakeNow += 10;
+    const trailingEvent = targetEl.dispatchEvent({
+        bubbles: true,
+        clientX: 380,
+        clientY: 300,
+        type: "contextmenu",
+    });
+    assert.equal(
+        trailingEvent.defaultPrevented,
+        true,
+        "trailing contextmenu after >400ms marking stroke must be prevented"
+    );
+    assert.equal(
+        trailingEvent._immediateStopped,
+        true,
+        "trailing contextmenu must stopImmediatePropagation in capture phase"
+    );
+    assert.equal(targetContextMenuHits, 1, "target element contextmenu listener must not fire on suppressed trailing event");
+    assert.equal(host.isOpen(), false);
+});

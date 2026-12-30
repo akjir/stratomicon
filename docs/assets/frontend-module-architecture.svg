@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">129 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">130 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -160,11 +160,11 @@
 
   <!-- 2D: plugin-host/ -->
   <rect x="442" y="442" width="276" height="116" rx="8" class="card-plug" />
-  <text x="454" y="463" class="title-sm">plugin-host/ (24 JS)</text>
+  <text x="454" y="463" class="title-sm">plugin-host/ (25 JS)</text>
   <text x="706" y="463" text-anchor="end" class="mono-amber">shared, ui, transport</text>
   <line x1="454" y1="472" x2="706" y2="472" stroke="#5a4926" />
   <text x="454" y="490" class="label-muted">• sandbox, dispatch, system_fs, crypto</text>
-  <text x="454" y="506" class="label-muted">• iframe_host, rpc/methods/slots, modules</text>
+  <text x="454" y="506" class="label-muted">• iframe_host, rpc/sys_fs/slots, modules</text>
   <text x="454" y="522" class="label-muted">• sandbox_bootstrap, context, transfer, ui_*</text>
   <text x="454" y="538" class="label-muted">• thumbnails, lazy_runtime, nom/file_views</text>
 
@@ -310,7 +310,7 @@
   <rect x="888" y="661" width="254" height="56" rx="5" class="card-rank0" />
   <text x="900" y="679" class="label-md">scripts/check-rules.py + Tests</text>
   <text x="900" y="695" class="mono-green">FRONTEND_LAYER_ALLOWED_DEPS</text>
-  <text x="900" y="709" class="mono-muted">75 suites + Chromium E2E checks</text>
+  <text x="900" y="709" class="mono-muted">79 suites + Chromium E2E checks</text>
 
   <text x="622" y="738" class="label-muted">• Zero cross-peer imports inside Rank 2 (declarative/tiling/views/plugin-host).</text>
   <text x="622" y="755" class="label-muted">• Blocks innerHTML/eval/export * from and isolates __TAURI__/fetch in transport/.</text>

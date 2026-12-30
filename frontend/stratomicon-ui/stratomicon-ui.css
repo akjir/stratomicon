@@ -154,6 +154,13 @@
     filter: brightness(1.08);
 }
 
+html[data-theme="light"] .skit-btn-primary:hover:not(:disabled),
+html[data-theme="light"] .skit-btn-solid:hover:not(:disabled),
+html[data-theme="light"] .skit-btn-danger:hover:not(:disabled),
+html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled) {
+    filter: brightness(0.92);
+}
+
 .skit-btn-ghost {
     border-color: transparent;
     background: transparent;
@@ -1041,8 +1048,12 @@
     align-items: center;
     justify-content: center;
     padding: 20px;
-    background: rgba(0, 0, 0, 0.56);
+    background: var(--backdrop, color-mix(in srgb, var(--bg) 70%, transparent));
     backdrop-filter: blur(2px);
+}
+
+html[data-theme="light"] .skit-modal-backdrop {
+    background: var(--backdrop, color-mix(in srgb, var(--text) 30%, transparent));
 }
 
 .skit-dialog {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal `SQLite` v6 index schema (`FTS5` trigram search, typed field values, revision,
+//! Universal `SQLite` v7 index schema (`FTS5` trigram search, typed field values, revision,
 //! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
 use std::fs::{self, DirEntry, FileType, Metadata};
@@ -126,7 +126,7 @@ DROP TABLE IF EXISTS documents;
 PRAGMA foreign_keys = ON;
 ";
 
-/// Core table, `FTS5`, and delete-trigger DDL for the universal `SQLite` cache schema (`v6`)
+/// Core table, `FTS5`, and delete-trigger DDL for the universal `SQLite` cache schema (`v7`)
 /// without secondary B-tree indexes so staging rebuilds can bulk-load rows before indexing.
 pub(super) const INDEX_TABLES_SQL: &str = "
 PRAGMA foreign_keys = ON;
@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS index_meta (
 CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY,
     relative_path TEXT NOT NULL UNIQUE,
+    relative_path_lower TEXT NOT NULL,
     directive TEXT NOT NULL,
     title_plain TEXT NOT NULL,
     modified TEXT NOT NULL,
@@ -232,9 +233,10 @@ AFTER DELETE ON entities BEGIN
 END;
 ";
 
-/// Secondary B-tree index DDL (`29` indexes) applied immediately on normal open or after bulk row
+/// Secondary B-tree index DDL (`30` indexes) applied immediately on normal open or after bulk row
 /// insertion during off-lock staging rebuilds.
 pub(super) const INDEX_SECONDARY_INDEXES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_entities_relative_path_lower ON entities(relative_path_lower, relative_path, id);
 CREATE INDEX IF NOT EXISTS idx_entities_modified ON entities(modified DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entities_directive_modified ON entities(directive, modified DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_entities_validation ON entities(has_validation_errors, has_missing_required_fields, id);
@@ -267,7 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_code ON entity_diagnostics
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 6;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 7;
 
 /// Metadata key storing the active [`PathExclusionSet`] fingerprint in `index_meta`.
 pub(super) const EXCLUSION_FINGERPRINT_META_KEY: &str = "exclusion_fingerprint";
@@ -390,11 +392,11 @@ impl<'conn> InsertStatements<'conn> {
         let entities = transaction
             .prepare(
                 "INSERT INTO entities
-                    (id, relative_path, directive, title_plain, modified, block_count,
-                     file_mtime_ns, file_size_bytes, revision, validation_status,
+                    (id, relative_path, relative_path_lower, directive, title_plain, modified,
+                     block_count, file_mtime_ns, file_size_bytes, revision, validation_status,
                      validation_error_count, validation_warning_count,
                      has_validation_errors, has_missing_required_fields)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )
             .map_err(wrap_sqlite_error)?;
         let entity_fields = transaction
@@ -462,6 +464,7 @@ impl<'conn> InsertStatements<'conn> {
             .insert(params![
                 prepared.id,
                 prepared.relative_path,
+                prepared.relative_path_lower,
                 prepared.directive,
                 prepared.title_plain,
                 prepared.modified,
@@ -480,7 +483,7 @@ impl<'conn> InsertStatements<'conn> {
             .execute(params![
                 entity_rowid,
                 prepared.title_plain.to_lowercase(),
-                prepared.relative_path.to_lowercase(),
+                prepared.relative_path_lower,
                 prepared.directive.to_lowercase(),
                 prepared.fts_body_lower
             ])
@@ -664,7 +667,7 @@ pub(super) struct PreparedEntityFieldRow {
 
 /// Complete pre-extracted `SQLite` row payload computed in parallel per `.nom` file.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct PreparedEntityRows {
+pub(crate) struct PreparedEntityRows {
     pub(super) block_count: i64,
     pub(super) block_fields: Vec<PreparedBlockFieldRow>,
     pub(super) blocks: Vec<PreparedBlockRow>,
@@ -678,6 +681,7 @@ pub(super) struct PreparedEntityRows {
     pub(super) links: Vec<EntityLink>,
     pub(super) modified: String,
     pub(super) relative_path: String,
+    pub(super) relative_path_lower: String,
     pub(super) revision: String,
     pub(super) stat: FileStatSignature,
     pub(super) title_plain: String,

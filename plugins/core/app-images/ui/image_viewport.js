@@ -53,6 +53,7 @@ const BACKDROP_LABELS = Object.freeze({
 /**
  * Mounts an interactive image viewport inside `container` and returns a live controller.
  * @param {{
+ *   canRestore?: (() => boolean) | null,
  *   container: HTMLElement,
  *   documentObject?: Document,
  *   file: {
@@ -130,6 +131,7 @@ export function createImageViewportController(options) {
     };
 
     const loader = createManagedImageLoader({
+        canRestore: options.canRestore ?? null,
         globalObject,
         imageElement: dom.image,
         onError: (message) => {
@@ -529,6 +531,25 @@ export function createImageViewportController(options) {
             loader.load(currentFile.relativePath, loadOptions);
         }
     };
+
+    const ResizeObserverCtor = /** @type {typeof ResizeObserver | undefined} */ (
+        globalObject?.ResizeObserver ?? globalThis.ResizeObserver
+    );
+    if (typeof ResizeObserverCtor === "function") {
+        const stageResizeObserver = new ResizeObserverCtor(() => {
+            if (
+                !disposed &&
+                (state.fitMode === "fit" || state.fitMode === "width") &&
+                (state.rotationDegrees === 90 || state.rotationDegrees === 270) &&
+                state.naturalWidth > 0 &&
+                state.naturalHeight > 0
+            ) {
+                applyImagePresentation();
+            }
+        });
+        stageResizeObserver.observe(dom.stage);
+        disposers.push(() => stageResizeObserver.disconnect());
+    }
 
     loadFile(currentFile);
 

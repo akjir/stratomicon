@@ -134,6 +134,21 @@ export function createWindowDrawers(options) {
     const clampDrawerWidth = (valuePx, fallbackPx, maxPx = DRAWER_MAX_WIDTH_PX) =>
         clampFiniteNumber(valuePx, DRAWER_MIN_WIDTH_PX, maxPx, fallbackPx);
 
+    const computeAppliedBottomHeight = (desiredHeightPx) => {
+        const baseHeight = clampFiniteNumber(
+            desiredHeightPx,
+            DRAWER_MIN_HEIGHT_PX,
+            DRAWER_MAX_HEIGHT_PX,
+            DEFAULT_BOTTOM_DRAWER_HEIGHT_PX
+        );
+        const currentHeightPx = getGeometry().height;
+        if (!(currentHeightPx > 0)) {
+            return baseHeight;
+        }
+        const maxAllowedByWindow = Math.max(0, currentHeightPx - MIN_CENTER_SURFACE_HEIGHT_PX);
+        return Math.min(baseHeight, maxAllowedByWindow);
+    };
+
     const computeClampedDrawerWidths = (state) => ({
         leftWidth: clampDrawerWidth(state.leftWidthPx, DEFAULT_LEFT_DRAWER_WIDTH_PX),
         rightWidth: clampDrawerWidth(state.rightWidthPx, DEFAULT_RIGHT_DRAWER_WIDTH_PX),
@@ -363,19 +378,24 @@ export function createWindowDrawers(options) {
         if (list.length <= 1 || drawerDom.root.hidden) {
             return;
         }
-        const liveClientWidth = Number(drawerDom.tabs.clientWidth) || 0;
-        const availableWidthPx =
+        const hasExplicitWidth =
             typeof explicitInnerWidthPx === "number" &&
             Number.isFinite(explicitInnerWidthPx) &&
-            explicitInnerWidthPx > 0
-                ? Math.floor(explicitInnerWidthPx)
-                : liveClientWidth > 0
-                  ? Math.floor(liveClientWidth)
-                  : resolveFallbackDrawerInnerWidth(side);
-        if (drawerDom.measuredFullWidthPx === null && liveClientWidth > 0) {
-            const measured = measureDrawerTabsFullWidth(drawerDom.tabs);
-            if (measured > 0) {
-                drawerDom.measuredFullWidthPx = measured;
+            explicitInnerWidthPx > 0;
+        let availableWidthPx;
+        if (hasExplicitWidth) {
+            availableWidthPx = Math.floor(explicitInnerWidthPx);
+        } else {
+            const liveClientWidth = Number(drawerDom.tabs.clientWidth) || 0;
+            availableWidthPx =
+                liveClientWidth > 0
+                    ? Math.floor(liveClientWidth)
+                    : resolveFallbackDrawerInnerWidth(side);
+            if (drawerDom.measuredFullWidthPx === null && liveClientWidth > 0) {
+                const measured = measureDrawerTabsFullWidth(drawerDom.tabs);
+                if (measured > 0) {
+                    drawerDom.measuredFullWidthPx = measured;
+                }
             }
         }
         const requiredFullWidthPx = drawerDom.measuredFullWidthPx ?? estimateFullTabsWidthPx(list);
@@ -519,7 +539,7 @@ export function createWindowDrawers(options) {
         applyDrawerMode(useOverlaySideDrawers ? "overlay" : "docked");
         setDrawerCssMetric("left", leftWidth);
         setDrawerCssMetric("right", rightWidth);
-        setDrawerCssMetric("bottom", drawerState.bottomHeightPx);
+        setDrawerCssMetric("bottom", computeAppliedBottomHeight(drawerState.bottomHeightPx));
 
         for (const side of DRAWER_SIDES) {
             const isOpen = openState[DRAWER_SIDE_CONFIG[side].openKey];
@@ -897,7 +917,7 @@ export function createWindowDrawers(options) {
                     setDrawerCssMetric(side, clamped);
                     syncDrawerTabLayout(side, Math.max(0, clamped - 1));
                     if (!drawersBySide.bottom.root.hidden && drawerViews.bottom.length > 1) {
-                        syncDrawerTabLayout("bottom");
+                        syncDrawerTabLayout("bottom", resolveFallbackDrawerInnerWidth("bottom"));
                     }
                 }
             }

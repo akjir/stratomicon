@@ -1857,7 +1857,7 @@ test("bootstrapShellHost hydrates already-open vault without calling openVault a
         assert.equal(doc.getElementById("vault-modal").hidden, true);
         assert.equal(
             doc.getElementById("ribbon-vault-button").title,
-            "Switch vault (Current: EmbeddedVault)"
+            "Switch vault (current: EmbeddedVault)"
         );
     } finally {
         app.dispose();

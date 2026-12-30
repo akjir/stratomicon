@@ -51,7 +51,14 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
  * @param {Set<(() => void) & { isRevocation?: boolean }>} registrationDisposers Host-tracked disposer bucket.
  * @param {AbortController} abortController Per-activation abort controller.
  * @param {() => boolean} isContextAlive Live revocation predicate.
- * @param {(container: HTMLElement, options: MountSandboxedPluginIframeOptions & { sharedCommandState?: { activeCount: number } | null }) => SandboxedIframeMountHandle} mountIframe Sandboxed iframe mount function.
+ * @param {(container: HTMLElement, options: MountSandboxedPluginIframeOptions & {
+ *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
+ *   sharedCommandState?: { activeCount: number } | null,
+ *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
+ *     setCaptureCloseStateActive?: (active: boolean) => void,
+ *     setCapturedCloseState?: (state: unknown) => void,
+ *   }) | null,
+ * }) => SandboxedIframeMountHandle & { getCapturedCloseState?: () => unknown, requestCaptureCloseState?: (timeoutMs?: number) => Promise<unknown> }} mountIframe Sandboxed iframe mount function.
  * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle> }}
  */
 export function activateSandboxedExternalPluginWithMount(
@@ -83,6 +90,7 @@ export function activateSandboxedExternalPluginWithMount(
     /** @type {Set<SandboxedIframeMountHandle>} */
     const unmountingHandles = new Set();
     const uiSlots = Array.isArray(plugin.uiSlots) ? plugin.uiSlots : [];
+    const sharedClipboardActionState = { activeCount: 0, owners: new Map() };
     const sharedCommandState = { activeCount: 0 };
     const sharedModalState = { activeCount: 0 };
     const isModalOpen = () =>
@@ -182,6 +190,7 @@ export function activateSandboxedExternalPluginWithMount(
             scopedState,
             scopedSystemFs,
             scopedTransport,
+            sharedClipboardActionState,
             sharedCommandState,
             sharedModalState,
             shellApi,
@@ -701,6 +710,8 @@ function registerManifestSlotsInSandbox(args) {
                         context.workspaceStore?.getWindow?.(windowId)?.drawerState ?? null;
                     /** @type {(() => void) | null} */
                     let disposeClipboardTarget = null;
+                    /** @type {unknown} */
+                    let latestCapturedCloseState = null;
                     const clearClipboardTarget = () => {
                         if (disposeClipboardTarget !== null) {
                             const release = disposeClipboardTarget;
@@ -729,6 +740,9 @@ function registerManifestSlotsInSandbox(args) {
                             close: () => windowShell.close(),
                             focus: () => windowShell.focus(),
                             getMetrics: () => windowShell.getMetrics(),
+                            setCapturedCloseState: (capturedState) => {
+                                latestCapturedCloseState = capturedState;
+                            },
                             setClipboardTargetConfig: (config) => {
                                 clearClipboardTarget();
                                 if (
@@ -847,7 +861,21 @@ function registerManifestSlotsInSandbox(args) {
                     windowHandlesById.set(windowId, mounted.handle);
                     const unsubscribeBeforeClose =
                         typeof windowShell?.onBeforeClose === "function"
-                            ? windowShell.onBeforeClose(() => mounted.handle.requestBeforeClose())
+                            ? windowShell.onBeforeClose(async () => {
+                                  const allowed = await mounted.handle.requestBeforeClose();
+                                  if (!allowed) {
+                                      return false;
+                                  }
+                                  if (typeof mounted.handle.requestCaptureCloseState === "function") {
+                                      latestCapturedCloseState =
+                                          await mounted.handle.requestCaptureCloseState();
+                                  }
+                                  return true;
+                              })
+                            : () => {};
+                    const unsubscribeCaptureCloseState =
+                        typeof windowShell?.onCaptureCloseState === "function"
+                            ? windowShell.onCaptureCloseState(() => latestCapturedCloseState)
                             : () => {};
                     const unsubscribeExternalDrop =
                         typeof windowShell?.onExternalFileDrop === "function"
@@ -888,6 +916,7 @@ function registerManifestSlotsInSandbox(args) {
                         clearClipboardTarget();
                         unregisterExternalTransferBridge();
                         unsubscribeBeforeClose();
+                        unsubscribeCaptureCloseState();
                         unsubscribeExternalDrop();
                         windowShell?.setHeaderActions?.([]);
                         return mounted.disposeAsync();

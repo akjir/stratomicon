@@ -214,6 +214,38 @@ export function buildShortcutsList(documentObject, sections) {
 }
 
 /**
+ * Collects tab-focusable descendant controls inside `container`, skipping disabled, hidden,
+ * negative `tabindex`, and hidden/inert subtrees.
+ * @param {HTMLElement | null | undefined} container Dialog container to scan.
+ * @returns {Array<HTMLElement>}
+ */
+export function collectModalFocusableElements(container) {
+    const candidates = container?.querySelectorAll?.(
+        "button, [href], input, select, textarea, [tabindex]"
+    );
+    if (!candidates) {
+        return [];
+    }
+    /** @type {Array<HTMLElement>} */
+    const focusable = [];
+    for (const candidate of candidates) {
+        const element = /** @type {HTMLElement & { disabled?: boolean, type?: string }} */ (
+            candidate
+        );
+        if (
+            element.disabled ||
+            isHiddenInputControl(element) ||
+            hasNegativeTabIndexAttr(element) ||
+            hasHiddenOrInertAncestorNode(element, container)
+        ) {
+            continue;
+        }
+        focusable.push(element);
+    }
+    return focusable;
+}
+
+/**
  * Normalizes a requested dialog width token strictly to `"sm" | "md" | "lg"`.
  * @param {unknown} rawWidth Candidate width token.
  * @returns {"lg" | "md" | "sm"}
@@ -265,6 +297,29 @@ export function positionPopover(popover, anchor, placement, align, globalObject)
     );
     popover.style.left = `${Math.round(left)}px`;
     popover.style.top = `${Math.round(top)}px`;
+}
+
+/**
+ * Restores focus to `element` only when it remains connected, enabled, visible, and non-inert.
+ * @param {HTMLElement | null | undefined} element Previously focused element.
+ * @returns {boolean}
+ */
+export function restoreElementFocusSafely(element) {
+    if (
+        !element ||
+        typeof element.focus !== "function" ||
+        element.isConnected === false ||
+        /** @type {{ disabled?: boolean }} */ (element).disabled ||
+        hasHiddenOrInertAncestorNode(element, null)
+    ) {
+        return false;
+    }
+    try {
+        element.focus();
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 /**
@@ -404,4 +459,44 @@ function mountChoiceButtons(documentObject, actions, choices, readApplyAll, onSe
         defaultButton = enabledButtons[enabledButtons.length - 1];
     }
     return { defaultButton, enabledButtons };
+}
+
+function hasHiddenOrInertAncestorNode(element, stopAt) {
+    let current = /** @type {any} */ (element ?? null);
+    while (current !== null && current !== undefined) {
+        const hasAttr = typeof current.getAttribute === "function";
+        if (
+            current.hidden ||
+            current.inert ||
+            (hasAttr &&
+                (current.getAttribute("hidden") !== null ||
+                    current.getAttribute("inert") !== null ||
+                    current.getAttribute("aria-hidden") === "true")) ||
+            current.classList?.contains?.("is-hidden-tile")
+        ) {
+            return true;
+        }
+        if (stopAt !== null && current === stopAt) {
+            break;
+        }
+        current = current.parentNode ?? null;
+    }
+    return false;
+}
+
+function hasNegativeTabIndexAttr(element) {
+    const rawTabIndex = element.getAttribute?.("tabindex");
+    if (typeof rawTabIndex !== "string") {
+        return false;
+    }
+    const parsedTabIndex = Number.parseInt(rawTabIndex, 10);
+    return Number.isFinite(parsedTabIndex) && parsedTabIndex < 0;
+}
+
+function isHiddenInputControl(element) {
+    if (typeof element.tagName !== "string" || element.tagName.toUpperCase() !== "INPUT") {
+        return false;
+    }
+    const rawType = element.getAttribute?.("type") ?? element.type ?? "";
+    return typeof rawType === "string" && rawType.trim().toLowerCase() === "hidden";
 }

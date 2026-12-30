@@ -22,6 +22,7 @@ const APP_GRAPH_CSS_URL = new URL("../../plugins/core/app-graph/ui/app-graph.css
 const APP_TABLE_CSS_URL = new URL("../../plugins/core/app-table/ui/app-table.css", import.meta.url);
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
 const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
+const OVERLAYS_CSS_URL = new URL("../../frontend/styles/overlays.css", import.meta.url);
 const PRIMITIVES_CSS_URL = new URL("../../frontend/styles/primitives.css", import.meta.url);
 const STRATOMICON_UI_CSS_URL = new URL(
     "../../frontend/stratomicon-ui/stratomicon-ui.css",
@@ -30,7 +31,8 @@ const STRATOMICON_UI_CSS_URL = new URL(
 const TILE_SHELL_CSS_URL = new URL("../../frontend/styles/tile_shell.css", import.meta.url);
 const TOKENS_CSS_URL = new URL("../../frontend/styles/tokens.css", import.meta.url);
 const VIEWS_CSS_URL = new URL("../../frontend/styles/views.css", import.meta.url);
-const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--topbar-height", "--ribbon-width"]);
+const WINDOW_SHELL_CSS_URL = new URL("../../frontend/styles/window_shell.css", import.meta.url);
+const SHELL_LAYOUT_ONLY_TOKENS = new Set(["--topbar-height", "--ribbon-width", "--backdrop", "--scrim"]);
 
 const BLOCK_CARD_RULE_PATTERN = /(?:^|\n)\.block-card\s*\{([^}]*)\}/;
 const BLOCK_DRAG_GUTTER_RULE_PATTERN = /(?:^|\n)\.block-drag-gutter\s*\{([^}]*)\}/;
@@ -1550,6 +1552,9 @@ test("WCAG 2.1 AA theme tokens stay synchronized between shell tokens.css and sa
         "light theme --warn must use WCAG AA #8f5808"
     );
     for (const [tokenName, tokenValue] of shellLightTokens) {
+        if (SHELL_LAYOUT_ONLY_TOKENS.has(tokenName)) {
+            continue;
+        }
         assert.equal(
             sandboxLightTokens.get(tokenName),
             tokenValue,
@@ -2529,4 +2534,183 @@ test("interface density removal and CSS naming unification leave zero legacy den
             appGalleryStyles.includes('.app-gallery-grid[data-grid-size="large"]'),
         "app-gallery.css must style small and large data-grid-size variants"
     );
+});
+
+test("Wave 2C CSS coherence: backdrop/scrim tokens, danger & solid hover polarity, focus-visible rings, and responsive radial editor", () => {
+    const tokensCss = readFileSync(TOKENS_CSS_URL, "utf8");
+    const primitivesCss = readFileSync(PRIMITIVES_CSS_URL, "utf8");
+    const overlaysCss = readFileSync(OVERLAYS_CSS_URL, "utf8");
+    const modalsCss = readFileSync(MODALS_CSS_URL, "utf8");
+    const windowShellCss = readFileSync(WINDOW_SHELL_CSS_URL, "utf8");
+    const tileShellCss = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const viewsCss = readFileSync(VIEWS_CSS_URL, "utf8");
+    const uiKitCss = readFileSync(STRATOMICON_UI_CSS_URL, "utf8");
+    const shellStyles = readShellStylesheet();
+
+    // 1. Polarity-aware --backdrop and --scrim tokens in tokens.css with lighter alpha in light theme.
+    const darkTokens = extractRuleBody(tokensCss, ROOT_BLOCK_PATTERN, ":root tokens");
+    const lightTokens = extractRuleBody(tokensCss, LIGHT_THEME_BLOCK_PATTERN, "light tokens");
+    const darkBackdropAlpha = Number(darkTokens.match(/--backdrop:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/)?.[1]);
+    const lightBackdropAlpha = Number(lightTokens.match(/--backdrop:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/)?.[1]);
+    const darkScrimAlpha = Number(darkTokens.match(/--scrim:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/)?.[1]);
+    const lightScrimAlpha = Number(lightTokens.match(/--scrim:\s*rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/)?.[1]);
+    assert.equal(Number.isFinite(darkBackdropAlpha) && Number.isFinite(lightBackdropAlpha), true);
+    assert.equal(Number.isFinite(darkScrimAlpha) && Number.isFinite(lightScrimAlpha), true);
+    assert.equal(
+        lightBackdropAlpha < darkBackdropAlpha,
+        true,
+        "light --backdrop must use lower alpha than dark --backdrop"
+    );
+    assert.equal(
+        lightScrimAlpha < darkScrimAlpha,
+        true,
+        "light --scrim must use lower alpha than dark --scrim"
+    );
+
+    // 2. Zero raw rgba(0, 0, 0, ...) backdrop/scrim literals outside tokens.css.
+    for (const [label, cssText] of [
+        ["modals.css", modalsCss],
+        ["overlays.css", overlaysCss],
+        ["window_shell.css", windowShellCss],
+        ["primitives.css", primitivesCss],
+        ["tile_shell.css", tileShellCss],
+        ["views.css", viewsCss],
+        ["stratomicon-ui.css", uiKitCss],
+    ]) {
+        assert.equal(
+            /rgba\(\s*0\s*,\s*0\s*,\s*0\s*,/.test(cssText),
+            false,
+            `${label} must not contain raw rgba(0, 0, 0, ...) backdrop/scrim literals`
+        );
+    }
+    assert.equal(modalsCss.includes("var(--backdrop)"), true);
+    assert.equal(overlaysCss.includes("var(--backdrop)"), true);
+    assert.equal(windowShellCss.includes("var(--scrim)"), true);
+    assert.equal(uiKitCss.includes("var(--backdrop,"), true);
+
+    // 3. .btn.btn-danger:hover keeps var(--danger) border and solid button hover polarity matches dark/light.
+    const dangerHoverRule = extractRuleBody(
+        primitivesCss,
+        /\.btn\.btn-danger:hover:not\(:disabled\)[^{]*\{([^}]*)\}/,
+        ".btn.btn-danger:hover:not(:disabled)"
+    );
+    assert.equal(
+        dangerHoverRule.includes("border-color: var(--danger);"),
+        true,
+        ".btn.btn-danger:hover:not(:disabled) must keep var(--danger) border"
+    );
+    const accentSolidHover = extractRuleBody(
+        primitivesCss,
+        /(?:^|\n)\.btn-accent-solid:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+        ".btn-accent-solid:hover:not(:disabled)"
+    );
+    assert.equal(accentSolidHover.includes("filter: brightness(1.08);"), true);
+    assert.equal(
+        primitivesCss.includes('html[data-theme="light"] .btn-accent-solid:hover:not(:disabled)'),
+        true
+    );
+    const dialogPrimaryHover = extractRuleBody(
+        overlaysCss,
+        /(?:^|\n)\.shell-dialog-btn-primary:hover:not\(:disabled\)\s*\{([^}]*)\}/,
+        ".shell-dialog-btn-primary:hover:not(:disabled)"
+    );
+    assert.equal(dialogPrimaryHover.includes("filter: brightness(1.08);"), true);
+    assert.equal(
+        overlaysCss.includes('html[data-theme="light"] .shell-dialog-btn-primary:hover:not(:disabled)'),
+        true
+    );
+    assert.equal(
+        overlaysCss.includes('html[data-theme="light"] .shell-dialog-btn-danger:hover:not(:disabled)'),
+        true
+    );
+    assert.equal(
+        uiKitCss.includes('html[data-theme="light"] .skit-btn-solid:hover:not(:disabled)'),
+        true
+    );
+    assert.equal(
+        uiKitCss.includes('html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled)'),
+        true
+    );
+
+    // 4. Consistent :focus-visible coverage across all 19 core Shell interactive controls + radial menu.
+    for (const selector of [
+        ".btn:focus-visible",
+        ".icon-btn:focus-visible",
+        ".tile-ws-pill:focus-visible",
+        ".tile-ws-add-btn:focus-visible",
+        ".tile-os-ctrl-btn:focus-visible",
+        ".tile-ribbon-btn:focus-visible",
+        ".tile-win-btn:focus-visible",
+        ".settings-nav-item:focus-visible",
+        ".vault-list-item-btn:focus-visible",
+        ".tile-action-item:focus-visible",
+        ".tile-action-ws-btn:focus-visible",
+        ".tile-switcher-scope-btn:focus-visible",
+        ".shell-dialog-btn:focus-visible",
+        ".tile-toast-undo:focus-visible",
+        ".dview-sort-button:focus-visible",
+        ".dview-link-chip:focus-visible",
+        ".radial-editor-crumb:focus-visible",
+        ".radial-editor-center:focus-visible",
+        ".radial-editor-slice:focus-visible",
+    ]) {
+        assert.equal(
+            shellStyles.includes(selector),
+            true,
+            `shell CSS must define explicit :focus-visible ring for ${selector}`
+        );
+    }
+
+    const radialCenterFocus = extractRuleBody(
+        overlaysCss,
+        /\n\n\.radial-menu-center:focus-visible\s*\{([^}]*)\}/,
+        ".radial-menu-center:focus-visible"
+    );
+    assert.equal(radialCenterFocus.includes("outline: 2px solid var(--accent);"), true);
+    const radialCenterHoverBlock = extractRuleBody(
+        overlaysCss,
+        /\.radial-menu-center:hover,\n\.radial-menu-center:focus-visible\s*\{([^}]*)\}/,
+        ".radial-menu-center hover/focus"
+    );
+    assert.equal(radialCenterHoverBlock.includes("outline: none"), false);
+
+    const radialNodeFocus = extractRuleBody(
+        overlaysCss,
+        /\n\n\.radial-menu-node:focus-visible:not\(:disabled\)\s*\{([^}]*)\}/,
+        ".radial-menu-node:focus-visible:not(:disabled)"
+    );
+    assert.equal(radialNodeFocus.includes("outline: 2px solid var(--accent);"), true);
+    const radialNodeHoverBlock = extractRuleBody(
+        overlaysCss,
+        /\.radial-menu-node:hover:not\(:disabled\),\n\.radial-menu-node:focus-visible:not\(:disabled\),\n\.radial-menu-node\.is-active:not\(:disabled\)\s*\{([^}]*)\}/,
+        ".radial-menu-node hover/focus/active"
+    );
+    assert.equal(radialNodeHoverBlock.includes("outline: none"), false);
+
+    // 5. Responsive .radial-editor-workspace container query and responsive .radial-editor-canvas.
+    const settingsBodyRule = extractRuleBody(
+        modalsCss,
+        /(?:^|\n)\.settings-body\s*\{([^}]*)\}/,
+        ".settings-body"
+    );
+    assert.equal(
+        settingsBodyRule.includes("container-type: inline-size;"),
+        true,
+        ".settings-body must establish an inline-size CSS container"
+    );
+    assert.equal(
+        /@container\s*\(max-width:\s*620px\)\s*\{[\s\S]*?\.radial-editor-workspace\s*\{[\s\S]*?grid-template-columns:\s*1fr;/.test(
+            viewsCss
+        ),
+        true,
+        "views.css must stack .radial-editor-workspace to 1 column at @container (max-width: 620px)"
+    );
+    const radialCanvasRule = extractRuleBody(
+        viewsCss,
+        /(?:^|\n)\.radial-editor-canvas\s*\{([^}]*)\}/,
+        ".radial-editor-canvas"
+    );
+    assert.equal(radialCanvasRule.includes("width: min(320px, 100%);"), true);
+    assert.equal(radialCanvasRule.includes("aspect-ratio: 1;"), true);
+    assert.equal(radialCanvasRule.includes("height: auto;"), true);
 });

@@ -20,6 +20,7 @@ import {
     normalizeTransferDragSpec,
     normalizeTransferTypes,
 } from "../../frontend/shared/data_transfer.js";
+import { createShellDataTransferController } from "../../frontend/shell/data_transfer.js";
 import { createShellHost } from "../../frontend/shell/host.js";
 import {
     createMockDocumentFromIndexHtml,
@@ -994,4 +995,187 @@ test("sandbox transfer controller never falls through to unaccepted sibling targ
     const dropReply = postedMessages.find((msg) => msg.type === "sandbox:transfer-drop-result");
     assert.equal(dropReply?.result?.accepted, false);
     controller.dispose();
+});
+
+test("regression: data_transfer settles rejected commitDrop, enforces Core async hover/drop timeouts, validates external coords, and cancels external drag on blur", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const globalObject = createMockGlobalObject({ innerHeight: 800, innerWidth: 1200 });
+    const stageElement = documentObject.getElementById("tile-stage");
+    attachRect(stageElement, makeRect(0, 0, 1200, 800));
+
+    let currentDropTarget = null;
+    const mockShell = {
+        getAcceptedDropTypes: () => ["stratomicon/vault-files"],
+        getBodyClientRect: () => makeRect(0, 0, 600, 800),
+        getDropTargets: () => (currentDropTarget ? [currentDropTarget] : []),
+        setDragSourceKeepAlive() {},
+        setTransferDropState() {},
+    };
+    const mockWindows = new Map([
+        ["win-core", { pluginId: "app-docs", windowId: "win-core" }],
+        ["win-ext", { pluginId: "ext-demo", windowId: "win-ext" }],
+    ]);
+    const workspaceStore = {
+        getActiveWorkspaceId: () => 1,
+        getWindow: (id) => mockWindows.get(id) ?? null,
+        switchWorkspace() {},
+    };
+
+    const broker = createShellDataTransferController({
+        documentObject,
+        dropCommitTimeoutMs: 30,
+        getStageElement: () => stageElement,
+        getTilingStage: () => ({
+            getWindowShell: (id) => (mockWindows.has(id) ? mockShell : null),
+            resolveWindowAtPoint: (x) => (x < 600 ? "win-core" : "win-ext"),
+        }),
+        getVaultEpoch: () => 1,
+        globalObject,
+        hoverProbeTimeoutMs: 25,
+        isModalOpen: () => false,
+        workspaceStore,
+    });
+    t.after(() => broker.dispose());
+
+    const iframeEl = documentObject.createElement("iframe");
+    attachRect(iframeEl, makeRect(600, 0, 600, 800));
+    const extCompletions = [];
+    let rejectNextExternalDrop = false;
+    const unregisterExt = broker.registerExternalWindow("win-ext", {
+        getIframeElement: () => iframeEl,
+        notifyComplete(sessionId, result) {
+            extCompletions.push({ result, sessionId });
+        },
+        notifyLeave() {},
+        async requestDrop() {
+            if (rejectNextExternalDrop) {
+                throw new Error("Simulated external bridge drop rejection");
+            }
+            return { accepted: true, effect: "move" };
+        },
+        async requestOver() {
+            return { accepted: true, effect: "move" };
+        },
+    });
+    t.after(unregisterExt);
+    broker.setExternalDropTargetConfig("win-ext", {
+        accepts: ["stratomicon/vault-files"],
+        active: true,
+    });
+
+    // 1. Uncaught rejection inside commitDrop settles session via finally and never deadlocks subsequent drags.
+    rejectNextExternalDrop = true;
+    const rejectedDropPromise = broker.startCoreDrag(
+        "win-core",
+        makePointerEvent("pointerdown", 100, 100),
+        {
+            allowedEffects: ["move"],
+            payload: { relativePath: "a.nom" },
+            preview: { count: 1, label: "a.nom" },
+            thresholdPx: 0,
+            types: ["stratomicon/vault-files"],
+        }
+    );
+    documentObject.dispatchEvent(makePointerEvent("pointerup", 800, 200));
+    const rejectedRes = await rejectedDropPromise;
+    assert.equal(rejectedRes.accepted, false);
+    assert.equal(broker.isDragging(), false, "failed commitDrop must clear activeSession");
+
+    // Verify a subsequent drag still works (no deadlock!).
+    rejectNextExternalDrop = false;
+    const followUpPromise = broker.startCoreDrag(
+        "win-core",
+        makePointerEvent("pointerdown", 100, 100),
+        {
+            allowedEffects: ["move"],
+            payload: { relativePath: "b.nom" },
+            preview: { count: 1, label: "b.nom" },
+            thresholdPx: 0,
+            types: ["stratomicon/vault-files"],
+        }
+    );
+    documentObject.dispatchEvent(makePointerEvent("pointerup", 800, 200));
+    const followUpRes = await followUpPromise;
+    assert.equal(followUpRes.accepted, true, "subsequent drag must succeed after prior commitDrop rejection");
+
+    // 2. Core async onDragOver respects hoverProbeTimeoutMs and Core async onDrop respects dropCommitTimeoutMs.
+    currentDropTarget = {
+        accepts: ["stratomicon/vault-files"],
+        onDragLeave: null,
+        onDragOver: () => new Promise(() => {}),
+        onDrop: () => ({ accepted: true, effect: "move" }),
+    };
+    const timedOutHoverPromise = broker.startCoreDrag(
+        "win-core",
+        makePointerEvent("pointerdown", 100, 100),
+        {
+            allowedEffects: ["move"],
+            payload: { relativePath: "hang-over.nom" },
+            preview: { count: 1, label: "hang-over.nom" },
+            thresholdPx: 0,
+            types: ["stratomicon/vault-files"],
+        }
+    );
+    documentObject.dispatchEvent(makePointerEvent("pointerup", 200, 200));
+    const timedOutHoverRes = await timedOutHoverPromise;
+    assert.equal(timedOutHoverRes.accepted, false, "hanging Core async onDragOver must fail closed on hoverProbeTimeoutMs");
+
+    currentDropTarget = {
+        accepts: ["stratomicon/vault-files"],
+        onDragLeave: null,
+        onDragOver: () => ({ accepted: true, effect: "move" }),
+        onDrop: () => new Promise(() => {}),
+    };
+    const timedOutDropPromise = broker.startCoreDrag(
+        "win-core",
+        makePointerEvent("pointerdown", 100, 100),
+        {
+            allowedEffects: ["move"],
+            payload: { relativePath: "hang-drop.nom" },
+            preview: { count: 1, label: "hang-drop.nom" },
+            thresholdPx: 0,
+            types: ["stratomicon/vault-files"],
+        }
+    );
+    documentObject.dispatchEvent(makePointerEvent("pointerup", 200, 200));
+    const timedOutDropRes = await timedOutDropPromise;
+    assert.equal(timedOutDropRes.accepted, false, "hanging Core async onDrop must fail closed on dropCommitTimeoutMs");
+    assert.equal(broker.isDragging(), false);
+
+    // 3. beginExternalDrag rejects non-finite clientX/clientY and cancels active external drags on window blur.
+    for (const badCoords of [
+        { clientX: Number.NaN, clientY: 10 },
+        { clientX: 10, clientY: Number.POSITIVE_INFINITY },
+        { clientX: undefined, clientY: 10 },
+        { clientX: "10", clientY: 10 },
+    ]) {
+        const res = broker.beginExternalDrag("win-ext", {
+            ...badCoords,
+            spec: {
+                allowedEffects: ["move"],
+                payload: { relativePath: "x.nom" },
+                preview: { count: 1, label: "x.nom" },
+                types: ["stratomicon/vault-files"],
+            },
+        });
+        assert.equal(res.sessionId, null, `non-finite coords must reject beginExternalDrag: ${JSON.stringify(badCoords)}`);
+    }
+
+    const startedExt = broker.beginExternalDrag("win-ext", {
+        clientX: 40,
+        clientY: 40,
+        spec: {
+            allowedEffects: ["move"],
+            payload: { relativePath: "blur.nom" },
+            preview: { count: 1, label: "blur.nom" },
+            types: ["stratomicon/vault-files"],
+        },
+    });
+    assert.equal(typeof startedExt.sessionId, "number");
+    assert.equal(broker.isDragging(), true);
+
+    globalObject.dispatchEvent({ type: "blur" });
+    assert.equal(broker.isDragging(), false, "window blur must cancel active external drag");
+    assert.equal(extCompletions.length, 1);
+    assert.equal(extCompletions[0].result.cancelled, true);
 });
