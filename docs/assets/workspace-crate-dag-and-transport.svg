@@ -94,7 +94,7 @@
   <text x="40" y="310" class="label-muted">• http (ETag / Range)</text>
   <text x="40" y="328" class="label-muted">• time/ (UTC ISO-8601)</text>
   <text x="40" y="346" class="label-muted">• base64 / path / exclusions</text>
-  <text x="40" y="364" class="label-muted">• identifier &amp; tag rules</text>
+  <text x="40" y="364" class="label-muted">• tags / xmp / image_xmp</text>
   <text x="40" y="382" class="label-muted">• thumbnail (PNG / anim)</text>
 
   <rect x="40" y="458" width="154" height="44" rx="5" class="sub-card" />
@@ -145,7 +145,7 @@
   <text x="480" y="190" class="label-md">Authoritative Subsystems:</text>
   <text x="480" y="207" class="label-muted">• api/ + 5-stage MutationCoordinator</text>
   <text x="480" y="223" class="label-muted">• FileStore (atomic disk I/O)</text>
-  <text x="480" y="239" class="label-muted">• IndexService (SQLite v7 FTS5)</text>
+  <text x="480" y="239" class="label-muted">• IndexService (SQLite v8 FTS5)</text>
   <text x="480" y="255" class="label-muted">• query_engine/ (VaultQuery)</text>
   <text x="480" y="271" class="label-muted">• HistoryStore + workspace_state</text>
   <text x="480" y="287" class="label-muted">• SyncEngine + WebDavRemote</text>
@@ -177,7 +177,7 @@
   <text x="732" y="198" class="label-md">Parity &amp; Concurrency:</text>
   <text x="732" y="218" class="label-muted">• Entity-blind JSON DTOs</text>
   <text x="732" y="236" class="label-muted">• api-contract.json (1:1)</text>
-  <text x="732" y="254" class="label-muted">• 201 commands / 210 errs</text>
+  <text x="732" y="254" class="label-muted">• 209 commands / 210 errs</text>
   <text x="732" y="272" class="label-muted">• Single-writer CoreApi</text>
   <text x="732" y="290" class="label-muted">• Parallel WAL readers</text>
   <text x="732" y="308" class="label-muted">• Off-lock WASM &amp; index</text>
@@ -216,7 +216,7 @@
   <text x="938" y="419" class="title-sm">stratomicon-server (MCP)</text>
   <text x="938" y="436" class="mono-purple">Stateless MCP 2026-07-28</text>
   <text x="938" y="456" class="label-muted">• POST /mcp or --stdio JSON-RPC</text>
-  <text x="938" y="473" class="label-muted">• 44 tools (+ get_file_preview)</text>
+  <text x="938" y="473" class="label-muted">• 47 tools (+ image XMP tags)</text>
   <text x="938" y="490" class="label-muted">• Blocks excluded/settings/WS writes</text>
 
   <!-- ================= BOTTOM PANEL: TRANSPORT & CONCURRENCY ================= -->

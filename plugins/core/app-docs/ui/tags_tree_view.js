@@ -28,6 +28,7 @@ export const DEFAULT_TAG_ENTITY_PAGE_SIZE = 100;
 /**
  * @typedef {{
  *   activeEntityId?: string | null,
+ *   activeVaultFilePath?: string | null,
  *   collapsedTags: Set<string>,
  *   createIcon?: (name: string, extraClass?: string) => SVGElement,
  *   filterQuery?: string,
@@ -40,6 +41,7 @@ export const DEFAULT_TAG_ENTITY_PAGE_SIZE = 100;
  * @typedef {{
  *   onFilterTagInSearch: (tagPath: string) => void,
  *   onSelectEntity: (entityId: string, openInNewWindow: boolean) => void,
+ *   onSelectVaultFile?: (relativePath: string, openInNewWindow: boolean) => void,
  *   onToggleTag: (tagKey: string) => void,
  * }} TagsTreeCallbacks
  */
@@ -48,11 +50,13 @@ export const DEFAULT_TAG_ENTITY_PAGE_SIZE = 100;
  * @typedef {{
  *   activeElements: Array<HTMLButtonElement>,
  *   activeEntityId: string | null,
+ *   activeVaultFilePath: string | null,
  *   callbacks: TagsTreeCallbacks,
  *   collapsedKey: string,
  *   collapsedTagsSnapshot: Set<string>,
  *   delegatedBound: boolean,
  *   entityRowsById: Map<string, Array<HTMLButtonElement>>,
+ *   fileRowsByPath: Map<string, Array<HTMLButtonElement>>,
  *   filterQuery: string,
  *   lastViewState: TagsTreeViewState | null,
  *   renderedLimitsVersion: number,
@@ -92,7 +96,7 @@ export function renderTagsTree(container, tree, viewState, callbacks) {
         empty.textContent =
             trimmedFilter.length > 0
                 ? "No tags match this filter."
-                : "No tags in this vault yet. Add tags such as work/backend to any document.";
+                : "No tags in this vault yet. Add tags such as work/backend to any document or image.";
         container.replaceChildren(empty);
         if (filterChanged && scrollContainer !== null) {
             scrollContainer.scrollTop = 0;
@@ -108,7 +112,11 @@ export function renderTagsTree(container, tree, viewState, callbacks) {
         container.childNodes.length > 0;
 
     if (sameTreeAndFilter && cache.collapsedKey === collapsedKey) {
-        syncTagsTreeActiveRows(cache, viewState.activeEntityId ?? null);
+        syncTagsTreeActiveRows(
+            cache,
+            viewState.activeEntityId ?? null,
+            viewState.activeVaultFilePath ?? null
+        );
         return;
     }
 
@@ -130,7 +138,11 @@ export function renderTagsTree(container, tree, viewState, callbacks) {
             }
             cache.collapsedKey = collapsedKey;
             cache.collapsedTagsSnapshot = cloneKeySet(viewState.collapsedTags);
-            syncTagsTreeActiveRows(cache, viewState.activeEntityId ?? null);
+            syncTagsTreeActiveRows(
+                cache,
+                viewState.activeEntityId ?? null,
+                viewState.activeVaultFilePath ?? null
+            );
             return;
         }
     }
@@ -145,8 +157,10 @@ export function renderTagsTree(container, tree, viewState, callbacks) {
 
     cache.tagGroupsByKey.clear();
     cache.entityRowsById.clear();
+    cache.fileRowsByPath.clear();
     cache.activeElements.length = 0;
     cache.activeEntityId = null;
+    cache.activeVaultFilePath = null;
 
     const searchIconTemplate = createSearchIconTemplate(viewState.createIcon);
     const fragment = documentObject.createDocumentFragment();
@@ -185,7 +199,11 @@ export function renderTagsTree(container, tree, viewState, callbacks) {
     cache.collapsedKey = collapsedKey;
     cache.collapsedTagsSnapshot = forceExpanded ? new Set() : cloneKeySet(viewState.collapsedTags);
     cache.renderedLimitsVersion = cache.visibleLimitsVersion;
-    syncTagsTreeActiveRows(cache, viewState.activeEntityId ?? null);
+    syncTagsTreeActiveRows(
+        cache,
+        viewState.activeEntityId ?? null,
+        viewState.activeVaultFilePath ?? null
+    );
 }
 
 /**
@@ -200,11 +218,13 @@ function acquireTagsTreeCache(container, callbacks) {
         cache = {
             activeElements: [],
             activeEntityId: null,
+            activeVaultFilePath: null,
             callbacks,
             collapsedKey: "",
             collapsedTagsSnapshot: new Set(),
             delegatedBound: false,
             entityRowsById: new Map(),
+            fileRowsByPath: new Map(),
             filterQuery: "",
             lastViewState: null,
             renderedLimitsVersion: 0,
@@ -267,6 +287,12 @@ function bindDelegatedTagsListeners(container, cache) {
         if (entityId !== null) {
             const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
             cache.callbacks.onSelectEntity?.(entityId, openInNewWindow);
+            return;
+        }
+        const filePath = button.getAttribute("data-tag-file-path");
+        if (filePath !== null) {
+            const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
+            cache.callbacks.onSelectVaultFile?.(filePath, openInNewWindow);
         }
     });
 
@@ -282,6 +308,12 @@ function bindDelegatedTagsListeners(container, cache) {
         if (entityId !== null) {
             event.preventDefault();
             cache.callbacks.onSelectEntity?.(entityId, true);
+            return;
+        }
+        const filePath = button.getAttribute("data-tag-file-path");
+        if (filePath !== null) {
+            event.preventDefault();
+            cache.callbacks.onSelectVaultFile?.(filePath, true);
         }
     });
 
@@ -330,31 +362,59 @@ function buildTagChildrenContainer(
     }
 
     const directEntities = node.directEntities ?? [];
+    const directFiles = node.directFiles ?? [];
+    const totalDirectItems = directEntities.length + directFiles.length;
     const pageSize = resolveTagEntityPageSize(viewState);
     const visibleLimit = cache.visibleEntityLimits.get(node.key) ?? pageSize;
-    const renderCount = Math.min(directEntities.length, visibleLimit);
+    const renderCount = Math.min(totalDirectItems, visibleLimit);
 
     for (let index = 0; index < renderCount; index += 1) {
-        const entity = directEntities[index];
+        if (index < directEntities.length) {
+            const entity = directEntities[index];
+            const itemButton = documentObject.createElement("button");
+            itemButton.type = "button";
+            itemButton.className = "tree-file-item";
+            itemButton.setAttribute("role", "treeitem");
+            itemButton.setAttribute("data-entity-id", entity.id);
+            itemButton.setAttribute("data-relative-path", entity.relativePath);
+            itemButton.title = entity.relativePath;
+
+            const label = documentObject.createElement("span");
+            label.className = "tree-file-label";
+            label.textContent = entity.titlePlain || entity.id;
+            itemButton.appendChild(label);
+            children.appendChild(itemButton);
+
+            registerEntityRow(cache, entity.id, itemButton);
+            continue;
+        }
+
+        const file = directFiles[index - directEntities.length];
         const itemButton = documentObject.createElement("button");
         itemButton.type = "button";
         itemButton.className = "tree-file-item";
         itemButton.setAttribute("role", "treeitem");
-        itemButton.setAttribute("data-entity-id", entity.id);
-        itemButton.setAttribute("data-relative-path", entity.relativePath);
-        itemButton.title = entity.relativePath;
+        itemButton.setAttribute("data-tag-file-path", file.relativePath);
+        itemButton.setAttribute("data-relative-path", file.relativePath);
+        itemButton.title = file.relativePath;
 
         const label = documentObject.createElement("span");
         label.className = "tree-file-label";
-        label.textContent = entity.titlePlain || entity.id;
+        label.textContent = file.displayName || file.fileName;
         itemButton.appendChild(label);
+        if (file.extension) {
+            const badge = documentObject.createElement("span");
+            badge.className = "tree-ext-badge";
+            badge.textContent = file.extension;
+            itemButton.appendChild(badge);
+        }
         children.appendChild(itemButton);
 
-        registerEntityRow(cache, entity.id, itemButton);
+        registerFileRow(cache, file.relativePath, itemButton);
     }
 
-    if (directEntities.length > renderCount) {
-        const remaining = directEntities.length - renderCount;
+    if (totalDirectItems > renderCount) {
+        const remaining = totalDirectItems - renderCount;
         const nextChunk = Math.min(pageSize, remaining);
         const showMoreButton = documentObject.createElement("button");
         showMoreButton.type = "button";
@@ -465,7 +525,7 @@ function collectVisibleTagTreeButtons(container) {
     return /** @type {Array<HTMLButtonElement>} */ (
         Array.from(
             container.querySelectorAll(
-                "button[data-tag-key], button[data-entity-id], button[data-show-more-tag]"
+                "button[data-tag-key], button[data-entity-id], button[data-tag-file-path], button[data-show-more-tag]"
             )
         )
     );
@@ -541,7 +601,11 @@ function expandTagEntityWindow(container, cache, tagKey) {
         if (scrollContainer !== null && savedScrollTop !== null) {
             scrollContainer.scrollTop = savedScrollTop;
         }
-        syncTagsTreeActiveRows(cache, viewState.activeEntityId ?? null);
+        syncTagsTreeActiveRows(
+            cache,
+            viewState.activeEntityId ?? null,
+            viewState.activeVaultFilePath ?? null
+        );
         return;
     }
 
@@ -716,12 +780,23 @@ function registerEntityRow(cache, entityId, itemButton) {
     list.push(itemButton);
 }
 
+function registerFileRow(cache, relativePath, itemButton) {
+    let list = cache.fileRowsByPath.get(relativePath);
+    if (!list) {
+        list = [];
+        cache.fileRowsByPath.set(relativePath, list);
+    }
+    list.push(itemButton);
+}
+
 function resetTagsTreeCacheStructure(cache) {
     cache.activeElements.length = 0;
     cache.activeEntityId = null;
+    cache.activeVaultFilePath = null;
     cache.collapsedKey = "";
     cache.collapsedTagsSnapshot.clear();
     cache.entityRowsById.clear();
+    cache.fileRowsByPath.clear();
     cache.renderedLimitsVersion = 0;
     cache.tagGroupsByKey.clear();
     cache.treeRef = null;
@@ -755,16 +830,21 @@ function serializeKeySet(keySet) {
 }
 
 /**
- * Updates `.tree-file-item-active` across every rendered occurrence of the active entity in `O(k)` time.
+ * Updates `.tree-file-item-active` across every rendered occurrence of the active entity or vault
+ * file in `O(k)` time.
  * @param {TagsTreeDomCache} cache Container DOM cache.
  * @param {string | null} nextActiveEntityId Active entity ID or `null`.
+ * @param {string | null} nextActiveVaultFilePath Active vault file path or `null`.
  */
-function syncTagsTreeActiveRows(cache, nextActiveEntityId) {
+function syncTagsTreeActiveRows(cache, nextActiveEntityId, nextActiveVaultFilePath) {
     const nextElements = nextActiveEntityId
         ? (cache.entityRowsById.get(nextActiveEntityId) ?? [])
-        : [];
+        : nextActiveVaultFilePath
+          ? (cache.fileRowsByPath.get(nextActiveVaultFilePath) ?? [])
+          : [];
     if (
         cache.activeEntityId === nextActiveEntityId &&
+        cache.activeVaultFilePath === nextActiveVaultFilePath &&
         cache.activeElements.length === nextElements.length &&
         cache.activeElements.every((element, index) => element === nextElements[index])
     ) {
@@ -779,10 +859,11 @@ function syncTagsTreeActiveRows(cache, nextActiveEntityId) {
         cache.activeElements.push(nextElement);
     }
     cache.activeEntityId = nextActiveEntityId;
+    cache.activeVaultFilePath = nextActiveVaultFilePath;
 }
 
 /**
- * Removes cached group and entity row references for `rootNode`'s descendants before detaching its children DOM.
+ * Removes cached group and entity/file row references for `rootNode`'s descendants before detaching its children DOM.
  * @param {TagsTreeDomCache} cache Container DOM cache.
  * @param {TagTreeNode} rootNode Collapsed or replaced tag node.
  * @param {boolean} includeSelf Whether to remove `rootNode` itself from `tagGroupsByKey`.
@@ -797,8 +878,13 @@ function unregisterTagSubtreeCache(cache, rootNode, includeSelf) {
     const stack = includeSelf ? [rootNode] : [...rootNode.children];
     /** @type {Set<string>} */
     const touchedEntityIds = new Set();
+    /** @type {Set<string>} */
+    const touchedFilePaths = new Set();
     for (const entity of rootNode.directEntities ?? []) {
         touchedEntityIds.add(entity.id);
+    }
+    for (const file of rootNode.directFiles ?? []) {
+        touchedFilePaths.add(file.relativePath);
     }
     while (stack.length > 0) {
         const current = stack.pop();
@@ -808,6 +894,9 @@ function unregisterTagSubtreeCache(cache, rootNode, includeSelf) {
         cache.tagGroupsByKey.delete(current.key);
         for (const entity of current.directEntities ?? []) {
             touchedEntityIds.add(entity.id);
+        }
+        for (const file of current.directFiles ?? []) {
+            touchedFilePaths.add(file.relativePath);
         }
         for (const child of current.children) {
             stack.push(child);
@@ -832,6 +921,19 @@ function unregisterTagSubtreeCache(cache, rootNode, includeSelf) {
             cache.entityRowsById.delete(entityId);
         } else {
             cache.entityRowsById.set(entityId, remaining);
+        }
+    }
+
+    for (const filePath of touchedFilePaths) {
+        const rows = cache.fileRowsByPath.get(filePath);
+        if (!rows) {
+            continue;
+        }
+        const remaining = rows.filter((row) => !isInsidePruned(row));
+        if (remaining.length === 0) {
+            cache.fileRowsByPath.delete(filePath);
+        } else {
+            cache.fileRowsByPath.set(filePath, remaining);
         }
     }
 

@@ -125,6 +125,7 @@ export async function refreshCatalogAndStats(runtime, controllers, preloadedSnap
         state.lastIndexHealthStatus = nextIndexHealthStatus;
     }
     controllers.explorer.rebuildLookupAndSelectors();
+    void controllers.bookmarksTags?.loadVaultFileTags?.();
     for (const pane of runtime.getVisiblePanes()) {
         if (!pane.rawMode && pane.activeDetail !== null) {
             syncRenderedLinkChipsInPane(pane, state.entityLookup);

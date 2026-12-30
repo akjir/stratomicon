@@ -85,7 +85,7 @@ export function buildVaultFileTree(entities, folders = [], vaultFiles = []) {
     }
 
     for (const fileEntry of vaultFiles ?? []) {
-        if (!fileEntry) {
+        if (!fileEntry || fileEntry.isSidecar) {
             continue;
         }
         const normalizedPath = normalizeVaultRelativePath(fileEntry.relativePath);

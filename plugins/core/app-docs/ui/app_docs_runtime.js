@@ -86,6 +86,7 @@ export function createWorkspaceRuntime(context) {
             tagSortBy: "name",
             tagsVersion: 0,
             unlinkedMentionsCatalogSeq: 0,
+            vaultFileTags: [],
             vaultFiles: [],
             vaultFolders: [],
             vaultGeneration: 0,

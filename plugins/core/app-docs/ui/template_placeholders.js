@@ -65,7 +65,7 @@ const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
 export const MAX_EXPANDED_STRING_BYTES = 65_530;
 export const MAX_NESTED_BLOCK_DEPTH = 8;
 export const MAX_TAG_COUNT = 64;
-export const MAX_TAG_SCALARS = 64;
+export const MAX_TAG_SCALARS = 256;
 export const MAX_TEMPLATE_PROMPTS = 32;
 
 export const TEMPLATE_METADATA_FIELDS = new Set([

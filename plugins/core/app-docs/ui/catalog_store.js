@@ -568,6 +568,18 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
         rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
     }
 
+    let removedTaggedFiles = false;
+    if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
+        const remainingTagSummaries = state.vaultFileTags.filter(
+            (entry) => !isPathInsideFolder(normalizeVaultRelativePath(entry?.relativePath), normalized)
+        );
+        if (remainingTagSummaries.length !== state.vaultFileTags.length) {
+            state.vaultFileTags = remainingTagSummaries;
+            removedTaggedFiles = true;
+            changed = true;
+        }
+    }
+
     for (const collapsedPath of [...state.collapsedFolders]) {
         if (isPathInsideFolder(collapsedPath, normalized)) {
             state.collapsedFolders.delete(collapsedPath);
@@ -579,7 +591,7 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
         deletedEntityIds,
         deletedFilePaths,
         structureChanged: changed,
-        tagsChanged: deletedEntityIds.length > 0,
+        tagsChanged: deletedEntityIds.length > 0 || removedTaggedFiles,
         templateAffected,
     };
 }
@@ -686,10 +698,28 @@ export function applyFolderRenamedCatalogDelta(
         rebuildVaultFileIndexMaps(acquireCatalogDerivedCache(state), state.vaultFiles);
     }
 
+    let taggedFilesRenamed = false;
+    if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
+        for (let index = 0; index < state.vaultFileTags.length; index += 1) {
+            const entry = state.vaultFileTags[index];
+            const currentPath = normalizeVaultRelativePath(entry?.relativePath);
+            const rewritten = rewriteFolderPrefix(currentPath, normalizedOld, normalizedNew);
+            if (rewritten === null) {
+                continue;
+            }
+            state.vaultFileTags[index] = {
+                ...entry,
+                relativePath: rewritten,
+            };
+            taggedFilesRenamed = true;
+            changed = true;
+        }
+    }
+
     return {
         changed,
         structureChanged: changed,
-        tagsChanged: entitiesRenamed,
+        tagsChanged: entitiesRenamed || taggedFilesRenamed,
         templateAffected,
     };
 }
@@ -784,10 +814,21 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         if (removeVaultFileEntriesForEntityOrPath(state, "", normalizedPath)) {
             removedAny = true;
         }
+        let removedTaggedFile = false;
+        if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
+            const nextTagEntries = state.vaultFileTags.filter(
+                (entry) => normalizeVaultRelativePath(entry?.relativePath) !== normalizedPath
+            );
+            if (nextTagEntries.length !== state.vaultFileTags.length) {
+                state.vaultFileTags = nextTagEntries;
+                removedTaggedFile = true;
+                removedAny = true;
+            }
+        }
         return {
             changed: removedAny,
             structureChanged: removedAny,
-            tagsChanged: removedEntity,
+            tagsChanged: removedEntity || removedTaggedFile,
             templateAffected,
         };
     }
@@ -813,6 +854,8 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         entityId: null,
         fileName: extractVaultFileName(normalizedPath),
         isNom: false,
+        isSidecar:
+            Boolean(event?.isSidecar) || isKnownCompanionXmpSidecar(state, normalizedPath),
         relativePath: normalizedPath,
         sizeBytes: 0,
     });
@@ -903,10 +946,86 @@ export function applyVaultFileMovedCatalogDelta(
         }
     }
 
+    let taggedFileMoved = false;
+    if (Array.isArray(state.vaultFileTags) && state.vaultFileTags.length > 0) {
+        for (let index = 0; index < state.vaultFileTags.length; index += 1) {
+            const entry = state.vaultFileTags[index];
+            if (normalizeVaultRelativePath(entry?.relativePath) === normalizedOld) {
+                state.vaultFileTags[index] = {
+                    ...entry,
+                    relativePath: normalizedNew,
+                };
+                taggedFileMoved = true;
+            }
+        }
+    }
+
     return {
         changed: true,
         structureChanged: true,
-        tagsChanged: false,
+        tagsChanged: taggedFileMoved,
+        templateAffected: false,
+    };
+}
+
+/**
+ * Applies a `core:file-tags:updated` event delta to `state.vaultFileTags` without rebuilding the file tree.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {{ relativePath?: string | null, sidecarPath?: string | null, source?: FileTagSource | string | null, tags?: Array<string> } | null | undefined} event Tag update payload.
+ * @returns {CatalogDeltaOutcome}
+ */
+export function applyVaultFileTagsUpdatedCatalogDelta(state, event) {
+    ensureCatalogMaps(state);
+    const normalizedPath = normalizeVaultRelativePath(event?.relativePath);
+    if (normalizedPath.length === 0) {
+        return createNoOpOutcome();
+    }
+    const nextTags = Array.isArray(event?.tags)
+        ? event.tags.filter((tag) => typeof tag === "string" && tag.length > 0)
+        : [];
+    /** @type {FileTagSource} */
+    const nextSource =
+        event?.source === "sidecar" || event?.source === "embedded" ? event.source : "none";
+    const nextSidecarPath =
+        typeof event?.sidecarPath === "string" && event.sidecarPath.length > 0
+            ? event.sidecarPath
+            : null;
+    const existingList = Array.isArray(state.vaultFileTags) ? state.vaultFileTags : [];
+    const existingIndex = existingList.findIndex(
+        (entry) => normalizeVaultRelativePath(entry?.relativePath) === normalizedPath
+    );
+
+    if (nextTags.length === 0) {
+        if (existingIndex === -1) {
+            return createNoOpOutcome();
+        }
+        state.vaultFileTags = existingList.filter((_, index) => index !== existingIndex);
+        return {
+            changed: true,
+            structureChanged: false,
+            tagsChanged: true,
+            templateAffected: false,
+        };
+    }
+
+    /** @type {VaultFileTagSummary} */
+    const nextEntry = {
+        relativePath: normalizedPath,
+        sidecarPath: nextSidecarPath,
+        source: nextSource,
+        tags: nextTags,
+    };
+    if (existingIndex === -1) {
+        state.vaultFileTags = [...existingList, nextEntry];
+    } else {
+        const nextList = [...existingList];
+        nextList[existingIndex] = nextEntry;
+        state.vaultFileTags = nextList;
+    }
+    return {
+        changed: true,
+        structureChanged: false,
+        tagsChanged: true,
         templateAffected: false,
     };
 }
@@ -1075,9 +1194,37 @@ function ensureCatalogMaps(state) {
     if (!Array.isArray(state.vaultFiles)) {
         state.vaultFiles = [];
     }
+    if (!Array.isArray(state.vaultFileTags)) {
+        state.vaultFileTags = [];
+    }
     if (!Array.isArray(state.vaultFolders)) {
         state.vaultFolders = [];
     }
+}
+
+/**
+ * Returns true when `normalizedPath` is a `.xmp` sidecar paired with a known non-`.nom` vault file.
+ * Checks exact-case `O(1)` index first before falling back to case-insensitive scan.
+ * @param {AppBaseState} state Shared workspace state.
+ * @param {string} normalizedPath Normalized vault-relative path.
+ * @returns {boolean}
+ */
+function isKnownCompanionXmpSidecar(state, normalizedPath) {
+    if (!normalizedPath.toLowerCase().endsWith(".xmp")) {
+        return false;
+    }
+    const baseWithoutXmp = normalizedPath.slice(0, -4);
+    if (findVaultFileIndexByPath(state, baseWithoutXmp) !== -1) {
+        return true;
+    }
+    const baseLower = baseWithoutXmp.toLowerCase();
+    for (const entry of state.vaultFiles) {
+        const candidate = normalizeVaultRelativePath(entry?.relativePath).toLowerCase();
+        if (candidate === baseLower) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**

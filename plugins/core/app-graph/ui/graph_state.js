@@ -126,8 +126,8 @@ export const MAX_MAX_NODES = 5000;
 export const MAX_NODE_SCALE_PCT = 160;
 export const MAX_PINNED_NODES_PER_WINDOW = 256;
 export const MAX_REPULSION_PCT = 250;
-export const MAX_TAG_DEPTH = 8;
-export const MAX_TAG_LENGTH = 64;
+export const MAX_TAG_DEPTH = 32;
+export const MAX_TAG_LENGTH = 256;
 export const MIN_CENTER_GRAVITY_PCT = 10;
 export const MIN_EDGE_OPACITY_PCT = 15;
 export const MIN_LABEL_ZOOM_PCT = 20;
@@ -195,7 +195,8 @@ export const DEFAULT_GRAPH_PREFERENCES = Object.freeze({
     showStubs: true,
 });
 
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
+const CONTROL_CHARS_PATTERN =
+    /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
 const CONTROL_CHARS_GLOBAL_PATTERN = /[\u0000-\u001F\u007F-\u009F]+/g;
 const LEADING_HASH_PATTERN = /^#+/;
 const MAX_PERSISTED_COORD = 1_000_000;
@@ -203,6 +204,7 @@ const MAX_PERSISTED_ZOOM = 8.0;
 const MIN_PERSISTED_ZOOM = 0.08;
 const TRAILING_SLASHES_PATTERN = /\/+$/;
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const UTF8_ENCODER = new TextEncoder();
 
 /**
  * Clamps a numeric input into an integer range `[min, max]`, returning `fallback` when invalid.
@@ -754,11 +756,11 @@ export function sanitizeSingleLineLabel(rawText, maxLength) {
  * @returns {string}
  */
 export function normalizeTagString(rawTag) {
-    if (typeof rawTag !== "string") {
+    if (typeof rawTag !== "string" || CONTROL_CHARS_PATTERN.test(rawTag)) {
         return "";
     }
     const stripped = rawTag.trim().replace(LEADING_HASH_PATTERN, "").trim();
-    if (stripped.length === 0 || CONTROL_CHARS_PATTERN.test(stripped)) {
+    if (stripped.length === 0) {
         return "";
     }
     /** @type {Array<string>} */
@@ -774,7 +776,7 @@ export function normalizeTagString(rawTag) {
         return "";
     }
     const joined = segments.join("/");
-    return joined.length <= MAX_TAG_LENGTH ? joined : "";
+    return UTF8_ENCODER.encode(joined).byteLength <= MAX_TAG_LENGTH ? joined : "";
 }
 
 /**

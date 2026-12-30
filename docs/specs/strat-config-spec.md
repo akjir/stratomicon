@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.17.0
+**Version:** 0.18.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config` (`vault_shared` synced tier, `config_spec 1.0.0`)
@@ -194,7 +194,7 @@ Hard security tier enforcement applies to every Global Store domain. Attempting 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `global` | `device`, `vault_shared`, `vault_local` | `device` | Host | Standard | All platforms |
 | `editor` | `device`, `vault_shared`, `vault_local` | `vault_shared` (vault open) else `device` | Host, `app-docs` | Standard | All platforms |
-| `core` | `excluded_paths`: `device`, `vault_shared`, `vault_local`; `seed_starter_vault`: `device` | `excluded_paths` -> `vault_shared` (vault open) else `device`; `seed_starter_vault` -> `device` | Host | Embedded HTTP `409` (`vault_exclusions_locked_by_app`) on `excluded_paths` or `reset-scope(core)` | All platforms |
+| `core` | `excluded_paths`, `image_tag_storage`: `device`, `vault_shared`, `vault_local`; `seed_starter_vault`: `device` | `excluded_paths`, `image_tag_storage` -> `vault_shared` (vault open) else `device`; `seed_starter_vault` -> `device` | Host | Embedded HTTP `409` (`vault_exclusions_locked_by_app`) on `excluded_paths` or `reset-scope(core)` | All platforms |
 | `sync` | `tombstone_retention_days`: `device`, `vault_shared`, `vault_local`; `webdav_*`: `device`, `vault_local` | `tombstone_retention_days` -> `vault_shared` (vault open) else `device`; `webdav_*` -> `vault_local` (vault open) else `device` | Host, `app-sync` | Credentials stored exclusively outside Settings Store (OS keychain / runtime provider) | All platforms |
 | `history` | `device`, `vault_local` | `vault_local` (vault open) else `device` | Host, `app-docs` | Never synced | All platforms |
 | `app` | `restore_workspace_state`, `vault_watch_enabled`: `device`, `vault_local`; all others: `device` | `vault_local` (vault open) for the 2 per-vault flags; `device` for all others | Host | Never synced | All platforms (desktop chrome/header/hover/watcher ignored on Android) |
@@ -221,6 +221,7 @@ Every built-in Global Store domain defines canonical defaults and domain validat
    - `word_wrap` (`Bool`, default `false`): Soft word wrapping in Raw `.nom` view and edit modes.
 3. **`core`:**
    - `excluded_paths` (`StringList`, `0..=64` validated relative path/glob patterns, default `[]`): Vault-level exclusion rules enforced across `FileStore`, `SQLite` indexing (`exclusion_fingerprint`), external reconciliation, history, `WebDAV` Phase 1 content sync, HTTP `/api/*`, and MCP `2026-07-28`. Rejects empty strings, leading `/`, drive prefixes, `.`/`..` traversal, control characters, and BiDi controls. `<vault>/.stratomicon/config.nom` itself can NEVER be excluded by `core.excluded_paths`.
+   - `image_tag_storage` (`String` enum `"sidecar" | "embedded"`, default `"sidecar"`, sync-eligible): Controls where hierarchical image XMP tag mutations persist on disk. `"sidecar"` writes Immich-compatible companion `<image>.<ext>.xmp` files (preserving foreign XMP properties and writing an empty-tag override sidecar when clearing tags on an image with embedded XMP); `"embedded"` splices XMP packets losslessly into `.jpg`/`.jpeg`, `.png`, `.webp`, and `.svg` containers while falling back automatically to sidecar files for `.bmp`, `.ico`, `.avif`, `.gif`, and Extended-XMP JPEGs. Reads always evaluate `.xmp` sidecars overriding embedded XMP regardless of write mode. Additive option (`"sidecar"` default preserves existing vaults with zero migration required).
    - `seed_starter_vault` (`Bool`, default `true`, `device` only): Controls starter `.nom` seeding when creating a new empty vault.
 4. **`sync`:**
    - `tombstone_retention_days` (`Int`, range `1..=3650`, default `30`, sync-eligible): Retention window passed to `NOM-SYNC-007` and `SyncEngine`.

@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">139 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">140 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -151,12 +151,12 @@
 
   <!-- 2C: views/ -->
   <rect x="442" y="348" width="276" height="84" rx="8" class="card-domain" />
-  <text x="454" y="369" class="title-sm">views/ (15 JS)</text>
+  <text x="454" y="369" class="title-sm">views/ (16 JS)</text>
   <text x="706" y="369" text-anchor="end" class="mono">deps: shared</text>
   <line x1="454" y1="378" x2="706" y2="378" stroke="#2c4461" />
   <text x="454" y="396" class="label-muted">• vault.js, vault_lists, vault_subviews</text>
   <text x="454" y="412" class="label-muted">• settings, nav, radial_menu_editor</text>
-  <text x="454" y="426" class="label-muted">• plugins, file/thumb/watcher, exclusions</text>
+  <text x="454" y="426" class="label-muted">• plugins, file/tags/thumb/watch, excl</text>
 
   <!-- 2D: plugin-host/ -->
   <rect x="442" y="442" width="276" height="116" rx="8" class="card-plug" />

@@ -6,6 +6,16 @@ import test from "node:test";
 
 import { renderTagsTree } from "../../plugins/core/app-docs/ui/bookmarks_tags_views.js";
 import {
+    applyFolderDeletedCatalogDelta,
+    applyFolderRenamedCatalogDelta,
+    applyVaultFileChangedCatalogDelta,
+    applyVaultFileMovedCatalogDelta,
+    applyVaultFileTagsUpdatedCatalogDelta,
+} from "../../plugins/core/app-docs/ui/catalog_store.js";
+import { buildVaultFileTree } from "../../plugins/core/app-docs/ui/file_tree_model.js";
+import {
+    MAX_TAG_DEPTH,
+    MAX_TAG_LENGTH,
     buildHierarchicalTagTree,
     collectTagTreeKeys,
     getCachedTagTree,
@@ -27,14 +37,25 @@ function makeEntity(id, titlePlain, tags, relativePath = `${titlePlain}.nom`) {
 }
 
 test("normalizeTagString strips leading hashes, cleans slash segments, and enforces hygiene bounds", () => {
+    assert.equal(MAX_TAG_DEPTH, 32);
+    assert.equal(MAX_TAG_LENGTH, 256);
     assert.equal(normalizeTagString("#work/rust"), "work/rust");
     assert.equal(normalizeTagString("  ##Work // Backend / API/ "), "Work/Backend/API");
     assert.equal(normalizeTagString("work\\subtag"), "work/subtag");
     assert.equal(normalizeTagString(""), "");
     assert.equal(normalizeTagString("###"), "");
     assert.equal(normalizeTagString("bad\u0000tag"), "");
-    assert.equal(normalizeTagString("a/b/c/d/e/f/g/h/i"), "");
-    assert.equal(normalizeTagString("x".repeat(65)), "");
+    assert.equal(normalizeTagString("bidi\u202Etag"), "");
+    assert.equal(normalizeTagString("\uFEFFbom/tag"), "");
+    assert.equal(normalizeTagString("bom/\uFEFFtag"), "");
+    const maxDepthTag = Array.from({ length: 32 }, (_, index) => `s${index}`).join("/");
+    assert.equal(normalizeTagString(maxDepthTag), maxDepthTag);
+    const overDepthTag = Array.from({ length: 33 }, (_, index) => `s${index}`).join("/");
+    assert.equal(normalizeTagString(overDepthTag), "");
+    assert.equal(normalizeTagString("x".repeat(256)), "x".repeat(256));
+    assert.equal(normalizeTagString("x".repeat(257)), "");
+    assert.equal(normalizeTagString("ü".repeat(128)), "ü".repeat(128));
+    assert.equal(normalizeTagString("ü".repeat(129)), "");
 });
 
 test("buildHierarchicalTagTree builds tag1/subtag hierarchy with deduplicated rolled-up counts and sort modes", () => {
@@ -349,4 +370,211 @@ test("renderTagsTree keeps active highlight consistent across simultaneous tag e
         ["e222222222"],
         "Simultaneous tag expand and activeEntityId switch must leave only the new entity highlighted"
     );
+});
+
+test("buildHierarchicalTagTree and renderTagsTree unify documents and tagged vault images with open callbacks", () => {
+    const entities = [makeEntity("e111111111", "Trip Plan", ["travel/europe"])];
+    const taggedFiles = [
+        {
+            relativePath: "Photos/alps.png",
+            sidecarPath: "Photos/alps.png.xmp",
+            source: "sidecar",
+            tags: ["travel", "travel/europe/alps"],
+        },
+        {
+            relativePath: "Photos/rome.jpg",
+            sidecarPath: null,
+            source: "embedded",
+            tags: ["travel/europe"],
+        },
+    ];
+
+    const tree = buildHierarchicalTagTree(entities, { sortBy: "name", taggedFiles });
+    assert.equal(tree.totalTagCount, 3);
+    assert.equal(tree.children[0].key, "travel");
+    assert.equal(
+        tree.children[0].totalEntityCount,
+        3,
+        "Rolled-up count must deduplicate alps.png across parent and leaf tags"
+    );
+    const europeNode = tree.children[0].children[0];
+    assert.equal(europeNode.key, "travel/europe");
+    assert.equal(europeNode.totalEntityCount, 3);
+    assert.deepEqual(
+        europeNode.directEntities.map((entity) => entity.id),
+        ["e111111111"]
+    );
+    assert.deepEqual(
+        europeNode.directFiles.map((file) => `${file.displayName}:${file.extension}`),
+        ["rome:JPG"]
+    );
+
+    const filteredByImageName = buildHierarchicalTagTree(entities, {
+        filterQuery: "alps",
+        taggedFiles,
+    });
+    assert.equal(filteredByImageName.children.length, 1);
+    assert.equal(filteredByImageName.children[0].totalEntityCount, 1);
+    assert.deepEqual(
+        filteredByImageName.children[0].children[0].children[0].directFiles.map(
+            (file) => file.relativePath
+        ),
+        ["Photos/alps.png"]
+    );
+
+    const cacheState = {
+        allEntities: entities,
+        tagSortBy: "name",
+        tagsVersion: 1,
+        vaultFileTags: taggedFiles,
+    };
+    const cachedFirst = getCachedTagTree(cacheState, "name");
+    cacheState.vaultFileTags = [taggedFiles[0]];
+    const cachedSecond = getCachedTagTree(cacheState, "name");
+    assert.equal(
+        cachedFirst === cachedSecond,
+        false,
+        "Replacing state.vaultFileTags must invalidate cached tag tree"
+    );
+
+    const documentObject = createMockDocument();
+    const container = documentObject.createElement("div");
+    documentObject.body.appendChild(container);
+    const openedFiles = [];
+    renderTagsTree(
+        container,
+        tree,
+        {
+            activeEntityId: null,
+            activeVaultFilePath: "Photos/rome.jpg",
+            collapsedTags: new Set(),
+            filterQuery: "",
+        },
+        {
+            onFilterTagInSearch() {},
+            onSelectEntity() {},
+            onSelectVaultFile(relativePath, openInNewWindow) {
+                openedFiles.push({ openInNewWindow, relativePath });
+            },
+            onToggleTag() {},
+        }
+    );
+
+    const romeButton = container.querySelector('button[data-tag-file-path="Photos/rome.jpg"]');
+    assert.ok(romeButton !== null, "Tagged vault image row must render in Tags tree");
+    assert.equal(
+        romeButton.classList.contains("tree-file-item-active"),
+        true,
+        "Active vault image row must receive tree-file-item-active"
+    );
+    assert.equal(romeButton.querySelector(".tree-ext-badge")?.textContent, "JPG");
+
+    romeButton.dispatchEvent({ ctrlKey: false, metaKey: false, type: "click" });
+    romeButton.dispatchEvent({ button: 1, preventDefault() {}, type: "auxclick" });
+    assert.deepEqual(openedFiles, [
+        { openInNewWindow: false, relativePath: "Photos/rome.jpg" },
+        { openInNewWindow: true, relativePath: "Photos/rome.jpg" },
+    ]);
+});
+
+test("buildVaultFileTree hides paired XMP sidecars and catalog deltas maintain vaultFileTags", () => {
+    const tree = buildVaultFileTree(
+        [],
+        ["Photos"],
+        [
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "sunset.png",
+                isNom: false,
+                isSidecar: false,
+                relativePath: "Photos/sunset.png",
+                sizeBytes: 1200,
+            },
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "sunset.png.xmp",
+                isNom: false,
+                isSidecar: true,
+                relativePath: "Photos/sunset.png.xmp",
+                sizeBytes: 420,
+            },
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "standalone.xmp",
+                isNom: false,
+                isSidecar: false,
+                relativePath: "Photos/standalone.xmp",
+                sizeBytes: 310,
+            },
+        ]
+    );
+    const photosFolder = tree.folders.find((folder) => folder.path === "Photos");
+    assert.ok(photosFolder !== undefined);
+    assert.deepEqual(
+        photosFolder.files.map((entry) => entry.relativePath),
+        ["Photos/standalone.xmp", "Photos/sunset.png"],
+        "Paired XMP sidecars (isSidecar: true) must be hidden while standalone .xmp files remain visible"
+    );
+
+    const state = {
+        allEntities: [],
+        collapsedFolders: new Set(),
+        entityLookup: new Map(),
+        entityPathLookup: new Map(),
+        entityRevisions: new Map(),
+        vaultFileTags: [],
+        vaultFiles: [
+            {
+                entityDirective: null,
+                entityId: null,
+                fileName: "sunset.png",
+                isNom: false,
+                isSidecar: false,
+                relativePath: "Photos/sunset.png",
+                sizeBytes: 1200,
+            },
+        ],
+        vaultFolders: ["Photos"],
+    };
+
+    const tagDelta = applyVaultFileTagsUpdatedCatalogDelta(state, {
+        relativePath: "Photos/sunset.png",
+        source: "sidecar",
+        tags: ["nature/sunset"],
+    });
+    assert.equal(tagDelta.changed, true);
+    assert.equal(tagDelta.structureChanged, false);
+    assert.equal(tagDelta.tagsChanged, true);
+    assert.equal(state.vaultFileTags.length, 1);
+
+    const moveDelta = applyVaultFileMovedCatalogDelta(
+        state,
+        "Photos/sunset.png",
+        "Photos/golden.png"
+    );
+    assert.equal(moveDelta.tagsChanged, true);
+    assert.equal(state.vaultFileTags[0].relativePath, "Photos/golden.png");
+
+    const renameFolderDelta = applyFolderRenamedCatalogDelta(state, "Photos", "Media");
+    assert.equal(renameFolderDelta.tagsChanged, true);
+    assert.equal(state.vaultFileTags[0].relativePath, "Media/golden.png");
+
+    const deleteFileDelta = applyVaultFileChangedCatalogDelta(state, {
+        changeKind: "deleted",
+        relativePath: "Media/golden.png",
+    });
+    assert.equal(deleteFileDelta.tagsChanged, true);
+    assert.equal(state.vaultFileTags.length, 0);
+
+    applyVaultFileTagsUpdatedCatalogDelta(state, {
+        relativePath: "Media/other.png",
+        source: "embedded",
+        tags: ["nature"],
+    });
+    const deleteFolderDelta = applyFolderDeletedCatalogDelta(state, "Media");
+    assert.equal(deleteFolderDelta.tagsChanged, true);
+    assert.equal(state.vaultFileTags.length, 0);
 });

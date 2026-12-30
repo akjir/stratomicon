@@ -7,21 +7,28 @@
  */
 
 import { getEntityTags } from "./nom_ast_helpers.js";
+import { normalizeVaultRelativePath, splitFileNameStemExtension } from "./workspace_helpers.js";
 
-export const MAX_TAG_DEPTH = 8;
-export const MAX_TAG_LENGTH = 64;
+export const MAX_TAG_DEPTH = 32;
+export const MAX_TAG_LENGTH = 256;
 
 const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
-const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
+const CONTROL_CHARS_PATTERN =
+    /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/;
+const EMPTY_ENTITIES = Object.freeze([]);
+const EMPTY_TAGGED_FILES = Object.freeze([]);
 const KEY_COLLATOR = new Intl.Collator();
 const LEADING_HASH_PATTERN = /^#+/;
+const UTF8_ENCODER = new TextEncoder();
 
 /**
  * @typedef {{
  *   entitiesLength: number,
- *   entitiesRef: Array<EntitySummary>,
+ *   entitiesRef: ReadonlyArray<EntitySummary>,
  *   keys: Array<string> | null,
  *   sortBy: "count" | "name",
+ *   taggedFilesLength: number,
+ *   taggedFilesRef: ReadonlyArray<VaultFileTagSummary>,
  *   tagsVersion: number,
  *   tree: TagTreeRoot,
  * }} CachedTagTreeEntry
@@ -32,8 +39,18 @@ const TAG_TREE_CACHE = new WeakMap();
 
 /**
  * @typedef {{
+ *   displayName: string,
+ *   extension: string,
+ *   fileName: string,
+ *   relativePath: string,
+ * }} TagTreeFileEntry
+ */
+
+/**
+ * @typedef {{
  *   children: Array<TagTreeNode>,
  *   directEntities: Array<EntitySummary>,
+ *   directFiles: Array<TagTreeFileEntry>,
  *   key: string,
  *   name: string,
  *   path: string,
@@ -50,9 +67,10 @@ const TAG_TREE_CACHE = new WeakMap();
 
 /**
  * Builds a collapsible hierarchical tag tree (`tag1` -> `subtag`) from indexed entity summaries
- * with deduplicated rolled-up entity counts, sorting (`"name"` or `"count"`), and live filtering.
- * @param {Array<EntitySummary> | null | undefined} entities Indexed vault entity summaries.
- * @param {{ filterQuery?: string, sortBy?: "count" | "name" }} [options] Sort and filter options.
+ * and tagged non-`.nom` vault files (such as XMP-tagged images) with deduplicated rolled-up item
+ * counts, sorting (`"name"` or `"count"`), and live filtering.
+ * @param {ReadonlyArray<EntitySummary> | null | undefined} entities Indexed vault entity summaries.
+ * @param {{ filterQuery?: string, sortBy?: "count" | "name", taggedFiles?: ReadonlyArray<VaultFileTagSummary> | null }} [options] Sort, filter, and tagged-file options.
  * @returns {TagTreeRoot}
  */
 export function buildHierarchicalTagTree(entities, options = {}) {
@@ -60,7 +78,7 @@ export function buildHierarchicalTagTree(entities, options = {}) {
     const needle =
         typeof options?.filterQuery === "string" ? options.filterQuery.trim().toLowerCase() : "";
 
-    /** @type {Map<string, { children: Map<string, any>, directEntityMap: Map<string, EntitySummary>, entityIds: Set<string>, key: string, name: string, path: string }>} */
+    /** @type {Map<string, { children: Map<string, any>, directEntityMap: Map<string, EntitySummary>, directFileMap: Map<string, TagTreeFileEntry>, itemKeys: Set<string>, key: string, name: string, path: string }>} */
     const rootChildren = new Map();
     /** @type {Set<string>} */
     const uniqueTagKeys = new Set();
@@ -69,41 +87,30 @@ export function buildHierarchicalTagTree(entities, options = {}) {
         if (!entity || typeof entity.id !== "string" || entity.id.length === 0) {
             continue;
         }
+        const itemKey = `e:${entity.id}`;
         const rawTags = getEntityTags(entity.fields);
         for (const rawTag of rawTags) {
-            const normalized = normalizeTagString(rawTag);
-            if (normalized.length === 0) {
-                continue;
-            }
-            const segments = normalized.split("/");
-            let childrenMap = rootChildren;
-            let keyPath = "";
-            let displayPath = "";
-            /** @type {any} */
-            let leafNode = null;
-            for (const segment of segments) {
-                const lowerSegment = segment.toLowerCase();
-                keyPath = keyPath.length > 0 ? `${keyPath}/${lowerSegment}` : lowerSegment;
-                displayPath = displayPath.length > 0 ? `${displayPath}/${segment}` : segment;
-                let node = childrenMap.get(lowerSegment);
-                if (!node) {
-                    node = {
-                        children: new Map(),
-                        directEntityMap: new Map(),
-                        entityIds: new Set(),
-                        key: keyPath,
-                        name: segment,
-                        path: displayPath,
-                    };
-                    childrenMap.set(lowerSegment, node);
-                }
-                node.entityIds.add(entity.id);
-                uniqueTagKeys.add(keyPath);
-                childrenMap = node.children;
-                leafNode = node;
-            }
+            const leafNode = insertTagPathIntoTree(rootChildren, uniqueTagKeys, rawTag, itemKey);
             if (leafNode !== null && !leafNode.directEntityMap.has(entity.id)) {
                 leafNode.directEntityMap.set(entity.id, entity);
+            }
+        }
+    }
+
+    for (const fileSummary of options?.taggedFiles ?? []) {
+        if (!fileSummary || !Array.isArray(fileSummary.tags) || fileSummary.tags.length === 0) {
+            continue;
+        }
+        const relativePath = normalizeVaultRelativePath(fileSummary.relativePath);
+        if (relativePath.length === 0) {
+            continue;
+        }
+        const itemKey = `f:${relativePath}`;
+        const fileEntry = buildTagTreeFileEntry(relativePath);
+        for (const rawTag of fileSummary.tags) {
+            const leafNode = insertTagPathIntoTree(rootChildren, uniqueTagKeys, rawTag, itemKey);
+            if (leafNode !== null && !leafNode.directFileMap.has(relativePath)) {
+                leafNode.directFileMap.set(relativePath, fileEntry);
             }
         }
     }
@@ -139,8 +146,8 @@ export function collectTagTreeKeys(tree) {
 
 /**
  * Returns a cached unfiltered `TagTreeRoot` for `state` and `sortBy`, rebuilding only when
- * `state.allEntities`, `state.tagsVersion`, or `sortBy` changes.
- * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * `state.allEntities`, `state.vaultFileTags`, `state.tagsVersion`, or `sortBy` changes.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number, vaultFileTags?: Array<VaultFileTagSummary> | null } | null | undefined} state Shared workspace state.
  * @param {"count" | "name" | null} [sortBy] Optional sort override (defaults to `state.tagSortBy`).
  * @returns {TagTreeRoot}
  */
@@ -150,7 +157,7 @@ export function getCachedTagTree(state, sortBy = null) {
 
 /**
  * Returns cached pre-order tag keys for `state`'s unfiltered tag tree.
- * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number, vaultFileTags?: Array<VaultFileTagSummary> | null } | null | undefined} state Shared workspace state.
  * @param {"count" | "name" | null} [sortBy] Optional sort override (defaults to `state.tagSortBy`).
  * @returns {Array<string>}
  */
@@ -179,11 +186,11 @@ export function haveSameNormalizedTags(leftFields, rightFields) {
  * @returns {string}
  */
 export function normalizeTagString(rawTag) {
-    if (typeof rawTag !== "string") {
+    if (typeof rawTag !== "string" || CONTROL_CHARS_PATTERN.test(rawTag)) {
         return "";
     }
     const stripped = rawTag.trim().replace(LEADING_HASH_PATTERN, "").trim();
-    if (stripped.length === 0 || CONTROL_CHARS_PATTERN.test(stripped)) {
+    if (stripped.length === 0) {
         return "";
     }
     const segments = [];
@@ -198,19 +205,22 @@ export function normalizeTagString(rawTag) {
         return "";
     }
     const joined = segments.join("/");
-    return joined.length <= MAX_TAG_LENGTH ? joined : "";
+    return UTF8_ENCODER.encode(joined).byteLength <= MAX_TAG_LENGTH ? joined : "";
 }
 
 /**
  * Returns or computes the `WeakMap`-cached unfiltered tag tree entry for `state`.
- * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number, vaultFileTags?: Array<VaultFileTagSummary> | null } | null | undefined} state Shared workspace state.
  * @param {"count" | "name" | null} [sortBy] Optional sort override.
  * @returns {CachedTagTreeEntry}
  */
 function acquireCachedTagTreeEntry(state, sortBy = null) {
     /** @type {"count" | "name"} */
     const effectiveSortBy = (sortBy ?? state?.tagSortBy) === "count" ? "count" : "name";
-    const entities = Array.isArray(state?.allEntities) ? state.allEntities : [];
+    const entities = Array.isArray(state?.allEntities) ? state.allEntities : EMPTY_ENTITIES;
+    const taggedFiles = Array.isArray(state?.vaultFileTags)
+        ? state.vaultFileTags
+        : EMPTY_TAGGED_FILES;
     const tagsVersion =
         typeof state?.tagsVersion === "number" && Number.isFinite(state.tagsVersion)
             ? state.tagsVersion
@@ -221,6 +231,8 @@ function acquireCachedTagTreeEntry(state, sortBy = null) {
             cached !== undefined &&
             cached.entitiesRef === entities &&
             cached.entitiesLength === entities.length &&
+            cached.taggedFilesRef === taggedFiles &&
+            cached.taggedFilesLength === taggedFiles.length &&
             cached.tagsVersion === tagsVersion &&
             cached.sortBy === effectiveSortBy
         ) {
@@ -229,6 +241,7 @@ function acquireCachedTagTreeEntry(state, sortBy = null) {
         const tree = buildHierarchicalTagTree(entities, {
             filterQuery: "",
             sortBy: effectiveSortBy,
+            taggedFiles,
         });
         /** @type {CachedTagTreeEntry} */
         const nextEntry = {
@@ -236,6 +249,8 @@ function acquireCachedTagTreeEntry(state, sortBy = null) {
             entitiesRef: entities,
             keys: null,
             sortBy: effectiveSortBy,
+            taggedFilesLength: taggedFiles.length,
+            taggedFilesRef: taggedFiles,
             tagsVersion,
             tree,
         };
@@ -245,15 +260,82 @@ function acquireCachedTagTreeEntry(state, sortBy = null) {
     const tree = buildHierarchicalTagTree(entities, {
         filterQuery: "",
         sortBy: effectiveSortBy,
+        taggedFiles,
     });
     return {
         entitiesLength: entities.length,
         entitiesRef: entities,
         keys: null,
         sortBy: effectiveSortBy,
+        taggedFilesLength: taggedFiles.length,
+        taggedFilesRef: taggedFiles,
         tagsVersion,
         tree,
     };
+}
+
+/**
+ * Builds a display entry for a tagged non-`.nom` vault file.
+ * @param {string} relativePath Normalized vault-relative path.
+ * @returns {TagTreeFileEntry}
+ */
+function buildTagTreeFileEntry(relativePath) {
+    const slashIndex = relativePath.lastIndexOf("/");
+    const fileName = slashIndex === -1 ? relativePath : relativePath.slice(slashIndex + 1);
+    const { displayName, extensionSuffix } = splitFileNameStemExtension(fileName);
+    const cleanExtension = extensionSuffix.startsWith(".")
+        ? extensionSuffix.slice(1).toUpperCase().slice(0, 6)
+        : "";
+    return {
+        displayName,
+        extension: cleanExtension,
+        fileName,
+        relativePath,
+    };
+}
+
+/**
+ * Inserts every segment of `rawTag` into `rootChildren`, recording `itemKey` on each ancestor.
+ * @param {Map<string, any>} rootChildren Root tag map.
+ * @param {Set<string>} uniqueTagKeys Distinct canonical tag key set.
+ * @param {unknown} rawTag Raw tag candidate.
+ * @param {string} itemKey Namespaced item key (`e:<id>` or `f:<path>`).
+ * @returns {any | null}
+ */
+function insertTagPathIntoTree(rootChildren, uniqueTagKeys, rawTag, itemKey) {
+    const normalized = normalizeTagString(rawTag);
+    if (normalized.length === 0) {
+        return null;
+    }
+    const segments = normalized.split("/");
+    let childrenMap = rootChildren;
+    let keyPath = "";
+    let displayPath = "";
+    /** @type {any} */
+    let leafNode = null;
+    for (const segment of segments) {
+        const lowerSegment = segment.toLowerCase();
+        keyPath = keyPath.length > 0 ? `${keyPath}/${lowerSegment}` : lowerSegment;
+        displayPath = displayPath.length > 0 ? `${displayPath}/${segment}` : segment;
+        let node = childrenMap.get(lowerSegment);
+        if (!node) {
+            node = {
+                children: new Map(),
+                directEntityMap: new Map(),
+                directFileMap: new Map(),
+                itemKeys: new Set(),
+                key: keyPath,
+                name: segment,
+                path: displayPath,
+            };
+            childrenMap.set(lowerSegment, node);
+        }
+        node.itemKeys.add(itemKey);
+        uniqueTagKeys.add(keyPath);
+        childrenMap = node.children;
+        leafNode = node;
+    }
+    return leafNode;
 }
 
 /**
@@ -303,6 +385,15 @@ function finalizeTagChildren(childrenMap, sortBy, needle) {
                 ? titleDiff
                 : KEY_COLLATOR.compare(left.relativePath, right.relativePath);
         });
+        const directFiles = [...internalNode.directFileMap.values()].sort((left, right) => {
+            const nameDiff = COLLATOR.compare(
+                left.displayName || left.fileName,
+                right.displayName || right.fileName
+            );
+            return nameDiff !== 0
+                ? nameDiff
+                : KEY_COLLATOR.compare(left.relativePath, right.relativePath);
+        });
         const tagMatchesNeedle =
             needle.length === 0 || internalNode.path.toLowerCase().includes(needle);
         const childNeedle = tagMatchesNeedle ? "" : needle;
@@ -314,24 +405,33 @@ function finalizeTagChildren(childrenMap, sortBy, needle) {
                       (entity.titlePlain || "").toLowerCase().includes(needle) ||
                       (entity.relativePath || "").toLowerCase().includes(needle)
               );
+        const visibleFiles = tagMatchesNeedle
+            ? directFiles
+            : directFiles.filter(
+                  (file) =>
+                      (file.displayName || "").toLowerCase().includes(needle) ||
+                      (file.relativePath || "").toLowerCase().includes(needle)
+              );
 
         if (
             needle.length > 0 &&
             !tagMatchesNeedle &&
             finalizedChildren.length === 0 &&
-            visibleEntities.length === 0
+            visibleEntities.length === 0 &&
+            visibleFiles.length === 0
         ) {
             continue;
         }
 
         const totalEntityCount =
             needle.length === 0 || tagMatchesNeedle
-                ? internalNode.entityIds.size
-                : countVisibleEntities(visibleEntities, finalizedChildren);
+                ? internalNode.itemKeys.size
+                : countVisibleItems(visibleEntities, visibleFiles, finalizedChildren);
 
         result.push({
             children: finalizedChildren,
             directEntities: visibleEntities,
+            directFiles: visibleFiles,
             key: internalNode.key,
             name: internalNode.name,
             path: internalNode.path,
@@ -342,11 +442,14 @@ function finalizeTagChildren(childrenMap, sortBy, needle) {
     return result;
 }
 
-function countVisibleEntities(directEntities, children) {
+function countVisibleItems(directEntities, directFiles, children) {
     /** @type {Set<string>} */
-    const ids = new Set();
+    const keys = new Set();
     for (const entity of directEntities) {
-        ids.add(entity.id);
+        keys.add(`e:${entity.id}`);
+    }
+    for (const file of directFiles) {
+        keys.add(`f:${file.relativePath}`);
     }
     const stack = [...children];
     while (stack.length > 0) {
@@ -355,11 +458,14 @@ function countVisibleEntities(directEntities, children) {
             continue;
         }
         for (const entity of node.directEntities) {
-            ids.add(entity.id);
+            keys.add(`e:${entity.id}`);
+        }
+        for (const file of node.directFiles ?? []) {
+            keys.add(`f:${file.relativePath}`);
         }
         for (const child of node.children) {
             stack.push(child);
         }
     }
-    return ids.size;
+    return keys.size;
 }

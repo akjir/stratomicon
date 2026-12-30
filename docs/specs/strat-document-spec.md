@@ -1,6 +1,6 @@
 # Stratomicon Document and Template Entity Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (delivered by mandatory Core plugin `app-docs` on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), and [STRAT-PLUGIN](strat-plugin-spec.md); wire headers `doc_spec 0.1.0` and `template_spec 0.1.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directives:** `document`, `template`
@@ -95,7 +95,7 @@ A conforming `document` `.nom` file is a valid `NOM 1.0.0` file whose root Entit
 | :--- | :--- | :--- | :--- |
 | `doc_spec` | `1..=1` (Required) | 1 `BareWord` (`enum`) | MUST equal exact `0.1.0`. |
 | `template` | `0..=1` (Optional) | 1 `BareWord` (`entity_id`) | 10-char Base62 `<entity_id>` referencing the `template` Entity used to instantiate this document. Omit when created blank. |
-| `tags` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Each tag MUST be `1..=64` Unicode scalars. Omit the `tags` statement completely when the document has zero tags (`NOM-GRAM-001`). |
+| `tags` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Each tag MUST be `1..=256` UTF-8 bytes (supporting hierarchical `#tag/subtag` paths up to depth `32`, unified with XMP image tags; additive widening from `64` preserves full backward compatibility). Omit the `tags` statement completely when the document has zero tags (`NOM-GRAM-001`). |
 | `aliases` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Documents only (`template` omits `aliases`, never copied during `STRAT-DOC-008` template instantiation). Each alias MUST contain `1..=128` Unicode scalars (bounded to `<= 512` UTF-8 bytes, staying below `MAX_INDEXED_VALUE_BYTES = 1_024` without truncation). Omit completely when empty (`NOM-GRAM-001`). |
 
 **Normative `aliases` Authoring, Indexing, and Lookup Rules:**
@@ -122,7 +122,7 @@ A conforming `template` `.nom` file is a valid `NOM 1.0.0` file whose root Entit
 | `template_spec` | `1..=1` (Required) | 1 `BareWord` (`enum`) | MUST equal exact `0.1.0`. |
 | `target_entity` | `0..=1` (Optional) | 1 `BareWord` (`ident`, `1..=64` bytes) | Target root Entity directive instantiated from this template (effective default `document`). |
 | `description` | `0..=1` (Optional) | 1 `QuotedString` (`1..=512` scalars) | Concise plain-text template summary for template pickers and MCP consumers. |
-| `tags` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Starter tags (`1..=64` scalars each) copied to instantiated entities. Omit when empty. |
+| `tags` | `0..=1` (Optional) | `1..=64` `QuotedString`s (`arg rest`) | Starter tags (`1..=256` UTF-8 bytes each, up to depth `32`) copied to instantiated entities. Omit when empty. |
 | `default_folder` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 1 256`) | Optional vault-relative destination folder prefix (for example `"tasks"` or `"journal/{{year}}/{{month}}"`). Expanded values MUST normalize to safe vault-relative segments (rejecting `.`, `..`, NUL, controls, `BiDi`, and forbidden OS filename characters). Omit when empty. |
 | `title_pattern` | `0..=1` (Optional) | 1 `QuotedString` (`string`, `length 1 200`) | Optional starter filename-stem pattern (for example `"{{date}}"` or `"{{date}} - {{prompt:Topic}}"`), expanded before cross-platform filename validation. Omit when empty. |
 
@@ -291,7 +291,7 @@ Client-side template instantiation and template application expand `{{...}}` tok
    - Expansion applies to `QuotedString` arguments across cloned Top-Level Blocks, recursive Nested Sub-Blocks (up to depth `8`), and starter `tags`.
    - Verbatim `code` blocks (`block.directive == "code"`, all fields including `language` and `body`) MUST NOT expand `{{...}}` placeholders or extract `{{prompt:...}}` variables, preserving `STRAT-DOC-005` verbatim snippet semantics.
    - Authoring UIs MAY offer an optional toggle (enabled by default) to disable placeholder expansion when applying a template to an existing entity.
-   - Expanded strings MUST satisfy Layer 1 lexical safety (`NOM-LEX-001`, `NOM-VAL-002` `MAX_TOKEN_BYTES`) before persistence; expanded tags exceeding `64` scalars or becoming empty are omitted cleanly.
+   - Expanded strings MUST satisfy Layer 1 lexical safety (`NOM-LEX-001`, `NOM-VAL-002` `MAX_TOKEN_BYTES`) before persistence; expanded tags exceeding `256` scalars or becoming empty are omitted cleanly.
 
 #### Applying a Template to an Existing Entity and Stub Hydration ([ADR-0003](../decisions/0003-forward-link-workflow.md))
 
@@ -457,7 +457,7 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 type string
                 min_args 1
                 max_args 64
-                length 1 64
+                length 1 256
             }
         }
         field aliases {
@@ -518,7 +518,7 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 type string
                 min_args 1
                 max_args 64
-                length 1 64
+                length 1 256
             }
         }
         field default-folder {

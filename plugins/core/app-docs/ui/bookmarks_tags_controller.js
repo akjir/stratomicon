@@ -68,6 +68,10 @@ export function createBookmarksTagsController(runtime, controllers) {
     let bookmarkMutationSeq = 0;
     let bookmarkSaveTail = Promise.resolve();
     let inFlightLocalWrites = 0;
+    let vaultFileTagsLoadSeq = 0;
+    let vaultFileTagsInFlight = 0;
+    /** @type {Map<string, VaultFileTagSummary | null>} */
+    const inFlightTagOverrides = new Map();
     /** @type {import("./bookmarks_model.js").BookmarkTreeRoot | null} */
     let cachedBookmarkTree = null;
     /** @type {import("./bookmarks_model.js").BookmarksStore | null} */
@@ -284,15 +288,86 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
     };
 
+    const loadVaultFileTags = async () => {
+        const { filesApi, state } = runtime;
+        if (typeof filesApi?.listVaultFileTags !== "function") {
+            return;
+        }
+        const capturedGeneration = state.vaultGeneration;
+        vaultFileTagsLoadSeq += 1;
+        const capturedLoadSeq = vaultFileTagsLoadSeq;
+        if (vaultFileTagsInFlight === 0) {
+            inFlightTagOverrides.clear();
+        }
+        vaultFileTagsInFlight += 1;
+        try {
+            const listed = await filesApi.listVaultFileTags({});
+            if (
+                runtime.disposed ||
+                state.vaultGeneration !== capturedGeneration ||
+                capturedLoadSeq !== vaultFileTagsLoadSeq
+            ) {
+                return;
+            }
+            /** @type {Map<string, VaultFileTagSummary>} */
+            const mergedByPath = new Map();
+            for (const entry of Array.isArray(listed?.files) ? listed.files : []) {
+                const normalized = normalizeVaultRelativePath(entry?.relativePath);
+                if (normalized.length > 0 && Array.isArray(entry?.tags) && entry.tags.length > 0) {
+                    mergedByPath.set(normalized, {
+                        relativePath: normalized,
+                        sidecarPath:
+                            typeof entry.sidecarPath === "string" && entry.sidecarPath.length > 0
+                                ? entry.sidecarPath
+                                : null,
+                        source: entry.source,
+                        tags: entry.tags,
+                    });
+                }
+            }
+            for (const [overridePath, overrideValue] of inFlightTagOverrides.entries()) {
+                if (overrideValue === null || overrideValue.tags.length === 0) {
+                    mergedByPath.delete(overridePath);
+                } else {
+                    mergedByPath.set(overridePath, overrideValue);
+                }
+            }
+            state.vaultFileTags = [...mergedByPath.values()];
+            state.tagsVersion = (state.tagsVersion ?? 0) + 1;
+            renderTagsDrawers();
+        } catch {
+            // Preserve existing tag tree when optional vault-file tag listing fails transiently.
+        } finally {
+            vaultFileTagsInFlight = Math.max(0, vaultFileTagsInFlight - 1);
+            if (vaultFileTagsInFlight === 0) {
+                inFlightTagOverrides.clear();
+            }
+        }
+    };
+
+    const recordVaultFileTagsOverride = (relativePath, summary) => {
+        if (vaultFileTagsInFlight === 0) {
+            return;
+        }
+        const normalized = normalizeVaultRelativePath(relativePath);
+        if (normalized.length === 0) {
+            return;
+        }
+        inFlightTagOverrides.set(normalized, summary);
+    };
+
     const resetForVaultClose = () => {
         closeBookmarkDialog();
         runtime.state.bookmarks = createEmptyBookmarksStore();
+        runtime.state.vaultFileTags = [];
         runtime.state.collapsedBookmarkGroups.clear();
         runtime.state.collapsedTagKeys.clear();
         runtime.state.bookmarksCatalogVersion = (runtime.state.bookmarksCatalogVersion ?? 0) + 1;
         runtime.state.tagsVersion = (runtime.state.tagsVersion ?? 0) + 1;
         cachedBookmarkTree = null;
         bookmarkMutationSeq += 1;
+        vaultFileTagsLoadSeq += 1;
+        inFlightTagOverrides.clear();
         for (const pane of runtime.getVisiblePanes()) {
             pane.bookmarksFilter = "";
             pane.tagsFilter = "";
@@ -423,6 +498,7 @@ export function createBookmarksTagsController(runtime, controllers) {
                     tree = buildHierarchicalTagTree(state.allEntities, {
                         filterQuery: trimmedFilter,
                         sortBy,
+                        taggedFiles: state.vaultFileTags,
                     });
                     filteredTagCache.set(pane, {
                         baseTree: unfilteredTree,
@@ -443,6 +519,10 @@ export function createBookmarksTagsController(runtime, controllers) {
                 tree,
                 {
                     activeEntityId: pane.activeDetail?.file.entity.id ?? null,
+                    activeVaultFilePath:
+                        pane.activeVaultFile?.relativePath ??
+                        pane.activeInvalidNom?.relativePath ??
+                        null,
                     collapsedTags: state.collapsedTagKeys,
                     createIcon: shell.createIcon,
                     filterQuery,
@@ -454,6 +534,12 @@ export function createBookmarksTagsController(runtime, controllers) {
                     },
                     onSelectEntity: (entityId, openInNewWindow) => {
                         void controllers.navigation.openEntityById(entityId, null, {
+                            inNewWindow: openInNewWindow,
+                            paneId: pane.paneId,
+                        });
+                    },
+                    onSelectVaultFile: (relativePath, openInNewWindow) => {
+                        void controllers.navigation.openVaultFileByPath(relativePath, {
                             inNewWindow: openInNewWindow,
                             paneId: pane.paneId,
                         });
@@ -1007,6 +1093,7 @@ export function createBookmarksTagsController(runtime, controllers) {
         handleFolderRenamed,
         isTargetBookmarked,
         loadBookmarksFromConfig,
+        loadVaultFileTags,
         openBookmarkDialog,
         openBookmarkDialogForActiveView,
         openBookmarkTarget,
@@ -1016,6 +1103,7 @@ export function createBookmarksTagsController(runtime, controllers) {
         promptCreateSubgroup,
         promptDeleteGroup,
         promptRenameGroup,
+        recordVaultFileTagsOverride,
         removeBookmark,
         renderBookmarksDrawers,
         renderTagsDrawers,

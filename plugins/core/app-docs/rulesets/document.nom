@@ -40,7 +40,7 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 type string
                 min_args 1
                 max_args 64
-                length 1 64
+                length 1 256
             }
         }
         field aliases {
@@ -101,7 +101,7 @@ ruleset 4dOcRmRs01 2026-12-27T00:00:00Z {
                 type string
                 min_args 1
                 max_args 64
-                length 1 64
+                length 1 256
             }
         }
         field default-folder {

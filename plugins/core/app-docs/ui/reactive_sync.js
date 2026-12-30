@@ -123,6 +123,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     state.pendingDefaultOpen = false;
     state.isCommittingRename = false;
     state.allEntities = Array.isArray(snapshot.entities) ? snapshot.entities : [];
+    state.vaultFileTags = [];
     state.vaultFiles = Array.isArray(snapshot.files) ? snapshot.files : [];
     state.vaultFolders = Array.isArray(snapshot.folders) ? snapshot.folders : [];
     state.syncConflictCount = 0;
@@ -154,6 +155,7 @@ async function applyVaultSnapshot(runtime, controllers, snapshot) {
     controllers.explorer.rebuildLookupAndSelectors();
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshHistoryConfig?.();
+    void controllers.bookmarksTags?.loadVaultFileTags?.();
     await controllers.bookmarksTags?.loadBookmarksFromConfig?.();
     if (runtime.disposed || state.vaultGeneration !== expectedGeneration) {
         return;

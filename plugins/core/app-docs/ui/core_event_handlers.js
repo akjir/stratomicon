@@ -16,6 +16,7 @@ import {
     applyFolderRenamedCatalogDelta,
     applyVaultFileChangedCatalogDelta,
     applyVaultFileMovedCatalogDelta,
+    applyVaultFileTagsUpdatedCatalogDelta,
     commitCatalogDeltaUi,
 } from "./catalog_store.js";
 import { clearCutDimmingState } from "./clipboard_actions.js";
@@ -187,6 +188,9 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
         shell.on("core:file:moved", (envelope) => {
             handleCoreFileMoved(runtime, controllers, envelope);
         }),
+        shell.on("core:file-tags:updated", (envelope) => {
+            handleCoreFileTagsUpdated(runtime, controllers, envelope);
+        }),
         shell.on("core:index:health_changed", (envelope) => {
             handleCoreIndexHealthChanged(runtime, controllers, envelope);
         }),
@@ -267,6 +271,7 @@ export function resetWorkspaceForVaultClose(runtime, controllers) {
     state.isCommittingRename = false;
     state.activeSchema = null;
     state.allEntities = [];
+    state.vaultFileTags = [];
     state.vaultFiles = [];
     state.vaultFolders = [];
     state.syncConflictCount = 0;
@@ -727,6 +732,7 @@ function handleCoreFileDeleted(runtime, controllers, relativePath) {
     if (normalizedPath.length === 0) {
         return;
     }
+    controllers.bookmarksTags?.recordVaultFileTagsOverride?.(normalizedPath, null);
     clearDeletedVaultFileFromPanes(runtime, controllers, normalizedPath);
     const removed = removeVaultFileFromWorkspace(runtime.state.workspace, normalizedPath);
     if (removed.removedAny || removed.touchedPanes.length > 0) {
@@ -763,6 +769,18 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
     let matchedFile = false;
     let matchedInvalidNom = false;
     if (typeof oldRelativePath === "string" && typeof newRelativePath === "string") {
+        const normalizedOld = normalizeVaultRelativePath(oldRelativePath);
+        const normalizedNew = normalizeVaultRelativePath(newRelativePath);
+        if (normalizedOld.length > 0 && normalizedNew.length > 0 && normalizedOld !== normalizedNew) {
+            const movedEntry =
+                (runtime.state.vaultFileTags ?? []).find(
+                    (entry) => normalizeVaultRelativePath(entry?.relativePath) === normalizedNew
+                ) ?? null;
+            controllers.bookmarksTags?.recordVaultFileTagsOverride?.(normalizedOld, null);
+            if (movedEntry !== null) {
+                controllers.bookmarksTags?.recordVaultFileTagsOverride?.(normalizedNew, movedEntry);
+            }
+        }
         controllers.bookmarksTags?.handleFileMoved?.(oldRelativePath, newRelativePath);
         const viewsChanged = updateVaultFilePathInWorkspace(
             state.workspace,
@@ -824,6 +842,42 @@ function handleCoreFileMoved(runtime, controllers, envelope) {
         refreshActiveEntity: matchedInvalidNom && !isOwnUiMove,
         refreshActiveFile: matchedFile && !isOwnUiMove,
     });
+}
+
+/**
+ * Handles a `core:file-tags:updated` envelope by updating `state.vaultFileTags` incrementally
+ * and re-rendering mounted Tags drawers without touching the file tree.
+ * @param {AppBaseRuntime} runtime Shared workspace runtime.
+ * @param {AppBaseControllers} controllers Cross-controller registry.
+ * @param {CoreEventEnvelope | null | undefined} envelope Core event envelope.
+ */
+function handleCoreFileTagsUpdated(runtime, controllers, envelope) {
+    const event = envelope?.event ?? null;
+    const relativePath = normalizeVaultRelativePath(event?.relativePath);
+    if (relativePath.length > 0) {
+        const nextTags = Array.isArray(event?.tags)
+            ? event.tags.filter((tag) => typeof tag === "string" && tag.length > 0)
+            : [];
+        const nextSource =
+            event?.source === "sidecar" || event?.source === "embedded" ? event.source : "none";
+        const nextSidecarPath =
+            typeof event?.sidecarPath === "string" && event.sidecarPath.length > 0
+                ? event.sidecarPath
+                : null;
+        controllers.bookmarksTags?.recordVaultFileTagsOverride?.(
+            relativePath,
+            nextTags.length > 0
+                ? {
+                      relativePath,
+                      sidecarPath: nextSidecarPath,
+                      source: nextSource,
+                      tags: nextTags,
+                  }
+                : null
+        );
+    }
+    const delta = applyVaultFileTagsUpdatedCatalogDelta(runtime.state, event);
+    commitCatalogDeltaUi(runtime, controllers, delta);
 }
 
 /**
@@ -1082,6 +1136,7 @@ function handleCoreResyncEvent(runtime, controllers, envelope) {
     void controllers.save.refreshEditorConfig();
     void controllers.save.refreshActiveSchema();
     void controllers.bookmarksTags?.loadBookmarksFromConfig?.({ ignoreWhileSaving: true });
+    void controllers.bookmarksTags?.loadVaultFileTags?.();
     controllers.conflict?.syncIndicators?.();
     if (envelope?.catalogAlreadyHydrated) {
         return;

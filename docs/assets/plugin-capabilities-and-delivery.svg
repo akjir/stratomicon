@@ -300,7 +300,7 @@
     <text x="12" y="188" class="mono">create/save/move/deleteEntity, RawNom</text>
     <text x="12" y="203" class="mono">append/insert/update/move/deleteBlock</text>
     <text x="12" y="218" class="mono">set/removeEntityField, ChangeGroups</text>
-    <text x="12" y="233" class="mono">files.* (copy/create/move/delete/rename)</text>
+    <text x="12" y="233" class="mono">files.* (CRUD + *VaultFileTags)</text>
     <text x="12" y="244" class="label-muted">sync:rules -&gt; getSyncRulesFor(path)</text>
   </g>
 
@@ -364,7 +364,7 @@
     <text x="12" y="120" class="mono">shell:command-run / slot:activate|action</text>
     <text x="12" y="139" class="label-md">Permission-Filtered Events:</text>
     <text x="12" y="154" class="mono">core:vault:* / core:index:* / core:resync</text>
-    <text x="12" y="169" class="mono">file:read -&gt; core:entity|folder|file:*</text>
+    <text x="12" y="169" class="mono">file:read -&gt; entity|folder|file|tags:*</text>
     <text x="12" y="184" class="mono">settings:read -&gt; core:settings:changed</text>
     <text x="12" y="198" class="mono">sys_fs/dev -&gt; fs|dev:changed, job-progress</text>
     <text x="12" y="216" class="label-md">Sandboxed Compute (wasm:execute):</text>
