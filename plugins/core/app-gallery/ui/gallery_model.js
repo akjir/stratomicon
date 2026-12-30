@@ -61,6 +61,8 @@ export const EXTENSION_BY_IMAGE_MIME = Object.freeze({
 export const DEFAULT_GALLERY_PREFERENCES = Object.freeze({
     galleryGridSize: "medium",
     importFolder: "assets/images",
+    showCardInfo: true,
+    showToolbar: true,
 });
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -81,6 +83,8 @@ const WINDOWS_RESERVED_NAME_PATTERN = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
  * @typedef {{
  *   galleryGridSize: "small" | "medium" | "large",
  *   importFolder: string,
+ *   showCardInfo: boolean,
+ *   showToolbar: boolean,
  * }} GalleryPreferences
  */
 
@@ -543,6 +547,8 @@ export function normalizeGalleryPreferences(rawSection) {
     );
     const rawGridSize = source.gallery_grid_size ?? source.galleryGridSize;
     const rawImportFolder = source.import_folder ?? source.importFolder;
+    const rawShowCardInfo = source.show_card_info ?? source.showCardInfo;
+    const rawShowToolbar = source.show_toolbar ?? source.showToolbar;
 
     const galleryGridSize = GALLERY_GRID_SIZES.includes(/** @type {any} */ (rawGridSize))
         ? /** @type {GalleryPreferences["galleryGridSize"]} */ (rawGridSize)
@@ -551,10 +557,20 @@ export function normalizeGalleryPreferences(rawSection) {
         rawImportFolder,
         DEFAULT_GALLERY_PREFERENCES.importFolder
     );
+    const showCardInfo =
+        typeof rawShowCardInfo === "boolean"
+            ? rawShowCardInfo
+            : DEFAULT_GALLERY_PREFERENCES.showCardInfo;
+    const showToolbar =
+        typeof rawShowToolbar === "boolean"
+            ? rawShowToolbar
+            : DEFAULT_GALLERY_PREFERENCES.showToolbar;
 
     return {
         galleryGridSize,
         importFolder,
+        showCardInfo,
+        showToolbar,
     };
 }
 

@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Settings -> Gallery` view controller persisting device-local `gallery_grid_size` and
- * vault-synced `import_folder` preferences via `context.settings`.
+ * Safe-DOM `Settings -> Gallery` view controller persisting device-local `gallery_grid_size`,
+ * `show_card_info`, and `show_toolbar`, and vault-synced `import_folder` preferences via
+ * `context.settings`.
  */
 
 import {
@@ -32,13 +33,21 @@ const SCOPE_BADGE_LABELS = Object.freeze({
  *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   onInvalidInput?: (message: string) => void,
  *   onOpenGallery: () => void,
- *   onUpdatePreference: (key: string, value: string, message: string) => Promise<void>,
+ *   onUpdatePreference: (key: string, value: boolean | string, message: string) => Promise<void>,
  *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
 export function createGallerySettingsController(options) {
-    /** @type {{ gridSizeSelect: HTMLSelectElement, importFolderInput: HTMLInputElement, openButton: HTMLButtonElement } | null} */
+    /**
+     * @type {{
+     *   gridSizeSelect: HTMLSelectElement,
+     *   importFolderInput: HTMLInputElement,
+     *   openButton: HTMLButtonElement,
+     *   showCardInfoCheckbox: HTMLInputElement,
+     *   showToolbarCheckbox: HTMLInputElement,
+     * } | null}
+     */
     let activeElements = null;
 
     const syncTarget = (targetElements) => {
@@ -50,6 +59,8 @@ export function createGallerySettingsController(options) {
         if (targetElements.importFolderInput.value !== preferences.importFolder) {
             targetElements.importFolderInput.value = preferences.importFolder;
         }
+        targetElements.showCardInfoCheckbox.checked = preferences.showCardInfo;
+        targetElements.showToolbarCheckbox.checked = preferences.showToolbar;
     };
 
     const sync = () => {
@@ -69,6 +80,22 @@ export function createGallerySettingsController(options) {
             scopeBucket: "device",
             title: "Gallery grid size",
         });
+        const cardInfoRow = buildCheckboxRow(documentObject, {
+            checkboxId: "settings-gallery-show-card-info",
+            checkboxLabel: "Show filename, format, and size on cards",
+            description:
+                "Turn off for a compact photo-only grid while keeping full metadata in the Details drawer.",
+            scopeBucket: "device",
+            title: "Show image info on cards",
+        });
+        const toolbarRow = buildCheckboxRow(documentObject, {
+            checkboxId: "settings-gallery-show-toolbar",
+            checkboxLabel: "Show toolbar and count controls",
+            description:
+                "Display the top bar with import, thumbnail size, sort, refresh, and image count controls.",
+            scopeBucket: "device",
+            title: "Show gallery toolbar",
+        });
         const importRow = buildTextRow(documentObject, {
             description:
                 "Default vault folder for pasted or imported images when no folder is selected. Leave empty for vault root.",
@@ -79,13 +106,15 @@ export function createGallerySettingsController(options) {
         });
         const actionRow = buildFooterRow(documentObject);
 
-        root.append(gridSizeRow.row, importRow.row, actionRow.row);
+        root.append(gridSizeRow.row, cardInfoRow.row, toolbarRow.row, importRow.row, actionRow.row);
         container.replaceChildren(root);
 
         const mountedElements = {
             gridSizeSelect: gridSizeRow.select,
             importFolderInput: importRow.input,
             openButton: actionRow.openButton,
+            showCardInfoCheckbox: cardInfoRow.checkbox,
+            showToolbarCheckbox: toolbarRow.checkbox,
         };
         activeElements = mountedElements;
         scope.add(() => {
@@ -99,6 +128,20 @@ export function createGallerySettingsController(options) {
                 "gallery_grid_size",
                 mountedElements.gridSizeSelect.value,
                 "Updated gallery grid size."
+            );
+        });
+        scope.on(mountedElements.showCardInfoCheckbox, "change", () => {
+            void options.onUpdatePreference(
+                "show_card_info",
+                Boolean(mountedElements.showCardInfoCheckbox.checked),
+                "Updated gallery card info display."
+            );
+        });
+        scope.on(mountedElements.showToolbarCheckbox, "change", () => {
+            void options.onUpdatePreference(
+                "show_toolbar",
+                Boolean(mountedElements.showToolbarCheckbox.checked),
+                "Updated gallery toolbar display."
             );
         });
         scope.on(mountedElements.importFolderInput, "change", () => {
@@ -127,6 +170,35 @@ export function createGallerySettingsController(options) {
     };
 
     return { mount, sync };
+}
+
+/**
+ * Builds one checkbox preference row inside `Settings -> Gallery`.
+ * @param {Document} documentObject DOM factory.
+ * @param {{ checkboxId: string, checkboxLabel: string, description: string, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
+ * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
+ */
+function buildCheckboxRow(documentObject, descriptor) {
+    const row = buildSettingsRowShell(
+        documentObject,
+        descriptor.title,
+        descriptor.description,
+        descriptor.scopeBucket ?? null
+    );
+    const control = documentObject.createElement("label");
+    control.className = "settings-checkbox-toggle";
+    control.setAttribute("for", descriptor.checkboxId);
+
+    const checkbox = documentObject.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.id = descriptor.checkboxId;
+
+    const labelText = documentObject.createElement("span");
+    labelText.textContent = descriptor.checkboxLabel;
+
+    control.append(checkbox, labelText);
+    row.appendChild(control);
+    return { checkbox, row };
 }
 
 /**

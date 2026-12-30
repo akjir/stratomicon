@@ -52,6 +52,8 @@ export async function activate(context) {
     const shell = context.shell;
 
     const scope = createPluginScope(context.ui, context.signal ?? null);
+    /** @type {Map<string, { generation: number, value: boolean | string }>} */
+    const inFlightPreferencesByKey = new Map();
     let preferencesGeneration = 0;
     /** @type {import("./gallery_model.js").GalleryPreferences} */
     let preferences = { ...DEFAULT_GALLERY_PREFERENCES };
@@ -60,6 +62,101 @@ export async function activate(context) {
     scope.add(() => {
         activeActivationCount = Math.max(0, activeActivationCount - 1);
     });
+
+    /**
+     * Merges a normalized settings snapshot with any newer in-flight local preference writes so
+     * concurrent multi-key saves and `settings.watch` echoes never clobber pending GUI toggles.
+     * @param {Record<string, unknown> | import("./gallery_model.js").GalleryPreferences | null | undefined} rawSection Base section snapshot.
+     * @returns {import("./gallery_model.js").GalleryPreferences}
+     */
+    const mergeWithInFlightPreferences = (rawSection) => {
+        const merged = { ...normalizeGalleryPreferences(rawSection) };
+        const pendingGridSize = inFlightPreferencesByKey.get("gallery_grid_size");
+        if (pendingGridSize !== undefined) {
+            merged.galleryGridSize = normalizeGalleryPreferences({
+                gallery_grid_size: pendingGridSize.value,
+            }).galleryGridSize;
+        }
+        const pendingImportFolder = inFlightPreferencesByKey.get("import_folder");
+        if (pendingImportFolder !== undefined) {
+            merged.importFolder = normalizeGalleryPreferences({
+                import_folder: pendingImportFolder.value,
+            }).importFolder;
+        }
+        const pendingShowCardInfo = inFlightPreferencesByKey.get("show_card_info");
+        if (pendingShowCardInfo !== undefined && typeof pendingShowCardInfo.value === "boolean") {
+            merged.showCardInfo = pendingShowCardInfo.value;
+        }
+        const pendingShowToolbar = inFlightPreferencesByKey.get("show_toolbar");
+        if (pendingShowToolbar !== undefined && typeof pendingShowToolbar.value === "boolean") {
+            merged.showToolbar = pendingShowToolbar.value;
+        }
+        return merged;
+    };
+
+    /**
+     * Persists one `app-gallery` setting with per-key generation ordering (`import_folder` targets
+     * `vault_shared` when a vault is open; display options stay in `device`).
+     * @param {string} key Canonical snake_case setting key.
+     * @param {boolean | string} value Validated scalar value.
+     * @param {string | null} [successMessage] Optional toast message (omitted for silent GUI toggles).
+     */
+    const updatePreference = async (key, value, successMessage = null) => {
+        if (!scope.isAlive() || typeof context.settings?.set !== "function") {
+            return;
+        }
+        preferencesGeneration += 1;
+        const requestGeneration = preferencesGeneration;
+        inFlightPreferencesByKey.set(key, { generation: requestGeneration, value });
+        const bucket =
+            key === "import_folder"
+                ? typeof shell.getVaultSnapshot === "function" && shell.getVaultSnapshot() === null
+                    ? "device"
+                    : "vault_shared"
+                : "device";
+        try {
+            const snapshot = await context.settings.set(key, value, {
+                bucket,
+            });
+            const activeEntry = inFlightPreferencesByKey.get(key);
+            if (!scope.isAlive() || activeEntry?.generation !== requestGeneration) {
+                return;
+            }
+            inFlightPreferencesByKey.delete(key);
+            const updatedEntries =
+                snapshot && typeof snapshot === "object"
+                    ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                    : null;
+            const baseSection =
+                updatedEntries && typeof updatedEntries === "object"
+                    ? /** @type {Record<string, unknown>} */ (updatedEntries)
+                    : { ...preferences, [key]: value };
+            preferences = mergeWithInFlightPreferences(baseSection);
+            workspaceController.applyPreferences(preferences);
+            settingsController.sync();
+            if (typeof successMessage === "string" && successMessage.length > 0) {
+                shell.notify(successMessage, "success");
+            }
+        } catch (error) {
+            if (inFlightPreferencesByKey.get(key)?.generation === requestGeneration) {
+                inFlightPreferencesByKey.delete(key);
+            }
+            if (scope.isAlive()) {
+                const reason =
+                    typeof error?.message === "string" && error.message.length > 0
+                        ? error.message
+                        : "Could not save gallery preference.";
+                void context.log?.warn?.("gallery.preference_save_failed", {
+                    key,
+                    reason,
+                });
+                settingsController.sync();
+                if (typeof successMessage === "string" && successMessage.length > 0) {
+                    shell.notify(reason, "error");
+                }
+            }
+        }
+    };
 
     const workspaceController = createGalleryWorkspaceController({
         context,
@@ -71,6 +168,7 @@ export async function activate(context) {
                 context.state?.markDirty();
             }
         },
+        onUpdatePreference: (key, value) => updatePreference(key, value, null),
     });
     scope.add(() => workspaceController.dispose());
 
@@ -88,60 +186,17 @@ export async function activate(context) {
                 shell.spawnWindow(APP_GALLERY_WINDOW_TYPE_ID);
             }
         },
-        onUpdatePreference: async (key, value, successMessage) => {
-            if (!scope.isAlive() || typeof context.settings?.set !== "function") {
-                return;
-            }
-            preferencesGeneration += 1;
-            const requestGeneration = preferencesGeneration;
-            const bucket =
-                key === "import_folder"
-                    ? typeof shell.getVaultSnapshot === "function" &&
-                      shell.getVaultSnapshot() === null
-                        ? "device"
-                        : "vault_shared"
-                    : "device";
-            try {
-                const snapshot = await context.settings.set(key, value, {
-                    bucket,
-                });
-                if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
-                    return;
-                }
-                const updatedEntries =
-                    snapshot && typeof snapshot === "object"
-                        ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
-                        : null;
-                if (updatedEntries && typeof updatedEntries === "object") {
-                    preferences = normalizeGalleryPreferences(
-                        /** @type {Record<string, unknown>} */ (updatedEntries)
-                    );
-                } else {
-                    preferences = normalizeGalleryPreferences({
-                        ...preferences,
-                        [key]: value,
-                    });
-                }
-                workspaceController.applyPreferences(preferences);
-                settingsController.sync();
-                shell.notify(successMessage, "success");
-            } catch (error) {
-                if (scope.isAlive()) {
-                    const reason =
-                        typeof error?.message === "string" && error.message.length > 0
-                            ? error.message
-                            : "Could not save gallery preference.";
-                    void context.log?.warn?.("gallery.preference_save_failed", {
-                        key,
-                        reason,
-                    });
-                    settingsController.sync();
-                    shell.notify(reason, "error");
-                }
-            }
-        },
+        onUpdatePreference: (key, value, successMessage) =>
+            updatePreference(key, value, successMessage),
         ui: context.ui ?? null,
     });
+
+    const applyPreferencesSection = (rawSection) => {
+        preferencesGeneration += 1;
+        preferences = mergeWithInFlightPreferences(rawSection);
+        workspaceController.applyPreferences(preferences);
+        settingsController.sync();
+    };
 
     const refreshPreferences = async () => {
         if (!scope.isAlive() || typeof context.settings?.get !== "function") {
@@ -153,7 +208,7 @@ export async function activate(context) {
         if (!scope.isAlive() || requestGeneration !== preferencesGeneration || loaded === null) {
             return;
         }
-        preferences = loaded;
+        preferences = mergeWithInFlightPreferences(loaded);
         workspaceController.applyPreferences(preferences);
         settingsController.sync();
     };
@@ -230,8 +285,13 @@ export async function activate(context) {
 
     if (typeof context.settings?.watch === "function") {
         scope.add(
-            context.settings.watch(() => {
-                if (scope.isAlive()) {
+            context.settings.watch((entries) => {
+                if (!scope.isAlive()) {
+                    return;
+                }
+                if (entries && typeof entries === "object") {
+                    applyPreferencesSection(entries);
+                } else {
                     void refreshPreferences();
                 }
             })

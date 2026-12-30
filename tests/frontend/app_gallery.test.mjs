@@ -417,7 +417,7 @@ function createFakeGalleryShellHarness(initialFiles) {
         const drawers = new Map();
         const externalDropHandlers = [];
         let captureClose = null;
-        const meta = { badge: null, subtitle: null, title: "" };
+        const meta = { badge: null, headerActions: [], subtitle: null, title: "" };
         return {
             api: {
                 onCaptureCloseState(callback) {
@@ -442,6 +442,9 @@ function createFakeGalleryShellHarness(initialFiles) {
                         unmount?.();
                         drawers.delete(spec.id);
                     };
+                },
+                setHeaderActions(elements) {
+                    meta.headerActions = Array.isArray(elements) ? [...elements] : [];
                 },
                 setHeaderBadge(text) {
                     meta.badge = text;
@@ -566,6 +569,39 @@ test("gallery_model hardens filename sanitization, strict Base64, chunked encodi
     assert.equal(
         normalizeGalleryPreferences({ import_folder: "../escape" }).importFolder,
         "assets/images"
+    );
+
+    const defaultPrefs = normalizeGalleryPreferences(null);
+    assert.equal(defaultPrefs.showCardInfo, true, "showCardInfo must default to true");
+    assert.equal(defaultPrefs.showToolbar, true, "showToolbar must default to true");
+
+    const snakePrefs = normalizeGalleryPreferences({
+        show_card_info: false,
+        show_toolbar: false,
+    });
+    assert.equal(snakePrefs.showCardInfo, false);
+    assert.equal(snakePrefs.showToolbar, false);
+
+    const camelPrefs = normalizeGalleryPreferences({
+        showCardInfo: false,
+        showToolbar: false,
+    });
+    assert.equal(camelPrefs.showCardInfo, false);
+    assert.equal(camelPrefs.showToolbar, false);
+
+    const malformedPrefs = normalizeGalleryPreferences({
+        show_card_info: /** @type {any} */ ("false"),
+        show_toolbar: /** @type {any} */ (0),
+    });
+    assert.equal(
+        malformedPrefs.showCardInfo,
+        true,
+        "non-boolean show_card_info must fall back to true"
+    );
+    assert.equal(
+        malformedPrefs.showToolbar,
+        true,
+        "non-boolean show_toolbar must fall back to true"
     );
 });
 
@@ -1611,7 +1647,7 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
     );
 });
 
-test("app-gallery writes import_folder to vault_shared when vault is open, device when vault is closed, keeps gallery_grid_size device-local, and renders scope badges", async (t) => {
+test("app-gallery writes import_folder to vault_shared when vault is open, device when vault is closed, keeps gallery_grid_size and display toggles device-local, and renders scope badges", async (t) => {
     const harness = createFakeGalleryShellHarness([makeImageEntry("assets/sample.png", 1024, 1000)]);
     const handle = await activateAppGallery(harness.context);
     t.after(() => {
@@ -1625,7 +1661,11 @@ test("app-gallery writes import_folder to vault_shared when vault is open, devic
 
     // Verify clean .settings-label text wrapped in .settings-label-row with sibling scope badges.
     const labelRows = settingsContainer.querySelectorAll(".settings-label-row");
-    assert.equal(labelRows.length, 2, "Gallery grid size and Default import folder must wrap labels in .settings-label-row");
+    assert.equal(
+        labelRows.length,
+        4,
+        "Gallery grid size, card info, toolbar, and Default import folder must wrap labels in .settings-label-row"
+    );
 
     const gridSizeLabel = labelRows[0].querySelector(".settings-label");
     const gridSizeBadge = labelRows[0].querySelector(".settings-scope-badge");
@@ -1633,8 +1673,20 @@ test("app-gallery writes import_folder to vault_shared when vault is open, devic
     assert.equal(gridSizeBadge?.getAttribute("data-settings-scope-badge"), "device");
     assert.equal(gridSizeBadge?.textContent, "This device");
 
-    const importFolderLabel = labelRows[1].querySelector(".settings-label");
-    const importFolderBadge = labelRows[1].querySelector(".settings-scope-badge");
+    const cardInfoLabel = labelRows[1].querySelector(".settings-label");
+    const cardInfoBadge = labelRows[1].querySelector(".settings-scope-badge");
+    assert.equal(cardInfoLabel?.textContent, "Show image info on cards");
+    assert.equal(cardInfoBadge?.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(cardInfoBadge?.textContent, "This device");
+
+    const toolbarLabel = labelRows[2].querySelector(".settings-label");
+    const toolbarBadge = labelRows[2].querySelector(".settings-scope-badge");
+    assert.equal(toolbarLabel?.textContent, "Show gallery toolbar");
+    assert.equal(toolbarBadge?.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(toolbarBadge?.textContent, "This device");
+
+    const importFolderLabel = labelRows[3].querySelector(".settings-label");
+    const importFolderBadge = labelRows[3].querySelector(".settings-scope-badge");
     assert.equal(importFolderLabel?.textContent, "Default import folder");
     assert.equal(importFolderBadge?.getAttribute("data-settings-scope-badge"), "vault_shared");
     assert.equal(importFolderBadge?.textContent, "Synced with vault");
@@ -1675,4 +1727,383 @@ test("app-gallery writes import_folder to vault_shared when vault is open, devic
         value: "media/device-default",
     });
     assert.equal(harness.deviceConfigStore.import_folder, "media/device-default");
+});
+
+test("app-gallery toggles card info and toolbar in place without thumbnail reloads, persists preferences, and syncs Settings and workspace state", async (t) => {
+    const requestedThumbnails = [];
+    const createdIcons = [];
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/sunset.jpg", 12_288, 3000),
+        makeImageEntry("assets/diagram.png", 4096, 2000),
+    ]);
+    harness.context.shell.createIcon = (name, extraClass = "") => {
+        createdIcons.push(name);
+        const iconNode = harness.doc.createElement("svg");
+        iconNode.setAttribute("data-icon", name);
+        iconNode.setAttribute("class", extraClass);
+        return iconNode;
+    };
+    const origRequest = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        requestedThumbnails.push(reqOptions.target?.relativePath ?? "");
+        return origRequest(reqOptions);
+    };
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const showCardInfoCheckbox = settingsContainer.querySelector("#settings-gallery-show-card-info");
+    const showToolbarCheckbox = settingsContainer.querySelector("#settings-gallery-show-toolbar");
+    assert.ok(showCardInfoCheckbox !== null, "Settings -> Gallery must render show-card-info checkbox");
+    assert.ok(showToolbarCheckbox !== null, "Settings -> Gallery must render show-toolbar checkbox");
+    assert.equal(showCardInfoCheckbox.checked, true);
+    assert.equal(showToolbarCheckbox.checked, true);
+
+    const windowContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountWindow = harness.getRegisteredWindowType().mount({
+        container: windowContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-clean",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountWindow());
+    await flushMicrotasks();
+
+    const root = windowContainer.querySelector(".app-gallery-root");
+    const bar = windowContainer.querySelector(".app-gallery-bar");
+    const scroll = windowContainer.querySelector(".app-gallery-scroll");
+    const grid = windowContainer.querySelector(".app-gallery-grid");
+    const firstCard = windowContainer.querySelector('[data-relative-path="assets/diagram.png"]');
+    const cardInfoButton = windowContainer.querySelector('[data-action="toggle-card-info"]');
+    const toolbarHeaderButton = winShell.meta.headerActions.find(
+        (element) => element.getAttribute?.("data-action") === "toggle-gallery-toolbar"
+    );
+
+    assert.ok(root !== null && bar !== null && scroll !== null && grid !== null);
+    assert.ok(firstCard !== null, "first gallery card must exist");
+    assert.equal(
+        firstCard.getAttribute("aria-label"),
+        "diagram.png",
+        "gallery cards must expose filename via aria-label for photo-only mode"
+    );
+    assert.ok(cardInfoButton !== null, "gallery toolbar must render toggle-card-info button");
+    assert.ok(
+        toolbarHeaderButton !== undefined,
+        "windowShell header actions must expose toggle-gallery-toolbar button"
+    );
+    assert.equal(root.getAttribute("data-show-info"), "true");
+    assert.equal(grid.getAttribute("data-show-info"), "true");
+    assert.equal(root.getAttribute("data-show-toolbar"), "true");
+    assert.equal(bar.hidden, false);
+    assert.equal(cardInfoButton.getAttribute("aria-pressed"), "true");
+    assert.equal(toolbarHeaderButton.getAttribute("aria-pressed"), "true");
+    assert.equal(
+        toolbarHeaderButton.querySelector("[data-icon]")?.getAttribute("data-icon"),
+        "eye",
+        "visible toolbar header button must render eye icon"
+    );
+    assert.equal(winShell.meta.badge, "2 images");
+
+    // Toggling card info off updates attributes in place with zero DOM rebuild, thumbnail reload, or scroll jump.
+    scroll.scrollTop = 140;
+    const thumbnailsBeforeToggle = requestedThumbnails.length;
+    const iconsBeforeCardInfoToggle = createdIcons.length;
+    cardInfoButton.click();
+    await flushMicrotasks();
+
+    assert.equal(
+        createdIcons.length,
+        iconsBeforeCardInfoToggle,
+        "toggling card info must not recreate the unchanged header toolbar icon SVG"
+    );
+
+    assert.equal(root.getAttribute("data-show-info"), "false");
+    assert.equal(grid.getAttribute("data-show-info"), "false");
+    assert.equal(cardInfoButton.getAttribute("aria-pressed"), "false");
+    assert.ok(
+        windowContainer.querySelector('[data-relative-path="assets/diagram.png"]') === firstCard,
+        "toggling card info must keep existing card DOM nodes without rebuilding the grid"
+    );
+    assert.equal(scroll.scrollTop, 140, "toggling card info must preserve scrollTop");
+    assert.equal(
+        requestedThumbnails.length,
+        thumbnailsBeforeToggle,
+        "toggling card info must not re-request thumbnails"
+    );
+    assert.equal(harness.deviceConfigStore.show_card_info, false, "card info toggle must persist in device settings");
+    assert.equal(showCardInfoCheckbox.checked, false, "Settings -> Gallery must sync with GUI toggle");
+    assert.equal(
+        harness.notifications.length,
+        0,
+        "quick GUI card-info toggle must persist silently without toast spam"
+    );
+
+    // Clicking a card in photo-only mode still selects it and populates the Details drawer.
+    firstCard.click();
+    const detailsDrawer = winShell.drawers.get("details").container;
+    assert.equal(
+        detailsDrawer.querySelector(".app-gallery-detail-title")?.textContent,
+        "diagram.png",
+        "Details drawer must still show selected image metadata when card info is hidden"
+    );
+
+    // Toggling gallery toolbar off from window header hides bar and header count badge without thumbnail reload.
+    toolbarHeaderButton.click();
+    await flushMicrotasks();
+
+    assert.equal(root.getAttribute("data-show-toolbar"), "false");
+    assert.equal(bar.hidden, true);
+    assert.equal(toolbarHeaderButton.getAttribute("aria-pressed"), "false");
+    assert.equal(
+        toolbarHeaderButton.querySelector("[data-icon]")?.getAttribute("data-icon"),
+        "eye-off",
+        "hidden toolbar header button must render eye-off icon"
+    );
+    assert.equal(winShell.meta.badge, null, "hiding gallery toolbar must clear header image-count badge");
+    assert.equal(scroll.scrollTop, 140, "toggling gallery toolbar must preserve scrollTop");
+    assert.equal(
+        requestedThumbnails.length,
+        thumbnailsBeforeToggle,
+        "toggling gallery toolbar must not re-request thumbnails"
+    );
+    assert.equal(harness.deviceConfigStore.show_toolbar, false, "toolbar toggle must persist in device settings");
+    assert.equal(showToolbarCheckbox.checked, false, "Settings -> Gallery must sync toolbar checkbox");
+
+    // Workspace state captures and restores both flags.
+    const captured = harness.getRegisteredStateProvider().capture();
+    assert.equal(captured.windows["win-gallery-clean"].showCardInfo, false);
+    assert.equal(captured.windows["win-gallery-clean"].showToolbar, false);
+
+    // Changing checkboxes in Settings -> Gallery updates the open Gallery window immediately.
+    showCardInfoCheckbox.checked = true;
+    showCardInfoCheckbox.dispatchEvent({ type: "change" });
+    showToolbarCheckbox.checked = true;
+    showToolbarCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+
+    assert.equal(harness.deviceConfigStore.show_card_info, true);
+    assert.equal(harness.deviceConfigStore.show_toolbar, true);
+    assert.equal(grid.getAttribute("data-show-info"), "true");
+    assert.equal(bar.hidden, false);
+    assert.equal(winShell.meta.badge, "2 images");
+
+    // Restoring saved state reapplies photo-only flags; resetState returns to persisted preferences.
+    harness.getRegisteredStateProvider().restore({
+        data: {
+            windows: {
+                "win-gallery-clean": {
+                    showCardInfo: false,
+                    showToolbar: false,
+                },
+            },
+        },
+        version: 1,
+    });
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "false"
+    );
+    assert.equal(windowContainer.querySelector(".app-gallery-bar")?.hidden, true);
+    assert.equal(winShell.meta.badge, null);
+
+    harness.getRegisteredStateProvider().resetToDefault();
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "true"
+    );
+    assert.equal(windowContainer.querySelector(".app-gallery-bar")?.hidden, false);
+
+    // Unmounting clears WindowShell header actions cleanly.
+    unmountWindow();
+    assert.equal(
+        winShell.meta.headerActions.length,
+        0,
+        "unmounting Gallery window must clear plugin header actions"
+    );
+    assert.ok(createdIcons.includes("eye") && createdIcons.includes("eye-off"));
+});
+
+test("app-gallery guards out-of-order and failing GUI toggle persistence cleanly", async (t) => {
+    const harness = createFakeGalleryShellHarness([makeImageEntry("assets/one.png", 1024, 1000)]);
+    /** @type {Array<{ bucket: string, key: string, reject: (err: Error) => void, resolve: (val: any) => void, value: any }>} */
+    const pendingWrites = [];
+    harness.context.settings.set = (key, value, options = {}) =>
+        new Promise((resolve, reject) => {
+            pendingWrites.push({ bucket: options?.bucket ?? "device", key, reject, resolve, value });
+        });
+    harness.context.settings.watch = (callback, options) =>
+        createPluginSettingsWatcher({
+            callback,
+            getEntries: (_scope, view) => harness.context.settings.getAll({ view }),
+            getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
+            lifecycleSignal: harness.context.signal,
+            makeError: (_code, message) => new Error(message),
+            onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
+            options,
+            plugin: { id: "app-gallery", origin: "core", permissions: ["settings:read"] },
+        });
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    const windowContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountWindow = harness.getRegisteredWindowType().mount({
+        container: windowContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-race",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountWindow());
+    await flushMicrotasks();
+
+    const cardInfoButton = windowContainer.querySelector('[data-action="toggle-card-info"]');
+    assert.ok(cardInfoButton !== null);
+
+    // Rapid double toggle: true -> false (write 0), false -> true (write 1).
+    cardInfoButton.click();
+    cardInfoButton.click();
+    assert.equal(pendingWrites.length, 2);
+    assert.equal(pendingWrites[0].value, false);
+    assert.equal(pendingWrites[1].value, true);
+
+    // Resolve newer write first, then stale older write: live grid must stay true.
+    harness.deviceConfigStore.show_card_info = true;
+    pendingWrites[1].resolve({
+        bucket: "device",
+        bucketEntries: { ...harness.deviceConfigStore, show_card_info: true },
+        effectiveEntries: { ...harness.deviceConfigStore, show_card_info: true },
+        scope: { kind: "plugin", name: "app-gallery" },
+    });
+    await flushMicrotasks();
+    pendingWrites[0].resolve({
+        bucket: "device",
+        bucketEntries: { ...harness.deviceConfigStore, show_card_info: false },
+        effectiveEntries: { ...harness.deviceConfigStore, show_card_info: false },
+        scope: { kind: "plugin", name: "app-gallery" },
+    });
+    await flushMicrotasks();
+
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "true",
+        "stale out-of-order settings.set resolution must not overwrite newer toggle state"
+    );
+
+    // Failing settings write keeps live pane toggle responsive without crashing or unhandled rejection.
+    cardInfoButton.click();
+    assert.equal(pendingWrites.length, 3);
+    pendingWrites[2].reject(new Error("Settings read-only"));
+    await flushMicrotasks();
+
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "false",
+        "failed silent settings save must keep live pane toggle state responsive"
+    );
+
+    // Concurrent multi-key toggles resolving out of order must not clobber each other,
+    // and settings.watch updates for unrelated keys must preserve in-flight toggle values.
+    const toolbarButton = winShell.meta.headerActions.find(
+        (element) => element.getAttribute?.("data-action") === "toggle-gallery-toolbar"
+    );
+    assert.ok(toolbarButton !== undefined);
+
+    // Click card info (false -> true, write 3) and toolbar (true -> false, write 4) concurrently.
+    cardInfoButton.click();
+    toolbarButton.click();
+    assert.equal(pendingWrites.length, 5);
+    assert.equal(pendingWrites[3].key, "show_card_info");
+    assert.equal(pendingWrites[3].value, true);
+    assert.equal(pendingWrites[4].key, "show_toolbar");
+    assert.equal(pendingWrites[4].value, false);
+
+    // Toolbar write resolves FIRST with stale show_card_info=false from store -> must preserve in-flight show_card_info=true!
+    const toolbarResolvedEntries = {
+        ...harness.deviceConfigStore,
+        show_card_info: false,
+        show_toolbar: false,
+    };
+    pendingWrites[4].resolve({
+        bucket: "device",
+        bucketEntries: toolbarResolvedEntries,
+        effectiveEntries: toolbarResolvedEntries,
+        scope: { kind: "plugin", name: "app-gallery" },
+    });
+    await flushMicrotasks();
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "true",
+        "finishing toolbar save must not clobber concurrent in-flight show_card_info toggle"
+    );
+    assert.equal(windowContainer.querySelector(".app-gallery-bar")?.hidden, true);
+
+    // Unrelated external settings change (gallery_grid_size=large) arrives while show_card_info save is still in flight.
+    harness.deviceConfigStore.gallery_grid_size = "large";
+    harness.deviceConfigStore.show_card_info = false;
+    harness.deviceConfigStore.show_toolbar = false;
+    harness.emitShellEvent("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["gallery_grid_size"],
+            scope: { kind: "plugin", name: "app-gallery" },
+            type: "settings_changed",
+        },
+        seq: 1,
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-grid-size"),
+        "large",
+        "external settings change for unrelated key must still apply while another key is saving"
+    );
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "true",
+        "external settings change must preserve in-flight show_card_info value"
+    );
+
+    // Now finish show_card_info write.
+    harness.deviceConfigStore.show_card_info = true;
+    const cardInfoResolvedEntries = { ...harness.deviceConfigStore };
+    pendingWrites[3].resolve({
+        bucket: "device",
+        bucketEntries: cardInfoResolvedEntries,
+        effectiveEntries: cardInfoResolvedEntries,
+        scope: { kind: "plugin", name: "app-gallery" },
+    });
+    await flushMicrotasks();
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-grid")?.getAttribute("data-show-info"),
+        "true"
+    );
+
+    // Empty vault still toggles toolbar cleanly without throwing when gridElement is null.
+    harness.vaultFiles.length = 0;
+    harness.emitShellEvent("core:vault:closed", {
+        event: { type: "vault_closed" },
+        seq: 2,
+        vaultEpoch: 2,
+    });
+    await flushMicrotasks();
+    toolbarButton.click();
+    assert.equal(
+        windowContainer.querySelector(".app-gallery-root")?.getAttribute("data-show-toolbar"),
+        "true"
+    );
+    assert.equal(windowContainer.querySelector(".app-gallery-bar")?.hidden, false);
 });

@@ -27,6 +27,7 @@ import {
     getImageFormatBadge,
     isEditableEventTarget,
     isImageRelativePath,
+    normalizeGalleryPreferences,
     splitStemExtension,
 } from "./gallery_model.js";
 import {
@@ -50,6 +51,8 @@ const SORT_LABELS = Object.freeze([
  *   activeCardElement: HTMLElement | null,
  *   activeFolder: string | null,
  *   activeFormat: string | null,
+ *   barElement: HTMLDivElement | null,
+ *   cardInfoButtonElement: HTMLButtonElement | null,
  *   container: HTMLElement,
  *   detailsDrawerContainer: HTMLElement | null,
  *   fileInput: HTMLInputElement,
@@ -59,6 +62,9 @@ const SORT_LABELS = Object.freeze([
  *   gridSizeSelectElement: HTMLSelectElement | null,
  *   intersectingLoaders: Set<ReturnType<typeof createManagedGalleryLoader>>,
  *   isTileHidden: boolean,
+ *   lastFilteredCount: number,
+ *   lastRenderedHeaderToolbarState: boolean | null,
+ *   rootElement: HTMLDivElement | null,
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
  *     dispose: () => void,
@@ -69,10 +75,13 @@ const SORT_LABELS = Object.freeze([
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
  *   selectedPath: string | null,
+ *   showCardInfo: boolean,
+ *   showToolbar: boolean,
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
  *   thumbnailLoaders: Array<ReturnType<typeof createManagedGalleryLoader>>,
  *   thumbnailObserver: IntersectionObserver | null,
  *   thumbnailPool: Readonly<PluginThumbnailPool> | null,
+ *   toolbarToggleButton: HTMLButtonElement | null,
  *   userOverrodeGridSize: boolean,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -88,10 +97,18 @@ const SORT_LABELS = Object.freeze([
  *   globalObject: StratomiconGlobalObject,
  *   hiddenTileTrimDelayMs?: number,
  *   onStateChanged: () => void,
+ *   onUpdatePreference?: (key: string, value: boolean | string) => Promise<void> | void,
  * }} options Controller dependencies.
  */
 export function createGalleryWorkspaceController(options) {
-    const { context, documentObject, getPreferences, globalObject, onStateChanged } = options;
+    const {
+        context,
+        documentObject,
+        getPreferences,
+        globalObject,
+        onStateChanged,
+        onUpdatePreference,
+    } = options;
     const hiddenTileTrimDelayMs =
         typeof options.hiddenTileTrimDelayMs === "number" &&
         Number.isFinite(options.hiddenTileTrimDelayMs) &&
@@ -148,8 +165,11 @@ export function createGalleryWorkspaceController(options) {
             pane.thumbnailObserver = null;
         }
         pane.activeCardElement = null;
+        pane.barElement = null;
+        pane.cardInfoButtonElement = null;
         pane.gridElement = null;
         pane.gridSizeSelectElement = null;
+        pane.rootElement = null;
         pane.scrollElement = null;
         pane.intersectingLoaders.clear();
         for (const loader of pane.thumbnailLoaders) {
@@ -349,6 +369,7 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const syncWindowHeader = (pane, filteredCount) => {
+        pane.lastFilteredCount = filteredCount;
         pane.windowShell.setTitle("Gallery");
         pane.windowShell.setSubtitle(
             pane.activeFolder === null
@@ -358,9 +379,69 @@ export function createGalleryWorkspaceController(options) {
                   : "Vault root"
         );
         pane.windowShell.setHeaderBadge(
-            `${filteredCount} ${filteredCount === 1 ? "image" : "images"}`,
+            pane.showToolbar
+                ? `${filteredCount} ${filteredCount === 1 ? "image" : "images"}`
+                : null,
             "neutral"
         );
+        if (
+            pane.toolbarToggleButton !== null &&
+            pane.lastRenderedHeaderToolbarState !== pane.showToolbar
+        ) {
+            syncToolbarHeaderActionButton(pane.toolbarToggleButton, shell, pane.showToolbar);
+            pane.lastRenderedHeaderToolbarState = pane.showToolbar;
+        }
+    };
+
+    const persistPanePreference = (key, value) => {
+        if (typeof onUpdatePreference !== "function") {
+            return;
+        }
+        void Promise.resolve(onUpdatePreference(key, value)).catch((error) => {
+            if (!disposed) {
+                void context.log?.warn?.("gallery.preference_save_failed", {
+                    key,
+                    reason:
+                        typeof error?.message === "string" && error.message.length > 0
+                            ? error.message
+                            : "Could not save gallery preference.",
+                });
+            }
+        });
+    };
+
+    const applyPaneDisplayState = (pane) => {
+        if (pane.rootElement !== null) {
+            pane.rootElement.setAttribute("data-show-info", String(pane.showCardInfo));
+            pane.rootElement.setAttribute("data-show-toolbar", String(pane.showToolbar));
+        }
+        if (pane.gridElement !== null) {
+            pane.gridElement.setAttribute("data-show-info", String(pane.showCardInfo));
+        }
+        if (pane.barElement !== null) {
+            pane.barElement.hidden = !pane.showToolbar;
+        }
+        if (pane.cardInfoButtonElement !== null) {
+            pane.cardInfoButtonElement.setAttribute("aria-pressed", String(pane.showCardInfo));
+            pane.cardInfoButtonElement.title = pane.showCardInfo
+                ? "Hide image filename, format, and size on cards"
+                : "Show image filename, format, and size on cards";
+        }
+        syncWindowHeader(pane, pane.lastFilteredCount);
+    };
+
+    const togglePaneCardInfo = (pane) => {
+        pane.showCardInfo = !pane.showCardInfo;
+        applyPaneDisplayState(pane);
+        onStateChanged();
+        persistPanePreference("show_card_info", pane.showCardInfo);
+    };
+
+    const togglePaneToolbar = (pane) => {
+        pane.showToolbar = !pane.showToolbar;
+        applyPaneDisplayState(pane);
+        onStateChanged();
+        persistPanePreference("show_toolbar", pane.showToolbar);
     };
 
     const selectGalleryCard = (pane, cardElement, relativePath) => {
@@ -384,12 +465,17 @@ export function createGalleryWorkspaceController(options) {
         const root = documentObject.createElement("div");
         root.className = "app-gallery-root";
         root.tabIndex = 0;
+        root.setAttribute("data-show-info", String(pane.showCardInfo));
+        root.setAttribute("data-show-toolbar", String(pane.showToolbar));
+        pane.rootElement = root;
 
         const layout = documentObject.createElement("div");
         layout.className = "app-gallery-layout";
 
         const bar = documentObject.createElement("div");
         bar.className = "app-gallery-bar";
+        bar.hidden = !pane.showToolbar;
+        pane.barElement = bar;
 
         const importButton = documentObject.createElement("button");
         importButton.type = "button";
@@ -445,6 +531,20 @@ export function createGalleryWorkspaceController(options) {
             onStateChanged();
         });
 
+        const cardInfoButton = documentObject.createElement("button");
+        cardInfoButton.type = "button";
+        cardInfoButton.className = "btn btn-xs app-gallery-toggle-btn";
+        cardInfoButton.setAttribute("data-action", "toggle-card-info");
+        cardInfoButton.setAttribute("aria-pressed", String(pane.showCardInfo));
+        cardInfoButton.title = pane.showCardInfo
+            ? "Hide image filename, format, and size on cards"
+            : "Show image filename, format, and size on cards";
+        cardInfoButton.textContent = "Card info";
+        pane.cardInfoButtonElement = cardInfoButton;
+        cardInfoButton.addEventListener("click", () => {
+            togglePaneCardInfo(pane);
+        });
+
         const refreshButton = documentObject.createElement("button");
         refreshButton.type = "button";
         refreshButton.className = "btn btn-xs";
@@ -458,7 +558,15 @@ export function createGalleryWorkspaceController(options) {
         countLabel.className = "app-gallery-meta app-gallery-bar-count";
         countLabel.textContent = `${filteredImages.length} of ${allImages.length}`;
 
-        bar.append(importButton, pane.fileInput, gridSizeSelect, sortSelect, refreshButton, countLabel);
+        bar.append(
+            importButton,
+            pane.fileInput,
+            gridSizeSelect,
+            sortSelect,
+            cardInfoButton,
+            refreshButton,
+            countLabel
+        );
         layout.appendChild(bar);
 
         /** @type {HTMLDivElement | null} */
@@ -483,6 +591,7 @@ export function createGalleryWorkspaceController(options) {
             const grid = documentObject.createElement("div");
             grid.className = "app-gallery-grid";
             grid.setAttribute("data-grid-size", pane.gridSize);
+            grid.setAttribute("data-show-info", String(pane.showCardInfo));
             pane.gridElement = grid;
 
             const scrollContainer = documentObject.createElement("div");
@@ -671,7 +780,7 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const hydratePaneFromSavedState = (pane, saved) => {
-        const preferences = getPreferences();
+        const preferences = normalizeGalleryPreferences(getPreferences());
         pane.activeFolder = typeof saved?.activeFolder === "string" ? saved.activeFolder : null;
         pane.activeFormat = typeof saved?.activeFormat === "string" ? saved.activeFormat : null;
         pane.gridSize = GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize))
@@ -682,6 +791,12 @@ export function createGalleryWorkspaceController(options) {
             typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
                 ? saved.selectedPath
                 : null;
+        pane.showCardInfo =
+            typeof saved?.showCardInfo === "boolean"
+                ? saved.showCardInfo
+                : preferences.showCardInfo;
+        pane.showToolbar =
+            typeof saved?.showToolbar === "boolean" ? saved.showToolbar : preferences.showToolbar;
         pane.sortMode = IMAGE_SORT_MODES.includes(/** @type {any} */ (saved?.sortMode))
             ? /** @type {GalleryWindowRuntime["sortMode"]} */ (saved.sortMode)
             : "name_asc";
@@ -690,6 +805,11 @@ export function createGalleryWorkspaceController(options) {
     const cleanupPane = (pane) => {
         clearPaneSearchTimer(pane);
         disposeThumbnailResources(pane);
+        if (typeof pane.windowShell.setHeaderActions === "function") {
+            pane.windowShell.setHeaderActions([]);
+        }
+        pane.lastRenderedHeaderToolbarState = null;
+        pane.toolbarToggleButton = null;
         pane.thumbnailPool?.dispose();
         pane.thumbnailPool = null;
         pane.container.classList?.remove("app-gallery-drop-active");
@@ -698,7 +818,7 @@ export function createGalleryWorkspaceController(options) {
 
     const mount = (windowContext) => {
         const { container, restoredState, signal, windowId, windowShell } = windowContext;
-        const preferences = getPreferences();
+        const preferences = normalizeGalleryPreferences(getPreferences());
         const saved =
             (restoredState && typeof restoredState === "object" ? restoredState : null) ??
             savedWindowStates.get(windowId) ??
@@ -715,6 +835,8 @@ export function createGalleryWorkspaceController(options) {
             activeCardElement: null,
             activeFolder: typeof saved?.activeFolder === "string" ? saved.activeFolder : null,
             activeFormat: typeof saved?.activeFormat === "string" ? saved.activeFormat : null,
+            barElement: null,
+            cardInfoButtonElement: null,
             container,
             detailsDrawerContainer: null,
             fileInput,
@@ -726,6 +848,9 @@ export function createGalleryWorkspaceController(options) {
             gridSizeSelectElement: null,
             intersectingLoaders: new Set(),
             isTileHidden: false,
+            lastFilteredCount: 0,
+            lastRenderedHeaderToolbarState: null,
+            rootElement: null,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             scrollElement: null,
             searchDebounceTimerId: null,
@@ -734,6 +859,14 @@ export function createGalleryWorkspaceController(options) {
                 typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
                     ? saved.selectedPath
                     : null,
+            showCardInfo:
+                typeof saved?.showCardInfo === "boolean"
+                    ? saved.showCardInfo
+                    : preferences.showCardInfo,
+            showToolbar:
+                typeof saved?.showToolbar === "boolean"
+                    ? saved.showToolbar
+                    : preferences.showToolbar,
             sortMode: IMAGE_SORT_MODES.includes(/** @type {any} */ (saved?.sortMode))
                 ? /** @type {GalleryWindowRuntime["sortMode"]} */ (saved.sortMode)
                 : "name_asc",
@@ -743,11 +876,26 @@ export function createGalleryWorkspaceController(options) {
                 typeof context.thumbnails?.createPool === "function"
                     ? context.thumbnails.createPool({ maxConcurrent: 4, maxEntries: 192 })
                     : null,
+            toolbarToggleButton: null,
             userOverrodeGridSize: GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize)),
             windowId,
             windowShell,
         };
         openWindows.set(windowId, pane);
+
+        if (typeof windowShell.setHeaderActions === "function") {
+            const toolbarToggleButton = buildToolbarHeaderActionButton(
+                documentObject,
+                shell,
+                pane.showToolbar
+            );
+            pane.toolbarToggleButton = toolbarToggleButton;
+            pane.lastRenderedHeaderToolbarState = pane.showToolbar;
+            pane.scope.on(toolbarToggleButton, "click", () => {
+                togglePaneToolbar(pane);
+            });
+            windowShell.setHeaderActions([toolbarToggleButton]);
+        }
 
         if (typeof windowShell.registerDrawerView === "function") {
             pane.scope.add(
@@ -972,20 +1120,44 @@ export function createGalleryWorkspaceController(options) {
     return {
         applyPreferences(nextPreferences) {
             for (const pane of openWindows.values()) {
+                let displayChanged = false;
+                if (
+                    typeof nextPreferences?.showCardInfo === "boolean" &&
+                    pane.showCardInfo !== nextPreferences.showCardInfo
+                ) {
+                    pane.showCardInfo = nextPreferences.showCardInfo;
+                    displayChanged = true;
+                }
+                if (
+                    typeof nextPreferences?.showToolbar === "boolean" &&
+                    pane.showToolbar !== nextPreferences.showToolbar
+                ) {
+                    pane.showToolbar = nextPreferences.showToolbar;
+                    displayChanged = true;
+                }
                 if (!pane.userOverrodeGridSize) {
                     const previousBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
                     pane.gridSize = nextPreferences.galleryGridSize;
                     const nextBucket = resolveThumbnailBucketForGridSize(pane.gridSize);
                     if (previousBucket !== nextBucket && pane.gridElement !== null) {
-                        renderGallerySurface(pane, getFilteredImages(pane), {
+                        const filteredImages = getFilteredImages(pane);
+                        renderGallerySurface(pane, filteredImages, {
                             preserveScrollTop: true,
                         });
-                    } else {
-                        pane.gridElement?.setAttribute("data-grid-size", pane.gridSize);
-                        if (pane.gridSizeSelectElement !== null) {
-                            pane.gridSizeSelectElement.value = pane.gridSize;
+                        if (displayChanged) {
+                            syncWindowHeader(pane, filteredImages.length);
+                        } else {
+                            pane.lastFilteredCount = filteredImages.length;
                         }
+                        continue;
                     }
+                    pane.gridElement?.setAttribute("data-grid-size", pane.gridSize);
+                    if (pane.gridSizeSelectElement !== null) {
+                        pane.gridSizeSelectElement.value = pane.gridSize;
+                    }
+                }
+                if (displayChanged) {
+                    applyPaneDisplayState(pane);
                 }
             }
         },
@@ -1180,16 +1352,18 @@ export function createGalleryWorkspaceController(options) {
         refreshVaultImages,
         resetState() {
             savedWindowStates.clear();
-            const defaultGridSize = getPreferences().galleryGridSize;
+            const preferences = normalizeGalleryPreferences(getPreferences());
             for (const pane of openWindows.values()) {
                 clearPaneSearchTimer(pane);
                 pane.activeFolder = null;
                 pane.activeFormat = null;
-                pane.gridSize = defaultGridSize;
+                pane.gridSize = preferences.galleryGridSize;
                 pane.userOverrodeGridSize = false;
                 pane.searchQuery = "";
-                pane.sortMode = "name_asc";
                 pane.selectedPath = null;
+                pane.showCardInfo = preferences.showCardInfo;
+                pane.showToolbar = preferences.showToolbar;
+                pane.sortMode = "name_asc";
                 syncWindowView(pane);
             }
         },
@@ -1271,6 +1445,7 @@ function buildGalleryCardElement(options) {
     card.className = isSelected ? "app-gallery-card is-selected" : "app-gallery-card";
     card.setAttribute("role", "button");
     card.tabIndex = 0;
+    card.setAttribute("aria-label", entry.fileName);
     card.setAttribute("data-relative-path", entry.relativePath);
     card.title = entry.relativePath;
 
@@ -1303,6 +1478,23 @@ function buildGalleryCardElement(options) {
     card.append(thumbBox, footer);
 
     return { card, image };
+}
+
+/**
+ * Builds the `WindowShell` header icon button toggling Gallery toolbar visibility.
+ * @param {Document} documentObject DOM factory.
+ * @param {Readonly<ShellPluginApi>} shell Host plugin shell API.
+ * @param {boolean} showToolbar Initial toolbar visibility.
+ * @returns {HTMLButtonElement}
+ */
+function buildToolbarHeaderActionButton(documentObject, shell, showToolbar) {
+    const button = documentObject.createElement("button");
+    button.type = "button";
+    button.className = "tile-win-btn";
+    button.setAttribute("data-action", "toggle-gallery-toolbar");
+    button.setAttribute("aria-label", "Show gallery toolbar");
+    syncToolbarHeaderActionButton(button, shell, showToolbar);
+    return button;
 }
 
 /**
@@ -1395,6 +1587,24 @@ function serializePaneState(pane) {
         gridSize: pane.gridSize,
         searchQuery: pane.searchQuery,
         selectedPath: pane.selectedPath,
+        showCardInfo: pane.showCardInfo,
+        showToolbar: pane.showToolbar,
         sortMode: pane.sortMode,
     };
+}
+
+/**
+ * Synchronizes pressed state, tooltip, and icon on the header toolbar toggle button.
+ * @param {HTMLButtonElement} button Header action button.
+ * @param {Readonly<ShellPluginApi>} shell Host plugin shell API.
+ * @param {boolean} showToolbar Whether the gallery toolbar is visible.
+ */
+function syncToolbarHeaderActionButton(button, shell, showToolbar) {
+    button.setAttribute("aria-pressed", String(showToolbar));
+    button.title = showToolbar ? "Hide gallery toolbar" : "Show gallery toolbar";
+    if (shell && typeof shell.createIcon === "function") {
+        button.replaceChildren(shell.createIcon(showToolbar ? "eye" : "eye-off", "ui-icon-xs"));
+    } else {
+        button.textContent = "Toolbar";
+    }
 }
