@@ -8,6 +8,10 @@
  */
 
 import { createShellIcon } from "../shared/icons.js";
+import {
+    createImageTagStorageSettingsSection,
+    normalizeImageTagStorageMode,
+} from "./image_tag_storage_settings.js";
 import { createThumbnailSettingsSection } from "./thumbnail_settings.js";
 import {
     createVaultExclusionsSection,
@@ -56,6 +60,9 @@ export function createSettingsFileHandlingController(context) {
         }
         renderFileHandlingOverview(elements.fileHandlingListContainer, state.fileHandlers, {
             hasActiveVault: Boolean(state.hasActiveVault),
+            imageTagStorageError: state.imageTagStorageError ?? null,
+            imageTagStorageMode: normalizeImageTagStorageMode(state.imageTagStorageMode),
+            imageTagStorageSaving: Boolean(state.imageTagStorageSaving),
             linkHandlers: state.linkHandlers,
             onClearThumbnailCache: () => {
                 void handleClearThumbnailCache();
@@ -71,6 +78,9 @@ export function createSettingsFileHandlingController(context) {
             },
             onSelectHandler: (extension, nextHandler) => {
                 void handleSelectFileHandler(extension, nextHandler);
+            },
+            onSelectImageTagStorage: (nextMode) => {
+                void handleSelectImageTagStorage(nextMode);
             },
             onSelectLinkHandler: (target, nextHandler) => {
                 void handleSelectLinkHandler(target, nextHandler);
@@ -338,6 +348,70 @@ export function createSettingsFileHandlingController(context) {
         }
     };
 
+    const handleSelectImageTagStorage = async (nextMode) => {
+        if (
+            state.disposed ||
+            state.imageTagStorageSaving ||
+            !state.hasActiveVault ||
+            !state.transport ||
+            typeof state.transport.settingsSet !== "function"
+        ) {
+            return;
+        }
+        const previousMode = normalizeImageTagStorageMode(state.imageTagStorageMode);
+        const targetMode = normalizeImageTagStorageMode(nextMode);
+        const savedVaultKey = state.vaultContextKey ?? null;
+        state.imageTagStorageMode = targetMode;
+        state.imageTagStorageSaving = true;
+        state.imageTagStorageError = null;
+        renderFileHandlers();
+        try {
+            const snapshot = await state.transport.settingsSet({
+                bucket: "vault_shared",
+                expectedVaultEpoch: typeof getVaultEpoch === "function" ? getVaultEpoch() : null,
+                key: "image_tag_storage",
+                scope: { kind: "global", name: "core" },
+                value: targetMode,
+            });
+            if (
+                state.disposed ||
+                !state.hasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const persisted = normalizeImageTagStorageMode(
+                snapshot?.effectiveEntries?.image_tag_storage ??
+                    snapshot?.bucketEntries?.image_tag_storage ??
+                    targetMode
+            );
+            state.imageTagStorageMode = persisted;
+            state.imageTagStorageSaving = false;
+            state.imageTagStorageError = null;
+            renderFileHandlers();
+            onNotify(
+                persisted === "embedded"
+                    ? "Switched image tag storage to embedded XMP (with sidecar fallback)."
+                    : "Switched image tag storage to .xmp sidecars.",
+                "info"
+            );
+        } catch (error) {
+            if (
+                state.disposed ||
+                !state.hasActiveVault ||
+                (state.vaultContextKey ?? null) !== savedVaultKey
+            ) {
+                return;
+            }
+            const formatted = formatError(error);
+            state.imageTagStorageMode = previousMode;
+            state.imageTagStorageSaving = false;
+            state.imageTagStorageError = formatted;
+            renderFileHandlers();
+            onNotify(formatted, "error");
+        }
+    };
+
     const handleSelectFileHandler = async (extension, nextHandler) => {
         if (
             state.disposed ||
@@ -473,12 +547,16 @@ export function createSettingsFileHandlingController(context) {
  * @param {Array<FileHandlerPreference>} entries File handler preference DTOs returned by `listFileHandlers`.
  * @param {{
  *   hasActiveVault?: boolean,
+ *   imageTagStorageError?: string | null,
+ *   imageTagStorageMode?: "sidecar" | "embedded",
+ *   imageTagStorageSaving?: boolean,
  *   linkHandlers?: Array<LinkHandlerPreference>,
  *   onClearThumbnailCache?: () => void,
  *   onSaveThumbnailLimits?: (limits: { maxCacheMb: number, maxSourceFileMb: number }) => void,
  *   onSaveVaultExcludedPaths?: (patterns: Array<string>) => void,
  *   onSearchChange?: (query: string) => void,
  *   onSelectHandler?: (extension: string, handler: string) => void,
+ *   onSelectImageTagStorage?: (mode: "sidecar" | "embedded") => void,
  *   onSelectLinkHandler?: (target: LinkTargetKind, handler: string) => void,
  *   onToggleVaultWatch?: (enabled: boolean) => void,
  *   searchQuery?: string,
@@ -515,6 +593,15 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         typeof options.onSaveVaultExcludedPaths === "function" ||
         Array.isArray(options.vaultExcludedPaths) ||
         typeof options.hasActiveVault === "boolean";
+    const imageTagStorageSnapshot = {
+        errorMessage: options.imageTagStorageError ?? null,
+        hasActiveVault: Boolean(options.hasActiveVault),
+        mode: normalizeImageTagStorageMode(options.imageTagStorageMode),
+        saving: Boolean(options.imageTagStorageSaving),
+    };
+    const showImageTagStorageSection =
+        typeof options.onSelectImageTagStorage === "function" ||
+        typeof options.imageTagStorageMode === "string";
     const vaultWatcherSnapshot = {
         enabled: options.vaultWatchEnabled !== false,
         errorMessage: options.vaultWatchError ?? null,
@@ -554,6 +641,10 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         existing.exclusionsSection.element.hidden = !showExclusionsSection;
         if (showExclusionsSection) {
             existing.exclusionsSection.sync(exclusionSnapshot);
+        }
+        existing.imageTagStorageSection.element.hidden = !showImageTagStorageSection;
+        if (showImageTagStorageSection) {
+            existing.imageTagStorageSection.sync(imageTagStorageSnapshot);
         }
         existing.vaultWatcherSection.element.hidden = !showVaultWatcherSection;
         if (showVaultWatcherSection) {
@@ -603,6 +694,14 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     });
     exclusionsSection.element.hidden = !showExclusionsSection;
     fragment.appendChild(exclusionsSection.element);
+
+    const imageTagStorageSection = createImageTagStorageSettingsSection(documentObject, {
+        onSelectMode: (mode) => {
+            mountState.currentOptions?.onSelectImageTagStorage?.(mode);
+        },
+    });
+    imageTagStorageSection.element.hidden = !showImageTagStorageSection;
+    fragment.appendChild(imageTagStorageSection.element);
 
     const vaultWatcherSection = createVaultWatcherSettingsSection(documentObject, {
         onToggle: (enabled) => {
@@ -670,6 +769,7 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
         currentQuery: initialQuery,
         exclusionsSection,
         fileSection,
+        imageTagStorageSection,
         linkRowList,
         linkSection,
         panel,
@@ -728,6 +828,9 @@ export function renderFileHandlingOverview(container, entries, options = {}) {
     syncLinkHandlingSection(linkSection, linkRowList, mountState.currentLinkEntries);
     if (showExclusionsSection) {
         exclusionsSection.sync(exclusionSnapshot);
+    }
+    if (showImageTagStorageSection) {
+        imageTagStorageSection.sync(imageTagStorageSnapshot);
     }
     if (showVaultWatcherSection) {
         vaultWatcherSection.sync(vaultWatcherSnapshot);

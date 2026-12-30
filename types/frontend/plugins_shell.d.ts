@@ -2952,6 +2952,11 @@ interface ShellSettingsController {
         maxSourceFileMb?: number;
     }) => void;
     setTransport: (transport: StratomiconTransport | null) => void;
+    setImageTagStorage?: (
+        mode: "sidecar" | "embedded",
+        hasActiveVault?: boolean,
+        vaultKey?: string | null
+    ) => void;
     setVaultExcludedPaths?: (
         patterns: string[],
         hasActiveVault?: boolean,

@@ -183,6 +183,7 @@ export function createShellEventController(options) {
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
+        settingsController.setImageTagStorage?.("sidecar", false, null);
         settingsController.setVaultExcludedPaths?.([], false, null);
         settingsController.setVaultWatchEnabled?.(state.vaultWatchEnabled, false);
     };
@@ -735,6 +736,17 @@ function applyConfigSnapshot(context, config, applyOptions) {
               : [];
         settingsController.setVaultExcludedPaths?.(
             normalizedExcluded,
+            state.vaultSnapshot !== null,
+            state.vaultSnapshot?.vaultPath ?? null
+        );
+        const rawImageTagStorage = coreConfiguration.image_tag_storage;
+        const normalizedImageTagStorage =
+            typeof rawImageTagStorage === "string" &&
+            rawImageTagStorage.trim().toLowerCase() === "embedded"
+                ? "embedded"
+                : "sidecar";
+        settingsController.setImageTagStorage?.(
+            normalizedImageTagStorage,
             state.vaultSnapshot !== null,
             state.vaultSnapshot?.vaultPath ?? null
         );

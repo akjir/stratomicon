@@ -6,12 +6,14 @@
  * directly inside dedicated viewer windows (without gallery chrome or a Ribbon icon).
  */
 
+import { renderImageInspectorDrawer } from "./image_inspector_drawer.js";
 import {
     collectVaultImageFiles,
     extractFileName,
     extractParentFolder,
     getImageFormatBadge,
     isImageRelativePath,
+    mimeTypeForImagePath,
 } from "./image_model.js";
 import { createImageViewportController } from "./image_viewport.js";
 
@@ -23,7 +25,12 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   container: HTMLElement,
  *   explicitSiblingPaths: Array<string> | null,
  *   fileName: string,
+ *   inspectorDrawerContainer: HTMLElement | null,
+ *   isLoadingTags: boolean,
+ *   isSavingTags: boolean,
  *   isTileHidden: boolean,
+ *   naturalHeight: number,
+ *   naturalWidth: number,
  *   relativePath: string | null,
  *   scope: {
  *     add: (disposer: (() => void) | null | undefined) => () => void,
@@ -33,6 +40,8 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
  *   systemNavigationGeneration: number,
+ *   tagDetail: VaultFileTagDetail | null,
+ *   tagLoadGeneration: number,
  *   viewportController: ReturnType<typeof createImageViewportController> | null,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -60,6 +69,7 @@ export function createImageViewerWorkspaceController(options) {
             : HIDDEN_TILE_TRIM_DELAY_MS;
     const shell = context.shell;
     const transport = context.transport;
+    const filesApi = context.files ?? null;
 
     /** @type {Map<string, ViewerWindowRuntime>} */
     const openWindows = new Map();
@@ -67,6 +77,8 @@ export function createImageViewerWorkspaceController(options) {
     const savedWindowStates = new Map();
     /** @type {Array<VaultFileEntry>} */
     let allImages = [];
+    /** @type {Array<VaultTagCount>} */
+    let allTagCounts = [];
     let cacheBustSequence = 0;
     let disposed = false;
     let hasLoadedVaultImages = false;
@@ -74,6 +86,8 @@ export function createImageViewerWorkspaceController(options) {
     let pendingForceReload = false;
     /** @type {ReturnType<typeof setTimeout> | null} */
     let eventRefreshTimerId = null;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let tagSuggestionsRefreshTimerId = null;
     /** @type {Set<string>} */
     const pendingReloadPaths = new Set();
 
@@ -81,6 +95,13 @@ export function createImageViewerWorkspaceController(options) {
         if (eventRefreshTimerId !== null) {
             clearTimeout(eventRefreshTimerId);
             eventRefreshTimerId = null;
+        }
+    };
+
+    const clearTagSuggestionsTimer = () => {
+        if (tagSuggestionsRefreshTimerId !== null) {
+            clearTimeout(tagSuggestionsRefreshTimerId);
+            tagSuggestionsRefreshTimerId = null;
         }
     };
 
@@ -181,6 +202,193 @@ export function createImageViewerWorkspaceController(options) {
         pane.windowShell.setHeaderBadge(getImageFormatBadge(pane.relativePath), "neutral");
     };
 
+    const refreshTagSuggestions = async () => {
+        if (disposed || !filesApi || typeof filesApi.listVaultFileTags !== "function") {
+            return;
+        }
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        try {
+            const listing = await filesApi.listVaultFileTags({});
+            if (
+                disposed ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            if (Array.isArray(listing?.tagCounts)) {
+                allTagCounts = listing.tagCounts;
+                for (const pane of openWindows.values()) {
+                    syncInspectorDrawer(pane);
+                }
+            }
+        } catch {
+            // Non-fatal: tag autocomplete remains optional when index is unavailable.
+        }
+    };
+
+    const scheduleTagSuggestionsRefresh = () => {
+        let hasMountedInspector = false;
+        for (const pane of openWindows.values()) {
+            if (pane.inspectorDrawerContainer !== null) {
+                hasMountedInspector = true;
+                break;
+            }
+        }
+        if (!hasMountedInspector || disposed) {
+            return;
+        }
+        clearTagSuggestionsTimer();
+        tagSuggestionsRefreshTimerId = setTimeout(() => {
+            tagSuggestionsRefreshTimerId = null;
+            if (!disposed) {
+                void refreshTagSuggestions();
+            }
+        }, EVENT_REFRESH_DEBOUNCE_MS);
+    };
+
+    const loadPaneTags = async (pane) => {
+        const targetPath = pane.relativePath;
+        if (
+            disposed ||
+            pane.systemFile !== null ||
+            targetPath === null ||
+            !filesApi ||
+            typeof filesApi.getVaultFileTags !== "function"
+        ) {
+            return;
+        }
+        pane.tagLoadGeneration += 1;
+        const requestGeneration = pane.tagLoadGeneration;
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        pane.isLoadingTags = true;
+        syncInspectorDrawer(pane);
+        try {
+            const detail = await filesApi.getVaultFileTags(targetPath);
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                pane.tagLoadGeneration !== requestGeneration ||
+                pane.relativePath !== targetPath ||
+                pane.systemFile !== null ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isLoadingTags = false;
+            pane.tagDetail = detail;
+            syncInspectorDrawer(pane);
+        } catch {
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                pane.tagLoadGeneration !== requestGeneration ||
+                pane.relativePath !== targetPath
+            ) {
+                return;
+            }
+            pane.isLoadingTags = false;
+            syncInspectorDrawer(pane);
+        }
+    };
+
+    const savePaneTags = async (pane, nextTags) => {
+        const targetPath = pane.relativePath;
+        if (
+            disposed ||
+            pane.isSavingTags ||
+            pane.systemFile !== null ||
+            targetPath === null ||
+            !filesApi ||
+            typeof filesApi.setVaultFileTags !== "function"
+        ) {
+            return;
+        }
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        pane.isSavingTags = true;
+        syncInspectorDrawer(pane);
+        try {
+            const updated = await filesApi.setVaultFileTags(targetPath, nextTags);
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                pane.relativePath !== targetPath ||
+                pane.systemFile !== null ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            pane.tagDetail = updated;
+            syncInspectorDrawer(pane);
+            void refreshTagSuggestions();
+        } catch (error) {
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                pane.relativePath !== targetPath ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            syncInspectorDrawer(pane);
+            shell.notify(
+                typeof error?.message === "string" && error.message.length > 0
+                    ? error.message
+                    : "Could not save image tags.",
+                "error"
+            );
+        }
+    };
+
+    const syncInspectorDrawer = (pane) => {
+        if (pane.inspectorDrawerContainer === null) {
+            return;
+        }
+        if (pane.systemFile !== null) {
+            renderImageInspectorDrawer({
+                allTagCounts,
+                container: pane.inspectorDrawerContainer,
+                documentObject,
+                fileName:
+                    pane.systemFile.fileName || extractFileName(pane.systemFile.displayPath),
+                isLoadingTags: false,
+                isSavingTags: false,
+                isSystemFile: true,
+                mimeType: pane.systemFile.mimeType ?? "",
+                naturalHeight: pane.naturalHeight,
+                naturalWidth: pane.naturalWidth,
+                pathLabel: pane.systemFile.displayPath,
+                sizeBytes: pane.systemFile.sizeBytes,
+                tagDetail: null,
+            });
+            return;
+        }
+        const activeEntry = resolveActiveEntry(pane);
+        renderImageInspectorDrawer({
+            allTagCounts,
+            container: pane.inspectorDrawerContainer,
+            documentObject,
+            fileName: activeEntry?.fileName ?? pane.fileName,
+            isLoadingTags: pane.isLoadingTags,
+            isSavingTags: pane.isSavingTags,
+            isSystemFile: false,
+            mimeType:
+                activeEntry !== null ? mimeTypeForImagePath(activeEntry.relativePath) : "",
+            naturalHeight: pane.naturalHeight,
+            naturalWidth: pane.naturalWidth,
+            onChangeTags:
+                typeof filesApi?.setVaultFileTags === "function"
+                    ? (nextTags) => {
+                          void savePaneTags(pane, nextTags);
+                      }
+                    : undefined,
+            pathLabel: pane.relativePath,
+            sizeBytes: activeEntry?.sizeBytes ?? pane.sizeBytes,
+            tagDetail: pane.tagDetail,
+        });
+    };
+
     const renderEmptySurface = (pane, message) => {
         disposeViewport(pane);
         const root = documentObject.createElement("div");
@@ -264,13 +472,26 @@ export function createImageViewerWorkspaceController(options) {
             isInteractionBlocked: () =>
                 Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
             loaderScope: "workspace",
+            onDimensionsLoaded: ({ naturalHeight, naturalWidth, relativePath }) => {
+                const expectedPath =
+                    pane.systemFile !== null ? pane.systemFile.displayPath : pane.relativePath;
+                if (expectedPath === relativePath) {
+                    pane.naturalWidth = naturalWidth;
+                    pane.naturalHeight = naturalHeight;
+                    syncInspectorDrawer(pane);
+                }
+            },
             onNavigateSibling: (nextRelativePath) => {
                 const matched =
                     allImages.find((entry) => entry.relativePath === nextRelativePath) ?? null;
                 pane.relativePath = nextRelativePath;
                 pane.fileName = matched?.fileName ?? extractFileName(nextRelativePath);
                 pane.sizeBytes = matched?.sizeBytes ?? 0;
+                pane.naturalWidth = 0;
+                pane.naturalHeight = 0;
+                pane.tagDetail = null;
                 syncWindowView(pane);
+                void loadPaneTags(pane);
                 onStateChanged();
             },
             onNavigateSystemSibling: (offset) => navigateSystemSibling(pane, offset),
@@ -286,6 +507,7 @@ export function createImageViewerWorkspaceController(options) {
             return;
         }
         syncWindowHeader(pane);
+        syncInspectorDrawer(pane);
 
         if (pane.systemFile !== null) {
             const systemEntry = {
@@ -388,6 +610,7 @@ export function createImageViewerWorkspaceController(options) {
             for (const pane of openWindows.values()) {
                 syncWindowView(pane, { cacheBustToken, changedPaths, forceReload });
             }
+            void refreshTagSuggestions();
         } catch (error) {
             if (!disposed) {
                 void context.log?.warn?.("images.viewer_list_failed", {
@@ -471,17 +694,51 @@ export function createImageViewerWorkspaceController(options) {
             container,
             explicitSiblingPaths,
             fileName: seededFileName,
+            inspectorDrawerContainer: null,
+            isLoadingTags: false,
+            isSavingTags: false,
             isTileHidden: false,
+            naturalHeight: 0,
+            naturalWidth: 0,
             relativePath: seededPath,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
             systemNavigationGeneration: 0,
+            tagDetail: null,
+            tagLoadGeneration: 0,
             viewportController: null,
             windowId,
             windowShell,
         };
         openWindows.set(windowId, pane);
+
+        if (typeof windowShell.registerDrawerView === "function") {
+            pane.scope.add(
+                windowShell.registerDrawerView("right", {
+                    default: false,
+                    icon: "info",
+                    id: "inspector",
+                    mount: (drawerContainer) => {
+                        pane.inspectorDrawerContainer = drawerContainer;
+                        syncInspectorDrawer(pane);
+                        if (pane.systemFile === null && pane.relativePath !== null) {
+                            if (pane.tagDetail === null && !pane.isLoadingTags) {
+                                void loadPaneTags(pane);
+                            }
+                            if (allTagCounts.length === 0) {
+                                void refreshTagSuggestions();
+                            }
+                        }
+                        return () => {
+                            pane.inspectorDrawerContainer = null;
+                        };
+                    },
+                    order: 10,
+                    title: "Inspector",
+                })
+            );
+        }
 
         if (typeof windowShell.onCaptureCloseState === "function") {
             pane.scope.add(windowShell.onCaptureCloseState(() => serializePaneState(pane)));
@@ -513,6 +770,9 @@ export function createImageViewerWorkspaceController(options) {
         syncWindowView(pane);
         if (pane.systemFile === null) {
             void refreshVaultImages();
+            if (pane.relativePath !== null) {
+                void loadPaneTags(pane);
+            }
         }
 
         return () => {
@@ -540,6 +800,7 @@ export function createImageViewerWorkspaceController(options) {
                     const mountedPane = openWindows.get(windowId);
                     if (mountedPane) {
                         mountedPane.systemNavigationGeneration += 1;
+                        mountedPane.tagLoadGeneration += 1;
                         revokePaneSystemFile(mountedPane);
                         mountedPane.relativePath =
                             typeof record.relativePath === "string" &&
@@ -550,10 +811,18 @@ export function createImageViewerWorkspaceController(options) {
                             mountedPane.relativePath !== null
                                 ? extractFileName(mountedPane.relativePath)
                                 : "";
+                        mountedPane.naturalWidth = 0;
+                        mountedPane.naturalHeight = 0;
+                        mountedPane.tagDetail = null;
+                        mountedPane.isLoadingTags = false;
+                        mountedPane.isSavingTags = false;
                         mountedPane.explicitSiblingPaths = normalizeSiblingPathList(
                             record.siblings
                         );
                         syncWindowView(mountedPane);
+                        if (mountedPane.relativePath !== null) {
+                            void loadPaneTags(mountedPane);
+                        }
                     }
                 }
             }
@@ -570,6 +839,7 @@ export function createImageViewerWorkspaceController(options) {
         dispose() {
             disposed = true;
             clearEventRefreshTimer();
+            clearTagSuggestionsTimer();
             pendingForceReload = false;
             pendingReloadPaths.clear();
             for (const pane of openWindows.values()) {
@@ -578,24 +848,63 @@ export function createImageViewerWorkspaceController(options) {
             openWindows.clear();
             savedWindowStates.clear();
             allImages = [];
+            allTagCounts = [];
         },
         handleVaultClosed() {
             loadGeneration += 1;
             clearEventRefreshTimer();
+            clearTagSuggestionsTimer();
             pendingForceReload = false;
             pendingReloadPaths.clear();
             allImages = [];
+            allTagCounts = [];
             hasLoadedVaultImages = false;
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
                 pane.systemNavigationGeneration += 1;
+                pane.tagLoadGeneration += 1;
                 revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
+                pane.naturalWidth = 0;
+                pane.naturalHeight = 0;
+                pane.tagDetail = null;
+                pane.isLoadingTags = false;
+                pane.isSavingTags = false;
                 pane.explicitSiblingPaths = null;
                 syncWindowView(pane);
             }
+        },
+        handleVaultFileTagsUpdated(envelopeOrEvent) {
+            if (disposed) {
+                return;
+            }
+            const payload =
+                envelopeOrEvent && typeof envelopeOrEvent === "object" && envelopeOrEvent.event
+                    ? envelopeOrEvent.event
+                    : envelopeOrEvent;
+            if (!payload || typeof payload.relativePath !== "string") {
+                return;
+            }
+            /** @type {VaultFileTagDetail} */
+            const detail = {
+                relativePath: payload.relativePath,
+                sidecarPath: typeof payload.sidecarPath === "string" ? payload.sidecarPath : null,
+                source:
+                    payload.source === "sidecar" || payload.source === "embedded"
+                        ? payload.source
+                        : "none",
+                tags: Array.isArray(payload.tags) ? [...payload.tags] : [],
+            };
+            for (const pane of openWindows.values()) {
+                if (pane.systemFile === null && pane.relativePath === detail.relativePath) {
+                    pane.tagDetail = detail;
+                    pane.isLoadingTags = false;
+                    syncInspectorDrawer(pane);
+                }
+            }
+            scheduleTagSuggestionsRefresh();
         },
         handleVaultFileEvent(envelopeOrEvent) {
             const payload =
@@ -691,12 +1000,18 @@ export function createImageViewerWorkspaceController(options) {
                 return;
             }
             pane.systemNavigationGeneration += 1;
+            pane.tagLoadGeneration += 1;
             revokePaneSystemFile(pane, nextSystemFile.grantToken);
             pane.systemFile = nextSystemFile;
             pane.relativePath = null;
             pane.fileName =
                 nextSystemFile.fileName || extractFileName(nextSystemFile.displayPath);
             pane.sizeBytes = nextSystemFile.sizeBytes;
+            pane.naturalWidth = 0;
+            pane.naturalHeight = 0;
+            pane.tagDetail = null;
+            pane.isLoadingTags = false;
+            pane.isSavingTags = false;
             pane.explicitSiblingPaths = null;
             syncWindowView(pane);
         },
@@ -733,9 +1048,15 @@ export function createImageViewerWorkspaceController(options) {
             pane.relativePath = normalized;
             pane.fileName = nextFileName;
             pane.sizeBytes = nextSizeBytes;
+            if (!unchangedPath) {
+                pane.naturalWidth = 0;
+                pane.naturalHeight = 0;
+                pane.tagDetail = null;
+            }
             pane.explicitSiblingPaths = nextSiblings;
             syncWindowView(pane);
             if (!unchangedPath) {
+                void loadPaneTags(pane);
                 onStateChanged();
             }
             if (!hasLoadedVaultImages) {
@@ -747,10 +1068,16 @@ export function createImageViewerWorkspaceController(options) {
             savedWindowStates.clear();
             for (const pane of openWindows.values()) {
                 pane.systemNavigationGeneration += 1;
+                pane.tagLoadGeneration += 1;
                 revokePaneSystemFile(pane);
                 pane.relativePath = null;
                 pane.fileName = "";
                 pane.sizeBytes = 0;
+                pane.naturalWidth = 0;
+                pane.naturalHeight = 0;
+                pane.tagDetail = null;
+                pane.isLoadingTags = false;
+                pane.isSavingTags = false;
                 pane.explicitSiblingPaths = null;
                 syncWindowView(pane);
             }

@@ -32,6 +32,7 @@ const SCOPE_BADGE_LABELS = Object.freeze({
  *   documentObject: Document,
  *   getPreferences: () => import("./gallery_model.js").GalleryPreferences,
  *   onInvalidInput?: (message: string) => void,
+ *   onOpenFileHandlingSettings?: () => void,
  *   onOpenGallery: () => void,
  *   onUpdatePreference: (key: string, value: boolean | string, message: string) => Promise<void>,
  *   ui?: Readonly<StratomiconUiApi> | null,
@@ -104,9 +105,17 @@ export function createGallerySettingsController(options) {
             scopeBucket: "vault_shared",
             title: "Default import folder",
         });
+        const tagStorageLinkRow = buildTagStorageLinkRow(documentObject);
         const actionRow = buildFooterRow(documentObject);
 
-        root.append(gridSizeRow.row, cardInfoRow.row, toolbarRow.row, importRow.row, actionRow.row);
+        root.append(
+            gridSizeRow.row,
+            cardInfoRow.row,
+            toolbarRow.row,
+            importRow.row,
+            tagStorageLinkRow.row,
+            actionRow.row
+        );
         container.replaceChildren(root);
 
         const mountedElements = {
@@ -160,6 +169,9 @@ export function createGallerySettingsController(options) {
                 normalized,
                 "Updated default image import folder."
             );
+        });
+        scope.on(tagStorageLinkRow.openButton, "click", () => {
+            options.onOpenFileHandlingSettings?.();
         });
         scope.on(mountedElements.openButton, "click", () => {
             options.onOpenGallery();
@@ -216,6 +228,27 @@ function buildFooterRow(documentObject) {
     openButton.type = "button";
     openButton.className = "btn btn-xs";
     openButton.textContent = "Open Gallery";
+    row.appendChild(openButton);
+    return { openButton, row };
+}
+
+/**
+ * Builds a shortcut row pointing users to `Settings -> File handling` for vault-synced XMP storage mode.
+ * @param {Document} documentObject DOM factory.
+ * @returns {{ openButton: HTMLButtonElement, row: HTMLDivElement }}
+ */
+function buildTagStorageLinkRow(documentObject) {
+    const row = buildSettingsRowShell(
+        documentObject,
+        "Image tag storage",
+        "Configure whether edited image tags write .xmp sidecars (recommended) or embedded XMP in File handling.",
+        "vault_shared"
+    );
+    const openButton = documentObject.createElement("button");
+    openButton.type = "button";
+    openButton.className = "btn btn-xs";
+    openButton.setAttribute("data-action", "open-file-handling-settings");
+    openButton.textContent = "Open File handling";
     row.appendChild(openButton);
     return { openButton, row };
 }

@@ -180,6 +180,11 @@ export async function activate(context) {
                 shell.notify(message, "warn");
             }
         },
+        onOpenFileHandlingSettings: () => {
+            if (scope.isAlive() && typeof shell.openSettings === "function") {
+                shell.openSettings("file-handling");
+            }
+        },
         onOpenGallery: () => {
             if (scope.isAlive()) {
                 shell.closeSettings();
@@ -281,6 +286,16 @@ export async function activate(context) {
         for (const [topic, handler] of fallbackTopics) {
             scope.add(shell.on(topic, handler));
         }
+    }
+
+    if (typeof shell.on === "function") {
+        scope.add(
+            shell.on("core:file-tags:updated", (envelope) => {
+                if (scope.isAlive()) {
+                    workspaceController.handleVaultFileTagsUpdated(envelope);
+                }
+            })
+        );
     }
 
     if (typeof context.settings?.watch === "function") {

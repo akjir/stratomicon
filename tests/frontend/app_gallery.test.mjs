@@ -1663,8 +1663,8 @@ test("app-gallery writes import_folder to vault_shared when vault is open, devic
     const labelRows = settingsContainer.querySelectorAll(".settings-label-row");
     assert.equal(
         labelRows.length,
-        4,
-        "Gallery grid size, card info, toolbar, and Default import folder must wrap labels in .settings-label-row"
+        5,
+        "Gallery grid size, card info, toolbar, Default import folder, and Image tag storage must wrap labels in .settings-label-row"
     );
 
     const gridSizeLabel = labelRows[0].querySelector(".settings-label");

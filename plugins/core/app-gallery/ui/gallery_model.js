@@ -7,6 +7,8 @@
  * Stratomicon's optional Core `app-gallery` plugin.
  */
 
+import { matchesTagFilters } from "./gallery_tags_model.js";
+
 export const APP_GALLERY_PLUGIN_ID = "app-gallery";
 export const APP_GALLERY_SETTINGS_SECTION_ID = "gallery-settings";
 export const APP_GALLERY_WINDOW_TYPE_ID = "app-gallery:gallery";
@@ -213,6 +215,7 @@ export function collectVaultImageFiles(vaultFiles) {
                 Boolean(entry) &&
                 !entry.isNom &&
                 !entry.isHidden &&
+                !entry.isSidecar &&
                 isImageRelativePath(entry.relativePath)
         )
         .sort((left, right) =>
@@ -357,9 +360,17 @@ export function extractParentFolder(relativePath) {
 }
 
 /**
- * Filters and sorts vault image files according to folder, format, search query, and sort mode.
+ * Filters and sorts vault image files according to folder, format, tags, search query, and sort mode.
  * @param {Array<VaultFileEntry>} imageFiles Full vault image list.
- * @param {{ folder?: string | null, format?: string | null, query?: string | null, sort?: string | null }} criteria Filter and sort options.
+ * @param {{
+ *   folder?: string | null,
+ *   format?: string | null,
+ *   query?: string | null,
+ *   selectedTags?: ReadonlyArray<string>,
+ *   sort?: string | null,
+ *   tagsByPath?: Map<string, { tags?: ReadonlyArray<string> }> | null,
+ *   untaggedOnly?: boolean,
+ * }} criteria Filter and sort options.
  * @returns {Array<VaultFileEntry>}
  */
 export function filterAndSortImages(imageFiles, criteria = {}) {
@@ -370,6 +381,9 @@ export function filterAndSortImages(imageFiles, criteria = {}) {
             : null;
     const normalizedQuery =
         typeof criteria.query === "string" ? criteria.query.trim().toLowerCase() : "";
+    const selectedTags = Array.isArray(criteria.selectedTags) ? criteria.selectedTags : [];
+    const untaggedOnly = Boolean(criteria.untaggedOnly);
+    const tagsByPath = criteria.tagsByPath instanceof Map ? criteria.tagsByPath : null;
     const sortMode = IMAGE_SORT_MODES.includes(criteria.sort ?? "")
         ? /** @type {string} */ (criteria.sort)
         : "name_asc";
@@ -381,8 +395,16 @@ export function filterAndSortImages(imageFiles, criteria = {}) {
         if (formatFilter !== null && getImageFormatBadge(entry.relativePath) !== formatFilter) {
             return false;
         }
+        const entryTags = tagsByPath?.get(entry.relativePath)?.tags ?? [];
+        if (
+            (untaggedOnly || selectedTags.length > 0) &&
+            !matchesTagFilters(entryTags, selectedTags, untaggedOnly)
+        ) {
+            return false;
+        }
         if (normalizedQuery.length > 0) {
-            const haystack = `${entry.fileName} ${entry.relativePath}`.toLowerCase();
+            const tagsHaystack = entryTags.length > 0 ? ` ${entryTags.join(" ")}` : "";
+            const haystack = `${entry.fileName} ${entry.relativePath}${tagsHaystack}`.toLowerCase();
             if (!haystack.includes(normalizedQuery)) {
                 return false;
             }

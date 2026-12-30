@@ -176,6 +176,233 @@
     font-weight: 600;
 }
 
+.app-gallery-tag-pill {
+    padding: 1px 5px;
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 112px;
+}
+
+.app-gallery-batch-bar {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border: 1px solid var(--accent);
+    border-radius: var(--radius);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: 12px;
+}
+
+.app-gallery-batch-count {
+    font-weight: 600;
+    color: var(--accent);
+    margin-right: auto;
+}
+
+.app-gallery-card-select-badge {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    background: var(--surface);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 700;
+    opacity: 0;
+    pointer-events: auto;
+    cursor: pointer;
+}
+
+.app-gallery-card:hover .app-gallery-card-select-badge,
+.app-gallery-card.is-selected .app-gallery-card-select-badge,
+.app-gallery-grid[data-multi-select="true"] .app-gallery-card-select-badge {
+    opacity: 1;
+}
+
+.app-gallery-card.is-selected .app-gallery-card-select-badge {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--bg);
+}
+
+.app-gallery-card-thumb {
+    position: relative;
+}
+
+.app-gallery-tag-tree-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.app-gallery-tag-filter-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.app-gallery-tag-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.app-gallery-tag-tree-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+}
+
+.app-gallery-tag-expand-btn {
+    flex: 0 0 18px;
+    height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10px;
+    cursor: pointer;
+}
+
+.app-gallery-tag-expand-btn:hover {
+    background: var(--surface-hover);
+    color: var(--text);
+}
+
+.app-gallery-tag-expand-spacer {
+    flex: 0 0 18px;
+}
+
+.app-gallery-tag-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.app-gallery-tag-source-badge {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+}
+
+.app-gallery-tag-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.app-gallery-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text);
+    font-size: 11.5px;
+}
+
+.app-gallery-tag-chip-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-gallery-tag-chip-remove {
+    border: none;
+    padding: 0 2px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.app-gallery-tag-chip-remove:hover:not(:disabled) {
+    color: var(--danger);
+}
+
+.app-gallery-tag-input-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.app-gallery-tag-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.app-gallery-tag-input {
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 12px;
+}
+
+.app-gallery-tag-suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    max-height: 148px;
+    overflow-y: auto;
+}
+
+.app-gallery-tag-suggestion-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.app-gallery-tag-suggestion-item:hover {
+    background: var(--surface-hover);
+    color: var(--accent);
+}
+
+.app-gallery-tag-error {
+    color: var(--danger);
+    font-size: 11.5px;
+}
+
 .app-gallery-empty-state {
     flex: 1 1 0;
     min-height: 0;

@@ -934,6 +934,7 @@ async function bootstrapShellHost(hostDeps, transport) {
     if (openedVault === null) {
         vaultController.setVaultPath(null);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
+        settingsController.setImageTagStorage?.("sidecar", false, null);
         settingsController.setVaultExcludedPaths?.([], false);
         settingsController.setVaultWatchEnabled?.(state.vaultWatchEnabled, false);
         vaultController.openVaultManager();

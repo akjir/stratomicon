@@ -896,15 +896,15 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.27.0");
+    assert_eq!(app_images.version, "0.28.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
     assert!(
-        !app_images
+        app_images
             .permissions
             .contains(&PluginPermission::FileWrite),
-        "app-images must not request file:write after splitting gallery import"
+        "app-images requires file:write for Inspector XMP image tag editing"
     );
     assert!(app_images.ui_slots.iter().any(|slot| {
         slot.region == UiRegion::Window
@@ -950,7 +950,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.15.0");
+    assert_eq!(app_gallery.version, "0.16.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);

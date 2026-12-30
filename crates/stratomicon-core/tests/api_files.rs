@@ -51,7 +51,7 @@ fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
 }
 
 fn assert_move_permission_boundaries(core: &mut CoreApi) -> Result<(), Box<dyn std::error::Error>> {
-    for denied_plugin in ["app-images", "app-log"] {
+    for denied_plugin in ["app-graph", "app-log"] {
         assert!(
             matches!(
                 core.plugin_move_vault_file(
@@ -699,7 +699,7 @@ fn rename_folder_enforces_vault_state_plugin_file_write_permission_and_collision
     assert!(vault_dir.join("journal/scratch.txt").is_file());
     assert!(!vault_dir.join("notes").exists());
 
-    for denied_plugin in ["app-images", "app-log"] {
+    for denied_plugin in ["app-graph", "app-log"] {
         assert!(
             matches!(
                 core.plugin_rename_folder(denied_plugin, "journal", "notes"),
@@ -772,7 +772,7 @@ fn plugin_scoped_file_and_sync_apis_enforce_manifest_permissions() {
         )
         .expect("app-docs with file:write must save raw text");
     assert!(matches!(
-        core.plugin_save_raw_text_file("app-images", "notes.txt", "blocked", &saved_notes.revision),
+        core.plugin_save_raw_text_file("app-graph", "notes.txt", "blocked", &saved_notes.revision),
         Err(CoreError::Plugin(PluginError::PermissionDenied {
             permission: "file:write"
         }))
@@ -994,7 +994,7 @@ fn create_binary_vault_file_enforces_base64_paths_permissions_and_non_overwrite(
     assert_eq!(plugin_created.size_bytes, 4);
 
     assert!(matches!(
-        core.plugin_create_binary_vault_file("app-images", "assets/images/denied.png", png_base64),
+        core.plugin_create_binary_vault_file("app-graph", "assets/images/denied.png", png_base64),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
     ));
     assert!(core
@@ -1005,7 +1005,7 @@ fn create_binary_vault_file_enforces_base64_paths_permissions_and_non_overwrite(
         .is_ok());
     assert!(matches!(
         core.require_core_plugin_permission(
-            "app-images",
+            "app-graph",
             stratomicon_core::PluginPermission::FileWrite
         ),
         Err(CoreError::Plugin(PluginError::PermissionDenied { .. }))
@@ -1483,7 +1483,7 @@ fn copy_folder_recursively_clones_tree_with_fresh_entity_ids_and_enforces_safety
         .plugin_copy_folder("app-docs", "Projects", "Backups/Projects")
         .is_ok());
     assert!(matches!(
-        core.plugin_copy_folder("app-images", "Projects", "Backups/Projects2"),
+        core.plugin_copy_folder("app-graph", "Projects", "Backups/Projects2"),
         Err(CoreError::Plugin(_))
     ));
 

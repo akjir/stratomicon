@@ -348,6 +348,16 @@ export async function activate(context) {
         scope.add(shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()));
     }
 
+    if (typeof shell.on === "function") {
+        scope.add(
+            shell.on("core:file-tags:updated", (envelope) => {
+                if (scope.isAlive()) {
+                    workspaceController.handleVaultFileTagsUpdated(envelope);
+                }
+            })
+        );
+    }
+
     if (typeof context.settings?.watch === "function") {
         scope.add(
             context.settings.watch(() => {

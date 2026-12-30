@@ -34,6 +34,7 @@ import {
     clearGalleryThumbnailCache,
     createManagedGalleryLoader,
 } from "./gallery_source_loader.js";
+import { buildTagCountsFromMap, normalizeTagKey } from "./gallery_tags_model.js";
 
 const EAGER_THUMBNAIL_FALLBACK_CAP = 60;
 const EVENT_REFRESH_DEBOUNCE_MS = 120;
@@ -52,6 +53,8 @@ const SORT_LABELS = Object.freeze([
  *   activeFolder: string | null,
  *   activeFormat: string | null,
  *   barElement: HTMLDivElement | null,
+ *   batchBarElement: HTMLDivElement | null,
+ *   cardElementsByPath: Map<string, HTMLElement>,
  *   cardInfoButtonElement: HTMLButtonElement | null,
  *   container: HTMLElement,
  *   detailsDrawerContainer: HTMLElement | null,
@@ -61,8 +64,10 @@ const SORT_LABELS = Object.freeze([
  *   gridSize: "small" | "medium" | "large",
  *   gridSizeSelectElement: HTMLSelectElement | null,
  *   intersectingLoaders: Set<ReturnType<typeof createManagedGalleryLoader>>,
+ *   isSavingTags: boolean,
  *   isTileHidden: boolean,
  *   lastFilteredCount: number,
+ *   lastFilteredPaths: Array<string>,
  *   lastRenderedHeaderToolbarState: boolean | null,
  *   rootElement: HTMLDivElement | null,
  *   scope: {
@@ -75,6 +80,8 @@ const SORT_LABELS = Object.freeze([
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
  *   selectedPath: string | null,
+ *   selectedPaths: Set<string>,
+ *   selectedTags: Array<string>,
  *   showCardInfo: boolean,
  *   showToolbar: boolean,
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
@@ -82,6 +89,7 @@ const SORT_LABELS = Object.freeze([
  *   thumbnailObserver: IntersectionObserver | null,
  *   thumbnailPool: Readonly<PluginThumbnailPool> | null,
  *   toolbarToggleButton: HTMLButtonElement | null,
+ *   untaggedOnly: boolean,
  *   userOverrodeGridSize: boolean,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -129,7 +137,11 @@ export function createGalleryWorkspaceController(options) {
     const cacheBustByPath = new Map();
     /** @type {Array<VaultFileEntry>} */
     let allImages = [];
+    /** @type {Array<VaultTagCount>} */
+    let allTagCounts = [];
     let allVaultPaths = new Set();
+    /** @type {Map<string, VaultFileTagDetail>} */
+    const tagsByPath = new Map();
     let cacheBustSequence = 0;
     let disposed = false;
     let globalCacheBustToken = 0;
@@ -142,7 +154,10 @@ export function createGalleryWorkspaceController(options) {
             folder: pane.activeFolder,
             format: pane.activeFormat,
             query: pane.searchQuery,
+            selectedTags: pane.selectedTags,
             sort: pane.sortMode,
+            tagsByPath,
+            untaggedOnly: pane.untaggedOnly,
         });
 
     const clearEventRefreshTimer = () => {
@@ -166,6 +181,8 @@ export function createGalleryWorkspaceController(options) {
         }
         pane.activeCardElement = null;
         pane.barElement = null;
+        pane.batchBarElement = null;
+        pane.cardElementsByPath.clear();
         pane.cardInfoButtonElement = null;
         pane.gridElement = null;
         pane.gridSizeSelectElement = null;
@@ -215,7 +232,12 @@ export function createGalleryWorkspaceController(options) {
         const currentGeneration = loadGeneration;
         const capturedEpoch = shell.getVaultEpoch?.() ?? null;
         try {
-            const vaultFiles = await transport.listVaultFiles();
+            const [vaultFiles, tagsListing] = await Promise.all([
+                transport.listVaultFiles(),
+                typeof filesApi?.listVaultFileTags === "function"
+                    ? filesApi.listVaultFileTags({ includeUntagged: true }).catch(() => null)
+                    : Promise.resolve(null),
+            ]);
             if (
                 disposed ||
                 currentGeneration !== loadGeneration ||
@@ -225,7 +247,31 @@ export function createGalleryWorkspaceController(options) {
             }
             allVaultPaths = new Set(vaultFiles.map((entry) => entry.relativePath));
             allImages = collectVaultImageFiles(vaultFiles);
+            if (tagsListing && Array.isArray(tagsListing.files)) {
+                tagsByPath.clear();
+                for (const item of tagsListing.files) {
+                    if (item && typeof item.relativePath === "string") {
+                        tagsByPath.set(item.relativePath, {
+                            relativePath: item.relativePath,
+                            sidecarPath: item.sidecarPath ?? null,
+                            source: item.source ?? "none",
+                            tags: Array.isArray(item.tags) ? [...item.tags] : [],
+                        });
+                    }
+                }
+                allTagCounts = Array.isArray(tagsListing.tagCounts)
+                    ? tagsListing.tagCounts
+                    : buildTagCountsFromMap(tagsByPath);
+            }
             for (const pane of openWindows.values()) {
+                for (const selected of [...pane.selectedPaths]) {
+                    if (!allVaultPaths.has(selected)) {
+                        pane.selectedPaths.delete(selected);
+                    }
+                }
+                if (pane.selectedPath !== null && !allVaultPaths.has(pane.selectedPath)) {
+                    pane.selectedPath = null;
+                }
                 syncWindowView(pane);
             }
         } catch (error) {
@@ -261,12 +307,176 @@ export function createGalleryWorkspaceController(options) {
         syncWindowView: (pane) => syncWindowView(pane),
     };
 
+    const updateSingleImageTags = async (pane, entry, nextTags) => {
+        if (
+            disposed ||
+            pane.isSavingTags ||
+            !filesApi ||
+            typeof filesApi.setVaultFileTags !== "function"
+        ) {
+            return;
+        }
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        pane.isSavingTags = true;
+        syncDetailsDrawer(pane);
+        try {
+            const updated = await filesApi.setVaultFileTags(entry.relativePath, nextTags);
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            applyTagDetailUpdate(updated);
+        } catch (error) {
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            syncDetailsDrawer(pane);
+            shell.notify(
+                typeof error?.message === "string" && error.message.length > 0
+                    ? error.message
+                    : "Could not save image tags.",
+                "error"
+            );
+        }
+    };
+
+    const batchUpdateSelectedImageTags = async (pane, paths, addTags, removeTags) => {
+        if (
+            disposed ||
+            pane.isSavingTags ||
+            paths.length === 0 ||
+            !filesApi ||
+            typeof filesApi.batchUpdateVaultFileTags !== "function"
+        ) {
+            return;
+        }
+        const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+        pane.isSavingTags = true;
+        syncDetailsDrawer(pane);
+        try {
+            const result = await filesApi.batchUpdateVaultFileTags(paths, addTags, removeTags);
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            const updatedPaths = [];
+            for (const item of result?.updated ?? []) {
+                if (item && typeof item.relativePath === "string") {
+                    tagsByPath.set(item.relativePath, {
+                        relativePath: item.relativePath,
+                        sidecarPath: item.sidecarPath ?? null,
+                        source: item.source ?? "none",
+                        tags: Array.isArray(item.tags) ? [...item.tags] : [],
+                    });
+                    updatedPaths.push(item.relativePath);
+                }
+            }
+            allTagCounts = buildTagCountsFromMap(tagsByPath);
+            for (const openPane of openWindows.values()) {
+                syncTagsAcrossPane(openPane, updatedPaths);
+            }
+            const failedCount = Array.isArray(result?.failed) ? result.failed.length : 0;
+            const updatedCount = Array.isArray(result?.updated) ? result.updated.length : 0;
+            if (failedCount > 0) {
+                shell.notify(
+                    `Updated tags on ${updatedCount} image(s); ${failedCount} failed.`,
+                    "warn"
+                );
+            } else if (updatedCount > 0) {
+                shell.notify(`Updated tags on ${updatedCount} image(s).`, "success");
+            }
+        } catch (error) {
+            if (
+                disposed ||
+                !openWindows.has(pane.windowId) ||
+                (capturedEpoch !== null && (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+            ) {
+                return;
+            }
+            pane.isSavingTags = false;
+            syncDetailsDrawer(pane);
+            shell.notify(
+                typeof error?.message === "string" && error.message.length > 0
+                    ? error.message
+                    : "Could not batch-update image tags.",
+                "error"
+            );
+        }
+    };
+
+    const syncTagsAcrossPane = (pane, changedPaths = null) => {
+        if (disposed || !openWindows.has(pane.windowId)) {
+            return;
+        }
+        const nextFiltered = getFilteredImages(pane);
+        const nextPaths = nextFiltered.map((item) => item.relativePath);
+        const visibilityChanged =
+            nextPaths.length !== pane.lastFilteredPaths.length ||
+            nextPaths.some((path, index) => path !== pane.lastFilteredPaths[index]);
+        if (visibilityChanged) {
+            syncWindowView(pane);
+            return;
+        }
+        syncFoldersDrawer(pane);
+        syncDetailsDrawer(pane);
+        if (Array.isArray(changedPaths) && changedPaths.length > 0) {
+            for (const relativePath of changedPaths) {
+                const cardElement = pane.cardElementsByPath.get(relativePath);
+                if (cardElement) {
+                    updateCardTagPill(
+                        documentObject,
+                        cardElement,
+                        tagsByPath.get(relativePath)?.tags ?? []
+                    );
+                }
+            }
+            return;
+        }
+        for (const [relativePath, cardElement] of pane.cardElementsByPath.entries()) {
+            updateCardTagPill(
+                documentObject,
+                cardElement,
+                tagsByPath.get(relativePath)?.tags ?? []
+            );
+        }
+    };
+
+    const applyTagDetailUpdate = (detail) => {
+        if (!detail || typeof detail.relativePath !== "string") {
+            return;
+        }
+        tagsByPath.set(detail.relativePath, {
+            relativePath: detail.relativePath,
+            sidecarPath: detail.sidecarPath ?? null,
+            source: detail.source ?? "none",
+            tags: Array.isArray(detail.tags) ? [...detail.tags] : [],
+        });
+        allTagCounts = buildTagCountsFromMap(tagsByPath);
+        for (const pane of openWindows.values()) {
+            syncTagsAcrossPane(pane, [detail.relativePath]);
+        }
+    };
+
     const syncDetailsDrawer = (pane) => {
         if (pane.detailsDrawerContainer === null) {
             return;
         }
         const selectedEntry =
             allImages.find((entry) => entry.relativePath === pane.selectedPath) ?? null;
+        const selectedList = [...pane.selectedPaths];
         const clipInfo = shell.clipboard?.getInfo?.() ?? null;
         const canPaste = Boolean(
             clipInfo?.hasContent &&
@@ -275,10 +485,25 @@ export function createGalleryWorkspaceController(options) {
                     clipInfo.types.includes("stratomicon/system-fs-entries"))
         );
         renderDetailsDrawer({
+            allTagCounts,
             canPaste,
             container: pane.detailsDrawerContainer,
             dimensionsByPath,
             documentObject,
+            isSavingTags: pane.isSavingTags,
+            onBatchUpdateTags:
+                typeof filesApi?.batchUpdateVaultFileTags === "function"
+                    ? (paths, addTags, removeTags) => {
+                          void batchUpdateSelectedImageTags(pane, paths, addTags, removeTags);
+                      }
+                    : undefined,
+            onChangeTags:
+                typeof filesApi?.setVaultFileTags === "function"
+                    ? (entry, nextTags) => {
+                          void updateSingleImageTags(pane, entry, nextTags);
+                      }
+                    : undefined,
+            onClearMultiSelect: () => clearMultiSelect(pane),
             onCopy: (entry) => void copyOrCutGalleryImage(actionDeps, entry, "copy"),
             onCopyNomBlock: (entry) => {
                 void shell
@@ -330,6 +555,8 @@ export function createGalleryWorkspaceController(options) {
                 });
             },
             selectedEntry,
+            selectedPaths: selectedList,
+            tagsByPath,
         });
     };
 
@@ -341,8 +568,15 @@ export function createGalleryWorkspaceController(options) {
             activeFolder: pane.activeFolder,
             activeFormat: pane.activeFormat,
             allImages,
+            allTagCounts,
             container: pane.foldersDrawerContainer,
             documentObject,
+            onClearTags: () => {
+                pane.selectedTags = [];
+                pane.untaggedOnly = false;
+                syncWindowView(pane);
+                onStateChanged();
+            },
             onSearchChange: (nextQuery) => {
                 pane.searchQuery = nextQuery;
                 clearPaneSearchTimer(pane);
@@ -364,7 +598,32 @@ export function createGalleryWorkspaceController(options) {
                 syncWindowView(pane);
                 onStateChanged();
             },
+            onToggleTag: (tagKey) => {
+                const normalizedKey = normalizeTagKey(tagKey);
+                if (normalizedKey.length === 0) {
+                    return;
+                }
+                pane.untaggedOnly = false;
+                if (pane.selectedTags.includes(normalizedKey)) {
+                    pane.selectedTags = pane.selectedTags.filter((item) => item !== normalizedKey);
+                } else {
+                    pane.selectedTags = [...pane.selectedTags, normalizedKey];
+                }
+                syncWindowView(pane);
+                onStateChanged();
+            },
+            onToggleUntagged: () => {
+                pane.untaggedOnly = !pane.untaggedOnly;
+                if (pane.untaggedOnly) {
+                    pane.selectedTags = [];
+                }
+                syncWindowView(pane);
+                onStateChanged();
+            },
             searchQuery: pane.searchQuery,
+            selectedTags: pane.selectedTags,
+            tagsByPath,
+            untaggedOnly: pane.untaggedOnly,
         });
     };
 
@@ -444,13 +703,88 @@ export function createGalleryWorkspaceController(options) {
         persistPanePreference("show_toolbar", pane.showToolbar);
     };
 
-    const selectGalleryCard = (pane, cardElement, relativePath) => {
-        if (pane.activeCardElement !== null && pane.activeCardElement !== cardElement) {
-            pane.activeCardElement.classList?.remove("is-selected");
+    const syncBatchSelectionUi = (pane) => {
+        const multiCount = pane.selectedPaths.size;
+        if (pane.gridElement !== null) {
+            pane.gridElement.setAttribute("data-multi-select", String(multiCount > 1));
         }
+        for (const [path, card] of pane.cardElementsByPath.entries()) {
+            const isSelected = pane.selectedPaths.has(path) || pane.selectedPath === path;
+            if (isSelected) {
+                card.classList?.add("is-selected");
+            } else {
+                card.classList?.remove("is-selected");
+            }
+            const badge = card.querySelector?.('[data-action="toggle-select-card"]');
+            if (badge) {
+                badge.textContent = isSelected ? "✓" : "";
+                badge.setAttribute("aria-pressed", isSelected ? "true" : "false");
+            }
+        }
+        if (pane.batchBarElement !== null) {
+            pane.batchBarElement.hidden = multiCount < 2;
+            const countSpan = pane.batchBarElement.querySelector?.("[data-batch-count]");
+            if (countSpan) {
+                countSpan.textContent = `${multiCount} images selected`;
+            }
+        }
+    };
+
+    const clearMultiSelect = (pane) => {
+        pane.selectedPaths.clear();
+        if (pane.selectedPath !== null) {
+            pane.selectedPaths.add(pane.selectedPath);
+        }
+        syncBatchSelectionUi(pane);
+        syncDetailsDrawer(pane);
+    };
+
+    const selectGalleryCard = (pane, cardElement, relativePath, modifiers = {}) => {
+        const isToggle = Boolean(modifiers.toggle);
+        const isRange = Boolean(modifiers.range);
+        if (isRange && pane.selectedPath !== null && pane.lastFilteredPaths.length > 0) {
+            const anchorIndex = pane.lastFilteredPaths.indexOf(pane.selectedPath);
+            const targetIndex = pane.lastFilteredPaths.indexOf(relativePath);
+            if (anchorIndex >= 0 && targetIndex >= 0) {
+                const start = Math.min(anchorIndex, targetIndex);
+                const end = Math.max(anchorIndex, targetIndex);
+                if (!isToggle) {
+                    pane.selectedPaths.clear();
+                }
+                for (let idx = start; idx <= end; idx += 1) {
+                    pane.selectedPaths.add(pane.lastFilteredPaths[idx]);
+                }
+                pane.activeCardElement = cardElement;
+                syncBatchSelectionUi(pane);
+                syncDetailsDrawer(pane);
+                onStateChanged();
+                return;
+            }
+        }
+        if (isToggle) {
+            if (pane.selectedPaths.size === 0 && pane.selectedPath !== null) {
+                pane.selectedPaths.add(pane.selectedPath);
+            }
+            if (pane.selectedPaths.has(relativePath)) {
+                pane.selectedPaths.delete(relativePath);
+                if (pane.selectedPath === relativePath) {
+                    pane.selectedPath = [...pane.selectedPaths][0] ?? null;
+                }
+            } else {
+                pane.selectedPaths.add(relativePath);
+                pane.selectedPath = relativePath;
+            }
+            pane.activeCardElement = cardElement;
+            syncBatchSelectionUi(pane);
+            syncDetailsDrawer(pane);
+            onStateChanged();
+            return;
+        }
+        pane.selectedPaths.clear();
+        pane.selectedPaths.add(relativePath);
         pane.selectedPath = relativePath;
         pane.activeCardElement = cardElement;
-        cardElement.classList?.add("is-selected");
+        syncBatchSelectionUi(pane);
         syncDetailsDrawer(pane);
         onStateChanged();
     };
@@ -569,6 +903,52 @@ export function createGalleryWorkspaceController(options) {
         );
         layout.appendChild(bar);
 
+        const batchBar = documentObject.createElement("div");
+        batchBar.className = "app-gallery-batch-bar";
+        batchBar.setAttribute("data-batch-bar", "");
+        batchBar.hidden = pane.selectedPaths.size < 2;
+        const batchCount = documentObject.createElement("span");
+        batchCount.className = "app-gallery-batch-count";
+        batchCount.setAttribute("data-batch-count", "");
+        batchCount.textContent = `${pane.selectedPaths.size} images selected`;
+        const batchTagBtn = documentObject.createElement("button");
+        batchTagBtn.type = "button";
+        batchTagBtn.className = "btn btn-xs btn-primary";
+        batchTagBtn.setAttribute("data-action", "open-batch-tags");
+        batchTagBtn.textContent = "Tag selected";
+        batchTagBtn.addEventListener("click", () => {
+            pane.windowShell.setDrawerOpen?.("right", true);
+            pane.windowShell.activateDrawerView?.("right", "details");
+            syncDetailsDrawer(pane);
+        });
+        const selectAllBtn = documentObject.createElement("button");
+        selectAllBtn.type = "button";
+        selectAllBtn.className = "btn btn-xs";
+        selectAllBtn.setAttribute("data-action", "select-all-visible");
+        selectAllBtn.textContent = "Select all";
+        selectAllBtn.addEventListener("click", () => {
+            pane.selectedPaths.clear();
+            for (const item of filteredImages) {
+                pane.selectedPaths.add(item.relativePath);
+            }
+            if (pane.selectedPath === null && filteredImages.length > 0) {
+                pane.selectedPath = filteredImages[0].relativePath;
+            }
+            syncBatchSelectionUi(pane);
+            syncDetailsDrawer(pane);
+        });
+        const clearSelectBtn = documentObject.createElement("button");
+        clearSelectBtn.type = "button";
+        clearSelectBtn.className = "btn btn-xs";
+        clearSelectBtn.setAttribute("data-action", "clear-selection-bar");
+        clearSelectBtn.textContent = "Clear";
+        clearSelectBtn.addEventListener("click", () => clearMultiSelect(pane));
+        batchBar.append(batchCount, batchTagBtn, selectAllBtn, clearSelectBtn);
+        pane.batchBarElement = batchBar;
+        layout.appendChild(batchBar);
+
+        pane.lastFilteredPaths = filteredImages.map((entry) => entry.relativePath);
+
         /** @type {HTMLDivElement | null} */
         let mountedScrollContainer = null;
 
@@ -592,6 +972,7 @@ export function createGalleryWorkspaceController(options) {
             grid.className = "app-gallery-grid";
             grid.setAttribute("data-grid-size", pane.gridSize);
             grid.setAttribute("data-show-info", String(pane.showCardInfo));
+            grid.setAttribute("data-multi-select", String(pane.selectedPaths.size > 1));
             pane.gridElement = grid;
 
             const scrollContainer = documentObject.createElement("div");
@@ -629,12 +1010,16 @@ export function createGalleryWorkspaceController(options) {
             let eagerLoadedCount = 0;
             const thumbnailSize = resolveThumbnailBucketForGridSize(pane.gridSize);
             for (const entry of filteredImages) {
-                const isSelected = pane.selectedPath === entry.relativePath;
+                const isSelected =
+                    pane.selectedPaths.has(entry.relativePath) ||
+                    pane.selectedPath === entry.relativePath;
                 const built = buildGalleryCardElement({
                     documentObject,
                     entry,
                     isSelected,
+                    tags: tagsByPath.get(entry.relativePath)?.tags ?? [],
                 });
+                pane.cardElementsByPath.set(entry.relativePath, built.card);
                 /** @type {ReturnType<typeof createManagedGalleryLoader> | null} */
                 let cardLoader = null;
                 let isLoaded = false;
@@ -714,10 +1099,21 @@ export function createGalleryWorkspaceController(options) {
                 return target ? findAncestorCard(target, grid) : null;
             };
             grid.addEventListener("click", (event) => {
+                const mouseEvent = /** @type {MouseEvent} */ (event);
+                const target = /** @type {HTMLElement | null} */ (event.target);
                 const card = resolveCardFromEvent(event);
                 const relativePath = card?.getAttribute("data-relative-path");
                 if (card && relativePath) {
-                    selectGalleryCard(pane, card, relativePath);
+                    const clickedSelectBadge = Boolean(
+                        target?.getAttribute?.("data-action") === "toggle-select-card" ||
+                            target?.closest?.('[data-action="toggle-select-card"]')
+                    );
+                    selectGalleryCard(pane, card, relativePath, {
+                        range: Boolean(mouseEvent.shiftKey),
+                        toggle: Boolean(
+                            clickedSelectBadge || mouseEvent.ctrlKey || mouseEvent.metaKey
+                        ),
+                    });
                 }
             });
             grid.addEventListener("dblclick", (event) => {
@@ -791,6 +1187,16 @@ export function createGalleryWorkspaceController(options) {
             typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
                 ? saved.selectedPath
                 : null;
+        pane.selectedPaths.clear();
+        if (pane.selectedPath !== null) {
+            pane.selectedPaths.add(pane.selectedPath);
+        }
+        pane.selectedTags = Array.isArray(saved?.selectedTags)
+            ? saved.selectedTags
+                  .filter((tag) => typeof tag === "string" && tag.trim().length > 0)
+                  .map((tag) => normalizeTagKey(tag))
+            : [];
+        pane.untaggedOnly = Boolean(saved?.untaggedOnly);
         pane.showCardInfo =
             typeof saved?.showCardInfo === "boolean"
                 ? saved.showCardInfo
@@ -836,6 +1242,8 @@ export function createGalleryWorkspaceController(options) {
             activeFolder: typeof saved?.activeFolder === "string" ? saved.activeFolder : null,
             activeFormat: typeof saved?.activeFormat === "string" ? saved.activeFormat : null,
             barElement: null,
+            batchBarElement: null,
+            cardElementsByPath: new Map(),
             cardInfoButtonElement: null,
             container,
             detailsDrawerContainer: null,
@@ -847,8 +1255,10 @@ export function createGalleryWorkspaceController(options) {
                 : preferences.galleryGridSize,
             gridSizeSelectElement: null,
             intersectingLoaders: new Set(),
+            isSavingTags: false,
             isTileHidden: false,
             lastFilteredCount: 0,
+            lastFilteredPaths: [],
             lastRenderedHeaderToolbarState: null,
             rootElement: null,
             scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
@@ -859,6 +1269,16 @@ export function createGalleryWorkspaceController(options) {
                 typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
                     ? saved.selectedPath
                     : null,
+            selectedPaths: new Set(
+                typeof saved?.selectedPath === "string" && saved.selectedPath.length > 0
+                    ? [saved.selectedPath]
+                    : []
+            ),
+            selectedTags: Array.isArray(saved?.selectedTags)
+                ? saved.selectedTags
+                      .filter((tag) => typeof tag === "string" && tag.trim().length > 0)
+                      .map((tag) => normalizeTagKey(tag))
+                : [],
             showCardInfo:
                 typeof saved?.showCardInfo === "boolean"
                     ? saved.showCardInfo
@@ -877,6 +1297,7 @@ export function createGalleryWorkspaceController(options) {
                     ? context.thumbnails.createPool({ maxConcurrent: 4, maxEntries: 192 })
                     : null,
             toolbarToggleButton: null,
+            untaggedOnly: Boolean(saved?.untaggedOnly),
             userOverrodeGridSize: GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize)),
             windowId,
             windowShell,
@@ -1197,14 +1618,18 @@ export function createGalleryWorkspaceController(options) {
             openWindows.clear();
             savedWindowStates.clear();
             dimensionsByPath.clear();
+            tagsByPath.clear();
+            allTagCounts = [];
         },
         handleVaultClosed() {
             loadGeneration += 1;
             clearEventRefreshTimer();
             allImages = [];
+            allTagCounts = [];
             allVaultPaths = new Set();
             savedWindowStates.clear();
             dimensionsByPath.clear();
+            tagsByPath.clear();
             for (const pane of openWindows.values()) {
                 clearPaneSearchTimer(pane);
                 pane.thumbnailPool?.trimMemory();
@@ -1212,8 +1637,32 @@ export function createGalleryWorkspaceController(options) {
                 pane.activeFormat = null;
                 pane.searchQuery = "";
                 pane.selectedPath = null;
+                pane.selectedPaths.clear();
+                pane.selectedTags = [];
+                pane.untaggedOnly = false;
                 syncWindowView(pane);
             }
+        },
+        handleVaultFileTagsUpdated(envelopeOrEvent) {
+            if (disposed) {
+                return;
+            }
+            const payload =
+                envelopeOrEvent && typeof envelopeOrEvent === "object" && envelopeOrEvent.event
+                    ? envelopeOrEvent.event
+                    : envelopeOrEvent;
+            if (!payload || typeof payload.relativePath !== "string") {
+                return;
+            }
+            applyTagDetailUpdate({
+                relativePath: payload.relativePath,
+                sidecarPath: typeof payload.sidecarPath === "string" ? payload.sidecarPath : null,
+                source:
+                    payload.source === "sidecar" || payload.source === "embedded"
+                        ? payload.source
+                        : "none",
+                tags: Array.isArray(payload.tags) ? [...payload.tags] : [],
+            });
         },
         handleVaultFileEvent(envelopeOrEvent) {
             const payload =
@@ -1244,6 +1693,26 @@ export function createGalleryWorkspaceController(options) {
                         cacheBustByPath.set(rewritten, token);
                     }
                 }
+                let tagsRewritten = false;
+                for (const [trackedPath, detail] of [...tagsByPath.entries()]) {
+                    const rewritten = rewriteFolderPathPrefix(trackedPath, oldPath, newPath);
+                    if (rewritten !== null && rewritten !== trackedPath) {
+                        tagsByPath.delete(trackedPath);
+                        tagsByPath.set(rewritten, {
+                            ...detail,
+                            relativePath: rewritten,
+                            sidecarPath:
+                                detail.sidecarPath !== null
+                                    ? rewriteFolderPathPrefix(detail.sidecarPath, oldPath, newPath) ??
+                                      detail.sidecarPath
+                                    : null,
+                        });
+                        tagsRewritten = true;
+                    }
+                }
+                if (tagsRewritten) {
+                    allTagCounts = buildTagCountsFromMap(tagsByPath);
+                }
                 for (const pane of openWindows.values()) {
                     if (pane.activeFolder !== null) {
                         const rewrittenFolder = rewriteFolderPathPrefix(
@@ -1267,6 +1736,14 @@ export function createGalleryWorkspaceController(options) {
                             anyStateChanged = true;
                         }
                     }
+                    for (const selected of [...pane.selectedPaths]) {
+                        const rewritten = rewriteFolderPathPrefix(selected, oldPath, newPath);
+                        if (rewritten !== null && rewritten !== selected) {
+                            pane.selectedPaths.delete(selected);
+                            pane.selectedPaths.add(rewritten);
+                            anyStateChanged = true;
+                        }
+                    }
                 }
                 if (anyStateChanged) {
                     onStateChanged();
@@ -1281,6 +1758,16 @@ export function createGalleryWorkspaceController(options) {
                     if (trackedPath === singlePath || trackedPath.startsWith(folderPrefix)) {
                         dimensionsByPath.delete(trackedPath);
                     }
+                }
+                let tagsDeleted = false;
+                for (const trackedPath of [...tagsByPath.keys()]) {
+                    if (trackedPath === singlePath || trackedPath.startsWith(folderPrefix)) {
+                        tagsByPath.delete(trackedPath);
+                        tagsDeleted = true;
+                    }
+                }
+                if (tagsDeleted) {
+                    allTagCounts = buildTagCountsFromMap(tagsByPath);
                 }
                 for (const pane of openWindows.values()) {
                     if (
@@ -1298,6 +1785,12 @@ export function createGalleryWorkspaceController(options) {
                     ) {
                         pane.selectedPath = null;
                         anyStateChanged = true;
+                    }
+                    for (const selected of [...pane.selectedPaths]) {
+                        if (selected === singlePath || selected.startsWith(folderPrefix)) {
+                            pane.selectedPaths.delete(selected);
+                            anyStateChanged = true;
+                        }
                     }
                 }
                 if (anyStateChanged) {
@@ -1329,10 +1822,23 @@ export function createGalleryWorkspaceController(options) {
                 if (previousToken !== undefined) {
                     cacheBustByPath.set(newPath, previousToken);
                 }
+                const previousTagDetail = tagsByPath.get(oldPath);
+                if (previousTagDetail) {
+                    tagsByPath.delete(oldPath);
+                    tagsByPath.set(newPath, {
+                        ...previousTagDetail,
+                        relativePath: newPath,
+                    });
+                    allTagCounts = buildTagCountsFromMap(tagsByPath);
+                }
                 let anyStateChanged = false;
                 for (const pane of openWindows.values()) {
                     if (pane.selectedPath === oldPath) {
                         pane.selectedPath = newPath;
+                        anyStateChanged = true;
+                    }
+                    if (pane.selectedPaths.delete(oldPath)) {
+                        pane.selectedPaths.add(newPath);
                         anyStateChanged = true;
                     }
                 }
@@ -1361,6 +1867,9 @@ export function createGalleryWorkspaceController(options) {
                 pane.userOverrodeGridSize = false;
                 pane.searchQuery = "";
                 pane.selectedPath = null;
+                pane.selectedPaths.clear();
+                pane.selectedTags = [];
+                pane.untaggedOnly = false;
                 pane.showCardInfo = preferences.showCardInfo;
                 pane.showToolbar = preferences.showToolbar;
                 pane.sortMode = "name_asc";
@@ -1435,11 +1944,12 @@ function attachTileVisibilityObserver(ui, container, options) {
  *   documentObject: Document,
  *   entry: VaultFileEntry,
  *   isSelected: boolean,
+ *   tags?: ReadonlyArray<string>,
  * }} options Card options.
  * @returns {{ card: HTMLDivElement, image: HTMLImageElement }}
  */
 function buildGalleryCardElement(options) {
-    const { documentObject, entry, isSelected } = options;
+    const { documentObject, entry, isSelected, tags = [] } = options;
 
     const card = documentObject.createElement("div");
     card.className = isSelected ? "app-gallery-card is-selected" : "app-gallery-card";
@@ -1451,13 +1961,20 @@ function buildGalleryCardElement(options) {
 
     const thumbBox = documentObject.createElement("div");
     thumbBox.className = "app-gallery-card-thumb";
+    const selectBadge = documentObject.createElement("button");
+    selectBadge.type = "button";
+    selectBadge.className = "app-gallery-card-select-badge";
+    selectBadge.setAttribute("data-action", "toggle-select-card");
+    selectBadge.setAttribute("aria-label", `Select ${entry.fileName}`);
+    selectBadge.setAttribute("aria-pressed", isSelected ? "true" : "false");
+    selectBadge.textContent = isSelected ? "✓" : "";
     const image = documentObject.createElement("img");
     image.className = "app-gallery-card-img";
     image.alt = entry.fileName;
     image.loading = "lazy";
     image.decoding = "async";
     image.draggable = false;
-    thumbBox.appendChild(image);
+    thumbBox.append(selectBadge, image);
 
     const footer = documentObject.createElement("div");
     footer.className = "app-gallery-card-footer";
@@ -1476,6 +1993,7 @@ function buildGalleryCardElement(options) {
 
     footer.append(nameLabel, metaRow);
     card.append(thumbBox, footer);
+    updateCardTagPill(documentObject, card, tags);
 
     return { card, image };
 }
@@ -1587,9 +2105,11 @@ function serializePaneState(pane) {
         gridSize: pane.gridSize,
         searchQuery: pane.searchQuery,
         selectedPath: pane.selectedPath,
+        selectedTags: [...pane.selectedTags],
         showCardInfo: pane.showCardInfo,
         showToolbar: pane.showToolbar,
         sortMode: pane.sortMode,
+        untaggedOnly: pane.untaggedOnly,
     };
 }
 
@@ -1606,5 +2126,33 @@ function syncToolbarHeaderActionButton(button, shell, showToolbar) {
         button.replaceChildren(shell.createIcon(showToolbar ? "eye" : "eye-off", "ui-icon-xs"));
     } else {
         button.textContent = "Toolbar";
+    }
+}
+
+/**
+ * Updates or removes the subtle tag pill indicator inside a Gallery card metadata row.
+ * @param {Document} documentObject DOM factory.
+ * @param {HTMLElement} card Gallery card element.
+ * @param {ReadonlyArray<string>} tags Current tags on the image.
+ */
+function updateCardTagPill(documentObject, card, tags) {
+    const metaRow = card.querySelector?.(".app-gallery-card-meta");
+    if (!metaRow) {
+        return;
+    }
+    const existing = metaRow.querySelector?.("[data-card-tag-pill]") ?? null;
+    if (!Array.isArray(tags) || tags.length === 0) {
+        existing?.remove?.();
+        card.removeAttribute?.("data-tag-count");
+        return;
+    }
+    card.setAttribute("data-tag-count", String(tags.length));
+    const pill = /** @type {HTMLElement} */ (existing ?? documentObject.createElement("span"));
+    pill.className = "app-gallery-tag-pill";
+    pill.setAttribute("data-card-tag-pill", "");
+    pill.textContent = tags.length === 1 ? `#${tags[0]}` : `#${tags[0]} +${tags.length - 1}`;
+    pill.title = tags.map((tag) => `#${tag}`).join(", ");
+    if (!existing) {
+        metaRow.appendChild(pill);
     }
 }

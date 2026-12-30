@@ -92,6 +92,11 @@ export function createShellSettingsController(options) {
         linkHandlers: [],
         /** @type {Map<string, string>} */
         pluginRuntimeErrors: new Map(),
+        /** @type {string | null} */
+        imageTagStorageError: null,
+        /** @type {"sidecar" | "embedded"} */
+        imageTagStorageMode: "sidecar",
+        imageTagStorageSaving: false,
         /** @type {Array<import("./settings_nav.js").PluginSettingsSectionEntry>} */
         pluginSections: [],
         /** @type {Array<PluginDescriptor>} */
@@ -472,10 +477,32 @@ export function createShellSettingsController(options) {
                 state.hasActiveVault !== previousHasVault ||
                 state.vaultContextKey !== previousVaultKey
             ) {
+                state.imageTagStorageSaving = false;
                 state.vaultExcludedPathsSaving = false;
                 state.vaultWatchSaving = false;
             }
             state.vaultExcludedPathsError = null;
+            fileHandlingPane.renderFileHandlers();
+        },
+        setImageTagStorage(mode, hasActiveVault, vaultKey) {
+            if (state.disposed) {
+                return;
+            }
+            state.imageTagStorageMode =
+                typeof mode === "string" && mode.trim().toLowerCase() === "embedded"
+                    ? "embedded"
+                    : "sidecar";
+            if (typeof hasActiveVault === "boolean") {
+                state.hasActiveVault = hasActiveVault;
+            }
+            if (!state.hasActiveVault) {
+                state.vaultContextKey = null;
+            } else if (vaultKey !== undefined) {
+                state.vaultContextKey =
+                    typeof vaultKey === "string" && vaultKey.length > 0 ? vaultKey : null;
+            }
+            state.imageTagStorageSaving = false;
+            state.imageTagStorageError = null;
             fileHandlingPane.renderFileHandlers();
         },
         setVaultWatchEnabled(enabled, hasActiveVault) {

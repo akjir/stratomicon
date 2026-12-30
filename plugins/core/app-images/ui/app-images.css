@@ -224,6 +224,188 @@ html[data-theme="light"] .image-block-stage[data-backdrop="light"] .inline-place
     gap: 12px;
 }
 
+/* Right Inspector drawer for Image viewer */
+
+.app-images-inspector-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 10px;
+}
+
+.app-images-inspector-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    word-break: break-word;
+}
+
+.app-images-inspector-empty,
+.app-images-inspector-note {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.app-images-inspector-list {
+    margin: 0;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 6px 10px;
+    font-size: 12px;
+}
+
+.app-images-inspector-key {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.app-images-inspector-value {
+    margin: 0;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    word-break: break-all;
+}
+
+.app-images-inspector-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.app-images-inspector-tag-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.app-images-inspector-heading {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.app-images-inspector-source-badge {
+    padding: 1px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+}
+
+.app-images-inspector-sidecar {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    word-break: break-all;
+}
+
+.app-images-inspector-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.app-images-inspector-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 6px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-alt);
+    color: var(--text);
+    font-size: 11.5px;
+}
+
+.app-images-inspector-chip-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-images-inspector-chip-remove {
+    border: none;
+    padding: 0 2px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.app-images-inspector-chip-remove:hover:not(:disabled) {
+    color: var(--danger);
+}
+
+.app-images-inspector-input-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.app-images-inspector-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.app-images-inspector-input {
+    flex: 1 1 0;
+    min-width: 0;
+    font-size: 12px;
+}
+
+.app-images-inspector-suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    max-height: 148px;
+    overflow-y: auto;
+}
+
+.app-images-inspector-suggestion {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+}
+
+.app-images-inspector-suggestion:hover {
+    background: var(--surface-hover);
+    color: var(--accent);
+}
+
+.app-images-inspector-suggestion-count {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+}
+
+.app-images-inspector-error {
+    color: var(--danger);
+    font-size: 11.5px;
+}
+
 /* .nom app-images::image block (Canonical Framed Block Card) */
 
 .image-block-resting {

@@ -105,6 +105,7 @@ export function collectVaultImageFiles(vaultFiles) {
                 Boolean(entry) &&
                 !entry.isNom &&
                 !entry.isHidden &&
+                !entry.isSidecar &&
                 isImageRelativePath(entry.relativePath)
         )
         .sort((left, right) =>

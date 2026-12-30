@@ -13,6 +13,12 @@ import {
     formatDimensionsSummary,
     getImageFormatBadge,
 } from "./gallery_model.js";
+import { buildBatchTagSection, buildSingleImageTagSection } from "./gallery_tag_editor.js";
+import {
+    buildTagTree,
+    countUntaggedImages,
+    filterTagTree,
+} from "./gallery_tags_model.js";
 
 const FORMAT_FILTER_ORDER = Object.freeze([
     "PNG",
@@ -27,16 +33,29 @@ const FORMAT_FILTER_ORDER = Object.freeze([
 
 /**
  * @typedef {{
+ *   clearTagsButton: HTMLButtonElement,
+ *   expandedTagKeys: Set<string>,
  *   folderList: HTMLDivElement,
  *   formatChips: HTMLDivElement,
  *   lastAllImages: Array<VaultFileEntry> | null,
  *   lastFolder: string | null | undefined,
  *   lastFormat: string | null | undefined,
+ *   lastSelectedTagsSignature: string | null,
+ *   lastTagCounts: ReadonlyArray<VaultTagCount> | null,
+ *   lastTagQuery: string,
+ *   lastUntaggedCount: number,
+ *   lastUntaggedOnly: boolean | null,
+ *   onClearTags: () => void,
  *   onSearchChange: (nextQuery: string) => void,
  *   onSelectFolder: (folder: string | null) => void,
  *   onSelectFormat: (format: string | null) => void,
+ *   onToggleTag: (tagKey: string) => void,
+ *   onToggleUntagged: () => void,
  *   root: HTMLDivElement,
  *   searchInput: HTMLInputElement,
+ *   tagFilterInput: HTMLInputElement,
+ *   tagTreeContainer: HTMLDivElement,
+ *   untaggedButton: HTMLButtonElement,
  * }} FoldersDrawerHandle
  */
 
@@ -44,12 +63,18 @@ const FORMAT_FILTER_ORDER = Object.freeze([
 const FOLDERS_DRAWER_HANDLES = new WeakMap();
 
 /**
- * Renders the Right `Details` drawer showing selected image metadata and file management actions.
+ * Renders the Right `Details` drawer showing selected image metadata, interactive hierarchical tag
+ * editor (or multi-select batch tagging panel), and file management actions.
  * @param {{
+ *   allTagCounts?: ReadonlyArray<VaultTagCount>,
  *   canPaste?: boolean,
  *   container: HTMLElement,
  *   dimensionsByPath: Map<string, { naturalHeight: number, naturalWidth: number }>,
  *   documentObject: Document,
+ *   isSavingTags?: boolean,
+ *   onBatchUpdateTags?: (paths: Array<string>, addTags: Array<string>, removeTags: Array<string>) => void,
+ *   onChangeTags?: (entry: VaultFileEntry, nextTags: Array<string>) => void,
+ *   onClearMultiSelect?: () => void,
  *   onCopy?: (entry: VaultFileEntry) => void,
  *   onCopyNomBlock: (entry: VaultFileEntry) => void,
  *   onCopyPath: (entry: VaultFileEntry) => void,
@@ -62,12 +87,34 @@ const FOLDERS_DRAWER_HANDLES = new WeakMap();
  *   onRename: (entry: VaultFileEntry) => void,
  *   onRevealInExplorer: (entry: VaultFileEntry) => void,
  *   selectedEntry: VaultFileEntry | null,
+ *   selectedPaths?: ReadonlyArray<string>,
+ *   tagsByPath?: Map<string, VaultFileTagDetail> | null,
  * }} options Drawer render arguments.
  */
 export function renderDetailsDrawer(options) {
     const { container, documentObject, selectedEntry } = options;
+    const selectedPaths = Array.isArray(options.selectedPaths) ? options.selectedPaths : [];
+    const tagsByPath = options.tagsByPath instanceof Map ? options.tagsByPath : new Map();
+    const allTagCounts = Array.isArray(options.allTagCounts) ? options.allTagCounts : [];
     const root = documentObject.createElement("div");
     root.className = "app-gallery-drawer-body";
+
+    if (selectedPaths.length > 1 && typeof options.onBatchUpdateTags === "function") {
+        root.appendChild(
+            buildBatchTagSection({
+                allTagCounts,
+                documentObject,
+                isSaving: Boolean(options.isSavingTags),
+                onBatchUpdate: (addTags, removeTags) =>
+                    options.onBatchUpdateTags?.([...selectedPaths], addTags, removeTags),
+                onClearSelection: () => options.onClearMultiSelect?.(),
+                selectedPaths,
+                tagsByPath,
+            })
+        );
+        container.replaceChildren(root);
+        return;
+    }
 
     if (selectedEntry === null) {
         const empty = documentObject.createElement("p");
@@ -158,23 +205,45 @@ export function renderDetailsDrawer(options) {
         )
     );
 
-    root.append(title, metaList, actions);
+    const tagSection =
+        typeof options.onChangeTags === "function"
+            ? buildSingleImageTagSection({
+                  allTagCounts,
+                  detail: tagsByPath.get(selectedEntry.relativePath) ?? null,
+                  documentObject,
+                  isSaving: Boolean(options.isSavingTags),
+                  onChangeTags: (nextTags) => options.onChangeTags?.(selectedEntry, nextTags),
+              })
+            : null;
+
+    if (tagSection !== null) {
+        root.append(title, metaList, tagSection, actions);
+    } else {
+        root.append(title, metaList, actions);
+    }
     container.replaceChildren(root);
 }
 
 /**
- * Mounts or incrementally updates the Left `Folders & filters` drawer without recreating the
- * live `<input type="search">` element (preserving IME composition, cursor focus, and scroll).
+ * Mounts or incrementally updates the Left `Folders & filters` drawer without recreating live
+ * search `<input>` elements (preserving IME composition, cursor focus, and scroll).
  * @param {{
  *   activeFolder: string | null,
  *   activeFormat: string | null,
  *   allImages: Array<VaultFileEntry>,
+ *   allTagCounts?: ReadonlyArray<VaultTagCount>,
  *   container: HTMLElement,
  *   documentObject: Document,
+ *   onClearTags?: () => void,
  *   onSearchChange: (nextQuery: string) => void,
  *   onSelectFolder: (folder: string | null) => void,
  *   onSelectFormat: (format: string | null) => void,
+ *   onToggleTag?: (tagKey: string) => void,
+ *   onToggleUntagged?: () => void,
  *   searchQuery: string,
+ *   selectedTags?: ReadonlyArray<string>,
+ *   tagsByPath?: Map<string, VaultFileTagDetail> | null,
+ *   untaggedOnly?: boolean,
  * }} options Drawer render arguments.
  */
 export function renderFoldersAndFiltersDrawer(options) {
@@ -189,19 +258,32 @@ export function renderFoldersAndFiltersDrawer(options) {
         onSelectFormat,
         searchQuery,
     } = options;
+    const allTagCounts = Array.isArray(options.allTagCounts) ? options.allTagCounts : [];
+    const selectedTags = Array.isArray(options.selectedTags) ? options.selectedTags : [];
+    const untaggedOnly = Boolean(options.untaggedOnly);
+    const tagsByPath = options.tagsByPath instanceof Map ? options.tagsByPath : new Map();
+    const onClearTags = options.onClearTags ?? (() => {});
+    const onToggleTag = options.onToggleTag ?? (() => {});
+    const onToggleUntagged = options.onToggleUntagged ?? (() => {});
 
     let handle = FOLDERS_DRAWER_HANDLES.get(container) ?? null;
     if (handle === null || !container.contains?.(handle.root)) {
         handle = mountFoldersDrawerShell(container, documentObject, {
+            onClearTags,
             onSearchChange,
             onSelectFolder,
             onSelectFormat,
+            onToggleTag,
+            onToggleUntagged,
         });
         FOLDERS_DRAWER_HANDLES.set(container, handle);
     } else {
+        handle.onClearTags = onClearTags;
         handle.onSearchChange = onSearchChange;
         handle.onSelectFolder = onSelectFolder;
         handle.onSelectFormat = onSelectFormat;
+        handle.onToggleTag = onToggleTag;
+        handle.onToggleUntagged = onToggleUntagged;
     }
 
     if (
@@ -214,6 +296,13 @@ export function renderFoldersAndFiltersDrawer(options) {
     const imagesChanged = handle.lastAllImages !== allImages;
     const folderChanged = handle.lastFolder !== activeFolder;
     const formatChanged = handle.lastFormat !== activeFormat;
+    const selectedTagsSignature = selectedTags.join("\u0000");
+    const untaggedCount = countUntaggedImages(allImages, tagsByPath);
+    const tagsChanged =
+        handle.lastTagCounts !== allTagCounts ||
+        handle.lastSelectedTagsSignature !== selectedTagsSignature ||
+        handle.lastUntaggedOnly !== untaggedOnly ||
+        handle.lastUntaggedCount !== untaggedCount;
 
     if (imagesChanged || folderChanged) {
         updateFolderList(handle, documentObject, allImages, activeFolder);
@@ -222,6 +311,18 @@ export function renderFoldersAndFiltersDrawer(options) {
     if (imagesChanged || formatChanged) {
         updateFormatChips(handle, documentObject, allImages, activeFormat);
         handle.lastFormat = activeFormat;
+    }
+    if (tagsChanged) {
+        updateTagTreeSection(handle, documentObject, {
+            allTagCounts,
+            selectedTags,
+            untaggedCount,
+            untaggedOnly,
+        });
+        handle.lastTagCounts = allTagCounts;
+        handle.lastSelectedTagsSignature = selectedTagsSignature;
+        handle.lastUntaggedOnly = untaggedOnly;
+        handle.lastUntaggedCount = untaggedCount;
     }
     handle.lastAllImages = allImages;
 }
@@ -340,7 +441,14 @@ function makeFormatChip(documentObject, label, active, onClick) {
  * Mounts the persistent Left drawer shell once per drawer container.
  * @param {HTMLElement} container Drawer host element.
  * @param {Document} documentObject DOM factory.
- * @param {{ onSearchChange: (nextQuery: string) => void, onSelectFolder: (folder: string | null) => void, onSelectFormat: (format: string | null) => void }} callbacks Initial callbacks.
+ * @param {{
+ *   onClearTags: () => void,
+ *   onSearchChange: (nextQuery: string) => void,
+ *   onSelectFolder: (folder: string | null) => void,
+ *   onSelectFormat: (format: string | null) => void,
+ *   onToggleTag: (tagKey: string) => void,
+ *   onToggleUntagged: () => void,
+ * }} callbacks Initial callbacks.
  * @returns {FoldersDrawerHandle}
  */
 function mountFoldersDrawerShell(container, documentObject, callbacks) {
@@ -371,25 +479,93 @@ function mountFoldersDrawerShell(container, documentObject, callbacks) {
     formatChips.className = "app-gallery-format-chips";
     formatsSection.append(formatsHeading, formatChips);
 
-    root.append(searchInput, foldersSection, formatsSection);
+    const tagsSection = documentObject.createElement("div");
+    tagsSection.className = "app-gallery-drawer-section";
+    tagsSection.setAttribute("data-section", "tag-filters");
+
+    const tagsHeader = documentObject.createElement("div");
+    tagsHeader.className = "app-gallery-tag-tree-header";
+    const tagsHeading = documentObject.createElement("div");
+    tagsHeading.className = "app-gallery-drawer-heading";
+    tagsHeading.textContent = "Tags";
+    const clearTagsButton = documentObject.createElement("button");
+    clearTagsButton.type = "button";
+    clearTagsButton.className = "btn btn-xs";
+    clearTagsButton.setAttribute("data-action", "clear-tag-filters");
+    clearTagsButton.textContent = "Clear";
+    clearTagsButton.hidden = true;
+    tagsHeader.append(tagsHeading, clearTagsButton);
+
+    const tagFilterRow = documentObject.createElement("div");
+    tagFilterRow.className = "app-gallery-tag-filter-row";
+    const untaggedButton = documentObject.createElement("button");
+    untaggedButton.type = "button";
+    untaggedButton.className = "app-gallery-folder-item";
+    untaggedButton.setAttribute("data-action", "filter-untagged");
+    untaggedButton.setAttribute("aria-pressed", "false");
+
+    const tagFilterInput = documentObject.createElement("input");
+    tagFilterInput.type = "search";
+    tagFilterInput.className = "text-input app-gallery-drawer-search";
+    tagFilterInput.placeholder = "Filter tags...";
+    tagFilterInput.setAttribute("data-action", "tag-filter-search");
+    tagFilterInput.setAttribute("aria-label", "Filter tags");
+    tagFilterRow.append(untaggedButton, tagFilterInput);
+
+    const tagTreeContainer = documentObject.createElement("div");
+    tagTreeContainer.className = "app-gallery-tag-tree";
+
+    tagsSection.append(tagsHeader, tagFilterRow, tagTreeContainer);
+    root.append(searchInput, foldersSection, formatsSection, tagsSection);
     container.replaceChildren(root);
 
     /** @type {FoldersDrawerHandle} */
     const handle = {
+        clearTagsButton,
+        expandedTagKeys: new Set(),
         folderList,
         formatChips,
         lastAllImages: null,
         lastFolder: undefined,
         lastFormat: undefined,
+        lastSelectedTagsSignature: null,
+        lastTagCounts: null,
+        lastTagQuery: "",
+        lastUntaggedCount: -1,
+        lastUntaggedOnly: null,
+        onClearTags: callbacks.onClearTags,
         onSearchChange: callbacks.onSearchChange,
         onSelectFolder: callbacks.onSelectFolder,
         onSelectFormat: callbacks.onSelectFormat,
+        onToggleTag: callbacks.onToggleTag,
+        onToggleUntagged: callbacks.onToggleUntagged,
         root,
         searchInput,
+        tagFilterInput,
+        tagTreeContainer,
+        untaggedButton,
     };
 
     searchInput.addEventListener("input", () => {
         handle.onSearchChange(searchInput.value);
+    });
+    clearTagsButton.addEventListener("click", () => {
+        handle.onClearTags();
+    });
+    untaggedButton.addEventListener("click", () => {
+        handle.onToggleUntagged();
+    });
+    tagFilterInput.addEventListener("input", () => {
+        handle.lastTagQuery = tagFilterInput.value;
+        updateTagTreeSection(handle, documentObject, {
+            allTagCounts: handle.lastTagCounts ?? [],
+            selectedTags:
+                handle.lastSelectedTagsSignature && handle.lastSelectedTagsSignature.length > 0
+                    ? handle.lastSelectedTagsSignature.split("\u0000")
+                    : [],
+            untaggedCount: Math.max(0, handle.lastUntaggedCount),
+            untaggedOnly: Boolean(handle.lastUntaggedOnly),
+        });
     });
     return handle;
 }
@@ -472,4 +648,118 @@ function updateFormatChips(handle, documentObject, allImages, activeFormat) {
         );
     }
     handle.formatChips.replaceChildren(fragment);
+}
+
+/**
+ * Re-renders the collapsible hierarchical `#tag/subtag` tree and Untagged filter pill.
+ * @param {FoldersDrawerHandle} handle Mounted drawer handle.
+ * @param {Document} documentObject DOM factory.
+ * @param {{
+ *   allTagCounts: ReadonlyArray<VaultTagCount>,
+ *   selectedTags: ReadonlyArray<string>,
+ *   untaggedCount: number,
+ *   untaggedOnly: boolean,
+ * }} state Tag filter state.
+ */
+function updateTagTreeSection(handle, documentObject, state) {
+    const selectedSet = new Set(state.selectedTags);
+    handle.clearTagsButton.hidden = selectedSet.size === 0 && !state.untaggedOnly;
+
+    handle.untaggedButton.className = state.untaggedOnly
+        ? "app-gallery-folder-item is-active"
+        : "app-gallery-folder-item";
+    handle.untaggedButton.setAttribute("aria-pressed", state.untaggedOnly ? "true" : "false");
+    const untaggedName = documentObject.createElement("span");
+    untaggedName.className = "app-gallery-folder-name";
+    untaggedName.textContent = "Untagged";
+    const untaggedBadge = documentObject.createElement("span");
+    untaggedBadge.className = "app-gallery-folder-count";
+    untaggedBadge.textContent = String(state.untaggedCount);
+    handle.untaggedButton.replaceChildren(untaggedName, untaggedBadge);
+
+    const tree = buildTagTree(state.allTagCounts);
+    const trimmedQuery = handle.lastTagQuery.trim();
+    const visibleTree = trimmedQuery.length > 0 ? filterTagTree(tree, trimmedQuery) : tree;
+    const forceExpand = trimmedQuery.length > 0;
+
+    const fragment = documentObject.createDocumentFragment();
+    if (visibleTree.length === 0) {
+        const empty = documentObject.createElement("span");
+        empty.className = "app-gallery-drawer-empty";
+        empty.textContent =
+            tree.length === 0 ? "No image tags in this vault." : "No matching tags.";
+        fragment.appendChild(empty);
+        handle.tagTreeContainer.replaceChildren(fragment);
+        return;
+    }
+
+    const appendNodes = (nodes, depth) => {
+        for (const node of nodes) {
+            const hasChildren = node.children.length > 0;
+            const isExpanded = forceExpand || handle.expandedTagKeys.has(node.fullKey);
+            const isActive = selectedSet.has(node.fullKey);
+
+            const row = documentObject.createElement("div");
+            row.className = "app-gallery-tag-tree-row";
+            if (depth > 0) {
+                row.style.paddingLeft = `${Math.min(depth, 8) * 12}px`;
+            }
+
+            if (hasChildren) {
+                const expandBtn = documentObject.createElement("button");
+                expandBtn.type = "button";
+                expandBtn.className = "app-gallery-tag-expand-btn";
+                expandBtn.setAttribute("data-action", "toggle-tag-expand");
+                expandBtn.setAttribute("data-tag-key", node.fullKey);
+                expandBtn.setAttribute("aria-expanded", isExpanded ? "true" : "false");
+                expandBtn.setAttribute("aria-label", `${isExpanded ? "Collapse" : "Expand"} ${node.fullTag}`);
+                expandBtn.textContent = isExpanded ? "▾" : "▸";
+                expandBtn.addEventListener("click", () => {
+                    if (handle.expandedTagKeys.has(node.fullKey)) {
+                        handle.expandedTagKeys.delete(node.fullKey);
+                    } else {
+                        handle.expandedTagKeys.add(node.fullKey);
+                    }
+                    updateTagTreeSection(handle, documentObject, state);
+                });
+                row.appendChild(expandBtn);
+            } else {
+                const spacer = documentObject.createElement("span");
+                spacer.className = "app-gallery-tag-expand-spacer";
+                row.appendChild(spacer);
+            }
+
+            const tagButton = documentObject.createElement("button");
+            tagButton.type = "button";
+            tagButton.className = isActive
+                ? "app-gallery-folder-item is-active"
+                : "app-gallery-folder-item";
+            tagButton.setAttribute("data-action", "toggle-tag-filter");
+            tagButton.setAttribute("data-tag-key", node.fullKey);
+            tagButton.setAttribute("aria-pressed", isActive ? "true" : "false");
+            tagButton.title = `#${node.fullTag}`;
+
+            const nameSpan = documentObject.createElement("span");
+            nameSpan.className = "app-gallery-folder-name";
+            nameSpan.textContent = `#${node.name}`;
+
+            const countSpan = documentObject.createElement("span");
+            countSpan.className = "app-gallery-folder-count";
+            countSpan.textContent = String(node.count);
+
+            tagButton.append(nameSpan, countSpan);
+            tagButton.addEventListener("click", () => {
+                handle.onToggleTag(node.fullKey);
+            });
+            row.appendChild(tagButton);
+            fragment.appendChild(row);
+
+            if (hasChildren && isExpanded) {
+                appendNodes(node.children, depth + 1);
+            }
+        }
+    };
+
+    appendNodes(visibleTree, 0);
+    handle.tagTreeContainer.replaceChildren(fragment);
 }

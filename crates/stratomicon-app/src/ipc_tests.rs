@@ -1151,8 +1151,8 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
 
     let denied = state
         .core()
-        .plugin_move_vault_file("app-images", "archive/final.txt", "final.txt", None)
-        .expect_err("app-images plugin without file:write must be denied");
+        .plugin_move_vault_file("app-graph", "archive/final.txt", "final.txt", None)
+        .expect_err("app-graph plugin without file:write must be denied");
     assert_eq!(denied.code(), "plugin_permission_denied");
 
     let _ = fs::remove_dir_all(&workspace);
@@ -1247,8 +1247,8 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     assert_eq!(
         state
             .core()
-            .plugin_rename_folder("app-images", "journal", "blocked")
-            .expect_err("app-images without file:write must be denied")
+            .plugin_rename_folder("app-graph", "journal", "blocked")
+            .expect_err("app-graph without file:write must be denied")
             .code(),
         "plugin_permission_denied"
     );

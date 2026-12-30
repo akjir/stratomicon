@@ -1804,7 +1804,7 @@ mod tests {
             Method::POST,
             "/api/plugins/files/move",
             Some(json!({
-                "pluginId": "app-images",
+                "pluginId": "app-graph",
                 "oldRelativePath": "notes/draft.txt",
                 "newRelativePath": "archive/draft.txt"
             })),
@@ -1885,7 +1885,7 @@ mod tests {
             ),
             (
                 "/api/plugins/folders/rename",
-                json!({ "pluginId": "app-images", "oldRelativePath": "journal", "newName": "blocked" }),
+                json!({ "pluginId": "app-graph", "oldRelativePath": "journal", "newName": "blocked" }),
                 StatusCode::FORBIDDEN,
                 "plugin_permission_denied",
             ),
@@ -3364,7 +3364,7 @@ mod tests {
             Method::POST,
             "/api/plugins/files/create-binary",
             Some(json!({
-                "pluginId": "app-images",
+                "pluginId": "app-graph",
                 "relativePath": "assets/denied.png",
                 "bytesBase64": "AAAA"
             })),
@@ -3399,7 +3399,7 @@ mod tests {
             Method::POST,
             "/api/plugins/files/create-binary",
             Some(json!({
-                "pluginId": "app-images",
+                "pluginId": "app-graph",
                 "relativePath": "assets/denied-plugin.png",
                 "bytesBase64": large_base64
             })),
