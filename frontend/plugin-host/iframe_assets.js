@@ -395,10 +395,28 @@ export async function initializeSandboxSession(context) {
             (plugin.origin === "core" ||
                 (Array.isArray(plugin.approvedHostPermissions) &&
                     plugin.approvedHostPermissions.includes("clipboard:read")));
+        const canWriteClipboard =
+            Array.isArray(plugin?.permissions) &&
+            plugin.permissions.includes("clipboard:write") &&
+            (plugin.origin === "core" ||
+                (Array.isArray(plugin.approvedHostPermissions) &&
+                    plugin.approvedHostPermissions.includes("clipboard:write")));
         const initialClipboardInfo =
             canReadClipboard && typeof options.shellApi?.clipboard?.getInfo === "function"
                 ? options.shellApi.clipboard.getInfo()
                 : null;
+        const initialClipboardCutState =
+            (canReadClipboard || canWriteClipboard) &&
+            typeof options.shellApi?.clipboard?.getCutState === "function"
+                ? options.shellApi.clipboard.getCutState()
+                : null;
+        const initialOverlayState = {
+            contextMenuOpen: Boolean(options.shellApi?.isContextMenuOpen?.()),
+            modalOpen: Boolean(
+                (typeof options.isModalOpen === "function" && options.isModalOpen()) ||
+                    options.shellApi?.isModalOpen?.()
+            ),
+        };
         return {
             entryModules,
             entryPath: resolvedEntryPath,
@@ -406,8 +424,10 @@ export async function initializeSandboxSession(context) {
             fileContext: options.fileContext ?? null,
             handler: options.handler ?? null,
             hasShellApi: options.shellApi !== null && options.shellApi !== undefined,
+            initialClipboardCutState,
             initialClipboardInfo,
             initialDrawerState: options.initialDrawerState ?? null,
+            initialOverlayState,
             launchParams: options.launchParams ?? null,
             nomContext: getLatestNomContext(),
             nonce,

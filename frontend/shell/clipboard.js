@@ -88,6 +88,10 @@ export function createShellClipboardController(deps) {
 
     /** @type {ClipboardItem | null} */
     let activeItem = null;
+    /** @type {string | null} */
+    let activeCutPluginId = null;
+    /** @type {string | null} */
+    let activeCutItemId = null;
     /** @type {Readonly<ClipboardInfo> | null} */
     let pendingOsInfo = null;
     /** @type {string | null} */
@@ -130,7 +134,75 @@ export function createShellClipboardController(deps) {
         return buildEmptyInfo();
     };
 
+    const buildInactiveCutState = () =>
+        Object.freeze({
+            active: false,
+            itemId: null,
+            keys: Object.freeze([]),
+            revision: revisionCounter,
+            sourceWindowId: null,
+        });
+
+    /**
+     * Returns passive cut-target state scoped strictly to `requestingPluginId`.
+     * @param {string | null} [requestingPluginId] Calling plugin ID.
+     * @returns {Readonly<ClipboardCutState>}
+     */
+    const getCutState = (requestingPluginId = null) => {
+        if (activeItem !== null && pendingOsInfo === null) {
+            return activeItem.toCutState(requestingPluginId);
+        }
+        return buildInactiveCutState();
+    };
+
+    const syncCutStateNotifications = () => {
+        const nextCutPluginId =
+            pendingOsInfo === null &&
+            activeItem !== null &&
+            activeItem.effect === "cut" &&
+            typeof activeItem.sourcePluginId === "string" &&
+            activeItem.sourcePluginId.length > 0
+                ? activeItem.sourcePluginId
+                : null;
+        const nextCutItemId =
+            nextCutPluginId !== null && activeItem !== null ? activeItem.id : null;
+        const prevPluginId = activeCutPluginId;
+        const prevItemId = activeCutItemId;
+        if (prevPluginId === nextCutPluginId && prevItemId === nextCutItemId) {
+            return;
+        }
+        activeCutPluginId = nextCutPluginId;
+        activeCutItemId = nextCutItemId;
+        if (isDisposed()) {
+            return;
+        }
+        if (prevPluginId !== null && prevPluginId !== nextCutPluginId) {
+            emit(
+                "clipboard:cut-changed",
+                Object.freeze({
+                    active: false,
+                    itemId: null,
+                    keys: Object.freeze([]),
+                    revision: revisionCounter,
+                    sourcePluginId: prevPluginId,
+                    sourceWindowId: null,
+                })
+            );
+        }
+        if (nextCutPluginId !== null && activeItem !== null) {
+            const cutState = activeItem.toCutState(nextCutPluginId);
+            emit(
+                "clipboard:cut-changed",
+                Object.freeze({
+                    ...cutState,
+                    sourcePluginId: nextCutPluginId,
+                })
+            );
+        }
+    };
+
     const emitChanged = () => {
+        syncCutStateNotifications();
         if (!isDisposed()) {
             emit("clipboard:changed", getInfo());
         }
@@ -277,6 +349,7 @@ export function createShellClipboardController(deps) {
         pendingOsFingerprint = null;
         lastSyncedOsFingerprint = snapshot.fingerprint;
         activeItem = hydrated;
+        syncCutStateNotifications();
         return activeItem;
     };
 
@@ -987,6 +1060,8 @@ export function createShellClipboardController(deps) {
         registeredActions.clear();
         targetsByWindow.clear();
         activeItem = null;
+        activeCutPluginId = null;
+        activeCutItemId = null;
         pendingOsInfo = null;
         pendingOsFingerprint = null;
     };
@@ -999,6 +1074,7 @@ export function createShellClipboardController(deps) {
         dispatchPasteToFocusedWindow,
         dispose,
         executeAction,
+        getCutState,
         getInfo,
         onVaultEpochChanged,
         read,

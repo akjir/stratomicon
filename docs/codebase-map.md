@@ -42,7 +42,7 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | `stratomicon-core` | `0.45.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.26.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.24.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.56.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-app` | `0.57.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.12.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -66,12 +66,12 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | `strat-core-state-events-spec` | `category-3` | `0.14.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.10.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.19.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.20.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.12.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
 | `strat-ui-framework-spec` | `category-3` | `0.14.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
-| `strat-ui-kit-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
+| `strat-ui-kit-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
 
 ## 2. Rust Workspace (`crates/`)
 

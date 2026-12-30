@@ -21,6 +21,7 @@ const SVG_NS = "http://www.w3.org/2000/svg";
  *   documentObject: Document,
  *   globalObject?: StratomiconGlobalObject,
  *   isMarkingModeEnabled?: () => boolean,
+ *   onOpenStateChange?: (isOpen: boolean) => void,
  * }} options Controller dependencies.
  * @returns {ContextMenuController}
  */
@@ -31,6 +32,8 @@ export function createRadialContextMenu(options) {
         typeof options.isMarkingModeEnabled === "function"
             ? options.isMarkingModeEnabled
             : () => true;
+    const onOpenStateChange =
+        typeof options.onOpenStateChange === "function" ? options.onOpenStateChange : null;
 
     const gesture = createRadialGestureState({
         markingMode: Boolean(isMarkingModeEnabled()),
@@ -135,6 +138,9 @@ export function createRadialContextMenu(options) {
         previousFocusElement = null;
         if (wasOpen && !disposed && restoreTarget !== null) {
             restoreFocusSafely(restoreTarget);
+        }
+        if (wasOpen) {
+            onOpenStateChange?.(false);
         }
     };
 
@@ -467,7 +473,8 @@ export function createRadialContextMenu(options) {
             close();
             return;
         }
-        if (overlay.hidden) {
+        const wasHidden = overlay.hidden;
+        if (wasHidden) {
             const activeElement = /** @type {HTMLElement | null} */ (
                 documentObject.activeElement ?? null
             );
@@ -479,6 +486,9 @@ export function createRadialContextMenu(options) {
                 ? nextOwnerPluginId
                 : null;
         renderSnapshot(snapshot);
+        if (wasHidden && !overlay.hidden) {
+            onOpenStateChange?.(true);
+        }
         if (snapshot.mode === "marking") {
             startDwellTimer();
         } else {

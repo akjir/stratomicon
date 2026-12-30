@@ -27,7 +27,10 @@
  *   mountedCleanups: Array<() => void>,
  *   protocol: string,
  *   runtime: {
+ *     activeClipboardCutState?: Readonly<ClipboardCutState>,
  *     activeClipboardInfo?: Readonly<Record<string, any>>,
+ *     activeHostContextMenuOpen?: boolean,
+ *     activeHostModalOpen?: boolean,
  *     activeRestoreWorkspaceState: boolean,
  *     activeSlotId: string | null,
  *     activeSurface: string,
@@ -728,7 +731,14 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("shell.clipboard.consumeCut", { expectedItemId }),
         executeAction: (actionId, surfaceContext = {}) =>
             sendRpcRequest("shell.clipboard.executeAction", { actionId, surfaceContext }),
+        getCutState: () => runtime.activeClipboardCutState,
         getInfo: () => runtime.activeClipboardInfo,
+        onCutStateChange: (handler) => {
+            if (typeof handler !== "function") {
+                return () => {};
+            }
+            return onLocal("clipboard:cut-changed", handler);
+        },
         paste: (surfaceContext = {}) =>
             sendRpcRequest("shell.clipboard.paste", { surfaceContext }),
         read: () => sendRpcRequest("shell.clipboard.read", {}),
@@ -818,6 +828,155 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     let nextContextMenuTokenSeq = 0;
     const MAX_SANDBOX_CONTEXT_MENU_ITEMS = 32;
+    const MAX_SANDBOX_CONTEXT_MENU_DEPTH = 4;
+    const DEFAULT_SANDBOX_MAX_TOP_LEVEL_ITEMS = 16;
+
+    const isAnyLocalModalOpen = () => {
+        for (const service of activeLocalOverlayServices) {
+            if (typeof service?.isModalOpen === "function" && service.isModalOpen()) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const budgetSandboxMenuItems = (rawItems, maxTopLevelOverride) => {
+        const maxTopLevel =
+            typeof maxTopLevelOverride === "number" && Number.isFinite(maxTopLevelOverride)
+                ? Math.max(2, Math.min(MAX_SANDBOX_CONTEXT_MENU_ITEMS, Math.floor(maxTopLevelOverride)))
+                : DEFAULT_SANDBOX_MAX_TOP_LEVEL_ITEMS;
+
+        const normalizeList = (items) => {
+            const cleaned = [];
+            for (const item of items) {
+                if (!item || typeof item !== "object") {
+                    continue;
+                }
+                if (item.type === "separator") {
+                    if (cleaned.length === 0 || cleaned[cleaned.length - 1].type === "separator") {
+                        continue;
+                    }
+                    cleaned.push(item);
+                    continue;
+                }
+                cleaned.push(item);
+            }
+            while (cleaned.length > 0 && cleaned[cleaned.length - 1].type === "separator") {
+                cleaned.pop();
+            }
+            return cleaned;
+        };
+
+        const MAX_TRAVERSAL_DEPTH = 16;
+        const MAX_TRAVERSAL_NODES = 512;
+        const visitedArrays = new WeakSet();
+        let visitedNodeCount = 0;
+
+        const flattenAtDepth = (items, depth, rawDepth = 1) => {
+            if (
+                !Array.isArray(items) ||
+                rawDepth > MAX_TRAVERSAL_DEPTH ||
+                visitedArrays.has(items)
+            ) {
+                return [];
+            }
+            visitedArrays.add(items);
+            const out = [];
+            try {
+                for (const entry of items) {
+                    if (visitedNodeCount >= MAX_TRAVERSAL_NODES) {
+                        break;
+                    }
+                    if (!entry || typeof entry !== "object") {
+                        continue;
+                    }
+                    visitedNodeCount += 1;
+                    if (entry.type === "separator") {
+                        out.push({ type: "separator" });
+                        continue;
+                    }
+                    if (Array.isArray(entry.children)) {
+                        if (entry.children.length === 0) {
+                            if (typeof entry.onSelect === "function") {
+                                const leaf = { ...entry };
+                                delete leaf.children;
+                                out.push(leaf);
+                            }
+                            continue;
+                        }
+                        if (depth >= MAX_SANDBOX_CONTEXT_MENU_DEPTH) {
+                            const flattened = flattenAtDepth(entry.children, depth, rawDepth + 1);
+                            for (const child of flattened) {
+                                if (child.type !== "separator") {
+                                    out.push(child);
+                                }
+                            }
+                            continue;
+                        }
+                        const nested = normalizeList(
+                            flattenAtDepth(entry.children, depth + 1, rawDepth + 1)
+                        );
+                        if (nested.length === 0) {
+                            continue;
+                        }
+                        out.push({ ...entry, children: nested });
+                        continue;
+                    }
+                    out.push({ ...entry });
+                }
+            } finally {
+                visitedArrays.delete(items);
+            }
+            return normalizeList(out);
+        };
+
+        const countTree = (items) => {
+            let total = 0;
+            for (const item of items) {
+                total += 1;
+                if (Array.isArray(item.children) && item.children.length > 0) {
+                    total += countTree(item.children);
+                }
+            }
+            return total;
+        };
+
+        const stripSeparators = (items) => {
+            const out = [];
+            for (const item of items) {
+                if (item.type === "separator") {
+                    continue;
+                }
+                if (Array.isArray(item.children) && item.children.length > 0) {
+                    const stripped = stripSeparators(item.children);
+                    if (stripped.length > 0) {
+                        out.push({ ...item, children: stripped });
+                    }
+                } else {
+                    out.push(item);
+                }
+            }
+            return out;
+        };
+
+        let normalized = flattenAtDepth(rawItems, 1);
+        if (countTree(normalized) > MAX_SANDBOX_CONTEXT_MENU_ITEMS) {
+            normalized = stripSeparators(normalized);
+        }
+        if (normalized.length > maxTopLevel) {
+            const directLimit = Math.max(1, maxTopLevel - 1);
+            const leading = normalizeList(normalized.slice(0, directLimit));
+            const overflowChildren = normalizeList(flattenAtDepth(normalized.slice(directLimit), 2));
+            if (overflowChildren.length > 0) {
+                const folded = [...leading, { children: overflowChildren, label: "More" }];
+                normalized =
+                    countTree(folded) > MAX_SANDBOX_CONTEXT_MENU_ITEMS
+                        ? stripSeparators(folded)
+                        : folded;
+            }
+        }
+        return normalized;
+    };
 
     const shell = Object.freeze({
         clipboard,
@@ -833,6 +992,8 @@ export function createSandboxPluginContext(runtimeDeps) {
         getTheme: () => runtime.activeTheme,
         getVaultEpoch: () => runtime.activeVaultEpoch,
         getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
+        isContextMenuOpen: () => Boolean(runtime.activeHostContextMenuOpen),
+        isModalOpen: () => Boolean(runtime.activeHostModalOpen || isAnyLocalModalOpen()),
         notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
         on: onLocal,
         openContextMenu: (spec) => {
@@ -843,8 +1004,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             const budget = { count: 0 };
             /** @type {Array<string>} */
             const registeredTokens = [];
+            const budgetedItems = Array.isArray(spec.items)
+                ? budgetSandboxMenuItems(spec.items, spec.maxTopLevelItems)
+                : [];
             const serializeMenuItems = (rawItems, depth) => {
-                if (!Array.isArray(rawItems) || depth > 4) {
+                if (!Array.isArray(rawItems) || depth > MAX_SANDBOX_CONTEXT_MENU_DEPTH) {
                     return [];
                 }
                 const out = [];
@@ -881,7 +1045,11 @@ export function createSandboxPluginContext(runtimeDeps) {
                     if (typeof entry.shortcut === "string" && entry.shortcut.length > 0) {
                         projected.shortcut = entry.shortcut;
                     }
-                    if (Array.isArray(entry.children) && entry.children.length > 0 && depth < 4) {
+                    if (
+                        Array.isArray(entry.children) &&
+                        entry.children.length > 0 &&
+                        depth < MAX_SANDBOX_CONTEXT_MENU_DEPTH
+                    ) {
                         projected.children = serializeMenuItems(entry.children, depth + 1);
                     } else if (typeof entry.onSelect === "function") {
                         nextContextMenuTokenSeq += 1;
@@ -922,7 +1090,7 @@ export function createSandboxPluginContext(runtimeDeps) {
                 clientY: Number.isFinite(spec.clientY) ? spec.clientY : 0,
                 context: spec.context ?? null,
                 includeGlobal: Boolean(spec.includeGlobal),
-                items: Array.isArray(spec.items) ? serializeMenuItems(spec.items, 1) : [],
+                items: serializeMenuItems(budgetedItems, 1),
                 trigger: projectedTrigger,
             }).catch((error) => {
                 for (const token of registeredTokens) {
@@ -1109,6 +1277,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         windowObject,
     });
     const { pointerDrag, selection, shortcuts } = runtimeModules.createSandboxInteractions({
+        defaultShell: initPayload.hasShellApi ? shell : null,
         documentObject,
         domHelpers: domAndTheme.helpers,
         windowObject,

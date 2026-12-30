@@ -206,6 +206,57 @@ export function createShellApiForPlugin(
             }
             return scopedClipboardController.getInfo();
         },
+        getCutState() {
+            const canObserveCut =
+                hasClipboardPermission("clipboard:write") ||
+                hasClipboardPermission("clipboard:read");
+            if (!isAlive() || !scopedClipboardController || !canObserveCut) {
+                return Object.freeze({
+                    active: false,
+                    itemId: null,
+                    keys: Object.freeze([]),
+                    revision: 0,
+                    sourceWindowId: null,
+                });
+            }
+            return scopedClipboardController.getCutState(pluginId);
+        },
+        onCutStateChange(handler) {
+            const canObserveCut =
+                hasClipboardPermission("clipboard:write") ||
+                hasClipboardPermission("clipboard:read");
+            if (!isAlive() || typeof handler !== "function" || !canObserveCut) {
+                return () => {};
+            }
+            return trackDisposer(
+                on("clipboard:cut-changed", (payload) => {
+                    if (
+                        !isAlive() ||
+                        !(
+                            hasClipboardPermission("clipboard:write") ||
+                            hasClipboardPermission("clipboard:read")
+                        ) ||
+                        payload?.sourcePluginId !== pluginId
+                    ) {
+                        return;
+                    }
+                    handler(
+                        Object.freeze({
+                            active: Boolean(payload.active),
+                            itemId: typeof payload.itemId === "string" ? payload.itemId : null,
+                            keys: Array.isArray(payload.keys)
+                                ? Object.freeze([...payload.keys])
+                                : Object.freeze([]),
+                            revision: Number.isFinite(payload.revision) ? payload.revision : 0,
+                            sourceWindowId:
+                                typeof payload.sourceWindowId === "string"
+                                    ? payload.sourceWindowId
+                                    : null,
+                        })
+                    );
+                })
+            );
+        },
         paste(surfaceContext = {}) {
             if (
                 !isAlive() ||
@@ -470,6 +521,39 @@ export function createShellApiForPlugin(
                     on(eventName, (payload) => {
                         if (payload && payload.sourcePluginId === pluginId) {
                             handler(payload);
+                        }
+                    })
+                );
+            }
+            if (eventName === "clipboard:cut-changed") {
+                const canObserveCut =
+                    hasClipboardPermission("clipboard:write") ||
+                    hasClipboardPermission("clipboard:read");
+                if (!canObserveCut) {
+                    return () => {};
+                }
+                return trackDisposer(
+                    on(eventName, (payload) => {
+                        if (
+                            payload &&
+                            payload.sourcePluginId === pluginId &&
+                            (hasClipboardPermission("clipboard:write") ||
+                                hasClipboardPermission("clipboard:read"))
+                        ) {
+                            handler(
+                                Object.freeze({
+                                    active: Boolean(payload.active),
+                                    itemId: typeof payload.itemId === "string" ? payload.itemId : null,
+                                    keys: Array.isArray(payload.keys)
+                                        ? Object.freeze([...payload.keys])
+                                        : Object.freeze([]),
+                                    revision: Number.isFinite(payload.revision) ? payload.revision : 0,
+                                    sourceWindowId:
+                                        typeof payload.sourceWindowId === "string"
+                                            ? payload.sourceWindowId
+                                            : null,
+                                })
+                            );
                         }
                     })
                 );

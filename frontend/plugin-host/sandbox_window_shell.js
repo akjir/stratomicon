@@ -132,7 +132,82 @@ export function createSandboxWindowController(runtimeDeps) {
     const lastTabStructureSignatures = { bottom: "", left: "", right: "" };
     const activeRenderedViewIds = { bottom: null, left: null, right: null };
     const drawerSides = /** @type {const} */ (["left", "right", "bottom"]);
+    const lastSentHeaderSignatures = new Map();
+    const headerSendSeqByKey = new Map();
+    const pendingHeaderCoalesce = new Map();
+    let headerFlushScheduled = false;
     let disposed = false;
+
+    const flushPendingHeaderRpcs = () => {
+        headerFlushScheduled = false;
+        if (disposed || pendingHeaderCoalesce.size === 0) {
+            for (const entry of pendingHeaderCoalesce.values()) {
+                for (const waiter of entry.waiters) {
+                    waiter.resolve(false);
+                }
+            }
+            pendingHeaderCoalesce.clear();
+            return;
+        }
+        const batch = Array.from(pendingHeaderCoalesce.entries());
+        pendingHeaderCoalesce.clear();
+        for (const [key, entry] of batch) {
+            if (lastSentHeaderSignatures.get(key) === entry.signature) {
+                for (const waiter of entry.waiters) {
+                    waiter.resolve(true);
+                }
+                continue;
+            }
+            const sendingSignature = entry.signature;
+            const sendSeq = (headerSendSeqByKey.get(key) ?? 0) + 1;
+            headerSendSeqByKey.set(key, sendSeq);
+            Promise.resolve()
+                .then(() => sendRpcRequest(entry.method, entry.params))
+                .then(
+                    (result) => {
+                        if (!disposed && headerSendSeqByKey.get(key) === sendSeq) {
+                            lastSentHeaderSignatures.set(key, sendingSignature);
+                        }
+                        for (const waiter of entry.waiters) {
+                            waiter.resolve(result);
+                        }
+                    },
+                    (error) => {
+                        for (const waiter of entry.waiters) {
+                            waiter.reject(error);
+                        }
+                    }
+                );
+        }
+    };
+
+    const enqueueDedupedHeaderRpc = (key, method, params, signature) => {
+        if (disposed) {
+            return Promise.resolve(false);
+        }
+        const existingPending = pendingHeaderCoalesce.get(key);
+        if (existingPending === undefined && lastSentHeaderSignatures.get(key) === signature) {
+            return Promise.resolve(true);
+        }
+        return new Promise((resolve, reject) => {
+            if (existingPending !== undefined) {
+                existingPending.params = params;
+                existingPending.signature = signature;
+                existingPending.waiters.push({ reject, resolve });
+            } else {
+                pendingHeaderCoalesce.set(key, {
+                    method,
+                    params,
+                    signature,
+                    waiters: [{ reject, resolve }],
+                });
+            }
+            if (!headerFlushScheduled) {
+                headerFlushScheduled = true;
+                Promise.resolve().then(flushPendingHeaderRpcs);
+            }
+        });
+    };
     const isDisposed = () => disposed || Boolean(lifecycleSignal?.aborted);
     let lastSyncedSignature = "";
     /** @type {((shouldSync: boolean) => void) | null} */
@@ -894,7 +969,15 @@ export function createSandboxWindowController(runtimeDeps) {
         registerDropTarget(spec) {
             return transferController ? transferController.registerDropTarget(spec) : () => {};
         },
-        setDirty: (dirty) => sendRpcRequest("windowShell.setDirty", { dirty: Boolean(dirty) }),
+        setDirty: (dirty) => {
+            const normalized = Boolean(dirty);
+            return enqueueDedupedHeaderRpc(
+                "dirty",
+                "windowShell.setDirty",
+                { dirty: normalized },
+                normalized ? "1" : "0"
+            );
+        },
         setDrawerOpen: (side, open) => toggleSide(side, Boolean(open), { shellToggle: false }),
         setHeaderActions(actions) {
             headerActionHandlers.clear();
@@ -927,16 +1010,40 @@ export function createSandboxWindowController(runtimeDeps) {
                     descriptors.push(descriptor);
                 }
             }
-            return sendRpcRequest("windowShell.setHeaderActions", { actions: descriptors });
+            return enqueueDedupedHeaderRpc(
+                "headerActions",
+                "windowShell.setHeaderActions",
+                { actions: descriptors },
+                JSON.stringify(descriptors)
+            );
         },
-        setHeaderBadge: (text, tone = "info") =>
-            sendRpcRequest("windowShell.setHeaderBadge", { text, tone }),
-        setIcon: (icon) => sendRpcRequest("windowShell.setIcon", { icon: String(icon ?? "") }),
-        setSubtitle: (subtitle) =>
-            sendRpcRequest("windowShell.setSubtitle", {
-                subtitle: typeof subtitle === "string" ? subtitle : null,
-            }),
-        setTitle: (title) => sendRpcRequest("windowShell.setTitle", { title: String(title ?? "") }),
+        setHeaderBadge: (text, tone = "info") => {
+            const normalizedText = text === null || text === undefined ? null : String(text);
+            const normalizedTone = typeof tone === "string" ? tone : "info";
+            return enqueueDedupedHeaderRpc(
+                "headerBadge",
+                "windowShell.setHeaderBadge",
+                { text, tone },
+                JSON.stringify([normalizedText, normalizedTone])
+            );
+        },
+        setIcon: (icon) => {
+            const normalized = String(icon ?? "");
+            return enqueueDedupedHeaderRpc("icon", "windowShell.setIcon", { icon: normalized }, normalized);
+        },
+        setSubtitle: (subtitle) => {
+            const normalized = typeof subtitle === "string" ? subtitle : null;
+            return enqueueDedupedHeaderRpc(
+                "subtitle",
+                "windowShell.setSubtitle",
+                { subtitle: normalized },
+                normalized === null ? "\0null" : normalized
+            );
+        },
+        setTitle: (title) => {
+            const normalized = String(title ?? "");
+            return enqueueDedupedHeaderRpc("title", "windowShell.setTitle", { title: normalized }, normalized);
+        },
         startDrag(pointerEvent, spec) {
             return transferController
                 ? transferController.startDrag(pointerEvent, spec)
@@ -953,6 +1060,13 @@ export function createSandboxWindowController(runtimeDeps) {
 
     mountedCleanups.push(() => {
         disposed = true;
+        for (const entry of pendingHeaderCoalesce.values()) {
+            for (const waiter of entry.waiters) {
+                waiter.resolve(false);
+            }
+        }
+        pendingHeaderCoalesce.clear();
+        lastSentHeaderSignatures.clear();
         if (activeDragCleanup !== null) {
             const cancelDrag = activeDragCleanup;
             activeDragCleanup = null;

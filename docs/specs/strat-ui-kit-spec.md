@@ -1,6 +1,6 @@
 # Stratomicon UI Kit Specification
 
-**Version:** 0.11.0
+**Version:** 0.12.0
 **Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
@@ -192,7 +192,7 @@ Built-in host surfaces, including the zero-code declarative `.nom` view renderer
    - `beginDrag` accepts an optional arbitrary `sourceZone?: string | null` (not restricted to `"left" | "right"`).
    - `resolveDropTarget` receives a defensive copy of `items` (`[...session.items]`) and supports both vertical (`scrollTop`) and horizontal (`scrollLeft`) edge auto-scrolling (`40px` edge zone, `14px` step).
 3. **Shortcuts (`context.ui.shortcuts`):**
-   - `createShortcutManager({ bindings, isActive?, isSuspended? })` defaults `isActive` to `() => true` and `isSuspended` to `() => false`, buckets bindings in `O(1)` by normalized key, ignores IME composition (`isComposing`, `"Process"`) and already-prevented events, guards editable targets unless `allowInInput: true`, and supports layout-shifted non-letter punctuation (`+`, `/`, `?`) both with and without `Ctrl`/`Alt` modifiers whenever `shift` is not explicitly required.
+   - `createShortcutManager({ bindings, guardOverlays?, ignoreWhenHidden?, isActive?, isSuspended?, shell? })` defaults `isActive` to `() => true`, `isSuspended` to `() => false`, `ignoreWhenHidden` to `true` (skipping when the target/attached `document.visibilityState === "hidden"`), and `guardOverlays` to `true` whenever `shell` is supplied (automatically bound to `context.shell` inside sandboxed external iframes so open host modals and context menus suspend plugin shortcuts without manual checks). It buckets bindings in `O(1)` by normalized key, ignores IME composition (`isComposing`, `"Process"`) and already-prevented events, guards editable targets unless `allowInInput: true`, and supports layout-shifted non-letter punctuation (`+`, `/`, `?`) both with and without `Ctrl`/`Alt` modifiers whenever `shift` is not explicitly required.
    - `buildShortcutSections(bindings)` and `manager.getSections()` derive grouped `UiOverlayShortcutSection[]` directly from bindings declaring `section` and `description` (plus optional `note`), feeding `overlays.showShortcutsModal` without duplicating shortcut tables; `formatShortcutKey(keyName)` maps canonical DOM key identifiers to compact keycap labels (`"ArrowLeft"` -> `"←"`, `"Enter"` -> `"↵"`, `"plus"` -> `"+"`).
 
 ### 3.6 Reserved Rule Identifier (`STRAT-UIKIT-010`)

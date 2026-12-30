@@ -22,6 +22,8 @@ import { validateClipboardFilePaths, validateClipboardText } from "./clipboard.j
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
 const UNSAFE_CONTROL_OR_BIDI_PATTERN =
     /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const MAX_CLIPBOARD_CUT_KEY_BYTES = 256;
+const MAX_CLIPBOARD_CUT_KEYS = 256;
 const MAX_CLIPBOARD_PATH_CHARS = 4096;
 const MAX_DIRECTIVE_CHARS = 128;
 const MAX_ENTITY_ID_CHARS = 64;
@@ -686,10 +688,11 @@ export class CustomPluginClipboardData extends ClipboardData {
  */
 export class ClipboardItem {
     /**
-     * @param {{ createdAtMs: number, effect: "copy" | "cut", hints: Record<string, unknown>, id: string, itemCount: number, osFingerprint: string | null, preview: Readonly<{ count: number | null, icon: string | null, label: string }>, representations: ReadonlyMap<string, ClipboardData>, revision: number, samePluginMeta: Record<string, unknown> | null, sourceOrigin: "internal" | "os", sourcePluginId: string | null, sourceWindowId: string | null, types: ReadonlyArray<string>, vaultEpoch: number | null }} spec Normalized clipboard item fields.
+     * @param {{ createdAtMs: number, cutKeys?: ReadonlyArray<string>, effect: "copy" | "cut", hints: Record<string, unknown>, id: string, itemCount: number, osFingerprint: string | null, preview: Readonly<{ count: number | null, icon: string | null, label: string }>, representations: ReadonlyMap<string, ClipboardData>, revision: number, samePluginMeta: Record<string, unknown> | null, sourceOrigin: "internal" | "os", sourcePluginId: string | null, sourceWindowId: string | null, types: ReadonlyArray<string>, vaultEpoch: number | null }} spec Normalized clipboard item fields.
      */
     constructor(spec) {
         this.createdAtMs = spec.createdAtMs;
+        this.cutKeys = Array.isArray(spec.cutKeys) ? Object.freeze([...spec.cutKeys]) : Object.freeze([]);
         this.effect = spec.effect;
         this.hints = Object.freeze({ ...spec.hints });
         this.id = spec.id;
@@ -735,6 +738,36 @@ export class ClipboardItem {
             this.hasType("stratomicon/nom-entities") ||
             this.hasType("stratomicon/nom-blocks")
         );
+    }
+
+    /**
+     * Projects passive cut-target keys strictly to the plugin that created this cut item.
+     * Cross-plugin callers and non-cut items always receive an inactive snapshot with zero keys.
+     * @param {string | null} [requestingPluginId] Calling plugin ID.
+     * @returns {Readonly<ClipboardCutState>}
+     */
+    toCutState(requestingPluginId = null) {
+        const isSamePluginCut =
+            this.effect === "cut" &&
+            typeof requestingPluginId === "string" &&
+            requestingPluginId.length > 0 &&
+            this.sourcePluginId === requestingPluginId;
+        if (!isSamePluginCut) {
+            return Object.freeze({
+                active: false,
+                itemId: null,
+                keys: Object.freeze([]),
+                revision: this.revision,
+                sourceWindowId: null,
+            });
+        }
+        return Object.freeze({
+            active: true,
+            itemId: this.id,
+            keys: this.cutKeys,
+            revision: this.revision,
+            sourceWindowId: this.sourceWindowId,
+        });
     }
 
     /**
@@ -987,11 +1020,57 @@ export function createClipboardItemFromSpec(rawSpec, context) {
             ? Math.min(MAX_TRANSFER_PREVIEW_COUNT, rawItemCount)
             : primaryRepr?.getItemCount() ?? 1;
 
+    /** @type {Array<string>} */
+    let cutKeys = [];
+    if (specRecord.cutKeys !== undefined && specRecord.cutKeys !== null) {
+        if (!Array.isArray(specRecord.cutKeys)) {
+            return { ok: false, reason: "Clipboard cutKeys must be an array of strings.", value: null };
+        }
+        if (specRecord.cutKeys.length > MAX_CLIPBOARD_CUT_KEYS) {
+            return {
+                ok: false,
+                reason: `Clipboard cutKeys exceeded maximum count (${MAX_CLIPBOARD_CUT_KEYS}).`,
+                value: null,
+            };
+        }
+        const seenCutKeys = new Set();
+        const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+        for (const rawKey of specRecord.cutKeys) {
+            if (typeof rawKey !== "string" || rawKey.length === 0) {
+                return {
+                    ok: false,
+                    reason: "Clipboard cutKeys entries must be non-empty strings.",
+                    value: null,
+                };
+            }
+            if (UNSAFE_CONTROL_OR_BIDI_PATTERN.test(rawKey)) {
+                return {
+                    ok: false,
+                    reason: "Clipboard cutKeys entries must not contain control or BiDi characters.",
+                    value: null,
+                };
+            }
+            const byteLen = encoder ? encoder.encode(rawKey).length : rawKey.length;
+            if (byteLen > MAX_CLIPBOARD_CUT_KEY_BYTES) {
+                return {
+                    ok: false,
+                    reason: `Clipboard cutKey exceeded maximum byte length (${MAX_CLIPBOARD_CUT_KEY_BYTES}).`,
+                    value: null,
+                };
+            }
+            if (effect === "cut" && !seenCutKeys.has(rawKey)) {
+                seenCutKeys.add(rawKey);
+                cutKeys.push(rawKey);
+            }
+        }
+    }
+
     const item = new ClipboardItem({
         createdAtMs:
             typeof context.createdAtMs === "number" && Number.isFinite(context.createdAtMs)
                 ? context.createdAtMs
                 : Date.now(),
+        cutKeys,
         effect,
         hints: mergedHints,
         id: context.id,

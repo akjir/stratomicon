@@ -159,6 +159,7 @@ export function buildCustomRadialMenuItems(actionRegistry, targetItems, options 
  *   globalObject?: StratomiconGlobalObject,
  *   isModalOpen?: () => boolean,
  *   onOpenCommandPalette?: (() => void) | null,
+ *   onOpenStateChange?: ((isOpen: boolean) => void) | null,
  * }} options Host dependencies.
  * @returns {ShellContextMenuHost}
  */
@@ -184,12 +185,28 @@ export function createShellContextMenuHost(options) {
         typeof options.isModalOpen === "function" ? options.isModalOpen : () => false;
     const onOpenCommandPalette =
         typeof options.onOpenCommandPalette === "function" ? options.onOpenCommandPalette : null;
+    const onOpenStateChange =
+        typeof options.onOpenStateChange === "function" ? options.onOpenStateChange : null;
 
-    const classicMenu = createContextMenu({ documentObject, globalObject });
+    let lastReportedOpen = false;
+    const notifyOpenStateChange = () => {
+        const nextOpen = classicMenu.isOpen() || radialMenu.isOpen();
+        if (nextOpen !== lastReportedOpen) {
+            lastReportedOpen = nextOpen;
+            onOpenStateChange?.(nextOpen);
+        }
+    };
+
+    const classicMenu = createContextMenu({
+        documentObject,
+        globalObject,
+        onOpenStateChange: notifyOpenStateChange,
+    });
     const radialMenu = createRadialContextMenu({
         documentObject,
         globalObject,
         isMarkingModeEnabled: () => Boolean(getRadialMarkingMode()),
+        onOpenStateChange: notifyOpenStateChange,
     });
 
     /** @type {"classic" | "radial" | null} */

@@ -968,8 +968,18 @@ interface ClipboardPasteMenuItem {
     run: () => Promise<Readonly<ClipboardPasteResult>>;
 }
 
+/** Passive cut-target state scoped strictly to the plugin that initiated an active cut operation. */
+interface ClipboardCutState {
+    active: boolean;
+    itemId: string | null;
+    keys: ReadonlyArray<string>;
+    revision: number;
+    sourceWindowId: string | null;
+}
+
 /** Write specification accepted by `shell.clipboard.write(...)`. */
 interface ClipboardWriteSpec {
+    cutKeys?: ReadonlyArray<string> | null;
     dataByType?: Record<string, unknown>;
     effect?: ClipboardEffect;
     hints?: Record<string, unknown> | null;
@@ -1031,7 +1041,9 @@ interface ShellClipboardApi {
         actionId: string,
         surfaceContext?: Record<string, any>
     ) => Promise<Readonly<ClipboardPasteResult>>;
+    getCutState: () => Readonly<ClipboardCutState>;
     getInfo: () => Readonly<ClipboardInfo>;
+    onCutStateChange: (handler: (state: Readonly<ClipboardCutState>) => void) => () => void;
     paste: (surfaceContext?: Record<string, any>) => Promise<Readonly<ClipboardPasteResult>>;
     read: () => Promise<Readonly<ClipboardReadResult> | null>;
     registerAction: (spec: ClipboardActionSpec) => () => void;
@@ -1053,6 +1065,7 @@ interface ShellClipboardController {
     dispatchPasteToFocusedWindow: (
         surfaceContext?: Record<string, any>
     ) => Promise<Readonly<ClipboardPasteResult>>;
+    getCutState: (requestingPluginId?: string | null) => Readonly<ClipboardCutState>;
     dispose: () => void;
     executeAction: (
         actionId: string,
@@ -2096,6 +2109,7 @@ interface ShellOpenContextMenuSpec {
     context?: ShellActionContext | ReadonlyArray<ShellActionContext> | null;
     includeGlobal?: boolean;
     items?: ReadonlyArray<ContextMenuItem> | null;
+    maxTopLevelItems?: number;
     trigger?: unknown;
 }
 

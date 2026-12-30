@@ -151,6 +151,7 @@ const OPTIONAL_CORE_SYNC_MANAGE_METHODS = Object.freeze([
 export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "clipboard:changed",
     "clipboard:consumed",
+    "clipboard:cut-changed",
     "config:changed",
     "file-handlers:changed",
     "index:rebuilt",
@@ -164,6 +165,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "shell:open-entity",
     "shell:open-link",
     "shell:open-vault-file",
+    "shell:overlay-state",
     "system-fs:job-progress",
     "theme:changed",
     "vault:opened",

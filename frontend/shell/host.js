@@ -93,6 +93,31 @@ export function createShellHost(options) {
     let fastSwitcher = /** @type {any} */ (null);
     let overlayController = /** @type {any} */ (null);
     let shortcutsModal = /** @type {any} */ (null);
+    let contextMenuRef = /** @type {any} */ (null);
+    let emitShellEventRef = /** @type {((eventName: string, payload?: unknown) => void) | null} */ (
+        null
+    );
+    let lastEmittedModalOpen = false;
+    let lastEmittedContextMenuOpen = false;
+
+    const emitOverlayStateIfChanged = () => {
+        if (emitShellEventRef === null) {
+            return;
+        }
+        const modalOpen = isModalOpen();
+        const contextMenuOpen = Boolean(contextMenuRef?.isOpen?.());
+        if (
+            modalOpen !== lastEmittedModalOpen ||
+            contextMenuOpen !== lastEmittedContextMenuOpen
+        ) {
+            lastEmittedModalOpen = modalOpen;
+            lastEmittedContextMenuOpen = contextMenuOpen;
+            emitShellEventRef(
+                "shell:overlay-state",
+                Object.freeze({ contextMenuOpen, modalOpen })
+            );
+        }
+    };
 
     const isModalOpen = () =>
         Boolean(
@@ -107,16 +132,16 @@ export function createShellHost(options) {
         );
 
     const syncAppShellInert = () => {
-        if (!elements.appShell) {
-            return;
+        if (elements.appShell) {
+            const nextInert = isModalOpen();
+            if (nextInert) {
+                dataTransferController?.cancel();
+            }
+            if (elements.appShell.inert !== nextInert) {
+                elements.appShell.inert = nextInert;
+            }
         }
-        const nextInert = isModalOpen();
-        if (nextInert) {
-            dataTransferController?.cancel();
-        }
-        if (elements.appShell.inert !== nextInert) {
-            elements.appShell.inert = nextInert;
-        }
+        emitOverlayStateIfChanged();
     };
 
     const state = createInitialShellState(documentObject);
@@ -126,6 +151,7 @@ export function createShellHost(options) {
     const { emit, emitAsync, on } = createShellEventBus(state, (eventName, error) =>
         logShellListenerError(state, eventName, error)
     );
+    emitShellEventRef = emit;
     const commandRegistry = createShellCommandRegistry({
         getPluginPermissions: (targetPluginId) =>
             state.pluginDescriptors?.get(targetPluginId)?.permissions ?? null,
@@ -142,7 +168,9 @@ export function createShellHost(options) {
         globalObject,
         isModalOpen,
         onOpenCommandPalette: () => getFastSwitcherSafe()?.open({ initialScope: "commands" }),
+        onOpenStateChange: () => emitOverlayStateIfChanged(),
     });
+    contextMenuRef = contextMenu;
     const getFastSwitcherSafe = () => fastSwitcher;
     disposers.push(contextMenu.bindGlobalTriggers(documentObject));
     overlayController = createShellOverlayController({

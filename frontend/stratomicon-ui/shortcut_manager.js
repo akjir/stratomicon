@@ -95,6 +95,14 @@ export function createShortcutManager(options) {
     const isActive = typeof safeOptions.isActive === "function" ? safeOptions.isActive : () => true;
     const isSuspended =
         typeof safeOptions.isSuspended === "function" ? safeOptions.isSuspended : () => false;
+    const shell =
+        safeOptions.shell && typeof safeOptions.shell === "object" ? safeOptions.shell : null;
+    const guardOverlays =
+        safeOptions.guardOverlays !== undefined ? Boolean(safeOptions.guardOverlays) : shell !== null;
+    const ignoreWhenHidden =
+        safeOptions.ignoreWhenHidden !== undefined ? Boolean(safeOptions.ignoreWhenHidden) : true;
+    /** @type {Document | null} */
+    let attachedDocument = null;
 
     /** @type {Map<string, Array<CompiledShortcutBinding>>} */
     const bindingsByKey = new Map();
@@ -124,6 +132,24 @@ export function createShortcutManager(options) {
             return false;
         }
         if (event.defaultPrevented || !isActive() || isSuspended()) {
+            return false;
+        }
+        if (ignoreWhenHidden) {
+            const targetDocument =
+                attachedDocument ??
+                /** @type {{ ownerDocument?: Document | null } | null} */ (event.target)
+                    ?.ownerDocument ??
+                null;
+            if (targetDocument?.visibilityState === "hidden") {
+                return false;
+            }
+        }
+        if (
+            guardOverlays &&
+            shell !== null &&
+            ((typeof shell.isModalOpen === "function" && shell.isModalOpen()) ||
+                (typeof shell.isContextMenuOpen === "function" && shell.isContextMenuOpen()))
+        ) {
             return false;
         }
         const bucket = bindingsByKey.get(normalizeEventKey(event.key));
@@ -159,6 +185,7 @@ export function createShortcutManager(options) {
 
     return {
         attach(documentObject, signal) {
+            attachedDocument = documentObject ?? null;
             attachOptionalSignalListener(documentObject, "keydown", handleKeyDown, signal);
         },
         getSections() {

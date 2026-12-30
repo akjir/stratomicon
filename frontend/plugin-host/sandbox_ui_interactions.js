@@ -11,6 +11,7 @@
 /**
  * Builds the frozen `pointerDrag`, `selection`, and `shortcuts` UI kit namespaces.
  * @param {{
+ *   defaultShell?: Pick<ShellPluginApi, "isContextMenuOpen" | "isModalOpen"> | null,
  *   documentObject: any,
  *   domHelpers: {
  *     attachListener: (target: any, eventType: string, handler: any, signal?: any) => void,
@@ -22,7 +23,7 @@
  * }} runtimeDeps Bound sandbox document, window, and safe-DOM helpers.
  */
 export function createSandboxInteractions(runtimeDeps) {
-    const { documentObject, domHelpers, windowObject } = runtimeDeps;
+    const { defaultShell = null, documentObject, domHelpers, windowObject } = runtimeDeps;
     const { attachListener, createSafeElement, isEditableTarget, readBoundingRect } = domHelpers;
 
     const AUTO_SCROLL_BASE_FRAME_MS = 1000 / 60;
@@ -461,6 +462,19 @@ export function createSandboxInteractions(runtimeDeps) {
                 typeof safeOptions.isSuspended === "function"
                     ? safeOptions.isSuspended
                     : () => false;
+            const resolvedShell =
+                safeOptions.shell && typeof safeOptions.shell === "object"
+                    ? safeOptions.shell
+                    : defaultShell;
+            const guardOverlays =
+                safeOptions.guardOverlays !== undefined
+                    ? Boolean(safeOptions.guardOverlays)
+                    : resolvedShell !== null;
+            const ignoreWhenHidden =
+                safeOptions.ignoreWhenHidden !== undefined
+                    ? Boolean(safeOptions.ignoreWhenHidden)
+                    : true;
+            let attachedDocument = null;
             const bindingsByKey = new Map();
             for (const binding of sourceBindings) {
                 if (!binding || typeof binding.action !== "function") {
@@ -485,6 +499,23 @@ export function createSandboxInteractions(runtimeDeps) {
                     event.defaultPrevented ||
                     !isActive() ||
                     isSuspended()
+                ) {
+                    return false;
+                }
+                if (ignoreWhenHidden) {
+                    const targetDocument =
+                        attachedDocument ?? event.target?.ownerDocument ?? documentObject ?? null;
+                    if (targetDocument?.visibilityState === "hidden") {
+                        return false;
+                    }
+                }
+                if (
+                    guardOverlays &&
+                    resolvedShell !== null &&
+                    ((typeof resolvedShell.isModalOpen === "function" &&
+                        resolvedShell.isModalOpen()) ||
+                        (typeof resolvedShell.isContextMenuOpen === "function" &&
+                            resolvedShell.isContextMenuOpen()))
                 ) {
                     return false;
                 }
@@ -521,6 +552,7 @@ export function createSandboxInteractions(runtimeDeps) {
             };
             return {
                 attach(targetDoc, signal) {
+                    attachedDocument = targetDoc ?? null;
                     attachListener(targetDoc, "keydown", handleKeyDown, signal);
                 },
                 getSections: () => buildShortcutSections(sourceBindings),

@@ -361,6 +361,37 @@ export function attachSandboxHostObservers(args) {
                     sendEvent("clipboard:consumed", payload);
                 }
             }),
+            onShellEvent("clipboard:cut-changed", (payload) => {
+                const livePlugin = resolveLivePlugin();
+                if (payload?.sourcePluginId !== livePlugin?.id) {
+                    return;
+                }
+                const perms = resolvePluginEventPermissions(livePlugin);
+                const isCore = livePlugin?.origin === "core";
+                const canObserve =
+                    (perms.permissions.has("clipboard:write") &&
+                        (isCore || perms.approvedHost.has("clipboard:write"))) ||
+                    (perms.permissions.has("clipboard:read") &&
+                        (isCore || perms.approvedHost.has("clipboard:read")));
+                if (canObserve) {
+                    sendEvent("clipboard:cut-changed", {
+                        active: Boolean(payload.active),
+                        itemId: typeof payload.itemId === "string" ? payload.itemId : null,
+                        keys: Array.isArray(payload.keys) ? [...payload.keys] : [],
+                        revision: Number.isFinite(payload.revision) ? payload.revision : 0,
+                        sourceWindowId:
+                            typeof payload.sourceWindowId === "string"
+                                ? payload.sourceWindowId
+                                : null,
+                    });
+                }
+            }),
+            onShellEvent("shell:overlay-state", (payload) => {
+                sendEvent("shell:overlay-state", {
+                    contextMenuOpen: Boolean(payload?.contextMenuOpen),
+                    modalOpen: Boolean(payload?.modalOpen),
+                });
+            }),
             onShellEvent("system-fs:job-progress", (payload) => {
                 const liveDescriptor =
                     typeof getPluginDescriptor === "function" ? getPluginDescriptor() : plugin;

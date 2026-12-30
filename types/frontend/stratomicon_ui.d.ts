@@ -586,8 +586,11 @@ interface UiShortcutBinding {
 /** Configuration options for `context.ui.shortcuts.createShortcutManager`. */
 interface UiShortcutManagerOptions {
     bindings: ReadonlyArray<UiShortcutBinding>;
+    guardOverlays?: boolean;
+    ignoreWhenHidden?: boolean;
     isActive?: () => boolean;
     isSuspended?: () => boolean;
+    shell?: Pick<ShellPluginApi, "isContextMenuOpen" | "isModalOpen"> | null;
 }
 
 /** Attached keyboard shortcut dispatcher returned by `context.ui.shortcuts.createShortcutManager`. */

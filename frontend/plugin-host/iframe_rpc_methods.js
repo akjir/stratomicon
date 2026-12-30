@@ -57,6 +57,7 @@ const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set([
     "logging:changed",
     "shell:command-run",
     "shell:context-menu-select",
+    "shell:overlay-state",
 ]);
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
 const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);
@@ -568,6 +569,23 @@ function attachShellRpcMethods(
                   isPlainObject(params.surfaceContext) ? params.surfaceContext : {}
               )
             : { accepted: false, consumeCut: false, effect: "none", message: null };
+    });
+    table.set("shell.clipboard.getCutState", () => {
+        const pluginPermissions = getLivePluginPermissions();
+        const canObserveCut =
+            (pluginPermissions.permissions.has("clipboard:write") &&
+                (isCore || pluginPermissions.approvedHost.has("clipboard:write"))) ||
+            (pluginPermissions.permissions.has("clipboard:read") &&
+                (isCore || pluginPermissions.approvedHost.has("clipboard:read")));
+        if (!canObserveCut) {
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} lacks declared and approved host permission clipboard:read or clipboard:write for shell.clipboard.getCutState.`
+            );
+        }
+        return typeof shellRecord.clipboard?.getCutState === "function"
+            ? shellRecord.clipboard.getCutState()
+            : { active: false, itemId: null, keys: [], revision: 0, sourceWindowId: null };
     });
     table.set("shell.clipboard.getInfo", () => {
         requireClipboardPermission("clipboard:read", "shell.clipboard.getInfo");
@@ -1526,6 +1544,9 @@ function sanitizeExternalContextMenuItems(rawItems, dispatchSelect, depth, budge
             continue;
         }
         if (entry.type === "separator") {
+            if (sanitized.length === 0 || sanitized[sanitized.length - 1].type === "separator") {
+                continue;
+            }
             sanitized.push({ type: "separator" });
             budget.count += 1;
             continue;

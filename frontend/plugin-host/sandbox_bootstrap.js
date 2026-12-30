@@ -176,6 +176,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     }
 
     const runtime = {
+        activeClipboardCutState: /** @type {Readonly<ClipboardCutState>} */ (
+            Object.freeze({
+                active: false,
+                itemId: null,
+                keys: Object.freeze([]),
+                revision: 0,
+                sourceWindowId: null,
+            })
+        ),
         activeClipboardInfo: Object.freeze({
             createdAtMs: 0,
             effect: "copy",
@@ -192,12 +201,15 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }),
         activeCssVars: Object.freeze({}),
         activeHeightPx: 480,
+        activeHostContextMenuOpen: false,
+        activeHostModalOpen: false,
         /** @type {"no-preference" | "reduce" | "system"} */
         activeMotion: "system",
         /** @type {Record<string, any> | null} */
         activeNomBaseContext: null,
         /** @type {((snapshot: unknown) => Record<string, any>) | null} */
         activeNomContextBuilder: null,
+        activePluginId: "plugin",
         /** @type {MessagePort | null} */
         activePort: null,
         activeRestoreWorkspaceState: true,
@@ -622,6 +634,23 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "clipboard:consumed": (payload) => {
             emitLocalEvent("clipboard:consumed", payload);
         },
+        "clipboard:cut-changed": (payload) => {
+            runtime.activeClipboardCutState = Object.freeze({
+                active: Boolean(payload?.active),
+                itemId: typeof payload?.itemId === "string" ? payload.itemId : null,
+                keys: Array.isArray(payload?.keys)
+                    ? Object.freeze([...payload.keys])
+                    : Object.freeze([]),
+                revision: Number.isFinite(payload?.revision) ? payload.revision : 0,
+                sourceWindowId:
+                    typeof payload?.sourceWindowId === "string" ? payload.sourceWindowId : null,
+            });
+            emitLocalEvent("clipboard:cut-changed", runtime.activeClipboardCutState);
+        },
+        "shell:overlay-state": (payload) => {
+            runtime.activeHostModalOpen = Boolean(payload?.modalOpen);
+            runtime.activeHostContextMenuOpen = Boolean(payload?.contextMenuOpen);
+        },
         "core:event": (payload) => {
             syncVaultEpoch(payload);
             emitLocalEvent("core:event", payload);
@@ -960,6 +989,18 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
     };
 
+    const sanitizeSourceUrlSegment = (rawValue) =>
+        String(rawValue ?? "")
+            .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, "")
+            .replace(/^\/+/, "")
+            .trim();
+
+    const appendSourceUrlComment = (source, modulePath) => {
+        const safePluginId = sanitizeSourceUrlSegment(runtime.activePluginId) || "plugin";
+        const safeModulePath = sanitizeSourceUrlSegment(modulePath) || "entry.js";
+        return `${source}\n//# sourceURL=plugin://${safePluginId}/${safeModulePath}\n`;
+    };
+
     const materializeModuleGraph = (modules) => {
         if (!Array.isArray(modules)) {
             return;
@@ -996,7 +1037,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 finalSource = pieces.join("");
             }
             const blobUrl = URL.createObjectURL(
-                new Blob([finalSource], { type: "text/javascript" })
+                new Blob([appendSourceUrlComment(finalSource, mod.path)], {
+                    type: "text/javascript",
+                })
             );
             moduleBlobUrls.set(mod.path, blobUrl);
             activeModuleBlobUrls.add(blobUrl);
@@ -1153,9 +1196,35 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         if (Number.isFinite(initPayload.size?.height) && initPayload.size.height > 0) {
             runtime.activeHeightPx = initPayload.size.height;
         }
+        runtime.activePluginId =
+            typeof initPayload.plugin?.id === "string" && initPayload.plugin.id.length > 0
+                ? initPayload.plugin.id
+                : "plugin";
         runtime.activeVaultEpoch = Number.isFinite(initPayload.vaultEpoch) ? initPayload.vaultEpoch : 0;
         if (initPayload.initialClipboardInfo && typeof initPayload.initialClipboardInfo === "object") {
             runtime.activeClipboardInfo = Object.freeze({ ...initPayload.initialClipboardInfo });
+        }
+        if (
+            initPayload.initialClipboardCutState &&
+            typeof initPayload.initialClipboardCutState === "object"
+        ) {
+            const cutState = initPayload.initialClipboardCutState;
+            runtime.activeClipboardCutState = Object.freeze({
+                active: Boolean(cutState.active),
+                itemId: typeof cutState.itemId === "string" ? cutState.itemId : null,
+                keys: Array.isArray(cutState.keys)
+                    ? Object.freeze([...cutState.keys])
+                    : Object.freeze([]),
+                revision: Number.isFinite(cutState.revision) ? cutState.revision : 0,
+                sourceWindowId:
+                    typeof cutState.sourceWindowId === "string" ? cutState.sourceWindowId : null,
+            });
+        }
+        if (initPayload.initialOverlayState && typeof initPayload.initialOverlayState === "object") {
+            runtime.activeHostModalOpen = Boolean(initPayload.initialOverlayState.modalOpen);
+            runtime.activeHostContextMenuOpen = Boolean(
+                initPayload.initialOverlayState.contextMenuOpen
+            );
         }
         runtime.activeRestoreWorkspaceState = initPayload.restoreWorkspaceState !== false;
         applyThemeSnapshot(initPayload.themeSnapshot);
@@ -1195,7 +1264,16 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             }
             loadedModule = await import(entryBlobUrl);
         } else {
-            const moduleBlobUrl = URL.createObjectURL(new Blob([entrySource], { type: "text/javascript" }));
+            const fallbackPath =
+                entryPath ??
+                (typeof initPayload.plugin?.ui?.entry === "string"
+                    ? initPayload.plugin.ui.entry
+                    : "entry.js");
+            const moduleBlobUrl = URL.createObjectURL(
+                new Blob([appendSourceUrlComment(entrySource, fallbackPath)], {
+                    type: "text/javascript",
+                })
+            );
             activeModuleBlobUrls.add(moduleBlobUrl);
             loadedModule = await import(moduleBlobUrl);
         }
