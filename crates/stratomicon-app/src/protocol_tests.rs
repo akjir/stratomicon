@@ -613,7 +613,7 @@ fn protocol_resolver_serves_assets_directly_from_nomp_archive_with_version_prece
     std::fs::create_dir_all(temp_dir.join("sample").join("ui")).expect("create folder");
     std::fs::write(
         temp_dir.join("sample").join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id sample\n    name \"Sample\"\n    version 0.1.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id sample\n    name \"Sample\"\n    version 0.1.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
     )
     .expect("write old folder manifest");
     std::fs::write(
@@ -625,7 +625,7 @@ fn protocol_resolver_serves_assets_directly_from_nomp_archive_with_version_prece
     let archive_bytes = build_stored_zip(&[
         (
             "plugin.nom",
-            b"NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id sample\n    name \"Sample\"\n    version 0.2.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
+            b"NOM 1.0.0\n\nplugin 1sAmPlE001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id sample\n    name \"Sample\"\n    version 0.2.0\n    origin core\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n        tag_name stratomicon-sample\n    }\n}\n",
         ),
         ("ui/app.js", b"export const version = '0.2.0-nomp';"),
     ]);
@@ -931,7 +931,7 @@ fn protocol_emits_sandbox_csp_on_active_docs_and_isolates_vault_cors() {
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtAcT001 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-active\n",
             "    name \"External active\"\n",
             "    version 0.1.0\n",
@@ -1111,7 +1111,7 @@ fn protocol_head_and_416_short_circuit_nomp_and_vault_without_reading_corrupt_pa
     let mut archive_bytes = build_stored_zip(&[
         (
             "plugin.nom",
-            b"NOM 1.0.0\n\nplugin 7hEaDnMp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id head-nomp\n    name \"Head NOMP\"\n    version 0.1.0\n    origin core\n}\n",
+            b"NOM 1.0.0\n\nplugin 7hEaDnMp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id head-nomp\n    name \"Head NOMP\"\n    version 0.1.0\n    origin core\n}\n",
         ),
         ("ui/data.bin", payload),
     ]);
@@ -2056,7 +2056,7 @@ fn protocol_system_file_route_serves_grants_with_no_store_svg_sandbox_csp_and_st
     std::fs::create_dir_all(&external_dir).expect("create external dir");
     std::fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsPr01 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsPr01 2026-12-27T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -2287,7 +2287,7 @@ fn protocol_downgrades_javascript_mimes_on_untrusted_routes_while_preserving_plu
     std::fs::create_dir_all(&external_dir).expect("create external dir");
     std::fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7jSmImEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        "NOM 1.0.0\n\nplugin 7jSmImEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
     )
     .expect("write plugin.nom");
     std::fs::write(vault_dir.join("script.js"), b"alert('vault-js');").expect("write script.js");

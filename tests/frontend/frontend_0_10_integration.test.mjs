@@ -323,18 +323,12 @@ test("startup recovery overlay displays error, locks appShell inert, copies erro
         pluginModules: {
             "mock-plugin://core-notes/ui/core-notes.js": {
                 activate(context) {
-                    const unregister = context.shell.registerWindowType({
-                        default: true,
-                        id: "core-notes:main",
-                        mount(windowContext) {
-                            const content = windowContext.container.ownerDocument.createElement("div");
-                            content.className = "notes-ready-marker";
-                            content.textContent = "Notes ready";
-                            windowContext.container.replaceChildren(content);
-                            return () => {};
-                        },
-                        title: "Notes",
-                        windowMode: "multi",
+                    const unregister = context.shell.mountWindowSlot("main", (windowContext) => {
+                        const content = windowContext.container.ownerDocument.createElement("div");
+                        content.className = "notes-ready-marker";
+                        content.textContent = "Notes ready";
+                        windowContext.container.replaceChildren(content);
+                        return () => {};
                     });
                     return { dispose: unregister };
                 },
@@ -435,16 +429,11 @@ test("unified Command Palette runs built-in shell:* commands and manages Core an
                         },
                         title: "Temporary external command",
                     });
-                    const disposeWindow = context.shell.registerWindowType({
-                        id: "panel",
-                        mount(windowContext) {
-                            const panel = windowContext.container.ownerDocument.createElement("div");
-                            panel.textContent = "External commands host";
-                            windowContext.container.replaceChildren(panel);
-                            return () => {};
-                        },
-                        title: "External Commands",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("panel", (windowContext) => {
+                        const panel = windowContext.container.ownerDocument.createElement("div");
+                        panel.textContent = "External commands host";
+                        windowContext.container.replaceChildren(panel);
+                        return () => {};
                     });
                     return {
                         dispose() {
@@ -459,17 +448,11 @@ test("unified Command Palette runs built-in shell:* commands and manages Core an
         pluginModules: {
             "mock-plugin://core-main/ui/core-main.js": {
                 activate(context) {
-                    const disposeWindow = context.shell.registerWindowType({
-                        default: true,
-                        id: "core-main:main",
-                        mount(windowContext) {
-                            const node = windowContext.container.ownerDocument.createElement("div");
-                            node.textContent = "Main pane";
-                            windowContext.container.replaceChildren(node);
-                            return () => {};
-                        },
-                        title: "Workspace",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("main", (windowContext) => {
+                        const node = windowContext.container.ownerDocument.createElement("div");
+                        node.textContent = "Main pane";
+                        windowContext.container.replaceChildren(node);
+                        return () => {};
                     });
                     return { dispose: disposeWindow };
                 },
@@ -486,16 +469,11 @@ test("unified Command Palette runs built-in shell:* commands and manages Core an
                         },
                         title: "Core tools ping",
                     });
-                    const disposeWindow = context.shell.registerWindowType({
-                        id: "core-tools:tools",
-                        mount(windowContext) {
-                            const node = windowContext.container.ownerDocument.createElement("div");
-                            node.textContent = "Tools pane";
-                            windowContext.container.replaceChildren(node);
-                            return () => {};
-                        },
-                        title: "Core Tools",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("tools", (windowContext) => {
+                        const node = windowContext.container.ownerDocument.createElement("div");
+                        node.textContent = "Tools pane";
+                        windowContext.container.replaceChildren(node);
+                        return () => {};
                     });
                     return {
                         dispose() {
@@ -664,16 +642,11 @@ test("system theme tracks prefers-color-scheme live while reduced motion persist
                     const unsubscribeTheme = context.shell.on("theme:changed", (payload) => {
                         receivedSandboxThemeEvents.push(payload);
                     });
-                    const disposeWindow = context.shell.registerWindowType({
-                        id: "panel",
-                        mount(windowContext) {
-                            const node = windowContext.container.ownerDocument.createElement("div");
-                            node.textContent = "Theme observer";
-                            windowContext.container.replaceChildren(node);
-                            return () => {};
-                        },
-                        title: "External Theme",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("panel", (windowContext) => {
+                        const node = windowContext.container.ownerDocument.createElement("div");
+                        node.textContent = "Theme observer";
+                        windowContext.container.replaceChildren(node);
+                        return () => {};
                     });
                     return {
                         dispose() {
@@ -840,20 +813,14 @@ test("workspace pill context menu, presets, mobile window cycle buttons, and HTT
             "mock-plugin://core-docs/ui/core-docs.js": {
                 activate(context) {
                     let instanceIndex = 0;
-                    const disposeWindow = context.shell.registerWindowType({
-                        default: true,
-                        id: "core-docs:docs",
-                        mount(windowContext) {
-                            instanceIndex += 1;
-                            const label = `Document ${instanceIndex}`;
-                            windowContext.windowShell.setTitle(label);
-                            const node = windowContext.container.ownerDocument.createElement("div");
-                            node.textContent = label;
-                            windowContext.container.replaceChildren(node);
-                            return () => {};
-                        },
-                        title: "Documents",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("docs", (windowContext) => {
+                        instanceIndex += 1;
+                        const label = `Document ${instanceIndex}`;
+                        windowContext.windowShell.setTitle(label);
+                        const node = windowContext.container.ownerDocument.createElement("div");
+                        node.textContent = label;
+                        windowContext.container.replaceChildren(node);
+                        return () => {};
                     });
                     return { dispose: disposeWindow };
                 },
@@ -984,30 +951,24 @@ test("Android hardware Back handler dismisses active surfaces in strict priority
             "mock-plugin://core-mobile/ui/core-mobile.js": {
                 activate(context) {
                     coreShellApi = context.shell;
-                    const disposeWindow = context.shell.registerWindowType({
-                        default: true,
-                        id: "core-mobile:main",
-                        mount(windowContext) {
-                            activeWindowShell = windowContext.windowShell;
-                            const disposeDrawer = windowContext.windowShell.registerDrawerView("left", {
-                                id: "outline",
-                                mount(drawerContainer) {
-                                    const node = drawerContainer.ownerDocument.createElement("div");
-                                    node.textContent = "Outline drawer";
-                                    drawerContainer.replaceChildren(node);
-                                    return () => {};
-                                },
-                                title: "Outline",
-                            });
-                            const content = windowContext.container.ownerDocument.createElement("div");
-                            content.textContent = "Mobile canvas";
-                            windowContext.container.replaceChildren(content);
-                            return () => {
-                                disposeDrawer();
-                            };
-                        },
-                        title: "Mobile Notes",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("main", (windowContext) => {
+                        activeWindowShell = windowContext.windowShell;
+                        const disposeDrawer = windowContext.windowShell.registerDrawerView("left", {
+                            id: "outline",
+                            mount(drawerContainer) {
+                                const node = drawerContainer.ownerDocument.createElement("div");
+                                node.textContent = "Outline drawer";
+                                drawerContainer.replaceChildren(node);
+                                return () => {};
+                            },
+                            title: "Outline",
+                        });
+                        const content = windowContext.container.ownerDocument.createElement("div");
+                        content.textContent = "Mobile canvas";
+                        windowContext.container.replaceChildren(content);
+                        return () => {
+                            disposeDrawer();
+                        };
                     });
                     return { dispose: disposeWindow };
                 },
@@ -1181,16 +1142,11 @@ test("declarative view persists filter and sort across close-undo and restore, a
                 }
                 return {
                     activate(context) {
-                        const disposeWindow = context.shell.registerWindowType({
-                            id: "flaky-plugin:flaky-win",
-                            mount(windowContext) {
-                                const node = windowContext.container.ownerDocument.createElement("div");
-                                node.textContent = "Flaky plugin recovered";
-                                windowContext.container.replaceChildren(node);
-                                return () => {};
-                            },
-                            title: "Flaky Plugin",
-                            windowMode: "multi",
+                        const disposeWindow = context.shell.mountWindowSlot("flaky-win", (windowContext) => {
+                            const node = windowContext.container.ownerDocument.createElement("div");
+                            node.textContent = "Flaky plugin recovered";
+                            windowContext.container.replaceChildren(node);
+                            return () => {};
                         });
                         return { dispose: disposeWindow };
                     },

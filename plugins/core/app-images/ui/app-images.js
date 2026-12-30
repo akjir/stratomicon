@@ -174,21 +174,11 @@ export async function activate(context) {
     }
 
     disposers.push(
-        shell.registerWindowType({
-            default: false,
-            description: "Inspect vault images with zoom, pan, rotation, flip, and backdrop controls.",
-            icon: "image",
-            id: APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
-            minHeight: 260,
-            minWidth: 360,
+        shell.mountWindowSlot(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
             mount: (windowContext) => workspaceController.mount(windowContext),
             onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
             onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
-            order: 20,
-            placement: "none",
             ribbonVisible: false,
-            title: "Image viewer",
-            windowMode: "multi",
         })
     );
 

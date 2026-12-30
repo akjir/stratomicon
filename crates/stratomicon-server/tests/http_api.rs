@@ -1074,7 +1074,7 @@ mod tests {
         assert!(fs::create_dir_all(&external_dir).is_ok());
         assert!(fs::write(
             external_dir.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 1eXtEcHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-echo\n    name \"External echo\"\n    version 0.1.0\n    origin external\n}\n",
+            "NOM 1.0.0\n\nplugin 1eXtEcHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-echo\n    name \"External echo\"\n    version 0.1.0\n    origin external\n}\n",
         )
         .is_ok());
 
@@ -2971,7 +2971,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 7eXtHtTp01 2026-12-06T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id ext-active\n",
                 "    name \"External active\"\n",
                 "    version 0.1.0\n",
@@ -4005,7 +4005,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 7iFrAnGe01 2026-12-06T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id range-probe\n",
                 "    name \"Range probe\"\n",
                 "    version 0.1.0\n",

@@ -365,20 +365,13 @@ test("desktop external file drag-and-drop bridge dispatches window-aware drops t
         activate(context) {
             filesShellApi = context.shell;
             const disposers = [
-                context.shell.registerWindowType({
-                    default: true,
-                    id: "files-ext:files-vp",
-                    mount({ container, windowId, windowShell }) {
-                        const marker = container.ownerDocument.createElement("div");
-                        marker.textContent = `Window ${windowId}`;
-                        container.replaceChildren(marker);
-                        return windowShell.onExternalFileDrop((event) => {
-                            receivedDrops.push({ ...event, windowId });
-                        });
-                    },
-                    order: 10,
-                    title: "Files",
-                    windowMode: "multi",
+                context.shell.mountWindowSlot("files-vp", ({ container, windowId, windowShell }) => {
+                    const marker = container.ownerDocument.createElement("div");
+                    marker.textContent = `Window ${windowId}`;
+                    container.replaceChildren(marker);
+                    return windowShell.onExternalFileDrop((event) => {
+                        receivedDrops.push({ ...event, windowId });
+                    });
                 }),
             ];
             return { dispose: () => disposers.forEach((fn) => fn()) };
@@ -399,7 +392,17 @@ test("desktop external file drag-and-drop bridge dispatches window-aware drops t
                     riskLevel: "low",
                     status: "active",
                     ui: { entry: "ui/entry.js", styles: null, tagName: null },
-                    uiSlots: [],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "files-vp",
+                            order: 10,
+                            placement: "top",
+                            region: "window",
+                            title: "Files",
+                            windowMode: "multi",
+                        },
+                    ],
                     wasmMode: "none",
                 },
             ];
@@ -1390,7 +1393,7 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
         riskLevel: "medium",
         status: "active",
         ui: { entry: "ui/demo.js", styles: null, tagName: "demo-file-viewer" },
-        uiSlots: [{ default: true, icon: "folder", id: "demo-vp", order: 10, region: "viewport", tabs: true, title: "Demo" }],
+        uiSlots: [{ default: true, icon: "folder", id: "demo-vp", order: 10, placement: "top", region: "window", title: "Demo", windowMode: "multi" }],
         version: "0.1.0",
         wasmMode: "none",
     };
@@ -1407,17 +1410,11 @@ test("App Shell injects deeply frozen context.ui (stratomicon-ui) into UI plugin
         importPluginModule: async () => ({
             async activate(context) {
                 capturedContexts.uiPlugin = context;
-                const disposeWindow = context.shell.registerWindowType({
-                    default: true,
-                    id: "demo-ui-plugin:demo-vp",
-                    mount({ container }) {
-                        const label = context.ui.dom.createElement(documentObject, "div", {
-                            textContent: `UI ${context.ui.version}`,
-                        });
-                        container.replaceChildren(label);
-                    },
-                    title: "Demo",
-                    windowMode: "multi",
+                const disposeWindow = context.shell.mountWindowSlot("demo-vp", ({ container }) => {
+                    const label = context.ui.dom.createElement(documentObject, "div", {
+                        textContent: `UI ${context.ui.version}`,
+                    });
+                    container.replaceChildren(label);
                 });
                 const nomHost = documentObject.createElement("div");
                 const fileHost = documentObject.createElement("div");

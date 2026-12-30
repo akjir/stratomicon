@@ -226,14 +226,7 @@ test("App Shell shell.copyText routes through transport.writeClipboardText and e
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: "app-docs:main-vp",
-                            mount() {},
-                            order: 10,
-                            title: "Documents",
-                            windowMode: "multi",
-                        });
+                        context.shell.mountWindowSlot("main-vp", () => {});
                     },
                 };
             }
@@ -578,14 +571,7 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: "app-docs:main-vp",
-                            mount() {},
-                            order: 10,
-                            title: "Documents",
-                            windowMode: "multi",
-                        });
+                        context.shell.mountWindowSlot("main-vp", () => {});
                     },
                 };
             }
@@ -699,12 +685,8 @@ test("App Shell enforces userActivation, revocation, nomViews container checks, 
 
     // Post-revocation Core shell register* calls must become inert no-ops without mounting UI or throwing.
     let lateMountCalled = false;
-    coreShell.registerWindowType({
-        id: "app-base:late-vp",
-        mount() {
-            lateMountCalled = true;
-        },
-        title: "Late",
+    coreShell.mountWindowSlot("late-vp", () => {
+        lateMountCalled = true;
     });
     coreShell.registerTopBarStatusItem({
         id: "late-status",
@@ -897,14 +879,7 @@ test("regression: Shell host clears vault-scoped clipboard on core:vault:closed 
         importPluginModule: async () => ({
             activate(context) {
                 coreShell = context.shell;
-                context.shell.registerWindowType({
-                    default: true,
-                    id: "app-docs:main-vp",
-                    mount() {},
-                    order: 10,
-                    title: "Documents",
-                    windowMode: "multi",
-                });
+                context.shell.mountWindowSlot("main-vp", () => {});
             },
         }),
         transport,

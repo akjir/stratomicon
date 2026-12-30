@@ -1,10 +1,10 @@
 NOM 1.0.0
 
 plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id app-docs
     name "Documents"
-    version 0.43.0
+    version 0.44.0
     description "Mandatory core multi-window document workspace providing per-window file explorer, search, .nom block and raw editing, version history, backlinks, outgoing links, and blocks outline."
     origin core
     required true

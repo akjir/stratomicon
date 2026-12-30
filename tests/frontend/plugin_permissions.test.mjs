@@ -330,18 +330,10 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
                 return {
                     activate(ctx) {
                         capturedCoreContext = ctx;
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host"],
-                            default: true,
-                            id: "app-docs:documents",
-                            mount({ container }) {
-                                const el = doc.createElement("div");
-                                el.textContent = "Core Workspace";
-                                container.appendChild(el);
-                            },
-                            order: 10,
-                            title: "Workspace",
-                            windowMode: "multi",
+                        ctx.shell.mountWindowSlot("documents", ({ container }) => {
+                            const el = doc.createElement("div");
+                            el.textContent = "Core Workspace";
+                            container.appendChild(el);
                         });
                         ctx.shell.registerSettingsSection({
                             id: "editor",
@@ -397,6 +389,7 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
             "shell.rebuildIndex",
             "shell.setTheme",
             "shell.toggleTheme",
+            "shell.mountWindowSlot",
             "shell.registerWindowType",
             "shell.registerSettingsSection",
         ]) {
@@ -1325,10 +1318,7 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
             [plugin.id]: {
                 activate(ctx) {
                     capturedContext = ctx;
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount() {},
-                    });
+                    ctx.shell.mountWindowSlot("main", () => {});
                 },
             },
         },
@@ -1362,8 +1352,9 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
         plugin,
         () => ({
             isModalOpen: () => false,
-            registerWindowType(spec) {
-                registeredWindowMount = spec.mount;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                registeredWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
                 return () => {};
             },
         }),

@@ -1258,7 +1258,7 @@ mod tests {
                 concat!(
                     "NOM 1.0.0\n\n",
                     "plugin 4pArAl000{index} 2026-12-27T00:00:00Z {{\n",
-                    "    plugin_spec 0.4.0\n",
+                    "    plugin_spec 0.5.0\n",
                     "    id {plugin_id}\n",
                     "    name \"Core {plugin_id}\"\n",
                     "    version 0.1.0\n",
@@ -1294,7 +1294,7 @@ mod tests {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 4bAdUnWh01 2026-12-27T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id bad-unwhitelisted\n",
                 "    name \"Bad\"\n",
                 "    version 0.1.0\n",
@@ -1378,7 +1378,7 @@ mod tests {
                 concat!(
                     "NOM 1.0.0\n\n",
                     "plugin 4pArIt000{index} 2026-12-27T00:00:00Z {{\n",
-                    "    plugin_spec 0.4.0\n",
+                    "    plugin_spec 0.5.0\n",
                     "    id {plugin_id}\n",
                     "    name \"Core {plugin_id}\"\n",
                     "    version 0.2.0\n",
@@ -1413,7 +1413,7 @@ mod tests {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 4rOgUe0001 2026-12-27T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id rogue-core\n",
                 "    name \"Rogue\"\n",
                 "    version 0.1.0\n",
@@ -1484,7 +1484,7 @@ mod tests {
         let (external_manifest, _) = parser::parse_plugin_manifest_with_version(concat!(
             "NOM 1.0.0\n\n",
             "plugin 4eXtCoLl01 2026-12-27T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id alpha-core\n",
             "    name \"External Collision\"\n",
             "    version 0.1.0\n",

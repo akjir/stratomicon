@@ -10,7 +10,7 @@ For step-by-step authoring tutorials, see the [Plugin Development Guide](plugins
 
 ## 1. How Capabilities Are Provided (Four Delivery Channels)
 
-Every plugin starts from a validated `plugin.nom` manifest (`STRAT-PLUGIN 0.4.0`) packaged in an unpacked directory or deterministic `.nomp` ZIP archive. `stratomicon-plugin` verifies schema, paths, permissions, package SHA-256, and trust policy before the Tile App Shell activates or lazily mounts the plugin through one of four channels:
+Every plugin starts from a validated `plugin.nom` manifest (`STRAT-PLUGIN 0.5.0`) packaged in an unpacked directory or deterministic `.nomp` ZIP archive. `stratomicon-plugin` verifies schema, paths, permissions, package SHA-256, and trust policy before the Tile App Shell activates or lazily mounts the plugin through one of four channels:
 
 | Delivery Channel | Execution Realm | How Code and Assets Load | How Capabilities Are Injected | Key Security Bounds |
 | :--- | :--- | :--- | :--- | :--- |
@@ -50,7 +50,7 @@ External UI plugins and external `.nom` or file handlers do not need a bundler t
 
 | Capability Group | Functions | Delivery (Core vs External) | Gate / Limit |
 | :--- | :--- | :--- | :--- |
-| **Slots & Command Palette** | `registerWindowType`, `registerTopBarStatusItem`, `registerRibbonAction`, `registerSettingsSection`, `registerCommand` | Core: direct registration. External: manifest slot matching + `shell.registerCommand` RPC + host-only `shell:command-run` event. | External: max `8` Top Bar / Ribbon actions, `32` Palette commands (auto-prefixed `<plugin_id>:`). |
+| **Slots & Command Palette** | `mountWindowSlot`, `registerTopBarStatusItem`, `registerRibbonAction`, `registerSettingsSection`, `registerCommand` | Core: direct manifest-slot registration. External: manifest slot matching (`entry`/`styles` per slot) + plugin-scoped idempotent `shell.registerCommand` RPC (`focused_window` / `spawn_or_focus`) + host-only `shell:command-run` event. | External: max `8` Top Bar / Ribbon actions, `32` Palette commands (auto-prefixed `<plugin_id>:`). |
 | **Window Control** | `spawnWindow`, `focusWindow`, `closeWindow`, `getFocusedWindowId`, `getOpenWindows` | Core: direct `workspaceStore`. External: `shell.*` RPC scoped strictly to own plugin windows. | External: interactive focus required for `spawnWindow`/`focusWindow`; max `8` windows per external plugin. |
 | **Entity-Blind & File/Link Routing** | `openEntity(entityId, blockId?, opts?)`, `openVaultFile(relativePath, opts?)`, `openExternalLink(kind, target, opts?)` | `openEntity` routes via `nom_entity_host`; `openVaultFile` (`Promise<boolean>`) runs authoritative Shell file routing (`CoreApi::open_vault_file`, `Settings -> File handling`, `file_handler.window_slot`, `external_open`, `vault_file_host` fallback); `openExternalLink` (`Promise<boolean>`) routes `url` / reveal-only `local_path` targets via `link-handling` overrides, `link_handler.window_slot`, or OS handoff. | External: interactive focus + `file:read` (`openEntity`/`openVaultFile`) or `userActivation` (`openExternalLink`, plus host confirm dialog for OS `"external"` launch without approved `os:launch`). |
 | **User Feedback & Dialogs** | `notify(msg, tone, undo?)`, `showConfirm(spec)`, `showPrompt(spec)`, `copyText(text)` | Core: host overlay/toast/clipboard. External: `shell.*` RPC (host renders real modals and toasts above the iframe). | Interactive focus required; External: `1` concurrent modal, `copyText` requires `userActivation`, `undo` callback Core-only. |
@@ -59,7 +59,7 @@ External UI plugins and external `.nom` or file handlers do not need a bundler t
 
 ### 2.3 Per-Window Mini-Shell (`windowContext.windowShell`)
 
-Provided to every mounted window instance via `registerWindowType({ mount(windowContext) })`, with flat zero-reparent BSP tiling so dragging, splitting, maximizing, or switching workspaces never reloads an external iframe:
+Provided to every mounted window instance via `mountWindowSlot(slotId, mountOrOptions)`, with flat zero-reparent BSP tiling so dragging, splitting, maximizing, or switching workspaces never reloads an external iframe:
 
 | Capability | Functions | How External Iframes Provide It |
 | :--- | :--- | :--- |

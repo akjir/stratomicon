@@ -77,24 +77,13 @@ export async function activate(context) {
     });
 
     disposers.push(
-        shell.registerWindowType({
-            default: false,
-            description:
-                "Inspect, view, and transform vault PDF files with optional sandboxed WASM tools.",
+        shell.mountWindowSlot(APP_PDF_VIEWER_WINDOW_TYPE_ID, {
             findWindowForVaultFile: (relativePath) =>
                 workspaceController.findWindowForVaultFile(relativePath),
-            icon: "file-text",
-            id: APP_PDF_VIEWER_WINDOW_TYPE_ID,
-            minHeight: 260,
-            minWidth: 360,
             mount: (windowContext) => workspaceController.mount(windowContext),
             onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
             onOpenVaultFile: (payload) => workspaceController.openVaultFile(payload),
-            order: 22,
-            placement: "none",
             ribbonVisible: false,
-            title: "PDF viewer",
-            windowMode: "multi",
         })
     );
 

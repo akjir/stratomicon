@@ -1,10 +1,10 @@
 NOM 1.0.0
 
 plugin 6gAlApP100 2026-12-27T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id app-gallery
     name "Gallery"
-    version 0.10.0
+    version 0.11.0
     description "Optional core single-window vault image gallery, filter and details drawers, file management, and image import."
     origin core
     requires app-images

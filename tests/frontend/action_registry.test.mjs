@@ -624,7 +624,25 @@ test("app-graph contributes Open local graph to app-docs nom-entity context menu
     });
 
     const appDocsDescriptor = makePluginDescriptor("app-docs");
-    const appGraphDescriptor = makePluginDescriptor("app-graph");
+    const appGraphDescriptor = {
+        ...makePluginDescriptor("app-graph"),
+        uiSlots: [
+            {
+                capabilities: [],
+                default: false,
+                icon: "graph",
+                id: "graph",
+                minHeight: 260,
+                minWidth: 360,
+                order: 25,
+                placement: "top",
+                region: "window",
+                tagName: null,
+                title: "Graph",
+                windowMode: "multi",
+            },
+        ],
+    };
     const registeredWindowTypes = new Map();
     const baseContext = {
         clipboardController: null,

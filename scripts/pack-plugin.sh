@@ -93,7 +93,7 @@ def strip_nom_comment(line: str) -> str:
 
 
 plugin_open_pattern = re.compile(r"^plugin\s+[0-9A-Za-z]{10}\s+\S+\s*\{(?:\s*#.*)?$")
-spec_pattern = re.compile(r"^plugin_spec\s+0\.4\.0(?:\s*#.*)?$")
+spec_pattern = re.compile(r"^plugin_spec\s+0\.5\.0(?:\s*#.*)?$")
 id_pattern = re.compile(r"^id\s+([a-z][a-z0-9-]{0,31})(?:\s*#.*)?$")
 version_pattern = re.compile(
     r"^version\s+([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s*#.*)?$"
@@ -142,7 +142,7 @@ for raw_line in manifest_text.splitlines():
         plugin_version = version_match.group(1)
 
 if not has_spec or plugin_id is None or plugin_version is None:
-    sys.stderr.write("Could not extract STRAT-PLUGIN 0.4.0 plugin_spec, id, and version from plugin.nom\n")
+    sys.stderr.write("Could not extract STRAT-PLUGIN 0.5.0 plugin_spec, id, and version from plugin.nom\n")
     sys.exit(1)
 
 if plugin_id == "core":

@@ -710,13 +710,7 @@ test("unified clipboard tracks same-plugin cutKeys with strict cross-plugin isol
                             observedCutStatesA2.push(state);
                         });
                     }
-                    ctx.shell.registerWindowType({
-                        id: "cut-plugin-a:main",
-                        mount() {
-                            return () => {};
-                        },
-                        title: "Cut A",
-                    });
+                    ctx.shell.mountWindowSlot("cut-plugin-a:main", () => () => {});
                 },
             },
             "cut-plugin-b": {
@@ -725,13 +719,7 @@ test("unified clipboard tracks same-plugin cutKeys with strict cross-plugin isol
                     ctx.shell.clipboard.onCutStateChange((state) => {
                         observedCutStatesB.push(state);
                     });
-                    ctx.shell.registerWindowType({
-                        id: "cut-plugin-b:main",
-                        mount() {
-                            return () => {};
-                        },
-                        title: "Cut B",
-                    });
+                    ctx.shell.mountWindowSlot("cut-plugin-b:main", () => () => {});
                 },
             },
         },

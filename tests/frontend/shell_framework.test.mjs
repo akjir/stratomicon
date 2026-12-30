@@ -330,47 +330,38 @@ test("Window Shell drawers resize per window session-only, persist in workspace_
     };
     const panelHostModule = {
         activate(context) {
-            const disposeWindow = context.shell.registerWindowType({
-                default: true,
-                icon: "workspace",
-                id: "panel-host:stage",
-                mount({ container, windowShell }) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Stage body";
-                    container.replaceChildren(node);
-                    const disposeLeft = windowShell.registerDrawerView("left", {
-                        default: true,
-                        icon: "folder",
-                        id: "nav",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Nav";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Navigation",
-                    });
-                    const disposeRight = windowShell.registerDrawerView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "info",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Inspector";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Inspector",
-                    });
-                    return () => {
-                        disposeLeft();
-                        disposeRight();
-                    };
-                },
-                order: 10,
-                placement: "top",
-                title: "Stage",
-                windowMode: "multi",
+            const disposeWindow = context.shell.mountWindowSlot("stage", ({ container, windowShell }) => {
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Stage body";
+                container.replaceChildren(node);
+                const disposeLeft = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "folder",
+                    id: "nav",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Nav";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Navigation",
+                });
+                const disposeRight = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "outline",
+                    id: "info",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Inspector";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Inspector",
+                });
+                return () => {
+                    disposeLeft();
+                    disposeRight();
+                };
             });
             return { dispose: disposeWindow };
         },
@@ -490,48 +481,39 @@ test("Tile Shell tiles multi-window and single-window plugins side-by-side with 
 
     pluginModules.set("mock-plugin://tabbed-plugin/ui/entry.js", {
         activate(context) {
-            const disposeWin = context.shell.registerWindowType({
-                default: true,
-                icon: "workspace",
-                id: "tabbed-plugin:stage",
-                mount({ container, windowShell }) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Tabbed window body";
-                    container.replaceChildren(node);
-                    const disposeLeft = windowShell.registerDrawerView("left", {
-                        default: true,
-                        icon: "folder",
-                        id: "left-primary",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Left primary body";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Left primary",
-                    });
-                    const disposeRight = windowShell.registerDrawerView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "right-primary",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Right primary body";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Right primary",
-                    });
-                    windowShell.setDrawerOpen("left", true);
-                    return () => {
-                        disposeLeft();
-                        disposeRight();
-                    };
-                },
-                order: 10,
-                placement: "top",
-                title: "Tabbed stage",
-                windowMode: "multi",
+            const disposeWin = context.shell.mountWindowSlot("stage", ({ container, windowShell }) => {
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Tabbed window body";
+                container.replaceChildren(node);
+                const disposeLeft = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "folder",
+                    id: "left-primary",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Left primary body";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Left primary",
+                });
+                const disposeRight = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "outline",
+                    id: "right-primary",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Right primary body";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Right primary",
+                });
+                windowShell.setDrawerOpen("left", true);
+                return () => {
+                    disposeLeft();
+                    disposeRight();
+                };
             });
             return { dispose: disposeWin };
         },
@@ -539,31 +521,23 @@ test("Tile Shell tiles multi-window and single-window plugins side-by-side with 
 
     pluginModules.set("mock-plugin://board-plugin/ui/board.js", {
         activate(context) {
-            const disposeWin = context.shell.registerWindowType({
-                icon: "template",
-                id: "board-plugin:kanban-board",
-                mount({ container, windowShell }) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Custom Kanban board window";
-                    container.replaceChildren(node);
-                    const disposeBottom = windowShell.registerDrawerView("bottom", {
-                        default: true,
-                        icon: "logs",
-                        id: "board-activity",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Board activity drawer";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Activity",
-                    });
-                    return disposeBottom;
-                },
-                order: 20,
-                placement: "top",
-                title: "Kanban board",
-                windowMode: "single",
+            const disposeWin = context.shell.mountWindowSlot("kanban-board", ({ container, windowShell }) => {
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Custom Kanban board window";
+                container.replaceChildren(node);
+                const disposeBottom = windowShell.registerDrawerView("bottom", {
+                    default: true,
+                    icon: "logs",
+                    id: "board-activity",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Board activity drawer";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Activity",
+                });
+                return disposeBottom;
             });
             return { dispose: disposeWin };
         },
@@ -832,47 +806,38 @@ test("Android mobile shell uses bottom ribbon, auto-maximizes stage, hides OS wi
 
     const mobilePluginModule = {
         activate(context) {
-            const disposeWin = context.shell.registerWindowType({
-                default: true,
-                icon: "workspace",
-                id: "mobile-panel-host:mobile-window",
-                mount({ container, windowShell }) {
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Mobile workspace";
-                    container.replaceChildren(node);
-                    const disposeLeft = windowShell.registerDrawerView("left", {
-                        default: true,
-                        icon: "folder",
-                        id: "left-drawer",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Left drawer";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Left drawer",
-                    });
-                    const disposeRight = windowShell.registerDrawerView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "right-drawer",
-                        mount(drawerContainer) {
-                            const div = drawerContainer.ownerDocument.createElement("div");
-                            div.textContent = "Right drawer";
-                            drawerContainer.replaceChildren(div);
-                        },
-                        order: 10,
-                        title: "Right drawer",
-                    });
-                    return () => {
-                        disposeLeft();
-                        disposeRight();
-                    };
-                },
-                order: 10,
-                placement: "top",
-                title: "Mobile workspace",
-                windowMode: "multi",
+            const disposeWin = context.shell.mountWindowSlot("mobile-window", ({ container, windowShell }) => {
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Mobile workspace";
+                container.replaceChildren(node);
+                const disposeLeft = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "folder",
+                    id: "left-drawer",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Left drawer";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Left drawer",
+                });
+                const disposeRight = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "outline",
+                    id: "right-drawer",
+                    mount(drawerContainer) {
+                        const div = drawerContainer.ownerDocument.createElement("div");
+                        div.textContent = "Right drawer";
+                        drawerContainer.replaceChildren(div);
+                    },
+                    order: 10,
+                    title: "Right drawer",
+                });
+                return () => {
+                    disposeLeft();
+                    disposeRight();
+                };
             });
             return { dispose: disposeWin };
         },
@@ -1105,41 +1070,32 @@ test("desktop startup with zero innerWidth (WebView2 early load or minimized) pr
 
     const panelHostModule = {
         activate(context) {
-            const disposeWin = context.shell.registerWindowType({
-                default: true,
-                icon: "workspace",
-                id: "win-panel-host:win-viewport",
-                mount({ container, windowShell }) {
-                    container.textContent = "Workspace";
-                    const disposeLeft = windowShell.registerDrawerView("left", {
-                        default: true,
-                        icon: "folder",
-                        id: "left-view",
-                        mount(drawerContainer) {
-                            drawerContainer.textContent = "Left";
-                        },
-                        order: 10,
-                        title: "Left",
-                    });
-                    const disposeRight = windowShell.registerDrawerView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "right-view",
-                        mount(drawerContainer) {
-                            drawerContainer.textContent = "Right";
-                        },
-                        order: 10,
-                        title: "Right",
-                    });
-                    return () => {
-                        disposeLeft();
-                        disposeRight();
-                    };
-                },
-                order: 10,
-                placement: "top",
-                title: "Workspace",
-                windowMode: "multi",
+            const disposeWin = context.shell.mountWindowSlot("win-viewport", ({ container, windowShell }) => {
+                container.textContent = "Workspace";
+                const disposeLeft = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "folder",
+                    id: "left-view",
+                    mount(drawerContainer) {
+                        drawerContainer.textContent = "Left";
+                    },
+                    order: 10,
+                    title: "Left",
+                });
+                const disposeRight = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "outline",
+                    id: "right-view",
+                    mount(drawerContainer) {
+                        drawerContainer.textContent = "Right";
+                    },
+                    order: 10,
+                    title: "Right",
+                });
+                return () => {
+                    disposeLeft();
+                    disposeRight();
+                };
             });
             return { dispose: disposeWin };
         },
@@ -1470,14 +1426,8 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
         globalObject,
         importPluginModule: async () => ({
             activate(context) {
-                const unregWin = context.shell.registerWindowType({
-                    default: true,
-                    id: "status-host:main",
-                    mount({ container }) {
-                        container.textContent = "Main body";
-                    },
-                    title: "Main",
-                    windowMode: "multi",
+                const unregWin = context.shell.mountWindowSlot("main", ({ container }) => {
+                    container.textContent = "Main body";
                 });
                 const unregStatus = context.shell.registerTopBarStatusItem({
                     id: "pill",
@@ -1638,30 +1588,24 @@ test("closeWindowById guards reentrancy and vault epoch changes, and Escape pres
         globalObject: createInteractiveGlobal(390, 844),
         importPluginModule: async () => ({
             activate(context) {
-                const unreg = context.shell.registerWindowType({
-                    default: true,
-                    id: "guard-host:win",
-                    mount({ container, windowShell }) {
-                        container.textContent = "Guarded window";
-                        windowShell.registerDrawerView("left", {
-                            default: true,
-                            icon: "folder",
-                            id: "nav",
-                            mount(drawerContainer) {
-                                drawerContainer.textContent = "Drawer nav";
-                            },
-                            title: "Nav",
-                        });
-                        windowShell.onBeforeClose(
-                            () =>
-                                new Promise((resolve) => {
-                                    canCloseCalls += 1;
-                                    resolveCanClose = resolve;
-                                })
-                        );
-                    },
-                    title: "Guarded",
-                    windowMode: "multi",
+                const unreg = context.shell.mountWindowSlot("win", ({ container, windowShell }) => {
+                    container.textContent = "Guarded window";
+                    windowShell.registerDrawerView("left", {
+                        default: true,
+                        icon: "folder",
+                        id: "nav",
+                        mount(drawerContainer) {
+                            drawerContainer.textContent = "Drawer nav";
+                        },
+                        title: "Nav",
+                    });
+                    windowShell.onBeforeClose(
+                        () =>
+                            new Promise((resolve) => {
+                                canCloseCalls += 1;
+                                resolveCanClose = resolve;
+                            })
+                    );
                 });
                 return { dispose: unreg };
             },
@@ -1911,15 +1855,8 @@ test("ultrawide overflow check uses matching 8px gaps via computeSubtreeMinSize 
         globalObject,
         importPluginModule: async () => ({
             activate(context) {
-                const unreg = context.shell.registerWindowType({
-                    default: true,
-                    id: "wide-host:pane",
-                    minWidth: 790,
-                    mount({ container }) {
-                        container.textContent = "Wide pane";
-                    },
-                    title: "Pane",
-                    windowMode: "multi",
+                const unreg = context.shell.mountWindowSlot("pane", ({ container }) => {
+                    container.textContent = "Wide pane";
                 });
                 return { dispose: unreg };
             },
@@ -2042,10 +1979,7 @@ test("shell host isolates throwing window mount and onOpenEntity without abortin
         importPluginModule: async () => ({
             activate(context) {
                 siblingApi = context.shell;
-                const d1 = context.shell.registerWindowType({
-                    capabilities: ["nom_entity_host"],
-                    default: true,
-                    id: "bad-host:main",
+                const d1 = context.shell.mountWindowSlot("bad-host:main", {
                     mount({ container, windowShell }) {
                         container.textContent = "Healthy main";
                         windowShell.onBeforeClose(
@@ -2058,16 +1992,9 @@ test("shell host isolates throwing window mount and onOpenEntity without abortin
                     onOpenEntity() {
                         throw new Error("onOpenEntity boom");
                     },
-                    title: "Healthy main",
-                    windowMode: "multi",
                 });
-                const d2 = context.shell.registerWindowType({
-                    id: "bad-host:broken",
-                    mount() {
-                        throw new Error("Broken sibling mount");
-                    },
-                    title: "Broken pane",
-                    windowMode: "multi",
+                const d2 = context.shell.mountWindowSlot("bad-host:broken", () => {
+                    throw new Error("Broken sibling mount");
                 });
                 return {
                     dispose() {
@@ -2159,14 +2086,8 @@ test("shell host emits window:focused strictly on (workspaceId, focusedWindowId)
         importPluginModule: async () => ({
             activate(context) {
                 shellApi = context.shell;
-                const d1 = context.shell.registerWindowType({
-                    default: true,
-                    id: "focus-host:pane",
-                    mount({ container }) {
-                        container.textContent = "Focus body";
-                    },
-                    title: "Pane",
-                    windowMode: "multi",
+                const d1 = context.shell.mountWindowSlot("focus-host:pane", ({ container }) => {
+                    container.textContent = "Focus body";
                 });
                 const d2 = context.shell.on("window:focused", (payload) => {
                     focusedEvents.push(payload);
@@ -2284,17 +2205,11 @@ test("shell host toggles appShell.inert across all modals, moves DOM focus on pr
         importPluginModule: async () => ({
             activate(context) {
                 shellApi = context.shell;
-                const disposeWin = context.shell.registerWindowType({
-                    default: true,
-                    id: "kb-host:pane",
-                    mount({ container, windowId }) {
-                        const input = container.ownerDocument.createElement("input");
-                        input.dataset.winInput = windowId;
-                        container.appendChild(input);
-                        inputsByWindow.set(windowId, input);
-                    },
-                    title: "Pane",
-                    windowMode: "multi",
+                const disposeWin = context.shell.mountWindowSlot("kb-host:pane", ({ container, windowId }) => {
+                    const input = container.ownerDocument.createElement("input");
+                    input.dataset.winInput = windowId;
+                    container.appendChild(input);
+                    inputsByWindow.set(windowId, input);
                 });
                 return { dispose: disposeWin };
             },
@@ -2536,42 +2451,33 @@ test("Shell windows inherit latest Shell drawer toggle state per window type acr
     const mountedDocsShells = [];
     const makeDrawerPlugin = (typeId, title, isDefault, captureShells = null) => ({
         activate(context) {
-            const disposeWin = context.shell.registerWindowType({
-                default: isDefault,
-                icon: "folder",
-                id: typeId,
-                mount({ container, windowShell }) {
-                    captureShells?.push(windowShell);
-                    container.textContent = title;
-                    const disposeLeft = windowShell.registerDrawerView("left", {
-                        default: true,
-                        icon: "folder",
-                        id: "left-view",
-                        mount(el) {
-                            el.textContent = "Left";
-                        },
-                        order: 10,
-                        title: "Left",
-                    });
-                    const disposeRight = windowShell.registerDrawerView("right", {
-                        default: true,
-                        icon: "outline",
-                        id: "right-view",
-                        mount(el) {
-                            el.textContent = "Right";
-                        },
-                        order: 10,
-                        title: "Right",
-                    });
-                    return () => {
-                        disposeLeft();
-                        disposeRight();
-                    };
-                },
-                order: isDefault ? 10 : 20,
-                placement: "top",
-                title,
-                windowMode: "multi",
+            const disposeWin = context.shell.mountWindowSlot(typeId, ({ container, windowShell }) => {
+                captureShells?.push(windowShell);
+                container.textContent = title;
+                const disposeLeft = windowShell.registerDrawerView("left", {
+                    default: true,
+                    icon: "folder",
+                    id: "left-view",
+                    mount(el) {
+                        el.textContent = "Left";
+                    },
+                    order: 10,
+                    title: "Left",
+                });
+                const disposeRight = windowShell.registerDrawerView("right", {
+                    default: true,
+                    icon: "outline",
+                    id: "right-view",
+                    mount(el) {
+                        el.textContent = "Right";
+                    },
+                    order: 10,
+                    title: "Right",
+                });
+                return () => {
+                    disposeLeft();
+                    disposeRight();
+                };
             });
             return { dispose: disposeWin };
         },
@@ -2733,18 +2639,9 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
         activate(context) {
             const match = activePlugins.find((descriptor) => url.includes(`${descriptor.id}.js`));
             const slot = match.uiSlots[0];
-            context.shell.registerWindowType({
-                default: slot.default,
-                icon: slot.icon,
-                id: `${match.id}:${slot.id}`,
-                mount(mountContext) {
-                    const node = mountContext.documentObject.createElement("div");
-                    mountContext.body.appendChild(node);
-                },
-                order: slot.order,
-                placement: slot.placement,
-                title: slot.title,
-                windowMode: slot.windowMode,
+            context.shell.mountWindowSlot(slot.id, (mountContext) => {
+                const node = mountContext.documentObject.createElement("div");
+                mountContext.body.appendChild(node);
             });
         },
     });

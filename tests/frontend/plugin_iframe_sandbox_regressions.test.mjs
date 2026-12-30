@@ -438,11 +438,8 @@ test("Pass 1 audit regressions (sandbox runtime & windowShell): clone-safe modal
             "ext-rt-audit": {
                 activate(ctx) {
                     capturedContext = ctx;
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            capturedWindowShell = windowContext.windowShell;
-                        },
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        capturedWindowShell = windowContext.windowShell;
                     });
                     return { dispose() {} };
                 },
@@ -1066,22 +1063,19 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
         modulesByPluginId: {
             "ext-drawer-clamp": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            windowContext.windowShell.registerDrawerView("left", {
-                                id: `${"L".repeat(120)}\u0007`,
-                                mount() {},
-                                title: "Long",
-                            });
-                            windowContext.windowShell.registerDrawerView("right", {
-                                id: "\u0000\u001f   ",
-                                mount() {},
-                                title: "ControlOnly",
-                            });
-                            windowContext.windowShell.setDrawerOpen("left", true);
-                            windowContext.windowShell.setDrawerOpen("right", true);
-                        },
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        windowContext.windowShell.registerDrawerView("left", {
+                            id: `${"L".repeat(120)}\u0007`,
+                            mount() {},
+                            title: "Long",
+                        });
+                        windowContext.windowShell.registerDrawerView("right", {
+                            id: "\u0000\u001f   ",
+                            mount() {},
+                            title: "ControlOnly",
+                        });
+                        windowContext.windowShell.setDrawerOpen("left", true);
+                        windowContext.windowShell.setDrawerOpen("right", true);
                     });
                 },
             },
@@ -1126,8 +1120,9 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
             uiSlots: [{ id: "main", region: "window", title: "Clamp" }],
         },
         () => ({
-            registerWindowType(spec) {
-                registeredWindowMount = spec.mount;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                registeredWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
                 return () => {};
             },
         }),
@@ -1271,10 +1266,7 @@ test("Pass 2 audit regressions (plugin-host): ancestor focus check, drawer size 
             "ext-drawer-size-clamp": {
                 activate(ctx) {
                     sizePluginContext = ctx;
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount() {},
-                    });
+                    ctx.shell.mountWindowSlot("main", () => {});
                 },
             },
         },
@@ -1323,8 +1315,9 @@ test("Pass 2 audit regressions (plugin-host): ancestor focus check, drawer size 
             uiSlots: [{ id: "main", region: "window", title: "Size Clamp" }],
         },
         () => ({
-            registerWindowType(spec) {
-                sizeWindowMount = spec.mount;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                sizeWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
                 return () => {};
             },
         }),
@@ -1782,17 +1775,14 @@ test("Pass 2 audit regressions (plugin-host): ancestor focus check, drawer size 
         modulesByPluginId: {
             "ext-raf-drawer": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            rafWindowShell = windowContext.windowShell;
-                            rafWindowShell.registerDrawerView("left", {
-                                id: "nav",
-                                mount() {},
-                                title: "Nav",
-                            });
-                            rafWindowShell.setDrawerOpen("left", true);
-                        },
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        rafWindowShell = windowContext.windowShell;
+                        rafWindowShell.registerDrawerView("left", {
+                            id: "nav",
+                            mount() {},
+                            title: "Nav",
+                        });
+                        rafWindowShell.setDrawerOpen("left", true);
                     });
                 },
             },
@@ -1944,22 +1934,19 @@ test("Pass 3 regressions: sandbox window drawers enforce 160..360 width bounds a
         modulesByPluginId: {
             "ext-p3-bounds": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            windowContext.windowShell.registerDrawerView("left", {
-                                id: "nav",
-                                mount() {},
-                                title: "Nav",
-                            });
-                            windowContext.windowShell.registerDrawerView("right", {
-                                id: "meta",
-                                mount() {},
-                                title: "Meta",
-                            });
-                            windowContext.windowShell.setDrawerOpen("left", true);
-                            windowContext.windowShell.setDrawerOpen("right", true);
-                        },
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        windowContext.windowShell.registerDrawerView("left", {
+                            id: "nav",
+                            mount() {},
+                            title: "Nav",
+                        });
+                        windowContext.windowShell.registerDrawerView("right", {
+                            id: "meta",
+                            mount() {},
+                            title: "Meta",
+                        });
+                        windowContext.windowShell.setDrawerOpen("left", true);
+                        windowContext.windowShell.setDrawerOpen("right", true);
                     });
                 },
             },
@@ -2077,8 +2064,7 @@ test("Pass 4 regressions: sandbox drawer unmount guards prevent post-abort sibli
         modulesByPluginId: {
             "ext-p4-unmount": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
+                    ctx.shell.mountWindowSlot("main", {
                         mount(windowContext) {
                             capturedWindowShell = windowContext.windowShell;
                             const unregisterA = capturedWindowShell.registerDrawerView("left", {
@@ -2332,35 +2318,32 @@ test("Pass 4 regressions: sandbox drawer unmount guards prevent post-abort sibli
         modulesByPluginId: {
             "ext-p4-async-cleanup": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            unregisterAsyncFnView = windowContext.windowShell.registerDrawerView(
-                                "left",
-                                {
-                                    id: "async-fn",
-                                    mount() {
-                                        return async () => {
-                                            asyncFnCleanupInvoked += 1;
-                                            throw new Error("async fn drawer cleanup failed");
-                                        };
-                                    },
-                                    title: "Async Fn",
-                                }
-                            );
-                            windowContext.windowShell.registerDrawerView("right", {
-                                id: "async-dispose",
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        unregisterAsyncFnView = windowContext.windowShell.registerDrawerView(
+                            "left",
+                            {
+                                id: "async-fn",
                                 mount() {
-                                    return {
-                                        async dispose() {
-                                            asyncDisposeCleanupInvoked += 1;
-                                            throw new Error("async dispose drawer cleanup failed");
-                                        },
+                                    return async () => {
+                                        asyncFnCleanupInvoked += 1;
+                                        throw new Error("async fn drawer cleanup failed");
                                     };
                                 },
-                                title: "Async Dispose",
-                            });
-                        },
+                                title: "Async Fn",
+                            }
+                        );
+                        windowContext.windowShell.registerDrawerView("right", {
+                            id: "async-dispose",
+                            mount() {
+                                return {
+                                    async dispose() {
+                                        asyncDisposeCleanupInvoked += 1;
+                                        throw new Error("async dispose drawer cleanup failed");
+                                    },
+                                };
+                            },
+                            title: "Async Dispose",
+                        });
                     });
                 },
             },
@@ -2477,20 +2460,17 @@ test("sandboxed external plugin tracks only Shell drawer toggles per window type
         modulesByPluginId: {
             "ext-drawer-mem": {
                 activate(ctx) {
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount(windowContext) {
-                            windowContext.windowShell.registerDrawerView("left", {
-                                default: true,
-                                id: "nav",
-                                mount(drawerEl) {
-                                    drawerEl.textContent = "Nav";
-                                },
-                                title: "Nav",
-                            });
-                            // Programmatic open on first mount must NOT count as a Shell drawer toggle.
-                            windowContext.windowShell.setDrawerOpen("left", true);
-                        },
+                    ctx.shell.mountWindowSlot("main", (windowContext) => {
+                        windowContext.windowShell.registerDrawerView("left", {
+                            default: true,
+                            id: "nav",
+                            mount(drawerEl) {
+                                drawerEl.textContent = "Nav";
+                            },
+                            title: "Nav",
+                        });
+                        // Programmatic open on first mount must NOT count as a Shell drawer toggle.
+                        windowContext.windowShell.setDrawerOpen("left", true);
                     });
                 },
             },
@@ -2557,20 +2537,19 @@ test("sandboxed external plugin tracks only Shell drawer toggles per window type
             workspaceStore,
         },
         plugin,
-        () => ({
-            registerWindowType(spec) {
-                workspaceStore.registerWindowType({
-                    ...spec,
-                    origin: "external",
-                    pluginId: plugin.id,
-                    typeId: spec.id,
-                });
-                return () => workspaceStore.unregisterWindowType(spec.id);
-            },
-        }),
+        () => ({}),
         registrationDisposers,
         abortController,
-        () => !abortController.signal.aborted
+        () => !abortController.signal.aborted,
+        (spec) => {
+            workspaceStore.registerWindowType({
+                ...spec,
+                origin: "external",
+                pluginId: plugin.id,
+                typeId: spec.id,
+            });
+            return () => workspaceStore.unregisterWindowType(spec.id);
+        }
     );
     t.after(() => {
         abortController.abort();
@@ -3732,17 +3711,13 @@ test("external sandboxed window onCaptureCloseState returns captured state on cl
         modulesByPluginId: {
             "ext-reopen": {
                 activate(context) {
-                    context.shell.registerWindowType({
-                        id: "ext-reopen:main",
-                        mount(windowContext) {
-                            mountedExternalWindowId = windowContext.windowId;
-                            if (windowContext.restoredState !== null) {
-                                restoredSnapshots.push(windowContext.restoredState);
-                            }
-                            windowContext.windowShell.onCaptureCloseState(() => ({ tab: "b" }));
-                            return () => {};
-                        },
-                        title: "External Reopen",
+                    context.shell.mountWindowSlot("ext-reopen:main", (windowContext) => {
+                        mountedExternalWindowId = windowContext.windowId;
+                        if (windowContext.restoredState !== null) {
+                            restoredSnapshots.push(windowContext.restoredState);
+                        }
+                        windowContext.windowShell.onCaptureCloseState(() => ({ tab: "b" }));
+                        return () => {};
                     });
                     return { dispose() {} };
                 },
@@ -3816,14 +3791,7 @@ test("external sandboxed window onCaptureCloseState returns captured state on cl
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: "app-docs:main",
-                            mount() {},
-                            order: 10,
-                            title: "Documents",
-                            windowMode: "multi",
-                        });
+                        context.shell.mountWindowSlot("main", () => {});
                     },
                 };
             }
@@ -3888,8 +3856,11 @@ test("external sandboxed window onCaptureCloseState returns captured state on cl
         },
         directPlugin,
         () => ({
-            registerWindowType(spec) {
-                directRegisteredType = spec;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                directRegisteredType =
+                    typeof mountOrOptions === "function"
+                        ? { mount: mountOrOptions }
+                        : mountOrOptions;
                 return () => {};
             },
         }),

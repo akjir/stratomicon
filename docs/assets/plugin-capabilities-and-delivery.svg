@@ -196,7 +196,7 @@
     <text x="12" y="36" class="mono">context.shell</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">Slots &amp; Command Palette:</text>
-    <text x="12" y="75" class="mono">registerWindowType / TopBarStatusItem</text>
+    <text x="12" y="75" class="mono">mountWindowSlot / TopBarStatusItem</text>
     <text x="12" y="90" class="mono">registerRibbonAction / SettingsSection</text>
     <text x="12" y="105" class="mono">registerAction / Command (&lt;= 32 Ext)</text>
     <text x="12" y="124" class="label-md">Windows &amp; Entity-Blind Routing:</text>

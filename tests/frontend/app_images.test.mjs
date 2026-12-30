@@ -151,7 +151,11 @@ function createFakeImagesShellHarness(initialFiles) {
                 registeredSettingsSection = null;
             };
         },
-        registerWindowType(spec) {
+        mountWindowSlot(slotId, mountOrOptions) {
+            const spec =
+                typeof mountOrOptions === "function"
+                    ? { id: slotId, mount: mountOrOptions }
+                    : { id: slotId, ...mountOrOptions };
             registeredWindowType = spec;
             return () => {
                 registeredWindowType = null;
@@ -470,9 +474,8 @@ test("app-images registers multi-window Image viewer with no Ribbon icon, viewer
     try {
         const windowSpec = harness.getRegisteredWindowType();
         assert.equal(windowSpec.id, APP_IMAGES_VIEWER_WINDOW_TYPE_ID);
-        assert.equal(windowSpec.windowMode, "multi");
-        assert.equal(windowSpec.placement, "none");
         assert.equal(windowSpec.ribbonVisible, false);
+        assert.equal(typeof windowSpec.mount, "function");
         assert.equal(
             windowSpec.findWindowForVaultFile,
             undefined,

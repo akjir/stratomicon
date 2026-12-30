@@ -309,11 +309,9 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             "mock-plugin://default-workspace/ui/default.js",
             {
                 activate(context) {
-                    const disposeWindow = context.shell.registerWindowType({
-                        default: true,
-                        icon: "workspace",
-                        id: "default-workspace:workspace",
-                        mount({ container, windowShell }) {
+                    const disposeWindow = context.shell.mountWindowSlot(
+                        "default-workspace:workspace",
+                        ({ container, windowShell }) => {
                             const div = container.ownerDocument.createElement("div");
                             div.textContent = "Primary workspace stage";
                             container.replaceChildren(div);
@@ -346,12 +344,8 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
                                 disposeLeft();
                                 disposeRight();
                             };
-                        },
-                        order: 10,
-                        placement: "top",
-                        title: "Workspace",
-                        windowMode: "multi",
-                    });
+                        }
+                    );
                     return { dispose: disposeWindow };
                 },
             },
@@ -943,7 +937,11 @@ function createDirectPluginTestHarness(overrides = {}) {
                 }
             };
         },
-        registerWindowType(spec) {
+        mountWindowSlot(slotId, mountOrOptions) {
+            const spec =
+                typeof mountOrOptions === "function"
+                    ? { id: slotId, mount: mountOrOptions }
+                    : { id: slotId, ...mountOrOptions };
             windowTypeSpec = spec;
             windowTypeRegisterCount += 1;
             windowTypeActiveCount += 1;

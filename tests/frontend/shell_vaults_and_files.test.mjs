@@ -1756,13 +1756,7 @@ test("createVault, moveVault, and renameVault route through openingVaultPath gua
         importPluginModule: async () => ({
             activate(context) {
                 coreShell = context.shell;
-                context.shell.registerWindowType({
-                    default: true,
-                    id: "vault-probe:probe-main",
-                    mount() {},
-                    title: "Probe",
-                    windowMode: "multi",
-                });
+                context.shell.mountWindowSlot("probe-main", () => {});
                 context.shell.on("vault:opened", (snapshot) => {
                     vaultOpenedPaths.push(snapshot?.vaultPath ?? null);
                 });
@@ -2102,20 +2096,13 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
             if (url === "mock-plugin://app-docs/ui/app-docs.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host", "vault_file_host"],
-                            default: true,
-                            id: "app-docs:documents",
+                        ctx.shell.mountWindowSlot("documents", {
                             mount({ container }) {
                                 container.textContent = "Documents";
                             },
                             onOpenVaultFile(payload) {
                                 docsVaultFileOpens.push(payload);
                             },
-                            order: 10,
-                            placement: "top",
-                            title: "Documents",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -2124,9 +2111,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
             if (url === "mock-plugin://app-images/ui/app-images.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            icon: "image",
-                            id: "app-images:viewer",
+                        ctx.shell.mountWindowSlot("viewer", {
                             mount({ container, windowId }) {
                                 container.textContent = `Viewer ${windowId}`;
                                 return () => {};
@@ -2134,11 +2119,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                             onOpenVaultFile(payload) {
                                 viewerWindowOpens.push(payload);
                             },
-                            order: 20,
-                            placement: "none",
                             ribbonVisible: false,
-                            title: "Image viewer",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -2148,16 +2129,8 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
                 return {
                     activate(ctx) {
                         galleryShellApi = ctx.shell;
-                        ctx.shell.registerWindowType({
-                            icon: "gallery",
-                            id: "app-gallery:gallery",
-                            mount({ container }) {
-                                container.textContent = "Gallery";
-                            },
-                            order: 20,
-                            placement: "top",
-                            title: "Gallery",
-                            windowMode: "single",
+                        ctx.shell.mountWindowSlot("gallery", ({ container }) => {
+                            container.textContent = "Gallery";
                         });
                         return { dispose() {} };
                     },
@@ -2396,17 +2369,8 @@ test("multi-window file_handler with findWindowForVaultFile spawns per-file wind
                 return {
                     activate(ctx) {
                         callerShellApi = ctx.shell;
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host", "vault_file_host"],
-                            default: true,
-                            id: "app-docs:documents",
-                            mount({ container }) {
-                                container.textContent = "Documents";
-                            },
-                            order: 10,
-                            placement: "top",
-                            title: "Documents",
-                            windowMode: "multi",
+                        ctx.shell.mountWindowSlot("documents", ({ container }) => {
+                            container.textContent = "Documents";
                         });
                         return { dispose() {} };
                     },
@@ -2415,12 +2379,10 @@ test("multi-window file_handler with findWindowForVaultFile spawns per-file wind
             if (url === "mock-plugin://app-pdf/ui/app-pdf.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
+                        ctx.shell.mountWindowSlot("viewer", {
                             findWindowForVaultFile(relativePath) {
                                 return pdfWindowsByPath.get(relativePath) ?? null;
                             },
-                            icon: "file-text",
-                            id: "app-pdf:viewer",
                             mount({ container, launchParams, windowId }) {
                                 container.textContent = `PDF ${windowId}`;
                                 if (launchParams?.relativePath) {
@@ -2438,11 +2400,7 @@ test("multi-window file_handler with findWindowForVaultFile spawns per-file wind
                                 pdfOpens.push(payload);
                                 pdfWindowsByPath.set(payload.relativePath, payload.windowId);
                             },
-                            order: 22,
-                            placement: "none",
                             ribbonVisible: false,
-                            title: "PDF viewer",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -2451,9 +2409,7 @@ test("multi-window file_handler with findWindowForVaultFile spawns per-file wind
             if (url === "mock-plugin://single-inspector/ui/single.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            icon: "info",
-                            id: "single-inspector:inspector",
+                        ctx.shell.mountWindowSlot("inspector", {
                             mount({ container, windowId }) {
                                 container.textContent = `Inspector ${windowId}`;
                                 return () => {};
@@ -2461,11 +2417,7 @@ test("multi-window file_handler with findWindowForVaultFile spawns per-file wind
                             onOpenVaultFile(payload) {
                                 singleOpens.push(payload);
                             },
-                            order: 24,
-                            placement: "none",
                             ribbonVisible: false,
-                            title: "Inspector",
-                            windowMode: "single",
                         });
                         return { dispose() {} };
                     },
@@ -2669,17 +2621,7 @@ test("shell.openExternalLink routes URLs and local paths across OS external, non
                 return {
                     activate(ctx) {
                         callerShellApi = ctx.shell;
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host", "vault_file_host"],
-                            default: true,
-                            id: "app-docs:documents",
-                            mount() {
-                                return () => {};
-                            },
-                            placement: "top",
-                            title: "Documents",
-                            windowMode: "multi",
-                        });
+                        ctx.shell.mountWindowSlot("documents", () => () => {});
                         return { dispose() {} };
                     },
                 };
@@ -2687,17 +2629,13 @@ test("shell.openExternalLink routes URLs and local paths across OS external, non
             if (url === "mock-plugin://link-viewer/ui/link-viewer.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            id: "link-viewer:viewer",
+                        ctx.shell.mountWindowSlot("viewer", {
                             mount() {
                                 return () => {};
                             },
                             onOpenLink(payload) {
                                 pluginLinkPayloads.push(payload);
                             },
-                            placement: "none",
-                            title: "Link viewer",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -3022,13 +2960,7 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
             if (url === "mock-plugin://app-docs/ui/app-docs.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host", "vault_file_host"],
-                            default: true,
-                            id: "app-docs:documents",
-                            mount: () => () => {},
-                            title: "Documents",
-                        });
+                        ctx.shell.mountWindowSlot("documents", () => () => {});
                         return { dispose() {} };
                     },
                 };
@@ -3036,14 +2968,10 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
             if (url === "mock-plugin://app-images/ui/app-images.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            id: "app-images:viewer",
+                        ctx.shell.mountWindowSlot("viewer", {
                             mount: () => () => {},
                             onOpenSystemFile: (payload) => imageSystemOpens.push(payload),
                             onOpenVaultFile: () => {},
-                            placement: "none",
-                            title: "Image viewer",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -3052,13 +2980,9 @@ test("shell.openSystemFile routes in-vault, plugin-handled, external, none, and 
             if (url === "mock-plugin://app-pdf/ui/app-pdf.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            id: "app-pdf:viewer",
+                        ctx.shell.mountWindowSlot("viewer", {
                             mount: () => () => {},
                             onOpenVaultFile: () => {},
-                            placement: "none",
-                            title: "PDF viewer",
-                            windowMode: "multi",
                         });
                         return { dispose() {} };
                     },
@@ -3398,13 +3322,7 @@ test("shell.openSystemFile routes out-of-vault PDFs into the real app-pdf:viewer
             if (url === "mock-plugin://app-docs/ui/app-docs.js") {
                 return {
                     activate(ctx) {
-                        ctx.shell.registerWindowType({
-                            capabilities: ["nom_entity_host", "vault_file_host"],
-                            default: true,
-                            id: "app-docs:documents",
-                            mount: () => () => {},
-                            title: "Documents",
-                        });
+                        ctx.shell.mountWindowSlot("documents", () => () => {});
                         return { dispose() {} };
                     },
                 };

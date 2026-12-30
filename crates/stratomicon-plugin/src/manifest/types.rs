@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Declarative `STRAT-PLUGIN 0.4.0` data model and constants for `plugin.nom` manifests.
+//! Declarative `STRAT-PLUGIN 0.5.0` data model and constants for `plugin.nom` manifests.
 
 use serde::{Deserialize, Serialize};
 
@@ -74,7 +74,7 @@ pub const MAX_MANIFEST_UI_SLOTS: usize = 32;
 /// Maximum permitted `vault_seed` blocks inside a single Core plugin manifest (`STRAT-PLUGIN-006`).
 pub const MAX_MANIFEST_VAULT_SEEDS: usize = 32;
 
-/// Maximum permitted `view_file` blocks inside a single plugin manifest (`STRAT-PLUGIN 0.4.0`).
+/// Maximum permitted `view_file` blocks inside a single plugin manifest (`STRAT-PLUGIN 0.5.0`).
 pub const MAX_MANIFEST_VIEWS: usize = 32;
 
 /// Maximum permitted byte length of a relative plugin asset path (`STRAT-PLUGIN-007`).
@@ -102,7 +102,7 @@ pub const MIN_WINDOW_MIN_WIDTH: u32 = 180;
 pub const PLUGIN_MANIFEST_FILE_NAME: &str = "plugin.nom";
 
 /// Exact supported `STRAT-PLUGIN` manifest specification version (`STRAT-PLUGIN-004`).
-pub const PLUGIN_SPEC_VERSION: &str = "0.4.0";
+pub const PLUGIN_SPEC_VERSION: &str = "0.5.0";
 
 /// Maximum permitted extension entries inside one `file_handler.extensions` field (`STRAT-PLUGIN-005`).
 pub(crate) const MAX_MANIFEST_FILE_HANDLER_EXTENSIONS: usize = 64;
@@ -282,7 +282,7 @@ impl LinkTargetKind {
     }
 }
 
-/// Validated parsed representation of a `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest file.
+/// Validated parsed representation of a `STRAT-PLUGIN 0.5.0` `plugin.nom` manifest file.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginManifest {
@@ -312,7 +312,7 @@ pub struct PluginManifest {
     pub origin: PluginOrigin,
     /// Explicit capability permissions requested by the plugin.
     pub permissions: Vec<PluginPermission>,
-    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.4.0"`).
+    /// Declared `STRAT-PLUGIN` manifest specification version (`"0.5.0"`).
     pub plugin_spec: String,
     /// True when this bundled Core plugin is mandatory and must stay active.
     pub required: bool,
@@ -348,7 +348,7 @@ impl PluginManifest {
     }
 
     /// Returns true when the manifest declares any frontend JavaScript UI surface
-    /// (`ui`, `ui_slot`, `entity_handler`, `block_handler`, or `link_handler`).
+    /// (`ui`, `ui_slot` including per-slot `entry`, `entity_handler`, `block_handler`, or `link_handler`).
     #[must_use]
     pub fn has_ui_script(&self) -> bool {
         self.ui.is_some()
@@ -567,7 +567,7 @@ pub struct RulesetDeclSpec {
     pub path: String,
 }
 
-/// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.4.0`).
+/// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.5.0`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewDeclSpec {
@@ -575,7 +575,7 @@ pub struct ViewDeclSpec {
     pub path: String,
 }
 
-/// Ribbon launcher placement for `window` and `ribbon_action` slots (`STRAT-PLUGIN 0.4.0`).
+/// Ribbon launcher placement for `window` and `ribbon_action` slots (`STRAT-PLUGIN 0.5.0`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotPlacement {
@@ -611,7 +611,7 @@ impl SlotPlacement {
     }
 }
 
-/// Canonical Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.4.0`).
+/// Canonical Tile App Shell region targeted by a plugin UI contribution (`STRAT-PLUGIN 0.5.0`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiRegion {
@@ -659,6 +659,9 @@ pub struct UiSlotSpec {
     pub capabilities: Vec<WindowCapability>,
     /// True when this contribution is the preferred initial window type or default entity host.
     pub default: bool,
+    /// Optional normalized safe relative path to a per-slot ES module entry file (overrides `ui.entry`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
     /// Optional validated icon token identifier rendered in the Ribbon, Window Header, and Fast Switcher.
     pub icon: Option<String>,
     /// Stable lowercase slot identifier unique within the owning plugin.
@@ -673,6 +676,9 @@ pub struct UiSlotSpec {
     pub placement: Option<SlotPlacement>,
     /// Target Tile App Shell region.
     pub region: UiRegion,
+    /// Optional normalized safe relative path to a per-slot CSS stylesheet (overrides `ui.styles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub styles: Option<String>,
     /// Optional custom HTML element tag name backing this slot.
     pub tag_name: Option<String>,
     /// Human-readable Sentence-case display label or tooltip.
@@ -681,7 +687,7 @@ pub struct UiSlotSpec {
     pub window_mode: Option<WindowMode>,
 }
 
-/// Entity-blind Shell routing capability declared on a `region window` slot (`STRAT-PLUGIN 0.4.0`).
+/// Entity-blind Shell routing capability declared on a `region window` slot (`STRAT-PLUGIN 0.5.0`).
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowCapability {
@@ -712,7 +718,7 @@ impl WindowCapability {
     }
 }
 
-/// Instance cardinality policy for a Tile Window Type (`STRAT-PLUGIN 0.4.0`).
+/// Instance cardinality policy for a Tile Window Type (`STRAT-PLUGIN 0.5.0`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowMode {

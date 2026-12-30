@@ -41,6 +41,7 @@ import {
     sortPluginsForLoad,
 } from "./dom.js";
 import { createShellApiForPlugin as buildShellApiForPlugin } from "./plugin_api.js";
+import { createWindowTypeRegistrar } from "./plugin_registrars.js";
 
 const MAX_MID_LOAD_RECONCILE_RETRIES = 4;
 const MAX_SNAPSHOT_CLONE_DEPTH = 8;
@@ -202,7 +203,7 @@ export function createShellPluginManager(context) {
                 return;
             }
             const latestDescriptor = state.pluginDescriptors.get(plugin.id);
-            if (!latestDescriptor || !shouldActivateUiPlugin(latestDescriptor)) {
+            if (!latestDescriptor || !shouldActivatePluginUi(latestDescriptor)) {
                 continue;
             }
             await loadSingleUiPlugin(
@@ -429,7 +430,7 @@ function collectActivePluginMetadata(documentObject, pluginList) {
     const hostPermKeysById = new Map();
     const packageShaById = new Map();
     for (const plugin of pluginList) {
-        if (shouldActivateUiPlugin(plugin)) {
+        if (shouldActivatePluginUi(plugin)) {
             activeUiIds.add(plugin.id);
             packageShaById.set(plugin.id, plugin.packageSha256 ?? null);
         }
@@ -493,7 +494,7 @@ function isPluginLoadStillEligible(runtimeState, plugin, captured) {
         return false;
     }
     const latest = runtimeState.pluginDescriptors.get(plugin.id);
-    if (!latest || !shouldActivateUiPlugin(latest)) {
+    if (!latest || !shouldActivatePluginUi(latest)) {
         return false;
     }
     if ((latest.packageSha256 ?? null) !== (plugin.packageSha256 ?? null)) {
@@ -547,12 +548,13 @@ async function loadSingleUiPlugin(
         runtimeState.disposed ||
         state.loadedPlugins.has(plugin.id) ||
         state.loadingPlugins.has(plugin.id) ||
-        !shouldActivateUiPlugin(plugin)
+        !shouldActivatePluginUi(plugin)
     ) {
         return;
     }
+    const isCore = plugin.origin === "core";
     const entryUrl = resolvePluginUiEntryUrl(state.transport, plugin);
-    if (!entryUrl) {
+    if (isCore ? !entryUrl : !entryUrl && !hasResolvableSlotEntryUrl(state.transport, plugin)) {
         return;
     }
 
@@ -569,7 +571,6 @@ async function loadSingleUiPlugin(
     const loadToken = Symbol(`load:${plugin.id}`);
     state.loadingPlugins.add(plugin.id);
     loadingTokensByPluginId.set(plugin.id, loadToken);
-    const isCore = plugin.origin === "core";
     /** @type {HTMLLinkElement | null} */
     let styleLink = null;
     /** @type {Set<(() => void) & { isRevocation?: boolean }>} */
@@ -589,13 +590,15 @@ async function loadSingleUiPlugin(
             registrationDisposers.add(revokeStateCapability);
             const isContextAlive = () =>
                 !stateRevoked && !abortController.signal.aborted && isStillEligible();
+            const registerWindowType = createWindowTypeRegistrar(context, plugin);
             const activated = activateSandboxedExternalPlugin(
                 context,
                 plugin,
                 createShellApiForPlugin,
                 registrationDisposers,
                 abortController,
-                isContextAlive
+                isContextAlive,
+                registerWindowType
             );
             if (!isStillEligible()) {
                 staleTeardown = true;
@@ -615,7 +618,7 @@ async function loadSingleUiPlugin(
                 });
                 syncPluginRuntimeError(context, plugin.id, null);
             }
-        } else {
+        } else if (entryUrl !== null) {
             styleLink = attachPluginStylesheet(documentObject, state.transport, plugin);
             const prefetchedOutcome =
                 retryDepth === 0 && prefetchedModules?.has(entryUrl)
@@ -754,7 +757,7 @@ async function loadSingleUiPlugin(
     const latest = state.pluginDescriptors.get(plugin.id);
     if (
         latest &&
-        shouldActivateUiPlugin(latest) &&
+        shouldActivatePluginUi(latest) &&
         !state.loadedPlugins.has(plugin.id) &&
         !state.loadingPlugins.has(plugin.id) &&
         retryDepth < MAX_MID_LOAD_RECONCILE_RETRIES
@@ -800,7 +803,7 @@ function prefetchEligibleCorePluginModules(context, candidates) {
             latest.origin !== "core" ||
             state.loadedPlugins.has(latest.id) ||
             state.loadingPlugins.has(latest.id) ||
-            !shouldActivateUiPlugin(latest)
+            !shouldActivatePluginUi(latest)
         ) {
             continue;
         }
@@ -830,6 +833,30 @@ function removeStylesheetLink(styleLink) {
 }
 
 /**
+ * Returns true when at least one declared `uiSlots` entry declares a resolvable `entry` module path.
+ * @param {StratomiconTransport | null | undefined} transport Active backend transport adapter.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @returns {boolean}
+ */
+function hasResolvableSlotEntryUrl(transport, plugin) {
+    if (
+        !Array.isArray(plugin?.uiSlots) ||
+        typeof transport?.resolvePluginAssetUrl !== "function"
+    ) {
+        return false;
+    }
+    for (const slot of plugin.uiSlots) {
+        if (typeof slot?.entry === "string" && slot.entry.trim().length > 0) {
+            const rawUrl = transport.resolvePluginAssetUrl(plugin.id, slot.entry.trim());
+            if (appendPackageVersionQuery(rawUrl, plugin.packageSha256) !== null) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
  * Resolves a plugin's cache-busted UI ES-module entry URL when declared and addressable.
  * @param {StratomiconTransport | null | undefined} transport Active backend transport adapter.
  * @param {PluginDescriptor} plugin Verified plugin descriptor.
@@ -838,10 +865,33 @@ function removeStylesheetLink(styleLink) {
 function resolvePluginUiEntryUrl(transport, plugin) {
     const uiEntry = plugin.ui?.entry;
     const rawEntryUrl =
-        typeof uiEntry === "string" && typeof transport?.resolvePluginAssetUrl === "function"
-            ? transport.resolvePluginAssetUrl(plugin.id, uiEntry)
+        typeof uiEntry === "string" &&
+        uiEntry.trim().length > 0 &&
+        typeof transport?.resolvePluginAssetUrl === "function"
+            ? transport.resolvePluginAssetUrl(plugin.id, uiEntry.trim())
             : null;
     return appendPackageVersionQuery(rawEntryUrl, plugin.packageSha256);
+}
+
+/**
+ * Returns true when an active plugin declares either a top-level `ui.entry` eligible for startup
+ * activation or at least one `uiSlots` entry declaring a per-slot `entry` module path.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @returns {boolean}
+ */
+function shouldActivatePluginUi(plugin) {
+    if (!isPluginActive(plugin)) {
+        return false;
+    }
+    if (shouldActivateUiPlugin(plugin)) {
+        return true;
+    }
+    return (
+        Array.isArray(plugin.uiSlots) &&
+        plugin.uiSlots.some(
+            (slot) => typeof slot?.entry === "string" && slot.entry.trim().length > 0
+        )
+    );
 }
 
 /**

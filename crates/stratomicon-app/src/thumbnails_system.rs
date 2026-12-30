@@ -1281,12 +1281,12 @@ mod tests {
         fs::create_dir_all(vault.join("secret")).expect("create excluded secret dir");
         fs::write(
             plugin_no_vault_read.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 7sYsOnLy01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id sys-only\n    name \"Sys Only\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+            "NOM 1.0.0\n\nplugin 7sYsOnLy01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id sys-only\n    name \"Sys Only\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
         )
         .expect("write sys-only plugin.nom");
         fs::write(
             plugin_with_vault_read.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 7sYsVaUl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id sys-and-vault\n    name \"Sys And Vault\"\n    version 0.1.0\n    origin external\n    permissions file:read system_fs:read\n}\n",
+            "NOM 1.0.0\n\nplugin 7sYsVaUl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id sys-and-vault\n    name \"Sys And Vault\"\n    version 0.1.0\n    origin external\n    permissions file:read system_fs:read\n}\n",
         )
         .expect("write sys-and-vault plugin.nom");
         let vault_note = vault.join("notes").join("inside.txt");
@@ -1482,7 +1482,7 @@ mod tests {
         fs::create_dir_all(&outside).expect("create outside dir");
         fs::write(
             plugin_dir.join("plugin.nom"),
-            "NOM 1.0.0\n\nplugin 7aNiMpAs01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+            "NOM 1.0.0\n\nplugin 7aNiMpAs01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
         )
         .expect("write plugin.nom");
         let gif_path = outside.join("loop.gif");

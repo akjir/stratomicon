@@ -53,38 +53,34 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
                         },
                         surfaces: ["nom-editor"],
                     });
-                    context.shell.registerWindowType({
-                        id: "ext-files:browser",
-                        mount(windowContext) {
-                            const pasted = [];
-                            windowContext.windowShell.registerClipboardTarget({
-                                accepts: ["stratomicon/vault-files"],
-                                onCopy: () => ({
-                                    payload: {
-                                        entries: [
-                                            {
-                                                isFolder: false,
-                                                relativePath: `from-${windowContext.windowId}.nom`,
-                                            },
-                                        ],
-                                    },
-                                    types: ["stratomicon/vault-files"],
-                                }),
-                                onPaste: (payload) => {
-                                    pasted.push(payload);
-                                    return { accepted: true, consumeCut: payload.effect === "cut" };
+                    context.shell.mountWindowSlot("ext-files:browser", (windowContext) => {
+                        const pasted = [];
+                        windowContext.windowShell.registerClipboardTarget({
+                            accepts: ["stratomicon/vault-files"],
+                            onCopy: () => ({
+                                payload: {
+                                    entries: [
+                                        {
+                                            isFolder: false,
+                                            relativePath: `from-${windowContext.windowId}.nom`,
+                                        },
+                                    ],
                                 },
-                            });
-                            extWindows.set(windowContext.windowId, {
-                                pasted,
-                                shell: context.shell,
-                                windowShell: windowContext.windowShell,
-                            });
-                            return () => {
-                                extWindows.delete(windowContext.windowId);
-                            };
-                        },
-                        title: "External Files",
+                                types: ["stratomicon/vault-files"],
+                            }),
+                            onPaste: (payload) => {
+                                pasted.push(payload);
+                                return { accepted: true, consumeCut: payload.effect === "cut" };
+                            },
+                        });
+                        extWindows.set(windowContext.windowId, {
+                            pasted,
+                            shell: context.shell,
+                            windowShell: windowContext.windowShell,
+                        });
+                        return () => {
+                            extWindows.delete(windowContext.windowId);
+                        };
                     });
                     return { dispose() {} };
                 },
@@ -196,14 +192,7 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
                 return {
                     activate(context) {
                         coreShell = context.shell;
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: "app-docs:main",
-                            mount() {},
-                            order: 10,
-                            title: "Documents",
-                            windowMode: "multi",
-                        });
+                        context.shell.mountWindowSlot("main", () => {});
                     },
                 };
             }

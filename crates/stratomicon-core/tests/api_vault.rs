@@ -41,11 +41,11 @@ fn seed_vault_v1_workspace(
     fs::create_dir_all(&reader_ext)?;
     fs::write(
         writer_ext.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtWrIt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-writer\n    name \"Ext Writer\"\n    version 0.1.0\n    origin external\n    permissions file:write\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtWrIt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-writer\n    name \"Ext Writer\"\n    version 0.1.0\n    origin external\n    permissions file:write\n}\n",
     )?;
     fs::write(
         reader_ext.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 8eXtReAd01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-reader\n    name \"Ext Reader\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
+        "NOM 1.0.0\n\nplugin 8eXtReAd01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-reader\n    name \"Ext Reader\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
     )?;
 
     let core_plugins_dir = common::repo_core_plugins_dir();
@@ -1183,7 +1183,7 @@ fn write_test_external_plugin_with_ruleset(
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 7eXtRuLe01 2026-12-23T00:00:00Z {{\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id {plugin_id}\n",
                 "    name \"External ruleset plugin\"\n",
                 "    version 0.1.0\n",
@@ -1310,7 +1310,7 @@ fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7sEeDcOr01 2026-12-23T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id seed-core\n",
             "    name \"Seed core\"\n",
             "    version 0.1.0\n",
@@ -1981,7 +1981,7 @@ fn failed_open_vault_does_not_register_or_activate_broken_vault_in_config() {
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7sEeDcOr01 2026-12-23T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id seed-core\n",
             "    name \"Seed core\"\n",
             "    version 0.1.0\n",

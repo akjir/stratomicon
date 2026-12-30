@@ -1303,33 +1303,30 @@ test("sandbox bootstrap exposes canonical .skit-* UI kit, light defaults, truste
                             ribbonClicks += 1;
                         },
                     });
-                    context.shell.registerWindowType({
-                        id: "win-1",
-                        mount({ container: winContainer, windowShell }) {
-                            capturedWindowShell = windowShell;
-                            windowShell.registerDrawerView("left", {
-                                id: "l1",
-                                mount: (el) => {
-                                    el.textContent = "Left 1";
-                                },
-                                title: "Left 1",
-                            });
-                            windowShell.registerDrawerView("left", {
-                                id: "l2",
-                                mount: (el) => {
-                                    el.textContent = "Left 2";
-                                },
-                                title: "Left 2",
-                            });
-                            windowShell.registerDrawerView("right", {
-                                id: "r1",
-                                mount: (el) => {
-                                    el.textContent = "Right 1";
-                                },
-                                title: "Right 1",
-                            });
-                            winContainer.textContent = "Mounted";
-                        },
+                    context.shell.mountWindowSlot("win-1", ({ container: winContainer, windowShell }) => {
+                        capturedWindowShell = windowShell;
+                        windowShell.registerDrawerView("left", {
+                            id: "l1",
+                            mount: (el) => {
+                                el.textContent = "Left 1";
+                            },
+                            title: "Left 1",
+                        });
+                        windowShell.registerDrawerView("left", {
+                            id: "l2",
+                            mount: (el) => {
+                                el.textContent = "Left 2";
+                            },
+                            title: "Left 2",
+                        });
+                        windowShell.registerDrawerView("right", {
+                            id: "r1",
+                            mount: (el) => {
+                                el.textContent = "Right 1";
+                            },
+                            title: "Right 1",
+                        });
+                        winContainer.textContent = "Mounted";
                     });
                     // Register and immediately unregister a provider before state.load resolves.
                     const unreg = context.state.registerProvider({
@@ -2099,11 +2096,14 @@ test("mock-external plugin tracks multiple open windows in a Set, reloads on cor
                     }
                 };
             },
-            registerSettingsSection: () => () => {},
-            registerWindowType(spec) {
-                windowMountSpec = spec;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                windowMountSpec =
+                    typeof mountOrOptions === "function"
+                        ? { mount: mountOrOptions }
+                        : mountOrOptions;
                 return () => {};
             },
+            registerSettingsSection: () => () => {},
         },
     });
 

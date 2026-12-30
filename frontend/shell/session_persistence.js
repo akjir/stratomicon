@@ -10,7 +10,9 @@ import { isPluginActive } from "../plugin-host/helpers.js";
 import { SERIALIZED_STATE_VERSION } from "../tiling/types.js";
 
 export const DEFAULT_SESSION_STATE_DEBOUNCE_MS = 450;
+export const PLUGIN_STATE_ENVELOPE_KEY = "__stratomiconPluginState";
 export const SHELL_WORKSPACE_STATE_VERSION = SERIALIZED_STATE_VERSION;
+export const WINDOW_STATES_ENVELOPE_KEY = "__stratomiconWindowStates";
 
 const MAX_PLUGIN_STATE_VERSION = 1_000_000;
 
@@ -98,6 +100,34 @@ export function cloneNullPrototypePluginMap(source) {
 }
 
 /**
+ * Returns the set of currently open `windowId` values owned by `pluginId` in `workspaceStore`,
+ * or `null` when `workspaceStore` does not expose `getAllWindows()`.
+ * @param {TileWorkspaceStore | null | undefined} workspaceStore Active workspace store.
+ * @param {string} pluginId Target plugin identifier.
+ * @returns {Set<string> | null}
+ */
+export function collectLiveWindowIdsForPlugin(workspaceStore, pluginId) {
+    if (typeof workspaceStore?.getAllWindows !== "function") {
+        return null;
+    }
+    const allWindows = workspaceStore.getAllWindows();
+    if (!Array.isArray(allWindows)) {
+        return null;
+    }
+    /** @type {Set<string>} */
+    const liveIds = new Set();
+    for (const record of allWindows) {
+        if (!record || typeof record.windowId !== "string" || record.windowId.length === 0) {
+            continue;
+        }
+        if (record.pluginId === undefined || record.pluginId === pluginId) {
+            liveIds.add(record.windowId);
+        }
+    }
+    return liveIds;
+}
+
+/**
  * Creates an empty null-prototype workspace state snapshot for `targetEpoch`.
  * @param {boolean} isEnabled Effective `restore_workspace_state` flag.
  * @param {number} targetEpoch Active vault epoch.
@@ -178,6 +208,136 @@ export function isValidWorkspaceStateEntry(entry) {
         /** @type {any} */ (entry).version <= MAX_PLUGIN_STATE_VERSION &&
         "data" in entry
     );
+}
+
+/**
+ * Returns true when `data` is a host per-window state envelope containing `__stratomiconWindowStates`.
+ * @param {unknown} data Candidate `WorkspaceStateEntry.data` value.
+ * @returns {data is Record<string, unknown>}
+ */
+export function isWindowStateEnvelopeData(data) {
+    return (
+        isPlainRecord(data) &&
+        Object.hasOwn(data, WINDOW_STATES_ENVELOPE_KEY) &&
+        isPlainRecord(data[WINDOW_STATES_ENVELOPE_KEY])
+    );
+}
+
+/**
+ * Packs optional plugin-level state and per-window state map into the canonical persisted payload
+ * for `plugins[pluginId]`, compacting away orphaned `windowId` keys not present in `liveWindowIds`.
+ * @param {WorkspaceStatePayload | WorkspaceStateEntry | null} pluginState Optional plugin-level state.
+ * @param {Record<string, WorkspaceStatePayload | WorkspaceStateEntry> | null | undefined} windowStates Per-window state map.
+ * @param {Set<string> | null} [liveWindowIds] Open window IDs for orphan compaction (`null` skips compaction).
+ * @param {{ forceEmptyEnvelope?: boolean }} [packOptions] Packing options.
+ * @returns {WorkspaceStatePayload | null}
+ */
+export function packPluginStateEntry(
+    pluginState,
+    windowStates,
+    liveWindowIds = null,
+    packOptions = {}
+) {
+    /** @type {Record<string, WorkspaceStatePayload>} */
+    const compactedWindows = Object.create(null);
+    let windowCount = 0;
+    if (isPlainRecord(windowStates)) {
+        for (const [windowId, entry] of Object.entries(windowStates)) {
+            if (windowId.length === 0 || isUnsafeObjectKey(windowId)) {
+                continue;
+            }
+            if (liveWindowIds instanceof Set && !liveWindowIds.has(windowId)) {
+                continue;
+            }
+            if (!isValidWorkspaceStateEntry(entry)) {
+                continue;
+            }
+            compactedWindows[windowId] = {
+                data: entry.data,
+                version: normalizeEntryVersion(entry.version),
+            };
+            windowCount += 1;
+        }
+    }
+
+    const validPluginState = isValidWorkspaceStateEntry(pluginState)
+        ? {
+              data: pluginState.data,
+              version: normalizeEntryVersion(pluginState.version),
+          }
+        : null;
+
+    if (windowCount > 0 || (packOptions?.forceEmptyEnvelope && validPluginState === null)) {
+        /** @type {Record<string, unknown>} */
+        const envelopeData = {
+            [WINDOW_STATES_ENVELOPE_KEY]: compactedWindows,
+        };
+        if (validPluginState !== null) {
+            envelopeData[PLUGIN_STATE_ENVELOPE_KEY] = validPluginState;
+        }
+        return {
+            data: envelopeData,
+            version: 1,
+        };
+    }
+
+    if (validPluginState !== null) {
+        return validPluginState;
+    }
+    return null;
+}
+
+/**
+ * Unpacks a stored `plugins[pluginId]` workspace state entry into its optional plugin-level state
+ * and per-window state map without mutating the input record.
+ * @param {unknown} rawEntry Stored `WorkspaceStateEntry` or `null`.
+ * @returns {{ isEnvelope: boolean, pluginState: WorkspaceStateEntry | null, windowStates: Record<string, WorkspaceStateEntry> }}
+ */
+export function unpackPluginStateEntry(rawEntry) {
+    /** @type {Record<string, WorkspaceStateEntry>} */
+    const windowStates = Object.create(null);
+    if (!isValidWorkspaceStateEntry(rawEntry)) {
+        return { isEnvelope: false, pluginState: null, windowStates };
+    }
+    if (!isWindowStateEnvelopeData(rawEntry.data)) {
+        return {
+            isEnvelope: false,
+            pluginState: {
+                data: rawEntry.data,
+                updatedUtc: rawEntry.updatedUtc ?? null,
+                version: normalizeEntryVersion(rawEntry.version),
+            },
+            windowStates,
+        };
+    }
+    const rawWindows = /** @type {Record<string, unknown>} */ (
+        rawEntry.data[WINDOW_STATES_ENVELOPE_KEY]
+    );
+    for (const [windowId, rawWindowEntry] of Object.entries(rawWindows)) {
+        if (
+            windowId.length === 0 ||
+            isUnsafeObjectKey(windowId) ||
+            !isValidWorkspaceStateEntry(rawWindowEntry)
+        ) {
+            continue;
+        }
+        windowStates[windowId] = {
+            data: rawWindowEntry.data,
+            updatedUtc: rawEntry.updatedUtc ?? null,
+            version: normalizeEntryVersion(rawWindowEntry.version),
+        };
+    }
+    const rawPluginState = Object.hasOwn(rawEntry.data, PLUGIN_STATE_ENVELOPE_KEY)
+        ? rawEntry.data[PLUGIN_STATE_ENVELOPE_KEY]
+        : null;
+    const pluginState = isValidWorkspaceStateEntry(rawPluginState)
+        ? {
+              data: rawPluginState.data,
+              updatedUtc: rawEntry.updatedUtc ?? null,
+              version: normalizeEntryVersion(rawPluginState.version),
+          }
+        : null;
+    return { isEnvelope: true, pluginState, windowStates };
 }
 
 /**
@@ -406,7 +566,7 @@ async function persistEntriesIndividually(
     return { savedAny, savedPlugins, savedShell };
 }
 
-async function persistSinglePluginSlice(
+export async function persistSinglePluginSlice(
     transport,
     pluginId,
     payload,

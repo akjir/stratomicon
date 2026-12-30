@@ -15,7 +15,9 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::types::{LinkHandlerSpec, LinkTargetKind, PluginManifest, PluginOrigin};
+use crate::manifest::types::{
+    LinkHandlerSpec, LinkTargetKind, PluginManifest, PluginOrigin, UiRegion,
+};
 
 /// Built-in link target kinds configurable in Link handling in canonical UI display order.
 pub const KNOWN_LINK_TARGETS: &[LinkTargetKind] = &[LinkTargetKind::Url, LinkTargetKind::LocalPath];
@@ -70,13 +72,28 @@ pub(crate) fn build_resolved_link_handler(
     origin: PluginOrigin,
     handler: &LinkHandlerSpec,
 ) -> ResolvedLinkHandler {
+    let slot = manifest.ui_slots.iter().find(|candidate| {
+        candidate.region == UiRegion::Window && candidate.id == handler.window_slot
+    });
+    let ui_entry = slot
+        .and_then(|candidate| candidate.entry.as_ref())
+        .or_else(|| manifest.ui.as_ref().map(|ui| &ui.entry))
+        .cloned();
+    let ui_styles = slot
+        .and_then(|candidate| candidate.styles.as_ref())
+        .or_else(|| manifest.ui.as_ref().and_then(|ui| ui.styles.as_ref()))
+        .cloned();
+    let ui_tag_name = slot
+        .and_then(|candidate| candidate.tag_name.as_ref())
+        .or_else(|| manifest.ui.as_ref().and_then(|ui| ui.tag_name.as_ref()))
+        .cloned();
     ResolvedLinkHandler {
         handler: handler.clone(),
         origin,
         plugin_id: manifest.id.clone(),
-        ui_entry: manifest.ui.as_ref().map(|ui| ui.entry.clone()),
-        ui_styles: manifest.ui.as_ref().and_then(|ui| ui.styles.clone()),
-        ui_tag_name: manifest.ui.as_ref().and_then(|ui| ui.tag_name.clone()),
+        ui_entry,
+        ui_styles,
+        ui_tag_name,
     }
 }
 

@@ -495,12 +495,7 @@ export function registerEditorSettings(runtime, controllers, disposers) {
 export function registerWorkspaceWindowType(runtime, controllers, disposers) {
     const { documentObject, globalObject, shell, state } = runtime;
     disposers.push(
-        shell.registerWindowType({
-            capabilities: ["nom_entity_host", "vault_file_host"],
-            default: true,
-            description: "Edit .nom documents, vault files, interlinks, outlines, and version history.",
-            icon: "documents",
-            id: APP_DOCS_WINDOW_TYPE_ID,
+        shell.mountWindowSlot(APP_DOCS_WINDOW_TYPE_ID, {
             mount({ container, launchParams = null, restoredState = null, windowId, windowShell }) {
                 const isPrimaryDom = ![...runtime.windows.values()].some(
                     (existing) => existing.isPrimaryDom
@@ -662,10 +657,6 @@ export function registerWorkspaceWindowType(runtime, controllers, disposers) {
                     });
                 }
             },
-            order: 10,
-            placement: "top",
-            title: "Documents",
-            windowMode: "multi",
         })
     );
 

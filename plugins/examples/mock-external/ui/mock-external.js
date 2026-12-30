@@ -249,17 +249,8 @@ export async function activate(context) {
         );
     }
 
-    if (typeof shell?.registerWindowType === "function") {
-        disposers.push(
-            shell.registerWindowType({
-                icon: "plug",
-                id: WINDOW_SLOT_ID,
-                mount: mountSandboxWindow,
-                order: 60,
-                title: "Mock sandbox",
-                windowMode: "multi",
-            })
-        );
+    if (typeof shell?.mountWindowSlot === "function") {
+        disposers.push(shell.mountWindowSlot(WINDOW_SLOT_ID, mountSandboxWindow));
     }
 
     if (typeof shell?.registerSettingsSection === "function") {

@@ -94,7 +94,7 @@ def build_mock_workspace(root: pathlib.Path) -> None:
         "plugins/core/app-docs/plugin.nom": (
             "NOM 1.0.0\n\n"
             "plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id app-docs\n"
             '    name "Documents"\n'
             "    version 0.15.0\n"
@@ -110,7 +110,7 @@ def build_mock_workspace(root: pathlib.Path) -> None:
         "plugins/core/app-pdf/plugin.nom": (
             "NOM 1.0.0\n\n"
             "plugin 7pDfApP100 2026-12-27T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id app-pdf\n"
             '    name "PDF viewer"\n'
             "    version 0.10.0\n"
@@ -272,7 +272,7 @@ class BumpVersionsScriptTests(unittest.TestCase):
         (new_plugin_dir / "plugin.nom").write_text(
             "NOM 1.0.0\n\n"
             "plugin 9nEwPlUg1n 2026-12-27T00:00:00Z {\n"
-            "    plugin_spec 0.4.0\n"
+            "    plugin_spec 0.5.0\n"
             "    id brand-new\n"
             '    name "Brand new"\n'
             "    version 0.1.0\n"

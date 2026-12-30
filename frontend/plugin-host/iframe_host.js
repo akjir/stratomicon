@@ -67,14 +67,17 @@ const MAX_CAPTURED_CLOSE_STATE_BYTES = 65_536;
 const MAX_PLUGIN_ERRORS_PER_SECOND = 20;
 const MAX_QUEUED_PRE_MOUNT_EVENTS = 16;
 const MAX_REPORTED_FRAME_HEIGHT_PX = 2_400;
+const DEFAULT_STATE_FLUSH_TIMEOUT_MS = 250;
 const MAX_SANDBOX_FOCUS_PER_SECOND = 20;
 const MIN_REPORTED_FRAME_HEIGHT_PX = 48;
 const MIN_REPORTED_SETTINGS_FRAME_HEIGHT_PX = 120;
 const PLUGIN_ERROR_RATE_WINDOW_MS = 1_000;
 const QUEUEABLE_PRE_MOUNT_EVENTS = new Set([
     "plugin:custom-event",
+    "shell:command-run",
     "shell:open-entity",
     "shell:open-link",
+    "shell:open-system-file",
     "shell:open-vault-file",
     "slot:action",
     "slot:activate",
@@ -93,6 +96,7 @@ export { SANDBOX_IFRAME_ATTRIBUTE, serializeNomContextSnapshot };
  * @param {Set<(() => void) & { isRevocation?: boolean }>} registrationDisposers Host-tracked disposer bucket.
  * @param {AbortController} abortController Per-activation abort controller.
  * @param {() => boolean} isContextAlive Live revocation predicate.
+ * @param {HostWindowTypeRegistrar | null} [registerWindowType] Optional host-internal window type registrar.
  * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle> }}
  */
 export function activateSandboxedExternalPlugin(
@@ -101,7 +105,8 @@ export function activateSandboxedExternalPlugin(
     createShellApiForPlugin,
     registrationDisposers,
     abortController,
-    isContextAlive
+    isContextAlive,
+    registerWindowType = null
 ) {
     return activateSandboxedExternalPluginWithMount(
         context,
@@ -110,7 +115,8 @@ export function activateSandboxedExternalPlugin(
         registrationDisposers,
         abortController,
         isContextAlive,
-        mountSandboxedPluginIframe
+        mountSandboxedPluginIframe,
+        registerWindowType
     );
 }
 
@@ -119,8 +125,10 @@ export function activateSandboxedExternalPlugin(
  * plugin UI surface.
  * @param {HTMLElement} container Host DOM mount container.
  * @param {MountSandboxedPluginIframeOptions & {
+ *   frameId?: string | null,
+ *   scopedWindowState?: { clear: (expectedVaultEpoch?: number | null) => Promise<boolean>, load: () => Promise<WorkspaceStateEntry | null>, save: (data: unknown, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean> } | null,
  *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
- *   sharedCommandState?: { activeCount: number } | null,
+ *   sharedCommandState?: Record<string, any> | null,
  *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
  *     setCaptureCloseStateActive?: (active: boolean) => void,
  *     setCapturedCloseState?: (state: unknown) => void,
@@ -196,11 +204,14 @@ export function mountSandboxedPluginIframe(container, options) {
     let nextBeforeCloseRequestId = 1;
     let nextCaptureCloseStateRequestId = 1;
     let nextClipboardRequestId = 1;
+    let nextStateFlushRequestId = 1;
     let nextTransferRequestId = 1;
     /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingBeforeCloseChecks = new Map();
     /** @type {Map<number, { resolve: (captured: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingCaptureCloseStateChecks = new Map();
+    /** @type {Map<number, { resolve: () => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingStateFlushChecks = new Map();
     /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingClipboardActionChecks = new Map();
     /** @type {Map<number, { fallback: unknown, resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
@@ -346,6 +357,7 @@ export function mountSandboxedPluginIframe(container, options) {
     const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
         createPluginBridgeRpcDispatcher({
             fileCallbacks: options.fileCallbacks ?? null,
+            frameId: options.frameId ?? null,
             getFrameClientRect: () =>
                 typeof currentIframe?.getBoundingClientRect === "function"
                     ? currentIframe.getBoundingClientRect()
@@ -382,13 +394,16 @@ export function mountSandboxedPluginIframe(container, options) {
             scopedSystemFs,
             scopedThumbnailRpc,
             scopedTransport,
+            scopedWindowState: options.scopedWindowState ?? null,
             sendEvent: (eventName, payload) =>
                 sessionId === sessionGeneration ? sendEvent(eventName, payload) : false,
             sharedClipboardActionState: options.sharedClipboardActionState ?? null,
             sharedCommandState: options.sharedCommandState ?? null,
             sharedModalState: options.sharedModalState ?? null,
             shellApi: options.shellApi ?? null,
+            surface,
             surfaceCallbacks,
+            windowId,
             windowShellCallbacks: resolvedWindowShellCallbacks,
         });
 
@@ -429,6 +444,13 @@ export function mountSandboxedPluginIframe(container, options) {
                 clearTimeout(pending.timerId);
             }
             pending.resolve(latestCapturedCloseState);
+        }
+        for (const [checkId, pending] of [...pendingStateFlushChecks.entries()]) {
+            pendingStateFlushChecks.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve();
         }
     };
 
@@ -674,6 +696,54 @@ export function mountSandboxedPluginIframe(container, options) {
                     clearTimeout(entry.timerId);
                 }
                 resolve(latestCapturedCloseState);
+            }
+        });
+    };
+
+    const requestStateFlush = (
+        captureAll = false,
+        explicitTimeoutMs = DEFAULT_STATE_FLUSH_TIMEOUT_MS
+    ) => {
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve();
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(
+            explicitTimeoutMs,
+            DEFAULT_STATE_FLUSH_TIMEOUT_MS
+        );
+        const requestId = nextStateFlushRequestId;
+        nextStateFlushRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve: () => resolve(undefined),
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            entry.timerId = setTimeout(() => {
+                if (!pendingStateFlushChecks.has(requestId)) {
+                    return;
+                }
+                pendingStateFlushChecks.delete(requestId);
+                entry.timerId = null;
+                resolve(undefined);
+            }, effectiveTimeoutMs);
+            const timerHandle = /** @type {{ unref?: () => void }} */ (
+                /** @type {unknown} */ (entry.timerId)
+            );
+            if (typeof timerHandle?.unref === "function") {
+                timerHandle.unref();
+            }
+            pendingStateFlushChecks.set(requestId, entry);
+            const sent = sendEvent("session-state:flush", {
+                captureAll: Boolean(captureAll),
+                flushRequestId: requestId,
+            });
+            if (!sent) {
+                pendingStateFlushChecks.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(undefined);
             }
         });
     };
@@ -993,10 +1063,12 @@ export function mountSandboxedPluginIframe(container, options) {
             hostCleanups,
             onShellEvent: options.onShellEvent,
             plugin,
+            requestStateFlush,
             sendEvent,
             setLastSentTheme: (theme) => {
                 lastSentTheme = theme;
             },
+            surface,
             wrapper,
         });
     };
@@ -1035,7 +1107,12 @@ export function mountSandboxedPluginIframe(container, options) {
                     if (requestId === null) {
                         return;
                     }
-                    if (unmounting && !disposed && payload.method === "state.save") {
+                    if (
+                        unmounting &&
+                        !disposed &&
+                        (payload.method === "state.save" ||
+                            payload.method === "windowShell.state.save")
+                    ) {
                         const savePromise = sessionRpcDispatcher
                             .handleUnmountStateSave(payload)
                             .then((response) => {
@@ -1121,6 +1198,20 @@ export function mountSandboxedPluginIframe(container, options) {
                     latestCapturedCloseState = sanitized;
                     options.windowShellCallbacks?.setCapturedCloseState?.(sanitized);
                     pending.resolve(sanitized);
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:state-flush-done"
+            ) {
+                const pending = pendingStateFlushChecks.get(payload.requestId);
+                if (pending) {
+                    pendingStateFlushChecks.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve();
                 }
                 return;
             }

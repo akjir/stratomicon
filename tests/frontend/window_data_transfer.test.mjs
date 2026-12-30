@@ -49,7 +49,7 @@ function attachRect(element, rect) {
     element.getBoundingClientRect = () => rect;
 }
 
-function createCoreTestPluginDescriptor(id, slotId, title) {
+function createCoreTestPluginDescriptor(id, slotId, title, isDefault = false) {
     return {
         active: true,
         blockHandlers: [],
@@ -70,6 +70,7 @@ function createCoreTestPluginDescriptor(id, slotId, title) {
         ui: { entry: `ui/${id}.js`, styles: null, tagName: null },
         uiSlots: [
             {
+                default: isDefault,
                 id: slotId,
                 order: 20,
                 placement: "top",
@@ -275,19 +276,12 @@ test("Core-to-Core transfer enforces default-deny, two-stage privacy, samePlugin
             "ui/files-core.js",
             {
                 activate(context) {
-                    const disposeType = context.shell.registerWindowType({
-                        default: true,
-                        icon: "folder",
-                        id: "files-core:browser",
-                        mount(windowContext) {
-                            mountedWindows.set(windowContext.windowId, {
-                                pluginId: "files-core",
-                                windowContext,
-                            });
-                            return () => mountedWindows.delete(windowContext.windowId);
-                        },
-                        title: "Files core",
-                        windowMode: "multi",
+                    const disposeType = context.shell.mountWindowSlot("browser", (windowContext) => {
+                        mountedWindows.set(windowContext.windowId, {
+                            pluginId: "files-core",
+                            windowContext,
+                        });
+                        return () => mountedWindows.delete(windowContext.windowId);
                     });
                     return { dispose: disposeType };
                 },
@@ -297,18 +291,12 @@ test("Core-to-Core transfer enforces default-deny, two-stage privacy, samePlugin
             "ui/other-core.js",
             {
                 activate(context) {
-                    const disposeType = context.shell.registerWindowType({
-                        icon: "file",
-                        id: "other-core:receiver",
-                        mount(windowContext) {
-                            mountedWindows.set(windowContext.windowId, {
-                                pluginId: "other-core",
-                                windowContext,
-                            });
-                            return () => mountedWindows.delete(windowContext.windowId);
-                        },
-                        title: "Other core",
-                        windowMode: "multi",
+                    const disposeType = context.shell.mountWindowSlot("receiver", (windowContext) => {
+                        mountedWindows.set(windowContext.windowId, {
+                            pluginId: "other-core",
+                            windowContext,
+                        });
+                        return () => mountedWindows.delete(windowContext.windowId);
                     });
                     return { dispose: disposeType };
                 },
@@ -319,7 +307,7 @@ test("Core-to-Core transfer enforces default-deny, two-stage privacy, samePlugin
     const transport = createSkeletonTransport({
         async listPlugins() {
             return [
-                createCoreTestPluginDescriptor("files-core", "browser", "Files core"),
+                createCoreTestPluginDescriptor("files-core", "browser", "Files core", true),
                 createCoreTestPluginDescriptor("other-core", "receiver", "Other core"),
             ];
         },
@@ -509,61 +497,55 @@ test("External-to-External sandboxed iframes exchange files with local coordinat
         modulesByPluginId: {
             "ext-files": {
                 activate(context) {
-                    const dispose = context.shell.registerWindowType({
-                        id: "ext-files:pane",
-                        mount(windowContext) {
-                            externalWindows.set(windowContext.windowId, windowContext);
-                            const offers = [];
-                            const drops = [];
-                            receivedOffersByWindow.set(windowContext.windowId, offers);
-                            receivedDropsByWindow.set(windowContext.windowId, drops);
-                            const unregisterDrop = windowContext.windowShell.registerDropTarget({
-                                accepts: ["stratomicon/system-fs-entries"],
-                                onDragOver(offer) {
-                                    offers.push(offer);
-                                    return {
-                                        accepted: !offer.isSameWindow,
-                                        effect: offer.requestedEffect,
-                                        label: "Move to target pane",
-                                    };
-                                },
-                                onDrop(transfer) {
-                                    drops.push(transfer);
-                                    return { accepted: true, effect: transfer.effect };
-                                },
-                            });
-                            return () => {
-                                unregisterDrop();
-                                externalWindows.delete(windowContext.windowId);
-                            };
-                        },
+                    const dispose = context.shell.mountWindowSlot("ext-files:pane", (windowContext) => {
+                        externalWindows.set(windowContext.windowId, windowContext);
+                        const offers = [];
+                        const drops = [];
+                        receivedOffersByWindow.set(windowContext.windowId, offers);
+                        receivedDropsByWindow.set(windowContext.windowId, drops);
+                        const unregisterDrop = windowContext.windowShell.registerDropTarget({
+                            accepts: ["stratomicon/system-fs-entries"],
+                            onDragOver(offer) {
+                                offers.push(offer);
+                                return {
+                                    accepted: !offer.isSameWindow,
+                                    effect: offer.requestedEffect,
+                                    label: "Move to target pane",
+                                };
+                            },
+                            onDrop(transfer) {
+                                drops.push(transfer);
+                                return { accepted: true, effect: transfer.effect };
+                            },
+                        });
+                        return () => {
+                            unregisterDrop();
+                            externalWindows.delete(windowContext.windowId);
+                        };
                     });
                     return { dispose };
                 },
             },
             "ext-other": {
                 activate(context) {
-                    const dispose = context.shell.registerWindowType({
-                        id: "ext-other:pane",
-                        mount(windowContext) {
-                            externalWindows.set(windowContext.windowId, windowContext);
-                            const offers = [];
-                            receivedOffersByWindow.set(windowContext.windowId, offers);
-                            const unregisterDrop = windowContext.windowShell.registerDropTarget({
-                                accepts: ["stratomicon/system-fs-entries"],
-                                onDragOver(offer) {
-                                    offers.push(offer);
-                                    return { accepted: false };
-                                },
-                                onDrop() {
-                                    return { accepted: false };
-                                },
-                            });
-                            return () => {
-                                unregisterDrop();
-                                externalWindows.delete(windowContext.windowId);
-                            };
-                        },
+                    const dispose = context.shell.mountWindowSlot("ext-other:pane", (windowContext) => {
+                        externalWindows.set(windowContext.windowId, windowContext);
+                        const offers = [];
+                        receivedOffersByWindow.set(windowContext.windowId, offers);
+                        const unregisterDrop = windowContext.windowShell.registerDropTarget({
+                            accepts: ["stratomicon/system-fs-entries"],
+                            onDragOver(offer) {
+                                offers.push(offer);
+                                return { accepted: false };
+                            },
+                            onDrop() {
+                                return { accepted: false };
+                            },
+                        });
+                        return () => {
+                            unregisterDrop();
+                            externalWindows.delete(windowContext.windowId);
+                        };
                     });
                     return { dispose };
                 },
@@ -716,28 +698,25 @@ test("Core-to-External transfer, hover timeout fail-closed, modal cancel, and un
         modulesByPluginId: {
             "ext-drop": {
                 activate(context) {
-                    const dispose = context.shell.registerWindowType({
-                        id: "ext-drop:receiver",
-                        mount(windowContext) {
-                            const unregister = windowContext.windowShell.registerDropTarget({
-                                accepts: ["stratomicon/vault-files"],
-                                onDragOver(offer) {
-                                    if (hangNextHover) {
-                                        return new Promise(() => {});
-                                    }
-                                    return {
-                                        accepted: true,
-                                        effect: offer.requestedEffect,
-                                        label: "Accept vault file",
-                                    };
-                                },
-                                onDrop(transfer) {
-                                    externalDrops.push(transfer);
-                                    return { accepted: true, effect: transfer.effect };
-                                },
-                            });
-                            return () => unregister();
-                        },
+                    const dispose = context.shell.mountWindowSlot("ext-drop:receiver", (windowContext) => {
+                        const unregister = windowContext.windowShell.registerDropTarget({
+                            accepts: ["stratomicon/vault-files"],
+                            onDragOver(offer) {
+                                if (hangNextHover) {
+                                    return new Promise(() => {});
+                                }
+                                return {
+                                    accepted: true,
+                                    effect: offer.requestedEffect,
+                                    label: "Accept vault file",
+                                };
+                            },
+                            onDrop(transfer) {
+                                externalDrops.push(transfer);
+                                return { accepted: true, effect: transfer.effect };
+                            },
+                        });
+                        return () => unregister();
                     });
                     return { dispose };
                 },
@@ -751,16 +730,9 @@ test("Core-to-External transfer, hover timeout fail-closed, modal cancel, and un
             "ui/core-sender.js",
             {
                 activate(context) {
-                    const dispose = context.shell.registerWindowType({
-                        default: true,
-                        icon: "folder",
-                        id: "core-sender:pane",
-                        mount(windowContext) {
-                            coreWindows.set(windowContext.windowId, windowContext);
-                            return () => coreWindows.delete(windowContext.windowId);
-                        },
-                        title: "Core sender",
-                        windowMode: "multi",
+                    const dispose = context.shell.mountWindowSlot("pane", (windowContext) => {
+                        coreWindows.set(windowContext.windowId, windowContext);
+                        return () => coreWindows.delete(windowContext.windowId);
                     });
                     return { dispose };
                 },
@@ -771,7 +743,7 @@ test("Core-to-External transfer, hover timeout fail-closed, modal cancel, and un
     const transport = createSkeletonTransport({
         async listPlugins() {
             return [
-                createCoreTestPluginDescriptor("core-sender", "pane", "Core sender"),
+                createCoreTestPluginDescriptor("core-sender", "pane", "Core sender", true),
                 createExternalTestPluginDescriptor("ext-drop", "receiver", "External drop"),
             ];
         },

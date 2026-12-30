@@ -549,7 +549,7 @@ mod tests {
                 name: format!("Flood {plugin_index}"),
                 origin: PluginOrigin::External,
                 permissions: Vec::new(),
-                plugin_spec: "0.4.0".to_owned(),
+                plugin_spec: "0.5.0".to_owned(),
                 required: false,
                 requires: Vec::new(),
                 rulesets,

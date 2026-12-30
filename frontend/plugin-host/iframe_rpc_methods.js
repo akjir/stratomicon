@@ -51,6 +51,7 @@ const COMMAND_STANDARD_CONTEXTS = new Set([
     "workspace-surface",
 ]);
 const COMMAND_WHEN_KEY_PATTERN = /^[a-zA-Z0-9_.-]+$/;
+const VALID_COMMAND_ROUTINGS = new Set(["focused_window", "spawn_or_focus"]);
 const FORBIDDEN_WHEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const EMPTY_PLUGIN_EVENT_PERMISSIONS = Object.freeze({ approvedHost: new Set(), permissions: new Set(), rawApprovedHost: null, rawPermissions: null });
 const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set([
@@ -75,6 +76,7 @@ const MAX_MODULE_PATH_CHARS = 256;
 const MAX_PROMPT_FIELD_CHARS = 512;
 const MAX_STATE_VERSION = 0xffff_ffff;
 const MAX_TITLE_CHARS = 160;
+const MAX_WINDOW_TYPE_ID_CHARS = 128;
 const NO_ARG_TRANSPORT_METHODS = Object.freeze([
     "getActiveSchema",
     "getVaultSnapshot",
@@ -96,6 +98,8 @@ const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
     ["queryVault", "query", true],
 ]);
 
+let nextFallbackFrameSeq = 0;
+
 /**
  * Builds the complete `plugin-bridge/1` RPC handler table scoped to one verified plugin's
  * transport, config, files, log, state, systemFs, shell, windowShell, and surface callbacks.
@@ -106,6 +110,7 @@ const SINGLE_KEY_TRANSPORT_METHODS = Object.freeze([
 export function buildRpcMethodTable(options, activeModalReleasers) {
     const {
         fileCallbacks = null,
+        frameId = null,
         getFrameClientRect = null,
         getPluginDescriptor = null,
         globalObject = globalThis,
@@ -124,16 +129,23 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         scopedSystemFs = null,
         scopedThumbnailRpc = null,
         scopedTransport,
+        scopedWindowState = null,
         sendEvent = null,
         sharedClipboardActionState = null,
         sharedCommandState = null,
         sharedModalState = null,
         shellApi = null,
+        surface = "background",
         surfaceCallbacks = null,
+        windowId: hostWindowId = null,
         windowShellCallbacks = null,
     } = options;
     const pluginId = String(plugin?.id ?? "");
     const isCore = plugin?.origin === "core";
+    const resolvedFrameId =
+        typeof frameId === "string" && frameId.length > 0
+            ? frameId
+            : `${pluginId || "plugin"}:frame-local-${++nextFallbackFrameSeq}`;
     const resolveLivePlugin = () =>
         typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
     const clipboardActionState =
@@ -152,7 +164,24 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     const commandState =
         sharedCommandState && typeof sharedCommandState === "object"
             ? sharedCommandState
-            : { activeCount: 0 };
+            : {
+                  activeCount: 0,
+                  entries: new Map(),
+                  frameSendersById: new Map(),
+                  windowHandlesById: new Map(),
+              };
+    if (!(commandState.entries instanceof Map)) {
+        commandState.entries = new Map();
+    }
+    if (!(commandState.frameSendersById instanceof Map)) {
+        commandState.frameSendersById = new Map();
+    }
+    if (!(commandState.windowHandlesById instanceof Map)) {
+        commandState.windowHandlesById = new Map();
+    }
+    if (!Number.isSafeInteger(commandState.activeCount) || commandState.activeCount < 0) {
+        commandState.activeCount = commandState.entries.size;
+    }
     const modalState =
         sharedModalState && typeof sharedModalState === "object"
             ? sharedModalState
@@ -254,6 +283,40 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
                   (saved) => ({ saved: Boolean(saved) })
               )
             : scopedTransport.pluginSaveWorkspaceState(pluginId, version, params.data, expectedVaultEpoch);
+    });
+
+    const requireWindowStateSurface = (methodName) => {
+        if (surface !== "window" || typeof hostWindowId !== "string" || hostWindowId.length === 0) {
+            throw bridgeError(
+                "invalid_surface",
+                `${methodName} is only available on mounted window surfaces.`
+            );
+        }
+        if (scopedWindowState === null) {
+            throw bridgeError(
+                "transport_unavailable",
+                "Per-window workspace state is unavailable in this environment."
+            );
+        }
+        return scopedWindowState;
+    };
+    table.set("windowShell.state.clear", (params) => {
+        const api = requireWindowStateSurface("windowShell.state.clear");
+        const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+        return Promise.resolve(api.clear(expectedVaultEpoch)).then((saved) => ({
+            saved: Boolean(saved),
+        }));
+    });
+    table.set("windowShell.state.load", () =>
+        requireWindowStateSurface("windowShell.state.load").load()
+    );
+    table.set("windowShell.state.save", (params) => {
+        const api = requireWindowStateSurface("windowShell.state.save");
+        const version = parseStateVersion(params.version);
+        const expectedVaultEpoch = parseExpectedVaultEpoch(params.expectedVaultEpoch);
+        return Promise.resolve(
+            api.save(params.data, { expectedVaultEpoch, immediate: true, version })
+        ).then((saved) => ({ saved: Boolean(saved) }));
     });
 
     table.set("transport.call", (params) => {
@@ -385,6 +448,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         resolveLivePlugin,
         pluginId,
         isCore,
+        resolvedFrameId,
+        sendEvent,
         clipboardActionState,
         commandState,
         modalState,
@@ -484,6 +549,8 @@ function attachShellRpcMethods(
     resolveLivePlugin,
     pluginId,
     isCore,
+    frameId,
+    sendEvent,
     clipboardActionState,
     commandState,
     modalState,
@@ -500,10 +567,41 @@ function attachShellRpcMethods(
         return;
     }
     const getLivePluginPermissions = () => resolvePluginEventPermissions(resolveLivePlugin());
-    /** @type {Map<string, () => void>} */
-    const registeredCommands = new Map();
+    /** @type {Set<string>} */
+    const frameHeldCommandKeys = new Set();
     /** @type {Map<string, () => void>} */
     const registeredClipboardActions = new Map();
+    if (typeof sendEvent === "function") {
+        commandState.frameSendersById.set(frameId, sendEvent);
+    }
+    const disposeCommandEntry = (registryKey, entry) => {
+        if (commandState.entries.get(registryKey) === entry) {
+            commandState.entries.delete(registryKey);
+        }
+        commandState.activeCount = commandState.entries.size;
+        if (typeof entry.disposeHost === "function") {
+            try {
+                entry.disposeHost();
+            } catch {
+                // Isolate host command cleanup errors on teardown.
+            }
+        }
+    };
+    const releaseFrameCommands = () => {
+        commandState.frameSendersById.delete(frameId);
+        for (const registryKey of [...frameHeldCommandKeys]) {
+            frameHeldCommandKeys.delete(registryKey);
+            const entry = commandState.entries.get(registryKey);
+            if (!entry) {
+                continue;
+            }
+            entry.holders.delete(frameId);
+            if (entry.holders.size === 0 && entry.routing !== "spawn_or_focus") {
+                disposeCommandEntry(registryKey, entry);
+            }
+        }
+    };
+    activeModalReleasers.add(releaseFrameCommands);
     const shellRecord = /** @type {Record<string, any>} */ (shellApi);
     const hasClipboardPermission = (permission) => {
         const pluginPermissions = getLivePluginPermissions();
@@ -864,6 +962,13 @@ function attachShellRpcMethods(
         !isCore && pluginId.length > 0 && !rawCommandId.startsWith(`${pluginId}:`)
             ? `${pluginId}:${rawCommandId}`
             : rawCommandId;
+    const executeCoordinatedEntry = (entry, actionContext) => {
+        if (typeof commandState.dispatchCommand === "function") {
+            commandState.dispatchCommand(entry, actionContext);
+            return;
+        }
+        dispatchCommandRun(entry.commandId, actionContext);
+    };
     const registerHostActionOrCommand = (params) => {
         const registerFn =
             typeof shellRecord.registerAction === "function"
@@ -872,25 +977,85 @@ function attachShellRpcMethods(
         if (typeof registerFn !== "function") {
             throw bridgeError("transport_unavailable", "Command registration is unavailable in this environment.");
         }
-        const sanitized = sanitizeCommandSpec(params, pluginId, isCore);
+        const livePlugin = resolveLivePlugin();
+        const sanitized = sanitizeCommandSpec(params, pluginId, isCore, livePlugin);
         const registryKey = canonicalCommandKey(sanitized.id);
-        const existingRelease = registeredCommands.get(registryKey) ?? null;
-        if (
-            existingRelease === null &&
-            !isCore &&
-            commandState.activeCount >= MAX_COMMANDS_PER_EXTERNAL_PLUGIN
-        ) {
+        const existingEntry = commandState.entries.get(registryKey) ?? null;
+        if (existingEntry !== null) {
+            const specChanged = JSON.stringify(existingEntry.spec) !== JSON.stringify(sanitized);
+            if (specChanged) {
+                const previousDispose = existingEntry.disposeHost;
+                const previousSpec = existingEntry.spec;
+                const previousCommandId = existingEntry.commandId;
+                const previousRouting = existingEntry.routing;
+                const previousTargetWindowTypeId = existingEntry.targetWindowTypeId;
+                if (typeof previousDispose === "function") {
+                    try {
+                        previousDispose();
+                    } catch {
+                        // Isolate prior host disposer error during replacement.
+                    }
+                }
+                existingEntry.commandId = sanitized.id;
+                existingEntry.routing = sanitized.routing;
+                existingEntry.spec = sanitized;
+                existingEntry.targetWindowTypeId = sanitized.windowTypeId ?? null;
+                try {
+                    const nextDispose = registerFn({
+                        ...sanitized,
+                        run: (actionContext) => executeCoordinatedEntry(existingEntry, actionContext),
+                    });
+                    existingEntry.disposeHost =
+                        typeof nextDispose === "function" ? nextDispose : () => {};
+                } catch (error) {
+                    existingEntry.commandId = previousCommandId;
+                    existingEntry.routing = previousRouting;
+                    existingEntry.spec = previousSpec;
+                    existingEntry.targetWindowTypeId = previousTargetWindowTypeId;
+                    try {
+                        const restoredDispose = registerFn({
+                            ...previousSpec,
+                            run: (actionContext) =>
+                                executeCoordinatedEntry(existingEntry, actionContext),
+                        });
+                        existingEntry.disposeHost =
+                            typeof restoredDispose === "function" ? restoredDispose : () => {};
+                    } catch {
+                        commandState.entries.delete(registryKey);
+                        commandState.activeCount = commandState.entries.size;
+                    }
+                    throw bridgeError(
+                        "invalid_params",
+                        error instanceof Error
+                            ? error.message
+                            : "Invalid command or action specification."
+                    );
+                }
+            }
+            existingEntry.holders.add(frameId);
+            frameHeldCommandKeys.add(registryKey);
+            commandState.activeCount = commandState.entries.size;
+            return true;
+        }
+        if (!isCore && commandState.entries.size >= MAX_COMMANDS_PER_EXTERNAL_PLUGIN) {
             throw bridgeError(
                 "too_many_requests",
                 `Plugin ${pluginId} exceeded maximum registered commands (${MAX_COMMANDS_PER_EXTERNAL_PLUGIN}).`
             );
         }
-        existingRelease?.();
+        const entry = {
+            commandId: sanitized.id,
+            disposeHost: () => {},
+            holders: new Set([frameId]),
+            routing: sanitized.routing,
+            spec: sanitized,
+            targetWindowTypeId: sanitized.windowTypeId ?? null,
+        };
         let disposeHostCommand;
         try {
             disposeHostCommand = registerFn({
                 ...sanitized,
-                run: (actionContext) => dispatchCommandRun(sanitized.id, actionContext),
+                run: (actionContext) => executeCoordinatedEntry(entry, actionContext),
             });
         } catch (error) {
             throw bridgeError(
@@ -898,28 +1063,10 @@ function attachShellRpcMethods(
                 error instanceof Error ? error.message : "Invalid command or action specification."
             );
         }
-        commandState.activeCount += 1;
-        let released = false;
-        const releaseCommand = () => {
-            if (released) {
-                return;
-            }
-            released = true;
-            commandState.activeCount = Math.max(0, commandState.activeCount - 1);
-            if (registeredCommands.get(registryKey) === releaseCommand) {
-                registeredCommands.delete(registryKey);
-            }
-            activeModalReleasers.delete(releaseCommand);
-            if (typeof disposeHostCommand === "function") {
-                try {
-                    disposeHostCommand();
-                } catch {
-                    // Isolate host command cleanup errors on teardown.
-                }
-            }
-        };
-        registeredCommands.set(registryKey, releaseCommand);
-        activeModalReleasers.add(releaseCommand);
+        entry.disposeHost = typeof disposeHostCommand === "function" ? disposeHostCommand : () => {};
+        commandState.entries.set(registryKey, entry);
+        commandState.activeCount = commandState.entries.size;
+        frameHeldCommandKeys.add(registryKey);
         return true;
     };
     const unregisterHostActionOrCommand = (params) => {
@@ -927,12 +1074,17 @@ function attachShellRpcMethods(
         if (commandId === null) {
             throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
         }
-        const release = registeredCommands.get(canonicalCommandKey(commandId));
-        if (release === undefined) {
+        const registryKey = canonicalCommandKey(commandId);
+        const entry = commandState.entries.get(registryKey);
+        if (!entry) {
             return false;
         }
-        release();
-        return true;
+        const removed = entry.holders.delete(frameId);
+        frameHeldCommandKeys.delete(registryKey);
+        if (entry.holders.size === 0) {
+            disposeCommandEntry(registryKey, entry);
+        }
+        return removed || entry.holders.size === 0;
     };
     table.set("shell.registerAction", registerHostActionOrCommand);
     table.set("shell.registerCommand", registerHostActionOrCommand);
@@ -1241,9 +1393,10 @@ function sanitizeCommandId(rawId) {
  * @param {Record<string, any>} params Incoming RPC params.
  * @param {string} pluginId Calling plugin identifier.
  * @param {boolean} isCore Whether the calling plugin is verified Core.
- * @returns {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string> }}
+ * @param {Record<string, any> | null | undefined} [livePlugin] Live plugin descriptor for window slot validation.
+ * @returns {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, routing: "focused_window" | "spawn_or_focus", shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string>, windowTypeId?: string }}
  */
-function sanitizeCommandSpec(params, pluginId, isCore) {
+function sanitizeCommandSpec(params, pluginId, isCore, livePlugin = null) {
     const id = sanitizeCommandId(params.id);
     if (id === null) {
         throw bridgeError("invalid_params", "Command id must be a non-empty string matching [a-z0-9:_-]+.");
@@ -1252,8 +1405,49 @@ function sanitizeCommandSpec(params, pluginId, isCore) {
     if (title === null) {
         throw bridgeError("invalid_params", "Command title must be a non-empty string.");
     }
-    /** @type {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string> }} */
-    const sanitized = { id, title };
+    /** @type {"focused_window" | "spawn_or_focus"} */
+    let routing = "focused_window";
+    if (params.routing !== undefined && params.routing !== null) {
+        if (typeof params.routing !== "string" || !VALID_COMMAND_ROUTINGS.has(params.routing)) {
+            throw bridgeError(
+                "invalid_params",
+                'Command routing must be "focused_window" or "spawn_or_focus".'
+            );
+        }
+        routing = /** @type {"focused_window" | "spawn_or_focus"} */ (params.routing);
+    }
+    /** @type {{ category?: string, contexts?: Array<string>, danger?: boolean, description?: string, icon?: string, id: string, keywords?: Array<string>, menuGroup?: string, menuOrder?: number, routing: "focused_window" | "spawn_or_focus", shortLabel?: string, shortcut?: string, title: string, whenContext?: Record<string, boolean | number | string>, windowTypeId?: string }} */
+    const sanitized = { id, routing, title };
+    if (params.windowTypeId !== undefined && params.windowTypeId !== null) {
+        const rawWindowTypeId =
+            typeof params.windowTypeId === "string" ? params.windowTypeId.trim() : "";
+        if (
+            rawWindowTypeId.length === 0 ||
+            rawWindowTypeId.length > MAX_WINDOW_TYPE_ID_CHARS ||
+            COMMAND_CONTROL_CHARS_PATTERN.test(rawWindowTypeId) ||
+            !pluginId ||
+            !rawWindowTypeId.startsWith(`${pluginId}:`)
+        ) {
+            throw bridgeError(
+                "invalid_params",
+                `Command windowTypeId must start with "${pluginId}:" and match a declared window slot.`
+            );
+        }
+        const declaredSlots = Array.isArray(livePlugin?.uiSlots) ? livePlugin.uiSlots : [];
+        const matchesDeclaredWindowSlot = declaredSlots.some(
+            (slot) =>
+                slot?.region === "window" &&
+                typeof slot.id === "string" &&
+                (slot.id === rawWindowTypeId || `${pluginId}:${slot.id}` === rawWindowTypeId)
+        );
+        if (!matchesDeclaredWindowSlot) {
+            throw bridgeError(
+                "invalid_params",
+                `Command windowTypeId "${rawWindowTypeId}" is not a declared window slot for ${pluginId}.`
+            );
+        }
+        sanitized.windowTypeId = rawWindowTypeId;
+    }
     /** @type {ReadonlyArray<readonly ["category" | "description" | "menuGroup" | "shortLabel" | "shortcut", number]>} */
     const optionalTextFields = [
         ["category", COMMAND_FIELD_LIMITS.category],

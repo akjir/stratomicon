@@ -175,7 +175,7 @@ fn simple_ui_manifest(plugin_id: &str, version: &str, origin: &str) -> String {
         r#"NOM 1.0.0
 
 plugin 1pKgTeSt01 2026-12-06T00:00:00Z {{
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id {plugin_id}
     name "Plugin {plugin_id}"
     version {version}
@@ -349,7 +349,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
 
     let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
-    fs::write(temp.join("app-pdf-0.17.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
+    fs::write(temp.join("app-pdf-0.18.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -360,7 +360,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "app-pdf");
-    assert_eq!(list[0].version, "0.17.0");
+    assert_eq!(list[0].version, "0.18.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);
@@ -814,7 +814,7 @@ fn external_nomp_with_wasm_enforces_pending_approval_policy() {
     let manifest = r#"NOM 1.0.0
 
 plugin 2eXtWaSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id ext-wasm
     name "External archive WASM"
     version 0.1.0
@@ -951,7 +951,7 @@ fn nomp_archive_and_directory_validate_and_read_active_ruleset_files() {
     let manifest = r#"NOM 1.0.0
 
 plugin 3rUlEsEt01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id rule-demo
     name "Rule demo"
     version 0.1.0
@@ -1059,7 +1059,7 @@ fn core_vault_seeds_verify_presence_utf8_and_size_across_nomp_and_directory() {
     let manifest = r#"NOM 1.0.0
 
 plugin 4sEeDcOr01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id seed-core
     name "Seed core"
     version 0.1.0
@@ -2000,7 +2000,7 @@ fn tampered_wasm_on_disk_after_whitelist_or_approval_must_not_execute() {
     fs::create_dir_all(&core_plugin_dir).expect("mkdir core demo");
     fs::write(
         core_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7pDfV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7pDfV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
     )
     .expect("write core manifest");
     fs::write(core_plugin_dir.join("mod.wasm"), minimal_wasm).expect("write initial wasm");
@@ -2043,7 +2043,7 @@ fn tampered_wasm_on_disk_after_whitelist_or_approval_must_not_execute() {
     fs::create_dir_all(&ext_plugin_dir).expect("mkdir ext demo");
     fs::write(
         ext_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXtV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtV1eW2x 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"mod.wasm\"\n        mode optional\n        commands inspect_pdf\n    }\n}\n",
     )
     .expect("write ext manifest");
     fs::write(ext_plugin_dir.join("mod.wasm"), minimal_wasm).expect("write initial ext wasm");
@@ -2112,7 +2112,7 @@ fn load_core_plugins_dir_verified_isolates_unwhitelisted_shadowing_aborts_and_ex
     let beta_manifest = r#"NOM 1.0.0
 
 plugin 9bEtA00001 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id beta
     name "Beta"
     version 0.1.0
@@ -2137,7 +2137,7 @@ plugin 9bEtA00001 2026-12-06T00:00:00Z {
     fs::create_dir_all(temp.join("rogue-req")).expect("mkdir rogue-req");
     fs::write(
         temp.join("rogue-req").join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9rOgUe0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-rogue\n    name \"Rogue\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+        "NOM 1.0.0\n\nplugin 9rOgUe0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id app-rogue\n    name \"Rogue\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
     )
     .expect("write rogue-req");
 
@@ -2145,7 +2145,7 @@ plugin 9bEtA00001 2026-12-06T00:00:00Z {
     fs::create_dir_all(temp.join("app-good")).expect("mkdir app-good");
     fs::write(
         temp.join("app-good").join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 9gOoDcOr01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-good\n    name \"Good\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+        "NOM 1.0.0\n\nplugin 9gOoDcOr01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id app-good\n    name \"Good\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
     )
     .expect("write app-good");
     let app_good_hash =
@@ -2350,7 +2350,7 @@ fn apply_staged_external_plugins_cannot_overwrite_core_or_exceed_registry_cap() 
         .expect("stage 1 external");
     for index in 0..MAX_REGISTERED_PLUGINS {
         let manifest_src = format!(
-            "NOM 1.0.0\n\nplugin 7cAp{index:06} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id core-{index}\n    name \"Core {index}\"\n    version 0.1.0\n    origin core\n}}\n"
+            "NOM 1.0.0\n\nplugin 7cAp{index:06} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.5.0\n    id core-{index}\n    name \"Core {index}\"\n    version 0.1.0\n    origin core\n}}\n"
         );
         let manifest = parse_plugin_manifest(&manifest_src).expect("parse core manifest");
         capped_registry
@@ -2412,7 +2412,7 @@ fn load_plugins_from_dir_is_atomic_on_hash_error() {
     fs::create_dir_all(core_fail_dir.join("app-excl")).expect("mkdir app-excl");
     fs::write(
         core_fail_dir.join("app-excl").join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXcL00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-excl\n    name \"Excl\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXcL00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id app-excl\n    name \"Excl\"\n    version 0.1.0\n    origin core\n    required true\n}\n",
     )
     .expect("write app-excl");
     write_unpacked_plugin(
@@ -2472,7 +2472,7 @@ fn register_inline_assets_enforce_inline_package_and_one_view_per_declared_path(
     // 1. Inline plugin with one declared view_file replaces its single path slot rather than
     //    appending unbounded views past manifest.views.len() / MAX_MANIFEST_VIEWS.
     let manifest = parse_plugin_manifest(
-        "NOM 1.0.0\n\nplugin 7vIeW00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id inline-views\n    name \"Inline views\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n    view_file vf-2 2026-12-06T00:00:00Z {\n        path \"views/second.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7vIeW00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id inline-views\n    name \"Inline views\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n    view_file vf-2 2026-12-06T00:00:00Z {\n        path \"views/second.nom\"\n    }\n}\n",
     )
     .expect("parse inline manifest");
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
@@ -2518,7 +2518,7 @@ fn register_inline_assets_enforce_inline_package_and_one_view_per_declared_path(
     fs::create_dir_all(plugin_root.join("rulesets")).expect("mkdir rulesets");
     fs::create_dir_all(plugin_root.join("seeds")).expect("mkdir seeds");
     fs::create_dir_all(plugin_root.join("views")).expect("mkdir views");
-    let disk_manifest = "NOM 1.0.0\n\nplugin 7dIsK00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id disk-core\n    name \"Disk core\"\n    version 0.1.0\n    origin core\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/main.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"seeds/welcome.nom\"\n        target \"Welcome.nom\"\n    }\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n}\n";
+    let disk_manifest = "NOM 1.0.0\n\nplugin 7dIsK00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id disk-core\n    name \"Disk core\"\n    version 0.1.0\n    origin core\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/main.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"seeds/welcome.nom\"\n        target \"Welcome.nom\"\n    }\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/only.nom\"\n    }\n}\n";
     let ruleset_src = "NOM 1.0.0\n\nruleset 7rUlE00001 2026-12-06T00:00:00Z {\n    ruleset_spec 0.5.0\n    namespace disk-core\n}\n";
     let seed_src =
         "NOM 1.0.0\n\ndocument 7dOc000001 2026-12-06T00:00:00Z {\n    doc_spec 0.1.0\n}\n";
@@ -3056,7 +3056,7 @@ fn tampered_verified_core_ui_ruleset_and_seed_after_whitelist_must_fail_closed()
     fs::create_dir_all(dir.join("assets").join("starter")).expect("mkdir starter");
     fs::write(
         dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7dEmO00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/doc.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"assets/starter/Welcome.nom\"\n        target \"Welcome.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7dEmO00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/doc.nom\"\n    }\n    vault_seed sd-1 2026-12-06T00:00:00Z {\n        source \"assets/starter/Welcome.nom\"\n        target \"Welcome.nom\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     fs::write(
@@ -3205,7 +3205,7 @@ fn tampered_external_ui_and_ruleset_after_load_must_fail_closed() {
     fs::create_dir_all(dir.join("rulesets")).expect("mkdir rulesets");
     fs::write(
         dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXtD00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/ext.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtD00001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-demo\n    name \"Ext demo\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n    ruleset_file rs-1 2026-12-06T00:00:00Z {\n        path \"rulesets/ext.nom\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     fs::write(dir.join("ui").join("app.js"), "export const ok = true;\n").expect("write app.js");
@@ -3295,8 +3295,8 @@ fn verified_core_load_resists_manifest_swap_toctou_between_parse_and_hash() {
     let dir = temp.join("alpha");
     fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
     fs::write(dir.join("ui").join("view.js"), "export const ok = true;\n").expect("write view.js");
-    let good_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
-    let evil_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    permissions system_fs:write os:launch config:write file:write log:manage sync:manage\n    config_modules editor history logging sync\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
+    let good_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
+    let evil_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    permissions system_fs:write os:launch config:write file:write log:manage sync:manage\n    config_modules editor history logging sync\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
     fs::write(dir.join("plugin.nom"), good_manifest).expect("write good manifest");
     let good_hash = compute_directory_package_sha256(&dir).expect("hash good alpha");
     let whitelist =
@@ -3354,7 +3354,7 @@ fn directory_discovery_resists_child_directory_symlink_swap_escape() {
     fs::create_dir_all(outside_dir.join("ui")).expect("mkdir outside/ui");
     fs::write(
         outside_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eScAp0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id escaped\n    name \"Escaped\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/secret.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7eScAp0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id escaped\n    name \"Escaped\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/secret.js\"\n    }\n}\n",
     )
     .expect("write outside manifest");
     fs::write(outside_dir.join("ui").join("secret.js"), b"OUTSIDE_SECRET")
@@ -3419,7 +3419,7 @@ fn core_load_and_reload_with_exclusions_must_reject_existing_external_squatter()
     fs::create_dir_all(&app_docs_dir).expect("mkdir app-docs");
     fs::write(
         app_docs_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7aPpDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-docs\n    name \"Documents\"\n    version 0.10.0\n    origin core\n    required true\n}\n",
+        "NOM 1.0.0\n\nplugin 7aPpDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id app-docs\n    name \"Documents\"\n    version 0.10.0\n    origin core\n    required true\n}\n",
     )
     .expect("write core app-docs");
     let core_hash = compute_directory_package_sha256(&app_docs_dir).expect("hash core app-docs");
@@ -3427,7 +3427,7 @@ fn core_load_and_reload_with_exclusions_must_reject_existing_external_squatter()
         CorePluginWhitelist::from_static_pairs(&[("app-docs", &core_hash)]).expect("whitelist");
 
     let ext_manifest = parse_plugin_manifest(
-        "NOM 1.0.0\n\nplugin 7eXtDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id app-docs\n    name \"Fake docs\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtDo0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id app-docs\n    name \"Fake docs\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("parse ext manifest");
 
@@ -3512,7 +3512,7 @@ fn verified_core_replace_pins_head_size_bloated_tamper_while_unverified_core_kee
     fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
     fs::write(
         dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7dEmO00009 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7dEmO00009 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id demo\n    name \"Demo\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/app.js\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     let original_bytes = b"export const trusted = 123456;\n";
@@ -3623,7 +3623,7 @@ fn external_load_binds_parsed_declarative_views_to_package_sha256_under_swap() {
     fs::create_dir_all(dir.join("views")).expect("mkdir views");
     fs::write(
         dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXtVw0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-view\n    name \"Ext view\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/board.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtVw0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-view\n    name \"Ext view\"\n    version 0.1.0\n    origin external\n    view_file vf-1 2026-12-06T00:00:00Z {\n        path \"views/board.nom\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     let good_view = "NOM 1.0.0\n\nview 7vIeWg0001 2026-12-06T00:00:00Z {\n    view_spec 0.1.0\n    id good-board\n    title \"Good board\"\n    type table\n    source src-1 2026-12-06T00:00:00Z {\n        entity \"document\"\n    }\n}\n";

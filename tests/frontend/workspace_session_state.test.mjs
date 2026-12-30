@@ -969,18 +969,11 @@ test("missing/disabled active window plugin and canRestore=false fall back clean
     const extBoardModule = {
         activate(context) {
             let boardColumn = "todo";
-            const disposeWin = context.shell.registerWindowType({
-                icon: "template",
-                id: "ext-board:view",
-                mount({ container }) {
-                    const div = container.ownerDocument.createElement("div");
-                    div.id = "ext-board-surface";
-                    div.textContent = `Board: ${boardColumn}`;
-                    container.replaceChildren(div);
-                },
-                placement: "top",
-                title: "Board",
-                windowMode: "single",
+            const disposeWin = context.shell.mountWindowSlot("view", ({ container }) => {
+                const div = container.ownerDocument.createElement("div");
+                div.id = "ext-board-surface";
+                div.textContent = `Board: ${boardColumn}`;
+                container.replaceChildren(div);
             });
             const disposeState = context.state.registerProvider({
                 capture: () => ({ column: boardColumn }),
@@ -1813,18 +1806,11 @@ test("reset saved state resets active providers, windows, and default layout wit
     const extraModules = {
         "mock-plugin://ext-custom/ui/entry.js": {
             activate(context) {
-                const unregWin = context.shell.registerWindowType({
-                    icon: "plug",
-                    id: "ext-custom:custom-win",
-                    mount({ container }) {
-                        const node = context.documentObject.createElement("div");
-                        node.id = "custom-win-root";
-                        container.replaceChildren(node);
-                        return () => {};
-                    },
-                    placement: "top",
-                    title: "Custom",
-                    windowMode: "single",
+                const unregWin = context.shell.mountWindowSlot("custom-win", ({ container }) => {
+                    const node = context.documentObject.createElement("div");
+                    node.id = "custom-win-root";
+                    container.replaceChildren(node);
+                    return () => {};
                 });
                 const unregState = context.state.registerProvider({
                     capture: () => ({ page: 7 }),
@@ -1920,19 +1906,12 @@ test("shell restores plugin providers and awaits app-log vault:opened before fin
     const extraModules = {
         "mock-plugin://ext-ordered/ui/entry.js": {
             activate(context) {
-                const unregWin = context.shell.registerWindowType({
-                    icon: "plug",
-                    id: "ext-ordered:ordered-win",
-                    mount({ container }) {
-                        events.push("window:mount");
-                        const node = context.documentObject.createElement("div");
-                        node.id = "ordered-win-node";
-                        container.replaceChildren(node);
-                        return () => {};
-                    },
-                    placement: "top",
-                    title: "Ordered",
-                    windowMode: "single",
+                const unregWin = context.shell.mountWindowSlot("ordered-win", ({ container }) => {
+                    events.push("window:mount");
+                    const node = context.documentObject.createElement("div");
+                    node.id = "ordered-win-node";
+                    container.replaceChildren(node);
+                    return () => {};
                 });
                 const unregState = context.state.registerProvider({
                     capture: () => ({ ready: true }),

@@ -351,6 +351,17 @@ export function createShellHost(options) {
         onKeyboardResizeSplit: actions.handleKeyboardResizeSplit,
         onRegisterClipboardTarget: (windowId, pluginId, spec) =>
             clipboardController.registerClipboardTarget(windowId, pluginId, spec),
+        onRegisterStateProvider: (windowId, pluginId, provider, isWindowAlive) =>
+            sessionStateController?.registerWindowStateProvider?.(
+                pluginId,
+                windowId,
+                provider,
+                () => !state.disposed && (typeof isWindowAlive !== "function" || isWindowAlive())
+            ) ??
+            Object.assign(() => {}, {
+                dispose() {},
+                markDirty() {},
+            }),
         onResetSplitRatio: (splitId) =>
             workspaceStore.setSplitRatio(workspaceStore.getActiveWorkspaceId(), splitId, 0.5),
         onSpawnType: actions.launchWindowFromRibbon,

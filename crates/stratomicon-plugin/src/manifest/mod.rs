@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! `STRAT-PLUGIN 0.4.0` `plugin.nom` manifest types, path checks, validation, and `NOM Base 1.0.0` decoder.
+//! `STRAT-PLUGIN 0.5.0` `plugin.nom` manifest types, path checks, validation, and `NOM Base 1.0.0` decoder.
 
 mod blocks;
 pub(crate) mod parser;

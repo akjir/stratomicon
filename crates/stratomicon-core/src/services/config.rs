@@ -1163,7 +1163,7 @@ mod tests {
             r#"NOM 1.0.0
 
 plugin 6lNkSvC001 2026-12-27T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id web-preview
     name "Web preview"
     version 0.1.0
@@ -1244,7 +1244,7 @@ plugin 6lNkSvC001 2026-12-27T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 6mOdTiEr01 2026-12-27T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id app-editor-locked
     name "Locked editor"
     version 0.1.0

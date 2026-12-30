@@ -19,7 +19,7 @@ pub struct PluginDescriptorDto {
     pub active: bool,
     /// Declared desktop host-privileged permissions currently approved under hash-pinned policy.
     pub approved_host_permissions: Vec<&'static str>,
-    /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.4.0`).
+    /// Declared `.nom` Top-Level Block Web Component handlers (`STRAT-PLUGIN 0.5.0`).
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Source code auditability (`declarative_data`, `inspectable_script`, `mixed_script_and_opaque_wasm`, `opaque_binary`).
     pub code_auditability: &'static str,

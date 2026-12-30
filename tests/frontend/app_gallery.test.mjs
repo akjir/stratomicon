@@ -173,7 +173,11 @@ function createFakeGalleryShellHarness(initialFiles) {
                 registeredSettingsSection = null;
             };
         },
-        registerWindowType(spec) {
+        mountWindowSlot(slotId, mountOrOptions) {
+            const spec =
+                typeof mountOrOptions === "function"
+                    ? { id: slotId, mount: mountOrOptions }
+                    : { id: slotId, ...mountOrOptions };
             registeredWindowType = spec;
             return () => {
                 registeredWindowType = null;
@@ -491,9 +495,7 @@ test("app-gallery registers single-window workspace, routes opens via shell.open
     try {
         const windowSpec = harness.getRegisteredWindowType();
         assert.equal(windowSpec.id, APP_GALLERY_WINDOW_TYPE_ID);
-        assert.equal(windowSpec.windowMode, "single");
-        assert.equal(windowSpec.placement, "top");
-        assert.equal(windowSpec.icon, "gallery");
+        assert.equal(typeof windowSpec.mount, "function");
 
         const settingsSpec = harness.getRegisteredSettings();
         assert.equal(settingsSpec.id, APP_GALLERY_SETTINGS_SECTION_ID);

@@ -12,7 +12,7 @@ use crate::error::PluginError;
 use crate::manifest::types::MAX_MANIFEST_DEPTH;
 use crate::manifest::validate;
 
-/// Seen-field bitmask slots shared across single-block manifest decoders (up to 12 fields per block).
+/// Seen-field bitmask slots shared across single-block manifest decoders (up to 14 fields per block).
 pub(crate) const SEEN_BIT_0: u16 = 1 << 0;
 /// Seen-field bitmask slot 1.
 pub(crate) const SEEN_BIT_1: u16 = 1 << 1;
@@ -36,8 +36,12 @@ pub(crate) const SEEN_BIT_9: u16 = 1 << 9;
 pub(crate) const SEEN_BIT_10: u16 = 1 << 10;
 /// Seen-field bitmask slot 11.
 pub(crate) const SEEN_BIT_11: u16 = 1 << 11;
+/// Seen-field bitmask slot 12.
+pub(crate) const SEEN_BIT_12: u16 = 1 << 12;
+/// Seen-field bitmask slot 13.
+pub(crate) const SEEN_BIT_13: u16 = 1 << 13;
 
-const _: () = assert!(SEEN_BIT_11 != 0);
+const _: () = assert!(SEEN_BIT_13 != 0);
 
 /// Rejects any Nested Sub-Block (`depth > 2`) inside a Top-Level Block without allocating.
 pub(crate) fn ensure_no_sub_blocks(block: &BlockNode) -> Result<(), PluginError> {

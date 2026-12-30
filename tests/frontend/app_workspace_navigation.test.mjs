@@ -641,19 +641,14 @@ test("app-base places exactly one window launcher in the ribbon while keeping sy
     const baseTransport = createFakeTransport();
     const otherAppModule = {
         activate(context) {
-            const disposeWindow = context.shell.registerWindowType({
-                icon: "template",
-                id: "tasks-app-plugin:tasks-app",
-                mount({ container }) {
+            const disposeWindow = context.shell.mountWindowSlot(
+                "tasks-app-plugin:tasks-app",
+                ({ container }) => {
                     const node = container.ownerDocument.createElement("div");
                     node.textContent = "External tasks app window";
                     container.replaceChildren(node);
-                },
-                order: 20,
-                placement: "top",
-                title: "Tasks",
-                windowMode: "multi",
-            });
+                }
+            );
             return { dispose: disposeWindow };
         },
     };
@@ -1063,12 +1058,12 @@ test("app-base activate honors pre-aborted and live context.signal disposal", ()
                     getOpenWindows: () => [],
                     getVaultSnapshot: () => null,
                     isContextMenuOpen: () => false,
+                    mountWindowSlot: track,
                     notify() {},
                     on: track,
                     registerRibbonAction: track,
                     registerSettingsSection: track,
                     registerTopBarStatusItem: track,
-                    registerWindowType: track,
                 },
                 signal,
                 state: null,

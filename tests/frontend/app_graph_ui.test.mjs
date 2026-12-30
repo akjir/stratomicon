@@ -304,7 +304,11 @@ function createFakeGraphHarness(options = {}) {
                 registeredSettingsSection = null;
             };
         },
-        registerWindowType(spec) {
+        mountWindowSlot(slotId, mountOrOptions) {
+            const spec =
+                typeof mountOrOptions === "function"
+                    ? { id: slotId, mount: mountOrOptions }
+                    : { id: slotId, ...mountOrOptions };
             registeredWindowType = spec;
             return () => {
                 registeredWindowType = null;
@@ -487,11 +491,7 @@ test("app-graph activates multi-window slot, commands, global graph rendering, s
     const windowType = harness.getRegisteredWindowType();
     assert.ok(windowType);
     assert.equal(windowType.id, APP_GRAPH_WINDOW_TYPE_ID);
-    assert.equal(windowType.title, "Graph");
-    assert.equal(windowType.windowMode, "multi");
-    assert.equal(windowType.placement, "top");
-    assert.equal(windowType.icon, "graph");
-    assert.equal(windowType.order, 25);
+    assert.equal(typeof windowType.mount, "function");
 
     assert.ok(harness.commands.has("app-graph:open-global"));
     assert.ok(harness.commands.has("app-graph:open-local"));

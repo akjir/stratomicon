@@ -694,7 +694,7 @@ mod tests {
             format!(
                 "NOM 1.0.0\n\n\
                  plugin {entity_id} 2026-12-30T00:00:00Z {{\n\
-                 \tplugin_spec 0.4.0\n\
+                 \tplugin_spec 0.5.0\n\
                  \tid {plugin_id}\n\
                  \tname \"Plugin {plugin_id}\"\n\
                  \tversion 1.0.0\n\

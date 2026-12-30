@@ -334,7 +334,7 @@ fn wasm_thumbnail_provider_encodes_rgba_to_sanitized_png_and_propagates_traps_st
         r#"NOM 1.0.0
 
 plugin 8cBzPrOv12 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id core-cbz
     name "Comic thumbs"
     version 0.1.0
@@ -395,7 +395,7 @@ plugin 8cBzPrOv12 2026-12-28T00:00:00Z {
         r#"NOM 1.0.0
 
 plugin 8cBzPrOv13 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id core-cbz-fail
     name "Comic fail"
     version 0.1.0

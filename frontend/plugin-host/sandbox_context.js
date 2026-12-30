@@ -57,6 +57,7 @@
  *   windowObject: any,
  *   windowOpenEntityHandlers: Array<Function>,
  *   windowOpenLinkHandlers?: Array<Function>,
+ *   windowOpenSystemFileHandlers?: Array<Function>,
  *   windowOpenVaultFileHandlers: Array<Function>,
  * }} runtimeDeps Bound sandbox bootstrap state, RPC sender, and UI factory modules.
  */
@@ -85,6 +86,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         windowObject,
         windowOpenEntityHandlers,
         windowOpenLinkHandlers = [],
+        windowOpenSystemFileHandlers = [],
         windowOpenVaultFileHandlers,
     } = runtimeDeps;
 
@@ -321,11 +323,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             return sendRpcRequest("state.load", {});
         },
         markDirty: () => {
-            if (
-                runtime.disposed ||
-                !runtime.activeRestoreWorkspaceState ||
-                stateProviders.length === 0
-            ) {
+            if (runtime.disposed || !runtime.activeRestoreWorkspaceState) {
+                return;
+            }
+            runtime.activeWindowController?.markStateDirty?.();
+            if (stateProviders.length === 0) {
                 return;
             }
             runtime.stateDirty = true;
@@ -644,6 +646,16 @@ export function createSandboxPluginContext(runtimeDeps) {
         }
         if (typeof spec.icon === "string" && spec.icon.trim().length > 0) {
             payload.icon = spec.icon.trim();
+        }
+        if (spec.routing === "focused_window" || spec.routing === "spawn_or_focus") {
+            payload.routing = spec.routing;
+        }
+        if (typeof spec.windowTypeId === "string" && spec.windowTypeId.trim().length > 0) {
+            const trimmedWindowTypeId = spec.windowTypeId.trim();
+            payload.windowTypeId =
+                trimmedWindowTypeId.length > 128
+                    ? trimmedWindowTypeId.slice(0, 128)
+                    : trimmedWindowTypeId;
         }
         if (Array.isArray(spec.contexts)) {
             const contexts = [];
@@ -994,6 +1006,95 @@ export function createSandboxPluginContext(runtimeDeps) {
         getVaultSnapshot: () => sendRpcRequest("shell.getVaultSnapshot", {}),
         isContextMenuOpen: () => Boolean(runtime.activeHostContextMenuOpen),
         isModalOpen: () => Boolean(runtime.activeHostModalOpen || isAnyLocalModalOpen()),
+        mountWindowSlot: (slotId, mountOrOptions) => {
+            if (typeof slotId !== "string" || slotId.trim().length === 0) {
+                return () => {};
+            }
+            const trimmedSlotId = slotId.trim();
+            if (!matchesSlot("window", trimmedSlotId)) {
+                return () => {};
+            }
+            const options =
+                typeof mountOrOptions === "function"
+                    ? { mount: mountOrOptions }
+                    : mountOrOptions &&
+                        typeof mountOrOptions === "object" &&
+                        !Array.isArray(mountOrOptions)
+                      ? mountOrOptions
+                      : null;
+            if (options === null || typeof options.mount !== "function") {
+                return () => {};
+            }
+            if (runtime.activeWindowController === null && rootElement) {
+                runtime.activeWindowController = createWindowController(
+                    rootElement,
+                    initPayload.initialDrawerState ?? null
+                );
+            }
+            const openEntityHandler =
+                typeof options.onOpenEntity === "function" ? options.onOpenEntity : null;
+            if (openEntityHandler !== null) {
+                windowOpenEntityHandlers.push(openEntityHandler);
+            }
+            const openLinkHandler =
+                typeof options.onOpenLink === "function" ? options.onOpenLink : null;
+            if (openLinkHandler !== null) {
+                windowOpenLinkHandlers.push(openLinkHandler);
+            }
+            const openSystemFileHandler =
+                typeof options.onOpenSystemFile === "function" ? options.onOpenSystemFile : null;
+            if (openSystemFileHandler !== null) {
+                windowOpenSystemFileHandlers.push(openSystemFileHandler);
+            }
+            const openVaultFileHandler =
+                typeof options.onOpenVaultFile === "function" ? options.onOpenVaultFile : null;
+            if (openVaultFileHandler !== null) {
+                windowOpenVaultFileHandlers.push(openVaultFileHandler);
+            }
+            const controller = runtime.activeWindowController;
+            const windowContext = Object.freeze({
+                container: controller?.surface ?? rootElement,
+                launchParams: initPayload.launchParams ?? null,
+                restoredState: initPayload.restoredState ?? null,
+                signal: lifecycleSignal,
+                windowId: runtime.activeWindowId,
+                windowShell: controller?.windowShellApi ?? null,
+                workspaceId: runtime.activeWorkspaceId,
+            });
+            const disposeMount = runSurfaceMount(options.mount, windowContext);
+            let removed = false;
+            return () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                if (openEntityHandler !== null) {
+                    const idx = windowOpenEntityHandlers.indexOf(openEntityHandler);
+                    if (idx >= 0) {
+                        windowOpenEntityHandlers.splice(idx, 1);
+                    }
+                }
+                if (openLinkHandler !== null) {
+                    const idx = windowOpenLinkHandlers.indexOf(openLinkHandler);
+                    if (idx >= 0) {
+                        windowOpenLinkHandlers.splice(idx, 1);
+                    }
+                }
+                if (openSystemFileHandler !== null) {
+                    const idx = windowOpenSystemFileHandlers.indexOf(openSystemFileHandler);
+                    if (idx >= 0) {
+                        windowOpenSystemFileHandlers.splice(idx, 1);
+                    }
+                }
+                if (openVaultFileHandler !== null) {
+                    const idx = windowOpenVaultFileHandlers.indexOf(openVaultFileHandler);
+                    if (idx >= 0) {
+                        windowOpenVaultFileHandlers.splice(idx, 1);
+                    }
+                }
+                disposeMount();
+            };
+        },
         notify: (message, tone = "info") => sendRpcRequest("shell.notify", { message, tone }),
         on: onLocal,
         openContextMenu: (spec) => {
@@ -1154,69 +1255,6 @@ export function createSandboxPluginContext(runtimeDeps) {
         },
         registerTopBarStatusItem: (spec) =>
             matchesSlot("top_bar", spec?.id) ? runSurfaceMount(spec?.mount, rootElement) : () => {},
-        registerWindowType: (spec) => {
-            if (!matchesSlot("window", spec?.id)) {
-                return () => {};
-            }
-            if (runtime.activeWindowController === null && rootElement) {
-                runtime.activeWindowController = createWindowController(
-                    rootElement,
-                    initPayload.initialDrawerState ?? null
-                );
-            }
-            const openEntityHandler =
-                typeof spec?.onOpenEntity === "function" ? spec.onOpenEntity : null;
-            if (openEntityHandler !== null) {
-                windowOpenEntityHandlers.push(openEntityHandler);
-            }
-            const openLinkHandler =
-                typeof spec?.onOpenLink === "function" ? spec.onOpenLink : null;
-            if (openLinkHandler !== null) {
-                windowOpenLinkHandlers.push(openLinkHandler);
-            }
-            const openVaultFileHandler =
-                typeof spec?.onOpenVaultFile === "function" ? spec.onOpenVaultFile : null;
-            if (openVaultFileHandler !== null) {
-                windowOpenVaultFileHandlers.push(openVaultFileHandler);
-            }
-            const controller = runtime.activeWindowController;
-            const windowContext = Object.freeze({
-                container: controller?.surface ?? rootElement,
-                launchParams: initPayload.launchParams ?? null,
-                restoredState: initPayload.restoredState ?? null,
-                signal: lifecycleSignal,
-                windowId: runtime.activeWindowId,
-                windowShell: controller?.windowShellApi ?? null,
-                workspaceId: runtime.activeWorkspaceId,
-            });
-            const disposeMount = runSurfaceMount(spec?.mount, windowContext);
-            let removed = false;
-            return () => {
-                if (removed) {
-                    return;
-                }
-                removed = true;
-                if (openEntityHandler !== null) {
-                    const idx = windowOpenEntityHandlers.indexOf(openEntityHandler);
-                    if (idx >= 0) {
-                        windowOpenEntityHandlers.splice(idx, 1);
-                    }
-                }
-                if (openLinkHandler !== null) {
-                    const idx = windowOpenLinkHandlers.indexOf(openLinkHandler);
-                    if (idx >= 0) {
-                        windowOpenLinkHandlers.splice(idx, 1);
-                    }
-                }
-                if (openVaultFileHandler !== null) {
-                    const idx = windowOpenVaultFileHandlers.indexOf(openVaultFileHandler);
-                    if (idx >= 0) {
-                        windowOpenVaultFileHandlers.splice(idx, 1);
-                    }
-                }
-                disposeMount();
-            };
-        },
         showConfirm: (spec) => {
             /** @type {Record<string, unknown>} */
             const projected = {};

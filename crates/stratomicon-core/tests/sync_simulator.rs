@@ -1575,7 +1575,7 @@ mod tests {
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 7dIaGrAm10 2026-12-09T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id diagram-opt\n",
                 "    name \"Optional diagrams\"\n",
                 "    version 0.1.0\n",
@@ -2451,7 +2451,7 @@ deleted {
 NOM 1.0.0
 
 plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id tdf-sync
     name \"TDF sync\"
     version 1.0.0
@@ -4278,7 +4278,7 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
 NOM 1.0.0
 
 plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id ignore-bin
     name \"Ignore bin\"
     version 1.0.0

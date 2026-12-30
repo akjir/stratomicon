@@ -94,46 +94,43 @@ test("sandbox bootstrap achieves Core parity for context.ui, DOM security, overl
             "ext-parity": {
                 activate(ctx) {
                     capturedContext = ctx;
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount({ windowShell }) {
-                            capturedWindowShell = windowShell;
-                            // Prototype-pollution side keys must be ignored safely without throwing.
-                            windowShell.registerDrawerView("constructor", {
-                                id: "evil",
-                                mount() {},
-                                title: "Evil",
-                            });
-                            windowShell.setDrawerOpen("toString", true);
-                            windowShell.registerDrawerView("left", {
-                                id: "z-view",
-                                mount(el) {
-                                    el.textContent = "Z";
-                                },
-                                onActivate: () => activatedDrawerIds.push("z-view"),
-                                order: 20,
-                                title: "Z View",
-                            });
-                            windowShell.registerDrawerView("left", {
-                                default: true,
-                                id: "b-default",
-                                mount(el) {
-                                    el.textContent = "B";
-                                },
-                                onActivate: () => activatedDrawerIds.push("b-default"),
-                                order: 30,
-                                title: "B Default",
-                            });
-                            windowShell.registerDrawerView("left", {
-                                id: "a-first",
-                                mount(el) {
-                                    el.textContent = "A";
-                                },
-                                onActivate: () => activatedDrawerIds.push("a-first"),
-                                order: 10,
-                                title: "A First",
-                            });
-                        },
+                    ctx.shell.mountWindowSlot("main", ({ windowShell }) => {
+                        capturedWindowShell = windowShell;
+                        // Prototype-pollution side keys must be ignored safely without throwing.
+                        windowShell.registerDrawerView("constructor", {
+                            id: "evil",
+                            mount() {},
+                            title: "Evil",
+                        });
+                        windowShell.setDrawerOpen("toString", true);
+                        windowShell.registerDrawerView("left", {
+                            id: "z-view",
+                            mount(el) {
+                                el.textContent = "Z";
+                            },
+                            onActivate: () => activatedDrawerIds.push("z-view"),
+                            order: 20,
+                            title: "Z View",
+                        });
+                        windowShell.registerDrawerView("left", {
+                            default: true,
+                            id: "b-default",
+                            mount(el) {
+                                el.textContent = "B";
+                            },
+                            onActivate: () => activatedDrawerIds.push("b-default"),
+                            order: 30,
+                            title: "B Default",
+                        });
+                        windowShell.registerDrawerView("left", {
+                            id: "a-first",
+                            mount(el) {
+                                el.textContent = "A";
+                            },
+                            onActivate: () => activatedDrawerIds.push("a-first"),
+                            order: 10,
+                            title: "A First",
+                        });
                     });
                     ctx.state.registerProvider({
                         autoRestore: false,
@@ -791,8 +788,8 @@ test("sandbox host never leaks globalThis.fetch, closes port2 on fatal crash, un
                 registeredSettingsMount = spec.mount;
                 return () => {};
             },
+            mountWindowSlot: () => () => {},
             registerTopBarStatusItem: () => () => {},
-            registerWindowType: () => () => {},
             spawnWindow: () => null,
         }),
         graceDisposers,
@@ -988,12 +985,7 @@ test("sandbox iframe updates vaultEpoch on initial vault:opened, routes state th
             "ext-state": {
                 activate(ctx) {
                     capturedCtx = ctx;
-                    ctx.shell.registerWindowType({
-                        id: "main",
-                        mount() {
-                            return () => {};
-                        },
-                    });
+                    ctx.shell.mountWindowSlot("main", () => () => {});
                     return { dispose() {} };
                 },
             },
@@ -1018,11 +1010,12 @@ test("sandbox iframe updates vaultEpoch on initial vault:opened, routes state th
             isModalOpen: () => false,
             registerRibbonAction: () => () => {},
             registerSettingsSection: () => () => {},
-            registerTopBarStatusItem: () => () => {},
-            registerWindowType: (spec) => {
-                registeredWindowMount = spec.mount;
+            mountWindowSlot: (_slotId, mountOrOptions) => {
+                registeredWindowMount =
+                    typeof mountOrOptions === "function" ? mountOrOptions : mountOrOptions.mount;
                 return () => {};
             },
+            registerTopBarStatusItem: () => () => {},
             spawnWindow: () => null,
         }),
         disposers,
@@ -1361,8 +1354,7 @@ test("sandbox parity: onBeforeClose, onExternalFileDrop, declarative setHeaderAc
                     ctx.shell.on("custom:ping", (payload) => {
                         observed.customEvents.push({ payload, slot: ctx.pluginId });
                     });
-                    ctx.shell.registerWindowType({
-                        id: "ext-parity:main",
+                    ctx.shell.mountWindowSlot("ext-parity:main", {
                         mount(windowContext) {
                             capturedWindowCtx = { ctx, windowContext };
                             const ws = windowContext.windowShell;
@@ -1548,12 +1540,15 @@ test("sandbox parity: onBeforeClose, onExternalFileDrop, declarative setHeaderAc
             getVaultSnapshot: () => ({ fileCount: 4, vaultName: "Demo", vaultPath: "/demo" }),
             openEntity: () => true,
             openVaultFile: () => true,
-            registerSettingsSection(spec) {
-                registeredSettingsSection = spec;
+            mountWindowSlot(_slotId, mountOrOptions) {
+                registeredWindowType =
+                    typeof mountOrOptions === "function"
+                        ? { mount: mountOrOptions }
+                        : mountOrOptions;
                 return () => {};
             },
-            registerWindowType(spec) {
-                registeredWindowType = spec;
+            registerSettingsSection(spec) {
+                registeredSettingsSection = spec;
                 return () => {};
             },
         }),

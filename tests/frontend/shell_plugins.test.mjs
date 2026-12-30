@@ -28,53 +28,46 @@ test("per-window drawers and headers stay strictly isolated per tiled window wit
 
     pluginModules.set("mock-plugin://plugin-a/ui/a.js", {
         activate(context) {
-            const dispose = context.shell.registerWindowType({
-                default: true,
-                id: "plugin-a:win-a",
-                mount({ container, windowId, windowShell }) {
-                    windowShells.set(windowId, windowShell);
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Window A surface";
-                    container.replaceChildren(node);
-                    const disposers = [
-                        windowShell.registerDrawerView("left", {
-                            icon: "folder",
-                            id: "a-files",
-                            mount(drawerContainer) {
-                                const el = drawerContainer.ownerDocument.createElement("div");
-                                el.textContent = "Plugin A files";
-                                drawerContainer.replaceChildren(el);
-                            },
-                            title: "A files",
-                        }),
-                        windowShell.registerDrawerView("left", {
-                            icon: "search",
-                            id: "a-search",
-                            mount(drawerContainer) {
-                                const el = drawerContainer.ownerDocument.createElement("div");
-                                el.textContent = "Plugin A search";
-                                drawerContainer.replaceChildren(el);
-                            },
-                            title: "A search",
-                        }),
-                        windowShell.registerDrawerView("right", {
-                            icon: "outline",
-                            id: "a-outline",
-                            mount(drawerContainer) {
-                                const el = drawerContainer.ownerDocument.createElement("div");
-                                el.textContent = "Plugin A outline";
-                                drawerContainer.replaceChildren(el);
-                            },
-                            title: "A outline",
-                        }),
-                    ];
-                    windowShell.setDrawerOpen("left", true);
-                    windowShell.setHeaderBadge("Badge A", "info");
-                    return () => disposers.forEach((fn) => fn());
-                },
-                order: 10,
-                title: "Plugin A",
-                windowMode: "multi",
+            const dispose = context.shell.mountWindowSlot("win-a", ({ container, windowId, windowShell }) => {
+                windowShells.set(windowId, windowShell);
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Window A surface";
+                container.replaceChildren(node);
+                const disposers = [
+                    windowShell.registerDrawerView("left", {
+                        icon: "folder",
+                        id: "a-files",
+                        mount(drawerContainer) {
+                            const el = drawerContainer.ownerDocument.createElement("div");
+                            el.textContent = "Plugin A files";
+                            drawerContainer.replaceChildren(el);
+                        },
+                        title: "A files",
+                    }),
+                    windowShell.registerDrawerView("left", {
+                        icon: "search",
+                        id: "a-search",
+                        mount(drawerContainer) {
+                            const el = drawerContainer.ownerDocument.createElement("div");
+                            el.textContent = "Plugin A search";
+                            drawerContainer.replaceChildren(el);
+                        },
+                        title: "A search",
+                    }),
+                    windowShell.registerDrawerView("right", {
+                        icon: "outline",
+                        id: "a-outline",
+                        mount(drawerContainer) {
+                            const el = drawerContainer.ownerDocument.createElement("div");
+                            el.textContent = "Plugin A outline";
+                            drawerContainer.replaceChildren(el);
+                        },
+                        title: "A outline",
+                    }),
+                ];
+                windowShell.setDrawerOpen("left", true);
+                windowShell.setHeaderBadge("Badge A", "info");
+                return () => disposers.forEach((fn) => fn());
             });
             return { dispose };
         },
@@ -82,30 +75,24 @@ test("per-window drawers and headers stay strictly isolated per tiled window wit
 
     pluginModules.set("mock-plugin://plugin-b/ui/b.js", {
         activate(context) {
-            const dispose = context.shell.registerWindowType({
-                id: "plugin-b:win-b",
-                mount({ container, windowId, windowShell }) {
-                    windowShells.set(windowId, windowShell);
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Window B surface";
-                    container.replaceChildren(node);
-                    const d = windowShell.registerDrawerView("left", {
-                        icon: "folder",
-                        id: "b-filters",
-                        mount(drawerContainer) {
-                            const el = drawerContainer.ownerDocument.createElement("div");
-                            el.textContent = "Plugin B filters";
-                            drawerContainer.replaceChildren(el);
-                        },
-                        title: "B filters",
-                    });
-                    windowShell.setDrawerOpen("left", true);
-                    windowShell.setHeaderBadge("Badge B", "success");
-                    return d;
-                },
-                order: 20,
-                title: "Plugin B",
-                windowMode: "multi",
+            const dispose = context.shell.mountWindowSlot("win-b", ({ container, windowId, windowShell }) => {
+                windowShells.set(windowId, windowShell);
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Window B surface";
+                container.replaceChildren(node);
+                const d = windowShell.registerDrawerView("left", {
+                    icon: "folder",
+                    id: "b-filters",
+                    mount(drawerContainer) {
+                        const el = drawerContainer.ownerDocument.createElement("div");
+                        el.textContent = "Plugin B filters";
+                        drawerContainer.replaceChildren(el);
+                    },
+                    title: "B filters",
+                });
+                windowShell.setDrawerOpen("left", true);
+                windowShell.setHeaderBadge("Badge B", "success");
+                return d;
             });
             return { dispose };
         },
@@ -113,17 +100,11 @@ test("per-window drawers and headers stay strictly isolated per tiled window wit
 
     pluginModules.set("mock-plugin://plugin-c/ui/c.js", {
         activate(context) {
-            const dispose = context.shell.registerWindowType({
-                id: "plugin-c:win-c",
-                mount({ container, windowId, windowShell }) {
-                    windowShells.set(windowId, windowShell);
-                    const node = container.ownerDocument.createElement("div");
-                    node.textContent = "Window C minimal surface";
-                    container.replaceChildren(node);
-                },
-                order: 30,
-                title: "Plugin C",
-                windowMode: "multi",
+            const dispose = context.shell.mountWindowSlot("win-c", ({ container, windowId, windowShell }) => {
+                windowShells.set(windowId, windowShell);
+                const node = container.ownerDocument.createElement("div");
+                node.textContent = "Window C minimal surface";
+                container.replaceChildren(node);
             });
             return { dispose };
         },
@@ -451,7 +432,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
     }
 });
 
-test("plugins add and remove per-window drawers and header chrome dynamically without explicit uiSlots", async () => {
+test("plugins add and remove per-window drawers and header chrome dynamically on manifest window slots", async () => {
     const doc = createMockDocumentFromIndexHtml();
     let activeWindowShell = null;
     let disposeDynamicLeft = null;
@@ -461,17 +442,11 @@ test("plugins add and remove per-window drawers and header chrome dynamically wi
             "mock-plugin://implicit-plugin/ui/implicit.js",
             {
                 activate(context) {
-                    const disposeWindow = context.shell.registerWindowType({
-                        default: true,
-                        id: "implicit-plugin:stage",
-                        mount({ container, windowShell }) {
-                            activeWindowShell = windowShell;
-                            const node = container.ownerDocument.createElement("div");
-                            node.textContent = "Implicit plugin stage";
-                            container.replaceChildren(node);
-                        },
-                        title: "Implicit tool",
-                        windowMode: "multi",
+                    const disposeWindow = context.shell.mountWindowSlot("stage", ({ container, windowShell }) => {
+                        activeWindowShell = windowShell;
+                        const node = container.ownerDocument.createElement("div");
+                        node.textContent = "Implicit plugin stage";
+                        container.replaceChildren(node);
                     });
                     return {
                         dispose() {
@@ -496,7 +471,16 @@ test("plugins add and remove per-window drawers and header chrome dynamically wi
                     riskLevel: "medium",
                     status: "active",
                     ui: { entry: "ui/implicit.js", styles: null, tagName: null },
-                    uiSlots: [],
+                    uiSlots: [
+                        {
+                            default: true,
+                            id: "stage",
+                            placement: "top",
+                            region: "window",
+                            title: "Implicit tool",
+                            windowMode: "multi",
+                        },
+                    ],
                 },
             ];
         },

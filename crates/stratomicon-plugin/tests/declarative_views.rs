@@ -238,7 +238,7 @@ view 7vIwBrd001 2026-12-23T00:00:00Z {
     const DECLARATIVE_PLUGIN_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 7pLgTsk001 2026-12-23T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id acme-tasks
     name "Acme tasks"
     version 1.0.0

@@ -15,6 +15,8 @@
  *   createWindowTransferController?: (deps: Record<string, any>) => any,
  *   documentObject: any,
  *   getDimensions: () => { height: number, width: number },
+ *   getRestoreWorkspaceState?: () => boolean,
+ *   getVaultEpoch?: () => number,
  *   initialDrawerState?: Record<string, any> | null,
  *   lifecycleSignal: AbortSignal,
  *   mountedCleanups: Array<() => void>,
@@ -22,6 +24,7 @@
  *   reportPluginError: (rawError: unknown, fatal: boolean) => void,
  *   rootElement: any,
  *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
+ *   stateSaveDebounceMs?: number,
  *   windowObject?: any,
  * }} runtimeDeps Bound sandbox DOM, dimension reader, RPC sender, and cleanup bucket.
  */
@@ -30,6 +33,8 @@ export function createSandboxWindowController(runtimeDeps) {
         createWindowTransferController = null,
         documentObject,
         getDimensions,
+        getRestoreWorkspaceState = () => true,
+        getVaultEpoch = () => 0,
         initialDrawerState = null,
         lifecycleSignal,
         mountedCleanups,
@@ -37,6 +42,7 @@ export function createSandboxWindowController(runtimeDeps) {
         reportPluginError,
         rootElement,
         sendRpcRequest,
+        stateSaveDebounceMs = 150,
         windowObject = null,
     } = runtimeDeps;
 
@@ -101,6 +107,10 @@ export function createSandboxWindowController(runtimeDeps) {
     const externalFileDropHandlers = new Set();
     const captureCloseStateHandlers = new Set();
     const headerActionHandlers = new Map();
+    const windowStateProviders = [];
+    let windowStateDirty = false;
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let windowStateSaveTimerId = null;
     const initial =
         initialDrawerState && typeof initialDrawerState === "object" ? initialDrawerState : {};
     const drawerState = {
@@ -813,6 +823,139 @@ export function createSandboxWindowController(runtimeDeps) {
               })
             : null;
 
+    const clearWindowStateSaveTimer = () => {
+        if (windowStateSaveTimerId !== null) {
+            clearTimeout(windowStateSaveTimerId);
+            windowStateSaveTimerId = null;
+        }
+    };
+
+    const flushWindowStateProviders = (flushOptions = {}) => {
+        const shouldCapture = Boolean(flushOptions?.captureAll) || windowStateDirty || windowStateSaveTimerId !== null;
+        clearWindowStateSaveTimer();
+        windowStateDirty = false;
+        if (
+            isDisposed() ||
+            !getRestoreWorkspaceState() ||
+            !shouldCapture ||
+            windowStateProviders.length === 0
+        ) {
+            return Promise.resolve();
+        }
+        const epochAtCapture = getVaultEpoch();
+        /** @type {Array<Promise<unknown>>} */
+        const pendingSaves = [];
+        for (const provider of [...windowStateProviders]) {
+            try {
+                const data = provider.capture();
+                if (data !== undefined) {
+                    const version =
+                        Number.isSafeInteger(provider.version) && provider.version >= 1
+                            ? provider.version
+                            : 1;
+                    pendingSaves.push(
+                        sendRpcRequest("windowShell.state.save", {
+                            data,
+                            expectedVaultEpoch: epochAtCapture,
+                            version,
+                        }).catch(() => {})
+                    );
+                }
+            } catch (error) {
+                reportPluginError(error, false);
+            }
+        }
+        return pendingSaves.length > 0
+            ? Promise.allSettled(pendingSaves).then(() => undefined)
+            : Promise.resolve();
+    };
+
+    const scheduleWindowStateSave = () => {
+        if (isDisposed() || !getRestoreWorkspaceState() || windowStateProviders.length === 0) {
+            return;
+        }
+        windowStateDirty = true;
+        clearWindowStateSaveTimer();
+        const delayMs =
+            typeof stateSaveDebounceMs === "number" &&
+            Number.isFinite(stateSaveDebounceMs) &&
+            stateSaveDebounceMs >= 0
+                ? stateSaveDebounceMs
+                : 150;
+        const timerId = setTimeout(() => {
+            windowStateSaveTimerId = null;
+            flushWindowStateProviders({ captureAll: true });
+        }, delayMs);
+        /** @type {any} */ (timerId)?.unref?.();
+        windowStateSaveTimerId = timerId;
+    };
+
+    const resetWindowStateProviders = () => {
+        clearWindowStateSaveTimer();
+        windowStateDirty = false;
+        for (const provider of [...windowStateProviders]) {
+            if (typeof provider.resetToDefault === "function") {
+                try {
+                    provider.resetToDefault();
+                } catch (error) {
+                    reportPluginError(error, false);
+                }
+            }
+        }
+    };
+
+    const restoreSingleWindowStateProvider = async (provider) => {
+        if (isDisposed() || !getRestoreWorkspaceState() || !windowStateProviders.includes(provider)) {
+            return false;
+        }
+        const entry = await sendRpcRequest("windowShell.state.load", {});
+        if (
+            isDisposed() ||
+            !getRestoreWorkspaceState() ||
+            !windowStateProviders.includes(provider) ||
+            !entry ||
+            typeof entry !== "object" ||
+            !("data" in entry)
+        ) {
+            return false;
+        }
+        try {
+            const outcome = await provider.restore({
+                data: entry.data,
+                version: entry.version ?? 1,
+            });
+            if (outcome === false && !isDisposed() && windowStateProviders.includes(provider)) {
+                if (typeof provider.resetToDefault === "function") {
+                    try {
+                        await provider.resetToDefault();
+                    } catch (resetError) {
+                        reportPluginError(resetError, false);
+                    }
+                }
+                void sendRpcRequest("windowShell.state.clear", {
+                    expectedVaultEpoch: getVaultEpoch(),
+                }).catch(() => {});
+                return false;
+            }
+            return true;
+        } catch (error) {
+            reportPluginError(error, false);
+            if (!isDisposed() && windowStateProviders.includes(provider)) {
+                if (typeof provider.resetToDefault === "function") {
+                    try {
+                        await provider.resetToDefault();
+                    } catch (resetError) {
+                        reportPluginError(resetError, false);
+                    }
+                }
+                void sendRpcRequest("windowShell.state.clear", {
+                    expectedVaultEpoch: getVaultEpoch(),
+                }).catch(() => {});
+            }
+            return false;
+        }
+    };
+
     const windowShellApi = Object.freeze({
         activateDrawerView(side, viewId) {
             if (isDisposed() || !isValidSide(side)) {
@@ -969,6 +1112,52 @@ export function createSandboxWindowController(runtimeDeps) {
         registerDropTarget(spec) {
             return transferController ? transferController.registerDropTarget(spec) : () => {};
         },
+        registerStateProvider(provider) {
+            const makeNoopHandle = () => {
+                const noop = () => {};
+                /** @type {any} */ (noop).dispose = noop;
+                /** @type {any} */ (noop).markDirty = () => {};
+                return noop;
+            };
+            if (isDisposed()) {
+                return makeNoopHandle();
+            }
+            if (
+                !provider ||
+                typeof provider.capture !== "function" ||
+                typeof provider.restore !== "function"
+            ) {
+                throw new Error(
+                    "windowShell.registerStateProvider requires capture() and restore() functions."
+                );
+            }
+            windowStateProviders.push(provider);
+            if (provider.autoRestore !== false && getRestoreWorkspaceState()) {
+                void restoreSingleWindowStateProvider(provider).catch(() => {});
+            }
+            let removed = false;
+            const dispose = () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                const index = windowStateProviders.indexOf(provider);
+                if (index >= 0) {
+                    windowStateProviders.splice(index, 1);
+                }
+                if (windowStateProviders.length === 0) {
+                    clearWindowStateSaveTimer();
+                    windowStateDirty = false;
+                }
+            };
+            /** @type {any} */ (dispose).dispose = dispose;
+            /** @type {any} */ (dispose).markDirty = () => {
+                if (!removed && !isDisposed()) {
+                    scheduleWindowStateSave();
+                }
+            };
+            return dispose;
+        },
         setDirty: (dirty) => {
             const normalized = Boolean(dirty);
             return enqueueDedupedHeaderRpc(
@@ -1060,6 +1249,9 @@ export function createSandboxWindowController(runtimeDeps) {
 
     mountedCleanups.push(() => {
         disposed = true;
+        clearWindowStateSaveTimer();
+        windowStateDirty = false;
+        windowStateProviders.length = 0;
         for (const entry of pendingHeaderCoalesce.values()) {
             for (const waiter of entry.waiters) {
                 waiter.resolve(false);
@@ -1134,6 +1326,7 @@ export function createSandboxWindowController(runtimeDeps) {
             }
             return true;
         },
+        clearStateSaveTimer: clearWindowStateSaveTimer,
         deliverExternalFileDrop(payload) {
             for (const handler of [...externalFileDropHandlers]) {
                 try {
@@ -1143,6 +1336,10 @@ export function createSandboxWindowController(runtimeDeps) {
                 }
             }
         },
+        flushStateProviders: flushWindowStateProviders,
+        hasDirtyState: () => windowStateDirty || windowStateSaveTimerId !== null,
+        markStateDirty: scheduleWindowStateSave,
+        resetStateProviders: resetWindowStateProviders,
         async handleClipboardTargetInvoke(message) {
             const operation = String(message?.operation ?? "");
             const args = message?.args && typeof message.args === "object" ? message.args : {};

@@ -130,21 +130,11 @@ export function registerAppLogSlots(options) {
     }
 
     slotDisposers.push(
-        shell.registerWindowType({
+        shell.mountWindowSlot(windowTypeId, {
             canRestore: options.isLoggingEnabled,
-            default: false,
-            description: "Live diagnostic console for core subsystems and plugins.",
-            icon: "logs",
-            id: windowTypeId,
-            minHeight: 240,
-            minWidth: 360,
             mobileLabel: "Logs",
             mount: trackedWindowMount.mount,
-            order: 90,
-            placement: "bottom",
             ribbonVisible: options.isLoggingEnabled,
-            title: "Diagnostic logs",
-            windowMode: "single",
         })
     );
 

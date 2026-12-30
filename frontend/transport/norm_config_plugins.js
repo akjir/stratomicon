@@ -414,6 +414,10 @@ function normalizeUiSlotSpec(rawSlot) {
             ? slot.capabilities.filter((entry) => typeof entry === "string")
             : [],
         default: Boolean(slot.default),
+        entry:
+            typeof slot.entry === "string" && slot.entry.trim().length > 0
+                ? slot.entry.trim()
+                : null,
         icon: typeof slot.icon === "string" && slot.icon.length > 0 ? slot.icon : null,
         id: slot.id,
         minHeight:
@@ -427,6 +431,10 @@ function normalizeUiSlotSpec(rawSlot) {
         order: typeof slot.order === "number" && Number.isFinite(slot.order) ? slot.order : 100,
         placement,
         region: slot.region,
+        styles:
+            typeof slot.styles === "string" && slot.styles.trim().length > 0
+                ? slot.styles.trim()
+                : null,
         tagName: typeof slot.tagName === "string" && slot.tagName.length > 0 ? slot.tagName : null,
         title: typeof slot.title === "string" && slot.title.length > 0 ? slot.title : slot.id,
         windowMode,

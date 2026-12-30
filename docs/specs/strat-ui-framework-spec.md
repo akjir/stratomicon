@@ -1,6 +1,6 @@
 # Stratomicon UI Framework and App Shell Specification
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -119,11 +119,11 @@ All plugins (Core and External) interact strictly through frozen capability abst
 
 | Method | Guard / Scope | Behavior |
 | :--- | :--- | :--- |
-| `registerWindowType(spec)` | Declared `region window` slot (or host declarative view) | Registers a spawnable Tile Window Type (`id`, `title`, `icon`, `windowMode: "single" \| "multi"`, `placement: "top" \| "bottom" \| "none"`, `capabilities`, `minWidth`, `minHeight`, `default`, `order`, `ribbonVisible`, `canRestore`, `findWindowForVaultFile`, `onOpenEntity`, `onOpenLink`, `onOpenVaultFile`, `mount(windowContext)`). |
+| `mountWindowSlot(slotId, mountOrOptions)` | Declared `region window` slot in `plugin.nom` | Registers a spawnable Tile Window slot directly from its `plugin.nom` metadata (`title`, `icon`, `windowMode`, `placement`, `capabilities`, `minWidth`, `minHeight`, `order`, `default`) with `mount(windowContext)` and optional lifecycle/routing hooks (`canRestore`, `findWindowForVaultFile`, `mobileLabel`, `ribbonVisible`, `onOpenEntity`, `onOpenLink`, `onOpenSystemFile`, `onOpenVaultFile`). |
 | `registerTopBarStatusItem(spec)` | Declared `region top_bar` slot | Mounts a compact status/sync/conflict pill in the Top Bar right cluster (`id`, `title`, `order`, `mount(container)`). |
 | `registerRibbonAction(spec)` | Declared `region ribbon_action` slot | Registers a standalone Ribbon utility button (`placement: "bottom"` Core-only). |
 | `registerSettingsSection(spec)` | Declared `region settings` slot | Registers a custom section panel inside the Settings modal. |
-| `registerAction(spec)` / `registerCommand(spec)` | Active plugin (zero extra manifest permissions) | Registers a global Command Palette command (`contexts: ["global"]`, default) or typed contextual action (`contexts`, `shortLabel`, `danger`, `menuGroup`, `menuOrder`, declarative `whenContext`, Core-only `when`/`isDisabled`/`isChecked`/`resolveLabel`). External IDs auto-prefix with `<plugin_id>:`, share `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32`, receive permission-filtered context snapshots over host-only `"shell:command-run"`, and auto-revoke on unload. |
+| `registerAction(spec)` / `registerCommand(spec)` | Active plugin (zero extra manifest permissions) | Registers a global Command Palette command (`contexts: ["global"]`, default) or typed contextual action (`contexts`, `shortLabel`, `danger`, `menuGroup`, `menuOrder`, `routing: "focused_window" \| "spawn_or_focus"`, optional `windowTypeId`, declarative `whenContext`, Core-only `when`/`isDisabled`/`isChecked`/`resolveLabel`). External registrations are plugin-scoped and idempotent across sibling iframes (auto-prefixed with `<plugin_id>:`, sharing `MAX_COMMANDS_PER_EXTERNAL_PLUGIN = 32`), route deterministically to focused or newly spawned windows over host-only `"shell:command-run"`, and auto-revoke on unload. |
 | `listActions(filter?)` | Active plugin (Core sees all; External filtered to own + built-in) | Returns immutable snapshots of registered global and contextual actions (`id`, `title`, `shortLabel`, `contexts`, `category`, `icon`, `danger`, `pluginId`). |
 | `spawnWindow(typeId, options?)` | Own window types for External; any registered type for Core | Spawns a window (or focuses the sole instance when `windowMode === "single"`), with optional `{ workspaceId, split, launchParams, focus, title, icon }`. |
 | `focusWindow(windowId)` / `closeWindow(windowId)` | Own windows for External; any for Core | Focuses (switching workspace if needed) or closes a window (honoring `onBeforeClose` and capturing close-restore state via `onCaptureCloseState`). |
@@ -151,7 +151,8 @@ Passed into `mount(windowContext)` alongside `{ container, launchParams, signal,
 - `getMetrics()` -> `{ width, height, sizeClass, drawerMode }`
 - `focus()`, `close()`
 - `onBeforeClose(async () => boolean)` -> disposer, `onCaptureCloseState(() => unknown)` -> disposer, `onExternalFileDrop(handler)` -> disposer
-- `startDrag(pointerEvent, spec)` -> `Promise<WindowTransferResult>` (initiates a host-brokered cross-window typed drag session with optional `Ctrl` copy mode), `registerDropTarget({ accepts, onDragOver, onDrop, onDragLeave? })` -> disposer (explicit opt-in drop target, capped at `MAX_DROP_TARGETS_PER_WINDOW = 8`)
+- `registerStateProvider({ version, capture, restore, resetToDefault? })` -> disposer (host-aggregated per-`windowId` disposable session state pruned on user window close, preserved across vault switch/shutdown, and isolated from `settings`/`top_bar` surfaces)
+- `startDrag(pointerEvent, spec)` -> `Promise<WindowTransferResult>` (initiates a host-brokered cross-window typed drag session with optional `Ctrl` copy mode), `registerDropTarget({ accepts, onDragOver, onDrop, onDragLeave? })` -> disposer (explicit opt-in drop target, capped at `MAX_DROP_TARGETS_PER_WINDOW = 8`), `registerClipboardTarget(spec)` -> disposer
 
 For sandboxed External JS UI plugins (`STRAT-PLUGIN-022`, `STRAT-PLUGIN-024`), `plugin-host/sandbox_bootstrap.js` and `plugin-host/sandbox_transfer.js` provide the exact same `windowContext.windowShell` interface inside the `<iframe sandbox="allow-scripts">`, rendering opt-in drawers inside the iframe's local `.tile-window-body` (sharing in-memory JS state with its central canvas) while synchronizing header titles, subtitles, icons, badges, drawer toggle buttons, close/drop hooks, cross-window typed transfers, and open/close commands with the host `WindowShell` over `plugin-bridge/1`.
 

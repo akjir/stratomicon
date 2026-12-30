@@ -1141,7 +1141,7 @@ mod tests {
             name: id.to_owned(),
             origin: PluginOrigin::Core,
             permissions: Vec::new(),
-            plugin_spec: "0.4.0".to_owned(),
+            plugin_spec: "0.5.0".to_owned(),
             required: false,
             requires,
             rulesets: Vec::new(),

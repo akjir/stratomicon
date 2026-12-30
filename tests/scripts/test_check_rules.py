@@ -967,7 +967,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "plugins/core/app-docs/plugin.nom": (
                 "NOM 1.0.0\n\n"
                 "plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {\n"
-                "    plugin_spec 0.4.0\n"
+                "    plugin_spec 0.5.0\n"
                 "    id app-docs\n"
                 '    name "Documents"\n'
                 "    version 0.10.0\n"
@@ -982,7 +982,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "plugins/core/app-pdf/plugin.nom": (
                 "NOM 1.0.0\n\n"
                 "plugin 7pDfApP100 2026-12-27T00:00:00Z {\n"
-                "    plugin_spec 0.4.0\n"
+                "    plugin_spec 0.5.0\n"
                 "    id app-pdf\n"
                 '    name "PDF viewer"\n'
                 "    version 0.10.0\n"
@@ -1001,7 +1001,7 @@ class CrateAndPluginVersionMatrixTests(unittest.TestCase):
             "plugins/examples/mock-external/plugin.nom": (
                 "NOM 1.0.0\n\n"
                 "plugin 8mCkExT4rN 2026-12-24T00:00:00Z {\n"
-                "    plugin_spec 0.4.0\n"
+                "    plugin_spec 0.5.0\n"
                 "    id mock-external\n"
                 '    name "Mock external plugin"\n'
                 "    version 0.1.0\n"

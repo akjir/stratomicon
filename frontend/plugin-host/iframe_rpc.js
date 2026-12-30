@@ -79,6 +79,7 @@ const RATE_WINDOW_MS = 1_000;
  * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
+ *   frameId?: string | null,
  *   getFrameClientRect?: (() => { bottom?: number, height: number, left: number, right?: number, top: number, width: number } | null) | null,
  *   getPluginDescriptor?: (() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null,
  *   globalObject?: typeof globalThis | Record<string, any> | null,
@@ -105,12 +106,15 @@ const RATE_WINDOW_MS = 1_000;
  *   scopedSystemFs?: Readonly<SystemFsHostApi> | null,
  *   scopedThumbnailRpc?: ((params: Record<string, any>) => Promise<ThumbnailResolution>) | null,
  *   scopedTransport: Readonly<ScopedPluginTransport>,
+ *   scopedWindowState?: { clear: (expectedVaultEpoch?: number | null) => Promise<boolean>, load: () => Promise<WorkspaceStateEntry | null>, save: (data: unknown, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean> } | null,
  *   sendEvent?: ((eventName: string, payload?: unknown) => boolean) | null,
  *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
- *   sharedCommandState?: { activeCount: number } | null,
+ *   sharedCommandState?: Record<string, any> | null,
  *   sharedModalState?: { activeCount: number } | null,
  *   shellApi?: Readonly<ShellPluginApi> | null,
+ *   surface?: string,
  *   surfaceCallbacks?: { onReportHeight?: (heightPx: number) => void } | null,
+ *   windowId?: string | null,
  *   windowShellCallbacks?: { close?: () => void, focus?: () => void, getMetrics?: () => WindowMetrics, setBeforeCloseGuardActive?: (active: boolean) => void, setCaptureCloseStateActive?: (active: boolean) => void, setCapturedCloseState?: (state: unknown) => void, setDirty?: (dirty: boolean) => void, setHeaderActions?: (actions: WindowHeaderActionDescriptor[]) => void, setHeaderBadge?: (text: string | null, tone?: string) => void, setIcon?: (iconName: string) => void, setSubtitle?: (subtitle: string | null) => void, setTitle?: (title: string) => void, syncDrawers?: (payload: Record<string, any>) => void } | null,
  * }} options Bound host capabilities and limits.
  * @returns {{ beginUnmount: () => void, dispose: () => void, handleRequest: (rawMessage: unknown) => Promise<PluginBridgeResponse>, handleUnmountStateSave: (rawMessage: unknown) => Promise<PluginBridgeResponse> }}
@@ -312,7 +316,9 @@ export function createPluginBridgeRpcDispatcher(options) {
             );
         }
         const saveHandler =
-            validated.method === "state.save" ? methodTable.get("state.save") : undefined;
+            validated.method === "state.save" || validated.method === "windowShell.state.save"
+                ? methodTable.get(validated.method)
+                : undefined;
         if (typeof saveHandler !== "function") {
             return buildErrorResponse(
                 validated.id,

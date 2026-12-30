@@ -74,7 +74,7 @@ impl PluginManifest {
         if self.origin == PluginOrigin::External && self.uses_core_only_features() {
             return Err(PluginError::OriginMismatch);
         }
-        validate_ui_slots(&self.ui_slots)?;
+        validate_ui_slots(&self.ui_slots, self.ui.is_some())?;
         validate_file_handlers(&self.file_handlers, &self.ui_slots, self.ui.is_some())?;
         validate_link_handlers(&self.link_handlers, &self.ui_slots, self.ui.is_some())?;
         validate_optional_ui(
@@ -119,7 +119,7 @@ pub fn is_valid_custom_element_tag(candidate: &str) -> bool {
     library_is_valid_custom_element_tag(candidate)
 }
 
-/// Validates a canonical `STRAT-PLUGIN 0.4.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
+/// Validates a canonical `STRAT-PLUGIN 0.5.0` plugin ID (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
 #[must_use]
 pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
@@ -450,14 +450,14 @@ fn validate_file_handlers(
             if !is_valid_lowercase_identifier(window_slot) {
                 return Err(PluginError::ManifestInvalidValue { line: 1 });
             }
-            if !has_ui {
-                return Err(PluginError::ManifestMissingField { field: "ui" });
-            }
-            let has_matching_window_slot = ui_slots
+            let Some(slot) = ui_slots
                 .iter()
-                .any(|slot| slot.region == UiRegion::Window && slot.id == *window_slot);
-            if !has_matching_window_slot {
+                .find(|slot| slot.region == UiRegion::Window && slot.id == *window_slot)
+            else {
                 return Err(PluginError::ManifestInvalidValue { line: 1 });
+            };
+            if !has_ui && slot.entry.is_none() {
+                return Err(PluginError::ManifestMissingField { field: "ui" });
             }
         }
     }
@@ -520,7 +520,7 @@ fn validate_handler_mime_types(mime_types: &[String]) -> Result<(), PluginError>
     Ok(())
 }
 
-/// Validates declared `link_handler` entries against bounds, targets uniqueness, `ui`, and `window_slot`.
+/// Validates declared `link_handler` entries against bounds, targets uniqueness, `ui`/slot entry, and `window_slot`.
 fn validate_link_handlers(
     handlers: &[LinkHandlerSpec],
     ui_slots: &[UiSlotSpec],
@@ -530,9 +530,6 @@ fn validate_link_handlers(
         return Err(PluginError::ManifestLimitExceeded {
             limit: MAX_MANIFEST_LINK_HANDLERS,
         });
-    }
-    if !handlers.is_empty() && !has_ui {
-        return Err(PluginError::ManifestMissingField { field: "ui" });
     }
     for handler in handlers {
         if handler.targets.is_empty() {
@@ -549,11 +546,14 @@ fn validate_link_handlers(
         if !is_valid_lowercase_identifier(&handler.window_slot) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
-        let has_matching_window_slot = ui_slots
+        let Some(slot) = ui_slots
             .iter()
-            .any(|slot| slot.region == UiRegion::Window && slot.id == handler.window_slot);
-        if !has_matching_window_slot {
+            .find(|slot| slot.region == UiRegion::Window && slot.id == handler.window_slot)
+        else {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
+        };
+        if !has_ui && slot.entry.is_none() {
+            return Err(PluginError::ManifestMissingField { field: "ui" });
         }
     }
     Ok(())
@@ -734,6 +734,7 @@ fn validate_single_block_target<'a>(
 /// Validates one UI slot entry and records its unique identifier in `seen_ids`.
 fn validate_single_ui_slot<'a>(
     slot: &'a UiSlotSpec,
+    has_ui: bool,
     seen_ids: &mut HashSet<&'a str>,
 ) -> Result<(), PluginError> {
     if !is_valid_lowercase_identifier(&slot.id) || !seen_ids.insert(slot.id.as_str()) {
@@ -753,6 +754,20 @@ fn validate_single_ui_slot<'a>(
         .is_some_and(|tag_name| !is_valid_custom_element_tag(tag_name))
     {
         return Err(PluginError::ManifestInvalidValue { line: 1 });
+    }
+    if let Some(entry) = &slot.entry {
+        let normalized_entry = paths::validate_manifest_runtime_path_str(entry)?;
+        if !(paths::has_non_empty_extension(normalized_entry, ".js")
+            || paths::has_non_empty_extension(normalized_entry, ".mjs"))
+        {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    if let Some(styles) = &slot.styles {
+        let normalized_styles = paths::validate_manifest_runtime_path_str(styles)?;
+        if !paths::has_non_empty_extension(normalized_styles, ".css") {
+            return Err(PluginError::InvalidRelativePath);
+        }
     }
     if slot.capabilities.len() > MAX_MANIFEST_SLOT_CAPABILITIES {
         return Err(PluginError::ManifestLimitExceeded {
@@ -791,11 +806,14 @@ fn validate_single_ui_slot<'a>(
     {
         return Err(PluginError::ManifestInvalidValue { line: 1 });
     }
+    if !has_ui && slot.entry.is_none() {
+        return Err(PluginError::ManifestMissingField { field: "entry" });
+    }
     Ok(())
 }
 
-/// Validates declared UI slot identifiers, titles, optional icons/tag names, bounds, and uniqueness.
-fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
+/// Validates declared UI slot identifiers, titles, optional entry/styles/icons/tag names, bounds, and uniqueness.
+fn validate_ui_slots(ui_slots: &[UiSlotSpec], has_ui: bool) -> Result<(), PluginError> {
     if ui_slots.len() > MAX_MANIFEST_UI_SLOTS {
         return Err(PluginError::ManifestLimitExceeded {
             limit: MAX_MANIFEST_UI_SLOTS,
@@ -803,7 +821,7 @@ fn validate_ui_slots(ui_slots: &[UiSlotSpec]) -> Result<(), PluginError> {
     }
     let mut seen_ids = HashSet::with_capacity(ui_slots.len());
     for slot in ui_slots {
-        validate_single_ui_slot(slot, &mut seen_ids)?;
+        validate_single_ui_slot(slot, has_ui, &mut seen_ids)?;
     }
     Ok(())
 }

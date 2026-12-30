@@ -7,8 +7,8 @@ use stratomicon_library::{ArgumentToken, BlockMember, BlockNode, FieldNode};
 
 use crate::error::PluginError;
 use crate::manifest::blocks::args::{
-    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_10, SEEN_BIT_11, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4,
-    SEEN_BIT_5, SEEN_BIT_6, SEEN_BIT_7, SEEN_BIT_8, SEEN_BIT_9,
+    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_10, SEEN_BIT_11, SEEN_BIT_12, SEEN_BIT_13, SEEN_BIT_2,
+    SEEN_BIT_3, SEEN_BIT_4, SEEN_BIT_5, SEEN_BIT_6, SEEN_BIT_7, SEEN_BIT_8, SEEN_BIT_9,
 };
 use crate::manifest::paths;
 use crate::manifest::types::{
@@ -41,6 +41,7 @@ impl UiAccumulator {
 struct UiSlotAccumulator {
     capabilities: Vec<WindowCapability>,
     default: bool,
+    entry: Option<String>,
     has_capabilities: bool,
     icon: Option<String>,
     id: Option<String>,
@@ -49,6 +50,7 @@ struct UiSlotAccumulator {
     order: u32,
     placement: Option<SlotPlacement>,
     region: Option<UiRegion>,
+    styles: Option<String>,
     tag_name: Option<String>,
     title: Option<String>,
     window_mode: Option<WindowMode>,
@@ -60,6 +62,7 @@ impl UiSlotAccumulator {
         Self {
             capabilities: Vec::new(),
             default: false,
+            entry: None,
             has_capabilities: false,
             icon: None,
             id: None,
@@ -68,6 +71,7 @@ impl UiSlotAccumulator {
             order: DEFAULT_UI_SLOT_ORDER,
             placement: None,
             region: None,
+            styles: None,
             tag_name: None,
             title: None,
             window_mode: None,
@@ -143,6 +147,7 @@ pub(crate) fn parse_ui_slot_block(block: &BlockNode) -> Result<UiSlotSpec, Plugi
     Ok(UiSlotSpec {
         capabilities: accumulator.capabilities,
         default: accumulator.default,
+        entry: accumulator.entry,
         icon: accumulator.icon,
         id,
         min_height,
@@ -150,6 +155,7 @@ pub(crate) fn parse_ui_slot_block(block: &BlockNode) -> Result<UiSlotSpec, Plugi
         order: accumulator.order,
         placement,
         region,
+        styles: accumulator.styles,
         tag_name: accumulator.tag_name,
         title,
         window_mode,
@@ -222,6 +228,18 @@ fn apply_ui_slot_field(
         "tag_name" => {
             args::mark_unique_field(seen_mask, SEEN_BIT_4, "tag_name", line)?;
             accumulator.tag_name = Some(args::parse_custom_element_tag_argument(field)?);
+        }
+        "entry" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_12, "entry", line)?;
+            accumulator.entry = Some(paths::validate_manifest_runtime_path(
+                args::single_quoted_argument(field)?,
+            )?);
+        }
+        "styles" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_13, "styles", line)?;
+            accumulator.styles = Some(paths::validate_manifest_runtime_path(
+                args::single_quoted_argument(field)?,
+            )?);
         }
         "window_mode" | "placement" | "capabilities" | "min_width" | "min_height" | "default"
         | "order" => {

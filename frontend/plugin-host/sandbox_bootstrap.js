@@ -221,7 +221,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeTokens: Object.freeze({}),
         activeVaultEpoch: 0,
         activeWidthPx: 640,
-        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, deliverExternalFileDrop: (payload: unknown) => void, handleClipboardTargetInvoke?: (message: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, onResize: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
+        /** @type {{ captureCloseState: () => unknown, checkBeforeClose: () => Promise<boolean>, clearStateSaveTimer?: () => void, deliverExternalFileDrop: (payload: unknown) => void, flushStateProviders?: (options?: { captureAll?: boolean }) => void, handleClipboardTargetInvoke?: (message: unknown) => void, handleDrawerCommand: (command: unknown) => void, handleTransferComplete?: (payload: unknown) => void, handleTransferDrop?: (message: unknown) => void, handleTransferLeave?: () => void, handleTransferOver?: (message: unknown) => void, hasDirtyState?: () => boolean, markStateDirty?: () => void, onResize: () => void, resetStateProviders?: () => void, surface: any, triggerHeaderAction: (actionId: string) => void, windowShellApi: any } | null} */
         activeWindowController: null,
         /** @type {string | null} */
         activeWindowId: null,
@@ -249,6 +249,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const slotActionHandlers = [];
     const windowOpenEntityHandlers = [];
     const windowOpenLinkHandlers = [];
+    const windowOpenSystemFileHandlers = [];
     const windowOpenVaultFileHandlers = [];
     const mountedCleanups = [];
     const stateProviders = [];
@@ -310,7 +311,17 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
     };
     const invokeCommandHandler = (commandId, actionContext = null) => {
-        const handler = typeof commandId === "string" ? commandHandlers.get(commandId) : null;
+        /** @type {((actionContext?: unknown) => any) | null} */
+        let handler = null;
+        if (typeof commandId === "string") {
+            handler = commandHandlers.get(commandId) ?? null;
+            if (handler === null && runtime.activePluginId.length > 0) {
+                const prefix = `${runtime.activePluginId}:`;
+                handler = commandId.startsWith(prefix)
+                    ? (commandHandlers.get(commandId.slice(prefix.length)) ?? null)
+                    : (commandHandlers.get(`${prefix}${commandId}`) ?? null);
+            }
+        }
         if (typeof handler !== "function") {
             return;
         }
@@ -403,34 +414,47 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         });
     };
 
-    const flushDirtyStateProviders = () => {
+    const flushDirtyStateProviders = (captureAll = false) => {
         clearStateSaveTimer();
         runtime.stateDirty = false;
+        if (runtime.disposed || !runtime.activeRestoreWorkspaceState || runtime.activePort === null) {
+            return Promise.resolve();
+        }
+        /** @type {Array<Promise<unknown>>} */
+        const pendingFlushes = [];
+        /** @type {unknown} */
+        const windowFlush = runtime.activeWindowController?.flushStateProviders?.({ captureAll });
         if (
-            runtime.disposed ||
-            !runtime.activeRestoreWorkspaceState ||
-            runtime.activePort === null ||
-            stateProviders.length === 0
+            windowFlush !== null &&
+            windowFlush !== undefined &&
+            typeof (/** @type {{ then?: unknown }} */ (windowFlush).then) === "function"
         ) {
-            return;
+            pendingFlushes.push(Promise.resolve(windowFlush).catch(() => {}));
         }
-        const epochAtCapture = runtime.activeVaultEpoch;
-        for (const provider of [...stateProviders]) {
-            runIsolated(() => {
-                const data = provider.capture();
-                if (data !== undefined) {
-                    const version =
-                        Number.isSafeInteger(provider.version) && provider.version >= 1
-                            ? provider.version
-                            : 1;
-                    void sendRpcRequest("state.save", {
-                        data,
-                        expectedVaultEpoch: epochAtCapture,
-                        version,
-                    }).catch(() => {});
-                }
-            });
+        if (stateProviders.length > 0) {
+            const epochAtCapture = runtime.activeVaultEpoch;
+            for (const provider of [...stateProviders]) {
+                runIsolated(() => {
+                    const data = provider.capture();
+                    if (data !== undefined) {
+                        const version =
+                            Number.isSafeInteger(provider.version) && provider.version >= 1
+                                ? provider.version
+                                : 1;
+                        pendingFlushes.push(
+                            sendRpcRequest("state.save", {
+                                data,
+                                expectedVaultEpoch: epochAtCapture,
+                                version,
+                            }).catch(() => {})
+                        );
+                    }
+                });
+            }
         }
+        return pendingFlushes.length > 0
+            ? Promise.allSettled(pendingFlushes).then(() => undefined)
+            : Promise.resolve();
     };
 
     const buildWindowController = (rootElement, initialDrawerState) =>
@@ -438,6 +462,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             createWindowTransferController: resolvedModules.createSandboxWindowTransferController,
             documentObject,
             getDimensions: () => ({ height: runtime.activeHeightPx, width: runtime.activeWidthPx }),
+            getRestoreWorkspaceState: () => runtime.activeRestoreWorkspaceState,
+            getVaultEpoch: () => runtime.activeVaultEpoch,
             initialDrawerState,
             lifecycleSignal: lifecycleController.signal,
             mountedCleanups,
@@ -445,6 +471,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             reportPluginError,
             rootElement,
             sendRpcRequest,
+            stateSaveDebounceMs: STATE_SAVE_DEBOUNCE_MS,
             windowObject,
         });
 
@@ -524,9 +551,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         const shouldSendUnmounted = unmountOptions?.sendUnmounted !== false;
         if (
             unmountOptions?.flushState !== false &&
-            (runtime.stateDirty || runtime.stateSaveTimerId !== null)
+            (runtime.stateDirty ||
+                runtime.stateSaveTimerId !== null ||
+                runtime.activeWindowController?.hasDirtyState?.())
         ) {
-            flushDirtyStateProviders();
+            flushDirtyStateProviders(false);
         }
         runtime.disposed = true;
         clearStateSaveTimer();
@@ -557,6 +586,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             slotActivateHandlers,
             windowOpenEntityHandlers,
             windowOpenLinkHandlers,
+            windowOpenSystemFileHandlers,
             windowOpenVaultFileHandlers,
             stateProviders,
         ]) {
@@ -727,20 +757,44 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             if (!runtime.activeRestoreWorkspaceState) {
                 clearStateSaveTimer();
                 runtime.stateDirty = false;
+                runtime.activeWindowController?.clearStateSaveTimer?.();
             }
             emitLocalEvent("session-state:changed", { enabled: runtime.activeRestoreWorkspaceState });
         },
         "session-state:flush": (payload) => {
-            if (
-                runtime.activeRestoreWorkspaceState &&
-                (payload?.captureAll === true || runtime.stateDirty || runtime.stateSaveTimerId !== null)
-            ) {
-                flushDirtyStateProviders();
+            const flushRequestId =
+                typeof payload?.flushRequestId === "number" &&
+                Number.isInteger(payload.flushRequestId)
+                    ? payload.flushRequestId
+                    : null;
+            const notifyFlushDone = () => {
+                if (flushRequestId !== null) {
+                    postBridgeMessage({
+                        requestId: flushRequestId,
+                        type: "sandbox:state-flush-done",
+                    });
+                }
+            };
+            if (!runtime.activeRestoreWorkspaceState) {
+                notifyFlushDone();
+                return;
             }
+            const captureAll = payload?.captureAll === true;
+            if (
+                captureAll ||
+                runtime.stateDirty ||
+                runtime.stateSaveTimerId !== null ||
+                runtime.activeWindowController?.hasDirtyState?.()
+            ) {
+                void Promise.resolve(flushDirtyStateProviders(captureAll)).finally(notifyFlushDone);
+                return;
+            }
+            notifyFlushDone();
         },
         "session-state:reset": () => {
             clearStateSaveTimer();
             runtime.stateDirty = false;
+            runtime.activeWindowController?.resetStateProviders?.();
             for (const provider of [...stateProviders]) {
                 if (typeof provider.resetToDefault === "function") {
                     runIsolated(() => provider.resetToDefault());
@@ -770,6 +824,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "shell:open-link": (payload) => {
             invokeHandlerList(windowOpenLinkHandlers, payload);
             emitLocalEvent("shell:open-link", payload);
+        },
+        "shell:open-system-file": (payload) => {
+            invokeHandlerList(windowOpenSystemFileHandlers, payload);
+            emitLocalEvent("shell:open-system-file", payload);
         },
         "shell:open-vault-file": (payload) => {
             invokeHandlerList(windowOpenVaultFileHandlers, payload);
@@ -1305,6 +1363,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             windowObject,
             windowOpenEntityHandlers,
             windowOpenLinkHandlers,
+            windowOpenSystemFileHandlers,
             windowOpenVaultFileHandlers,
         });
         const rootElement = documentObject?.getElementById?.("plugin-root") ?? documentObject?.body;

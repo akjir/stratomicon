@@ -149,13 +149,99 @@ export function createTopBarStatusItemRegistrar(context, pluginId) {
 }
 
 /**
- * Creates the `registerWindowType` handler enforcing unique window type IDs, reserved prefixes,
- * non-Core `${pluginId}:` scoping, Core-only bottom placement, single vs multi window cardinality,
- * and manifest capability verification.
+ * Creates the manifest-driven `mountWindowSlot` handler exposed on `context.shell`, resolving
+ * window metadata (`id`, `title`, `icon`, `windowMode`, `placement`, `capabilities`, `minWidth`,
+ * `minHeight`, `order`, `default`, `description`) strictly from `plugin.nom` `uiSlots` while
+ * wiring runtime callbacks (`mount`, `canRestore`, `findWindowForVaultFile`, `mobileLabel`,
+ * `onOpenEntity`, `onOpenLink`, `onOpenSystemFile`, `onOpenVaultFile`, `ribbonVisible`).
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @param {PluginDescriptor} plugin Verified plugin descriptor.
+ * @returns {ShellPluginApi["mountWindowSlot"]}
+ */
+export function createWindowSlotMounter(context, plugin) {
+    const registerWindowType = createWindowTypeRegistrar(context, plugin);
+    const pluginId = String(plugin?.id ?? "");
+
+    return (slotId, mountOrOptions) => {
+        if (typeof slotId !== "string" || slotId.trim().length === 0) {
+            throw new Error("Window slot ID must be a non-empty string.");
+        }
+        const trimmedSlotId = slotId.trim();
+        const declaredSlot = findDeclaredWindowSlot(plugin, trimmedSlotId);
+        if (declaredSlot === null) {
+            throw new Error(
+                `Window slot "${trimmedSlotId}" is not declared in plugin.nom for ${pluginId}.`
+            );
+        }
+        /** @type {WindowSlotMountOptions} */
+        let options;
+        if (typeof mountOrOptions === "function") {
+            options = { mount: mountOrOptions };
+        } else if (
+            isPlainSpecObject(mountOrOptions) &&
+            typeof mountOrOptions.mount === "function"
+        ) {
+            options = mountOrOptions;
+        } else {
+            throw new Error(
+                "mountWindowSlot requires a mount function or plain options object with a mount function."
+            );
+        }
+
+        const resolvedTypeId =
+            pluginId.length > 0 && !declaredSlot.id.startsWith(`${pluginId}:`)
+                ? `${pluginId}:${declaredSlot.id}`
+                : declaredSlot.id;
+        /** @type {"bottom" | "none" | "top"} */
+        const placement =
+            declaredSlot.placement === "bottom" || declaredSlot.placement === "none"
+                ? declaredSlot.placement
+                : "top";
+        /** @type {TileWindowMode} */
+        const windowMode = declaredSlot.windowMode === "single" ? "single" : "multi";
+        const ribbonVisible =
+            options.ribbonVisible !== undefined ? options.ribbonVisible : placement !== "none";
+        const rawSlotDescription =
+            typeof (/** @type {{ description?: unknown }} */ (declaredSlot).description) === "string"
+                ? /** @type {{ description: string }} */ (declaredSlot).description
+                : "";
+
+        return registerWindowType({
+            canRestore: options.canRestore,
+            capabilities: Array.isArray(declaredSlot.capabilities)
+                ? [...declaredSlot.capabilities]
+                : [],
+            default: Boolean(declaredSlot.default),
+            description: rawSlotDescription || plugin.description || plugin.name || pluginId,
+            findWindowForVaultFile: options.findWindowForVaultFile,
+            icon: declaredSlot.icon ?? "plug",
+            id: resolvedTypeId,
+            minHeight: declaredSlot.minHeight ?? undefined,
+            minWidth: declaredSlot.minWidth ?? undefined,
+            mobileLabel: options.mobileLabel,
+            mount: options.mount,
+            onOpenEntity: options.onOpenEntity,
+            onOpenLink: options.onOpenLink,
+            onOpenSystemFile: options.onOpenSystemFile,
+            onOpenVaultFile: options.onOpenVaultFile,
+            order: Number.isFinite(declaredSlot.order) ? declaredSlot.order : 100,
+            placement,
+            ribbonVisible,
+            title: declaredSlot.title || plugin.name || resolvedTypeId,
+            windowMode,
+        });
+    };
+}
+
+/**
+ * Creates the host-internal `registerWindowType` handler (used strictly by `declarative_views.js`,
+ * `iframe_slots.js`, and `createWindowSlotMounter`) enforcing unique window type IDs, reserved
+ * prefixes, non-Core `${pluginId}:` scoping, Core-only bottom placement, single vs multi window
+ * cardinality, and manifest capability verification.
  * @param {ShellPluginManagerContext} context Shell plugin manager context.
  * @param {PluginDescriptor} plugin Verified plugin descriptor.
  * @param {{ allowDeclarativeViewPrefix?: boolean }} [registrarOptions] Internal host registrar options.
- * @returns {ShellPluginApi["registerWindowType"]}
+ * @returns {HostWindowTypeRegistrar}
  */
 export function createWindowTypeRegistrar(context, plugin, registrarOptions = {}) {
     const { workspaceStore } = context;
@@ -322,6 +408,22 @@ function countOwnedRibbonActions(state, pluginId) {
         }
     }
     return count;
+}
+
+function findDeclaredWindowSlot(plugin, slotId) {
+    if (!Array.isArray(plugin?.uiSlots)) {
+        return null;
+    }
+    const pluginId = String(plugin?.id ?? "");
+    for (const slot of plugin.uiSlots) {
+        if (!slot || slot.region !== "window" || typeof slot.id !== "string") {
+            continue;
+        }
+        if (slot.id === slotId || (pluginId.length > 0 && `${pluginId}:${slot.id}` === slotId)) {
+            return slot;
+        }
+    }
+    return null;
 }
 
 function hasDuplicateRibbonAction(state, pluginId, actionId) {

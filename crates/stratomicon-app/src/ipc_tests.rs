@@ -669,7 +669,7 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
     fs::create_dir_all(&ext_dir).expect("external plugin dir");
     fs::write(
         ext_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 1eXtToOl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-tool\n    name \"External Tool\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
+        "NOM 1.0.0\n\nplugin 1eXtToOl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-tool\n    name \"External Tool\"\n    version 0.1.0\n    origin external\n    permissions file:read\n}\n",
     )
     .expect("write external plugin manifest");
 
@@ -1300,7 +1300,7 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsHo02 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsHo02 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -1418,7 +1418,7 @@ fn system_devices_permissions_gate_capabilities_disk_space_and_device_watch_revo
         r#"NOM 1.0.0
 
 plugin 9dEvIpC001 2026-12-30T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id devices-host
     name "Devices host"
     version 1.0.0
@@ -1524,7 +1524,7 @@ fn plugin_system_fs_cancel_job_enforces_ownership_and_any_system_fs_permission()
         fs::write(
             dir.join("plugin.nom"),
             format!(
-                "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {id}\n    name \"{id}\"\n    version 0.1.0\n    origin external\n    permissions {perms}\n}}\n"
+                "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.5.0\n    id {id}\n    name \"{id}\"\n    version 0.1.0\n    origin external\n    permissions {perms}\n}}\n"
             ),
         )
         .expect("write plugin.nom");
@@ -1610,7 +1610,7 @@ fn core_plugin_and_vault_close_events_revoke_system_fs_watchers() {
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsHo03 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsHo03 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -1779,7 +1779,7 @@ fn revoking_host_permissions_disabling_plugin_or_closing_vault_cancels_active_sy
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsJb01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsJb01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -1904,7 +1904,7 @@ fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_ep
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsJb02 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsJb02 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -1999,7 +1999,7 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
     fs::create_dir_all(&external_dir).expect("create external dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsOp01 2026-12-27T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read os:launch\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsOp01 2026-12-27T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read os:launch\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -2342,7 +2342,7 @@ fn system_file_grant_supports_same_folder_and_explicit_sibling_navigation_with_s
     fs::create_dir_all(external_dir.join("nested.png")).expect("create dir named like image");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsSb01 2026-12-29T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsSb01 2026-12-29T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -2623,12 +2623,12 @@ fn plugins_changed_reconciles_grants_and_transitive_disable_revokes_dependents()
     fs::create_dir_all(&external_dir).expect("create external dir");
     fs::write(
         base_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7bAsEdEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id base-dep\n    name \"Base Dep\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7bAsEdEp01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id base-dep\n    name \"Base Dep\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write base plugin.nom");
     fs::write(
         dep_plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7dEpFiLe01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id dep-files\n    name \"Dep Files\"\n    version 0.1.0\n    origin external\n    requires base-dep\n    permissions system_fs:read system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7dEpFiLe01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id dep-files\n    name \"Dep Files\"\n    version 0.1.0\n    origin external\n    requires base-dep\n    permissions system_fs:read system_fs:write\n}\n",
     )
     .expect("write dep plugin.nom");
 
@@ -2827,7 +2827,7 @@ fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher
     fs::create_dir_all(&external_dir).expect("create external dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXiTfIl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.4.0\n    id exit-files\n    name \"Exit Files\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXiTfIl01 2026-12-30T00:00:00Z {\n    plugin_spec 0.5.0\n    id exit-files\n    name \"Exit Files\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write\n}\n",
     )
     .expect("write plugin.nom");
 
@@ -2959,7 +2959,7 @@ fn app_state_job_progress_emitter_tags_owner_and_stays_silent_on_unauthorized_or
     fs::create_dir_all(plugins_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugins_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7jObPrOg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-p\n    name \"Files Progress\"\n    version 0.1.0\n    origin external\n    permissions system_fs:write\n}\n",
+        "NOM 1.0.0\n\nplugin 7jObPrOg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-p\n    name \"Files Progress\"\n    version 0.1.0\n    origin external\n    permissions system_fs:write\n}\n",
     )
     .expect("write plugin.nom");
 

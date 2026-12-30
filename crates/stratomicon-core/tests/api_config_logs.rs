@@ -48,7 +48,7 @@ fn seed_synthetic_logging_plugins(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 5aPpLoGs01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id app-log\n",
             "    name \"Diagnostic logs\"\n",
             "    version 0.1.0\n",
@@ -81,7 +81,7 @@ fn seed_synthetic_logging_plugins(
     fs::create_dir_all(&external_dir)?;
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 5eXtNoTe01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-notes\n    name \"External notes\"\n    version 0.1.0\n    origin external\n}\n",
     )?;
     Ok(app_log_hash)
 }
@@ -134,7 +134,7 @@ fn core_api_persists_config_nom_and_enforces_plugin_config_permissions_and_scope
     fs::create_dir_all(&external_no_config).expect("external plugin dir must create");
     fs::write(
         external_no_config.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 2sIlEnTp01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id silent-plugin\n    name \"Silent\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("manifest must write");
 
@@ -259,7 +259,7 @@ fn external_plugin_config_enforces_least_privilege_read_and_sha256_wasm_pinning(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 3sAmPlEx01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id sample-ext\n",
             "    name \"Sample external\"\n",
             "    version 0.1.0\n",
@@ -1448,7 +1448,7 @@ fn configure_config_path_and_plugin_config_writes_sync_workspace_and_plugin_effe
             concat!(
                 "NOM 1.0.0\n\n",
                 "plugin 5cOrEtEs01 2026-12-06T00:00:00Z {\n",
-                "    plugin_spec 0.4.0\n",
+                "    plugin_spec 0.5.0\n",
                 "    id core-settings-test\n",
                 "    name \"Core settings test\"\n",
                 "    version 0.1.0\n",

@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use stratomicon_library::{is_valid_identifier, split_file_name_stem_extension};
 
 use crate::manifest::paths::{self, MAX_EXTENSION_BODY_BYTES};
-use crate::manifest::types::{FileHandlerSpec, PluginManifest, PluginOrigin};
+use crate::manifest::types::{FileHandlerSpec, PluginManifest, PluginOrigin, UiRegion};
 
 /// Active plugin file-handler candidate matching a specific file extension.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -130,14 +130,32 @@ pub(crate) fn build_resolved_file_handler(
     handler: &FileHandlerSpec,
     wasm_enabled: bool,
 ) -> ResolvedFileHandler {
+    let slot = handler.window_slot.as_deref().and_then(|slot_id| {
+        manifest
+            .ui_slots
+            .iter()
+            .find(|candidate| candidate.region == UiRegion::Window && candidate.id == slot_id)
+    });
+    let ui_entry = slot
+        .and_then(|candidate| candidate.entry.as_ref())
+        .or_else(|| manifest.ui.as_ref().map(|ui| &ui.entry))
+        .cloned();
+    let ui_styles = slot
+        .and_then(|candidate| candidate.styles.as_ref())
+        .or_else(|| manifest.ui.as_ref().and_then(|ui| ui.styles.as_ref()))
+        .cloned();
+    let ui_tag_name = slot
+        .and_then(|candidate| candidate.tag_name.as_ref())
+        .or_else(|| manifest.ui.as_ref().and_then(|ui| ui.tag_name.as_ref()))
+        .cloned();
     ResolvedFileHandler {
         handler: handler.clone(),
         has_wasm: manifest.wasm.is_some(),
         origin,
         plugin_id: manifest.id.clone(),
-        ui_entry: manifest.ui.as_ref().map(|ui| ui.entry.clone()),
-        ui_styles: manifest.ui.as_ref().and_then(|ui| ui.styles.clone()),
-        ui_tag_name: manifest.ui.as_ref().and_then(|ui| ui.tag_name.clone()),
+        ui_entry,
+        ui_styles,
+        ui_tag_name,
         wasm_enabled,
     }
 }

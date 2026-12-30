@@ -5,7 +5,7 @@ This practical guide walks through Stratomicon's **Tile App Shell** from a plugi
 For a complete visual map of every capability a plugin can use and how each runtime delivers it, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md). For a non-expert visual tour of workspaces, BSP tiling, flat DOM projection, and mobile layouts, see the [Tile Shell Visual Architecture Guide](tile-shell-architecture.md). For an exact function-by-function specification of every `context.*`, `shell.*`, `windowShell.*`, `context.ui.*`, handler, event, and `plugin-bridge/1` contract, see the [Shell and Plugin API Reference](shell-and-plugin-api-reference.md). Normative contracts live in the authoritative specifications:
 
 - [UI Framework](../specs/strat-ui-framework-spec.md) (3-region Tile Shell, flat BSP projection, `WindowShell`, `context.shell`, shortcuts, `version: 2` session state)
-- [Plugin Runtime](../specs/strat-plugin-spec.md) (`plugin_spec 0.4.0`, 4 Tile Shell regions, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
+- [Plugin Runtime](../specs/strat-plugin-spec.md) (`plugin_spec 0.5.0`, 4 Tile Shell regions with per-slot `entry`/`styles`, `window_mode single | multi`, permissions, `<iframe sandbox="allow-scripts">` + `plugin-bridge/1` RPC, WASM ABI v2, `.nom` handlers)
 - [UI Design Language](../specs/strat-ui-design-spec.md) (`STRAT-UI-*` Tier 2 CSS tokens, container queries, Framed Block Card standard)
 - [UI Kit](../specs/strat-ui-kit-spec.md) and [UI Kit Developer Guide](ui-kit.md) (`context.ui` safe-DOM builders, tokens, overlays, drag, shortcuts)
 - [Document](../specs/strat-document-spec.md), [Config](../specs/strat-config-spec.md), [Core State & Events](../specs/strat-core-state-events-spec.md), and [Diagnostic Logging](../specs/strat-logging-spec.md)
@@ -37,7 +37,7 @@ Every plugin (including mandatory Core `app-docs`, `app-sync`, and `app-log`, an
 
 ```mermaid
 sequenceDiagram
-    participant Manifest as plugin.nom (plugin_spec 0.4.0)
+    participant Manifest as plugin.nom (plugin_spec 0.5.0)
     participant Core as stratomicon-plugin + CoreApi
     participant Shell as Tile App Shell
     participant Win as WindowShell (Core DOM or Sandboxed iframe)
@@ -45,7 +45,7 @@ sequenceDiagram
     Manifest->>Core: Parse, verify SHA-256 & trust policy
     Core->>Shell: PluginDescriptorDto (uiSlots, permissions, declarativeViews)
     Shell->>Win: activate(context) [Core direct | External via plugin-bridge/1]
-    Win->>Shell: shell.registerWindowType({ id, windowMode: "multi" | "single", ... })
+    Win->>Shell: shell.mountWindowSlot("board-main", mount)
     Shell->>Shell: Add launcher to Region A (Ribbon) + Fast Switcher
     Note over Shell,Win: User clicks Ribbon icon (or restores workspace_state.json)
     Shell->>Win: mount(windowContext { container, signal, windowId, windowShell, workspaceId })
@@ -67,7 +67,7 @@ sequenceDiagram
 
 ## 3. Step-by-Step: Building a Tile Window Plugin
 
-### Step 1: Declare `plugin.nom` (`plugin_spec 0.4.0`)
+### Step 1: Declare `plugin.nom` (`plugin_spec 0.5.0`)
 
 Choose the manifest shape matching your plugin:
 
@@ -75,13 +75,13 @@ Choose the manifest shape matching your plugin:
 - **Handler-only Web Component plugin** (lazy `file_handler` without `window_slot`, or `.nom` `entity_handler`/`block_handler` like `stratomicon-mermaid`): omit `ui_slot` blocks so the Shell loads the module lazily with `?v=<sha12>` only when a matching file, entity, or block opens.
 - **Declarative-only plugin** (`task-tracker`): ship only `ruleset_file` and `view_file` blocks (zero JS, zero WASM). Every view automatically becomes a `window_mode multi` Tile Window!
 
-Example `NOM 1.0.0` (`STRAT-PLUGIN 0.4.0`, `plugin_spec 0.4.0`) manifest for a multi-window Board plugin with Top Bar status, Settings, a `STRAT-RULESET 0.5.0` schema, and device-local config:
+Example `NOM 1.0.0` (`STRAT-PLUGIN 0.5.0`, `plugin_spec 0.5.0`) manifest for a multi-window Board plugin with Top Bar status, Settings, a `STRAT-RULESET 0.5.0` schema, and device-local config:
 
 ```text
 NOM 1.0.0
 
 plugin 9bRdVw3kLm 2026-12-24T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id board-view
     name "Board view"
     version 0.1.0
@@ -150,54 +150,46 @@ export async function activate(context) {
     const windowStates = new Map();
 
     disposers.push(
-        shell.registerWindowType({
-            icon: "columns",
-            id: WINDOW_TYPE_ID,
-            minHeight: 220,
-            minWidth: 320,
-            order: 40,
-            title: "Board view",
-            windowMode: "multi",
-            mount(windowContext) {
-                const { container, signal: winSignal, windowId, windowShell } = windowContext;
-                const localState = windowStates.get(windowId) ?? { filterText: "", selectedId: null };
-                windowStates.set(windowId, localState);
+        shell.mountWindowSlot("board-main", (windowContext) => {
+            const { container, signal: winSignal, windowId, windowShell } = windowContext;
+            const localState = windowStates.get(windowId) ?? { filterText: "", selectedId: null };
+            windowStates.set(windowId, localState);
 
-                windowShell.setTitle("Board view");
+            windowShell.setTitle("Board view");
 
-                const disposeLeftDrawer = windowShell.registerDrawerView("left", {
-                    default: true,
-                    icon: "search",
-                    id: "board-filters",
-                    order: 10,
-                    title: "Filters",
-                    mount(container) {
-                        const input = ui.components.createInput(documentObject, {
-                            onInput: (event) => {
-                                localState.filterText = event.target.value;
-                                context.state.markDirty();
-                            },
-                            placeholder: "Filter cards...",
-                            signal: winSignal,
-                            type: "search",
-                            value: localState.filterText,
-                        });
-                        container.replaceChildren(input);
-                        return () => container.replaceChildren();
-                    },
-                });
+            const disposeLeftDrawer = windowShell.registerDrawerView("left", {
+                default: true,
+                icon: "search",
+                id: "board-filters",
+                order: 10,
+                title: "Filters",
+                mount(container) {
+                    const input = ui.components.createInput(documentObject, {
+                        onInput: (event) => {
+                            localState.filterText = event.target.value;
+                            context.state.markDirty();
+                        },
+                        placeholder: "Filter cards...",
+                        signal: winSignal,
+                        type: "search",
+                        value: localState.filterText,
+                    });
+                    container.replaceChildren(input);
+                    return () => container.replaceChildren();
+                },
+            });
 
-                const disposeRightDrawer = windowShell.registerDrawerView("right", {
-                    default: true,
-                    icon: "file-text",
-                    id: "board-inspector",
-                    order: 10,
-                    title: "Inspector",
-                    mount(container) {
-                        const note = ui.components.createEmptyState(documentObject, {
-                            description: "Select a card to inspect its fields.",
-                            title: "No card selected",
-                        });
+            const disposeRightDrawer = windowShell.registerDrawerView("right", {
+                default: true,
+                icon: "file-text",
+                id: "board-inspector",
+                order: 10,
+                title: "Inspector",
+                mount(container) {
+                    const note = ui.components.createEmptyState(documentObject, {
+                        description: "Select a card to inspect its fields.",
+                        title: "No card selected",
+                    });
                         container.replaceChildren(note);
                         return () => container.replaceChildren();
                     },
@@ -363,7 +355,7 @@ rustup target add wasm32-unknown-unknown
 
 ### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
-- Pure vanilla JS external plugin (`version 0.1.0`, `plugin_spec 0.4.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
+- Pure vanilla JS external plugin (`plugin_spec 0.5.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) mounted via `shell.mountWindowSlot` with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
 - Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `config.nom` persistence, and `PLUGIN:mock-external` logging.
 
 ### Reference Zero-Code Declarative Views: `task-tracker` (`plugins/examples/task-tracker/`)

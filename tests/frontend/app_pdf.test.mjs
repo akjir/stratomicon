@@ -474,8 +474,11 @@ test("app-pdf activate() registers multi-window viewer, Right drawers, cross-pla
                     openedVaultFiles.push({ options, relativePath });
                     return Promise.resolve(true);
                 },
-                registerWindowType(spec) {
-                    registeredWindowType = spec;
+                mountWindowSlot(slotId, mountOrOptions) {
+                    registeredWindowType =
+                        typeof mountOrOptions === "function"
+                            ? { id: slotId, mount: mountOrOptions }
+                            : { id: slotId, ...mountOrOptions };
                     return () => {};
                 },
             },
@@ -494,10 +497,8 @@ test("app-pdf activate() registers multi-window viewer, Right drawers, cross-pla
     });
 
     assert.equal(registeredWindowType.id, APP_PDF_VIEWER_WINDOW_TYPE_ID);
-    assert.equal(registeredWindowType.windowMode, "multi");
-    assert.equal(registeredWindowType.placement, "none");
     assert.equal(registeredWindowType.ribbonVisible, false);
-    assert.equal(registeredWindowType.icon, "file-text");
+    assert.equal(typeof registeredWindowType.mount, "function");
 
     const windowContainer = doc.createElement("div");
     let headerTitle = "";
@@ -760,8 +761,11 @@ test("app-pdf:viewer supports host-granted out-of-vault system PDFs, Blob fallba
                     openedSettingsTabs.push(tabId);
                 },
                 openVaultFile: () => Promise.resolve(true),
-                registerWindowType(spec) {
-                    registeredWindowType = spec;
+                mountWindowSlot(slotId, mountOrOptions) {
+                    registeredWindowType =
+                        typeof mountOrOptions === "function"
+                            ? { id: slotId, mount: mountOrOptions }
+                            : { id: slotId, ...mountOrOptions };
                     return () => {};
                 },
             },
@@ -1382,8 +1386,11 @@ test("app-pdf hardcodes PDF MIME on Blob fallback, revokes rejected/aborted syst
                     return () => listeners.delete(topic);
                 },
                 openVaultFile: () => Promise.resolve(true),
-                registerWindowType(spec) {
-                    registeredWindowType = spec;
+                mountWindowSlot(slotId, mountOrOptions) {
+                    registeredWindowType =
+                        typeof mountOrOptions === "function"
+                            ? { id: slotId, mount: mountOrOptions }
+                            : { id: slotId, ...mountOrOptions };
                     return () => {};
                 },
             },

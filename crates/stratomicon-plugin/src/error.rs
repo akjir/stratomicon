@@ -163,7 +163,7 @@ pub enum PluginError {
         /// Normalized relative path of the invalid vault seed file.
         path: String,
     },
-    /// Missing, wrong-form, or non-`0.4.0` `plugin_spec` Field in `plugin.nom`.
+    /// Missing, wrong-form, or non-`0.5.0` `plugin_spec` Field in `plugin.nom`.
     UnsupportedPluginSpec {
         /// One-based line number of the manifest entity or `plugin_spec` statement.
         line: usize,
@@ -422,7 +422,7 @@ impl PluginError {
                 "Declared plugin vault seed file must be valid UTF-8."
             }
             Self::UnsupportedPluginSpec { .. } => {
-                "Plugin manifest must declare supported plugin_spec 0.4.0."
+                "Plugin manifest must declare supported plugin_spec 0.5.0."
             }
             Self::UnsupportedViewSpec { .. } => {
                 "Declarative view must declare supported view_spec 0.1.0."

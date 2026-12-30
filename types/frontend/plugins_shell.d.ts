@@ -128,6 +128,7 @@ type TileWindowMode = "multi" | "single";
 interface UiSlotSpec {
     capabilities: string[];
     default: boolean;
+    entry?: string | null;
     icon: string | null;
     id: string;
     minHeight: number | null;
@@ -135,6 +136,7 @@ interface UiSlotSpec {
     order: number;
     placement: "bottom" | "none" | "top";
     region: "ribbon_action" | "settings" | "top_bar" | "window" | string;
+    styles?: string | null;
     tagName: string | null;
     title: string;
     windowMode: TileWindowMode;
@@ -1103,6 +1105,15 @@ interface ShellClipboardController {
     ) => Promise<boolean>;
 }
 
+/** Per-window state provider registered via `windowShell.registerStateProvider(...)`. */
+type WindowStateProvider = PluginStateProvider;
+
+/** Callable disposer + dirty-mark handle returned by `windowShell.registerStateProvider(...)`. */
+type WindowStateProviderHandle = (() => void) & {
+    dispose: () => void;
+    markDirty: () => void;
+};
+
 /** Frozen per-window mini-shell API injected as `windowContext.windowShell`. */
 interface WindowShellApi {
     activateDrawerView: (side: WindowDrawerSide, viewId: string) => void;
@@ -1115,6 +1126,7 @@ interface WindowShellApi {
     registerClipboardTarget?: (spec: ClipboardTargetSpec) => () => void;
     registerDrawerView: (side: WindowDrawerSide, spec: WindowDrawerViewSpec) => () => void;
     registerDropTarget: (spec: WindowDropTargetSpec) => () => void;
+    registerStateProvider?: (provider: WindowStateProvider) => WindowStateProviderHandle;
     setDirty: (dirty: boolean) => void;
     setDrawerOpen: (side: WindowDrawerSide, open: boolean) => void;
     setHeaderActions: (elements: Array<HTMLElement | WindowHeaderActionDescriptor>) => void;
@@ -1128,7 +1140,7 @@ interface WindowShellApi {
     ) => Promise<Readonly<WindowTransferResult>>;
 }
 
-/** Frozen mount context passed into `registerWindowType({ mount })` for each window instance. */
+/** Frozen mount context passed into `mountWindowSlot(slotId, mountOrOptions)` for each window instance. */
 interface WindowMountContext {
     container: HTMLElement;
     launchParams?: Record<string, unknown> | null;
@@ -2030,6 +2042,59 @@ interface SanitizedPublicActionContext {
     ownerPluginId: string | null;
 }
 
+/** Window slot mount callback accepted directly or inside `WindowSlotMountOptions`. */
+type WindowSlotMountFunction = (
+    context: Readonly<WindowMountContext>
+) => (() => void) | { dispose: () => void } | void;
+
+/** Runtime hooks accepted by `shell.mountWindowSlot(slotId, options)`. */
+interface WindowSlotMountOptions {
+    canRestore?: () => boolean;
+    findWindowForVaultFile?: (relativePath: string) => string | null;
+    mobileLabel?: string;
+    mount: WindowSlotMountFunction;
+    onOpenEntity?: (payload: {
+        blockId: string | null;
+        entityId: string;
+        newWindow: boolean;
+        windowId: string;
+    }) => void;
+    onOpenLink?: (payload: ShellOpenLinkPayload) => void;
+    onOpenSystemFile?: (payload: ShellOpenSystemFilePayload) => void;
+    onOpenVaultFile?: (payload: {
+        newWindow: boolean;
+        opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
+        relativePath: string;
+        siblings?: string[] | null;
+        windowId: string;
+    }) => void;
+    ribbonVisible?: boolean | (() => boolean);
+}
+
+/** Host-internal window type registrar used strictly by declarative views and manifest slot bridging. */
+type HostWindowTypeRegistrar = (spec: {
+    canRestore?: () => boolean;
+    capabilities?: string[];
+    default?: boolean;
+    description?: string;
+    findWindowForVaultFile?: (relativePath: string) => string | null;
+    icon?: string;
+    id: string;
+    minHeight?: number;
+    minWidth?: number;
+    mobileLabel?: string;
+    mount: WindowSlotMountFunction;
+    onOpenEntity?: WindowSlotMountOptions["onOpenEntity"];
+    onOpenLink?: WindowSlotMountOptions["onOpenLink"];
+    onOpenSystemFile?: WindowSlotMountOptions["onOpenSystemFile"];
+    onOpenVaultFile?: WindowSlotMountOptions["onOpenVaultFile"];
+    order?: number;
+    placement?: "bottom" | "none" | "top";
+    ribbonVisible?: boolean | (() => boolean);
+    title?: string;
+    windowMode?: TileWindowMode;
+}) => () => void;
+
 /** Shell or plugin command or contextual action specification. */
 interface ShellActionSpec {
     category?: string;
@@ -2044,12 +2109,14 @@ interface ShellActionSpec {
     menuGroup?: string;
     menuOrder?: number;
     resolveLabel?: (actionContext: Readonly<ShellActionContext>) => string;
+    routing?: "focused_window" | "spawn_or_focus";
     run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
     shortLabel?: string;
     shortcut?: string;
     title: string;
     when?: (actionContext?: Readonly<ShellActionContext> | null) => boolean;
     whenContext?: Readonly<Record<string, boolean | number | string>>;
+    windowTypeId?: string;
 }
 
 /** Shell or plugin command specification registered via `shell.registerCommand`. */
@@ -2132,12 +2199,14 @@ interface InternalActionEntry {
     permissions: ReadonlyArray<string> | null;
     pluginId: string | null;
     resolveLabel: ((actionContext: Readonly<ShellActionContext>) => string) | null;
+    routing: "focused_window" | "spawn_or_focus" | null;
     run: (actionContext?: Readonly<ShellActionContext> | null) => Promise<unknown> | unknown;
     shortLabel: string;
     shortcut: string;
     title: string;
     when: ((actionContext?: Readonly<ShellActionContext> | null) => boolean) | null;
     whenContext: Readonly<Record<string, boolean | number | string>> | null;
+    windowTypeId: string | null;
 }
 
 /** Unified Shell Action and Command Registry returned by `createShellActionRegistry`. */
@@ -2150,6 +2219,7 @@ interface ShellActionRegistry {
         pluginId: string | null,
         spec: ShellActionSpec,
         registerOptions?: {
+            declaredWindowSlotIds?: ReadonlySet<string> | null;
             isBuiltIn?: boolean;
             isCore?: boolean;
             permissions?: ReadonlyArray<string> | null;
@@ -2159,6 +2229,7 @@ interface ShellActionRegistry {
         pluginId: string | null,
         spec: ShellActionSpec,
         registerOptions?: {
+            declaredWindowSlotIds?: ReadonlySet<string> | null;
             isBuiltIn?: boolean;
             isCore?: boolean;
             permissions?: ReadonlyArray<string> | null;
@@ -2206,6 +2277,10 @@ interface ShellPluginApi {
     isModalOpen: () => boolean;
     isNodeInContextMenu: (node: Node | null | undefined) => boolean;
     listActions?: (filter?: ShellActionListFilter) => ReadonlyArray<Readonly<ShellActionSnapshot>>;
+    mountWindowSlot: (
+        slotId: string,
+        mountOrOptions: WindowSlotMountFunction | WindowSlotMountOptions
+    ) => () => void;
     nomViews: Readonly<ShellNomViewsApi>;
     notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void;
     on: (eventName: string, handler: (payload?: any) => void) => () => void;
@@ -2265,41 +2340,6 @@ interface ShellPluginApi {
         id: string;
         mount: (container: HTMLElement) => (() => void) | { dispose: () => void } | void;
         order?: number;
-    }) => () => void;
-    registerWindowType: (spec: {
-        canRestore?: () => boolean;
-        capabilities?: string[];
-        default?: boolean;
-        description?: string;
-        findWindowForVaultFile?: (relativePath: string) => string | null;
-        icon?: string;
-        id: string;
-        minHeight?: number;
-        minWidth?: number;
-        mobileLabel?: string;
-        mount: (
-            context: Readonly<WindowMountContext>
-        ) => (() => void) | { dispose: () => void } | void;
-        onOpenEntity?: (payload: {
-            blockId: string | null;
-            entityId: string;
-            newWindow: boolean;
-            windowId: string;
-        }) => void;
-        onOpenLink?: (payload: ShellOpenLinkPayload) => void;
-        onOpenSystemFile?: (payload: ShellOpenSystemFilePayload) => void;
-        onOpenVaultFile?: (payload: {
-            newWindow: boolean;
-            opened?: (OpenedVaultFile & { alwaysOpenExternally?: boolean }) | null;
-            relativePath: string;
-            siblings?: string[] | null;
-            windowId: string;
-        }) => void;
-        order?: number;
-        placement?: "bottom" | "none" | "top";
-        ribbonVisible?: boolean | (() => boolean);
-        title?: string;
-        windowMode?: TileWindowMode;
     }) => () => void;
     setTheme: (nextTheme: string) => void;
     setWindowActiveEntity?: (
@@ -2606,11 +2646,33 @@ interface ShellPluginManagerContext {
     renderRibbon: () => void;
     renderTopBar: () => void;
     sessionStateController?: {
+        clearWindowState: (
+            pluginId: string,
+            windowId: string,
+            clearOptions?: { expectedVaultEpoch?: number | null }
+        ) => Promise<boolean>;
         createPluginStateApi: (
             plugin: PluginDescriptor,
             registrationDisposers: Set<(() => void) & { isRevocation?: boolean }>,
             isAlive: () => boolean
         ) => Readonly<PluginStateApi>;
+        loadWindowState: (
+            pluginId: string,
+            windowId: string
+        ) => Promise<WorkspaceStateEntry | null>;
+        pruneWindowState: (pluginId: string, windowId: string) => void;
+        registerWindowStateProvider: (
+            pluginId: string,
+            windowId: string,
+            provider: WindowStateProvider,
+            isAlive?: () => boolean
+        ) => WindowStateProviderHandle;
+        saveWindowState: (
+            pluginId: string,
+            windowId: string,
+            entry: { data: unknown; version?: number },
+            saveOptions?: { expectedVaultEpoch?: number | null; immediate?: boolean }
+        ) => Promise<boolean>;
     };
     setTheme: (nextTheme: string) => void;
     setWindowActiveEntity?: (

@@ -53,13 +53,16 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
  * @param {AbortController} abortController Per-activation abort controller.
  * @param {() => boolean} isContextAlive Live revocation predicate.
  * @param {(container: HTMLElement, options: MountSandboxedPluginIframeOptions & {
+ *   frameId?: string | null,
+ *   scopedWindowState?: { clear: (expectedVaultEpoch?: number | null) => Promise<boolean>, load: () => Promise<WorkspaceStateEntry | null>, save: (data: unknown, options?: { expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }) => Promise<boolean> } | null,
  *   sharedClipboardActionState?: { activeCount: number, owners: Map<string, () => void> } | null,
- *   sharedCommandState?: { activeCount: number } | null,
+ *   sharedCommandState?: Record<string, any> | null,
  *   windowShellCallbacks?: (NonNullable<MountSandboxedPluginIframeOptions["windowShellCallbacks"]> & {
  *     setCaptureCloseStateActive?: (active: boolean) => void,
  *     setCapturedCloseState?: (state: unknown) => void,
  *   }) | null,
  * }) => SandboxedIframeMountHandle & { getCapturedCloseState?: () => unknown, requestCaptureCloseState?: (timeoutMs?: number) => Promise<unknown> }} mountIframe Sandboxed iframe mount function.
+ * @param {HostWindowTypeRegistrar | null} [registerWindowType] Optional host-internal window type registrar.
  * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle> }}
  */
 export function activateSandboxedExternalPluginWithMount(
@@ -69,7 +72,8 @@ export function activateSandboxedExternalPluginWithMount(
     registrationDisposers,
     abortController,
     isContextAlive,
-    mountIframe
+    mountIframe,
+    registerWindowType = null
 ) {
     const { documentObject, globalObject, on, state } = context;
     const shellApi = createShellApiForPlugin(plugin, registrationDisposers, abortController.signal);
@@ -96,9 +100,121 @@ export function activateSandboxedExternalPluginWithMount(
     /** @type {Set<SandboxedIframeMountHandle>} */
     const unmountingHandles = new Set();
     const uiSlots = Array.isArray(plugin.uiSlots) ? plugin.uiSlots : [];
+    const windowSlots = uiSlots.filter((slot) => slot?.region === "window");
+    const primaryWindowTypeId = windowSlots[0] ? `${plugin.id}:${windowSlots[0].id}` : null;
+    let nextFrameSeq = 0;
+    let focusClock = 0;
+    const nextFocusTimestamp = () => {
+        focusClock = Math.max(Date.now(), focusClock + 1);
+        return focusClock;
+    };
+    /** @type {Map<string, { frameId: string, handle: SandboxedIframeMountHandle, lastFocusedAtMs: number, slotTypeId: string }>} */
+    const windowHandlesById = new Map();
+    /** @type {Map<string, (eventName: string, payload?: unknown) => boolean>} */
+    const frameSendersById = new Map();
     const sharedClipboardActionState = { activeCount: 0, owners: new Map() };
-    const sharedCommandState = { activeCount: 0 };
+    const dispatchCoordinatedCommand = (entry, actionContext) => {
+        const eventPayload =
+            actionContext !== null && actionContext !== undefined
+                ? { commandId: entry.commandId, context: actionContext }
+                : { commandId: entry.commandId };
+        const targetTypeId = entry.targetWindowTypeId ?? null;
+        const matchesType = (winEntry) =>
+            targetTypeId === null || winEntry.slotTypeId === targetTypeId;
+        const focusedWindowId =
+            context.workspaceStore?.getActiveWorkspace?.()?.focusedWindowId ??
+            (typeof shellApi.getFocusedWindowId === "function"
+                ? shellApi.getFocusedWindowId()
+                : null);
+
+        const pickBestMatchingWindow = () => {
+            if (typeof focusedWindowId === "string" && focusedWindowId.length > 0) {
+                const focusedEntry = windowHandlesById.get(focusedWindowId);
+                if (focusedEntry && matchesType(focusedEntry)) {
+                    return { entry: focusedEntry, windowId: focusedWindowId };
+                }
+            }
+            /** @type {{ entry: { frameId: string, handle: SandboxedIframeMountHandle, lastFocusedAtMs: number, slotTypeId: string }, windowId: string } | null} */
+            let best = null;
+            for (const [winId, winEntry] of windowHandlesById.entries()) {
+                if (!matchesType(winEntry)) {
+                    continue;
+                }
+                if (best === null || winEntry.lastFocusedAtMs > best.entry.lastFocusedAtMs) {
+                    best = { entry: winEntry, windowId: winId };
+                }
+            }
+            return best;
+        };
+
+        if (entry.routing === "spawn_or_focus") {
+            const existing = pickBestMatchingWindow();
+            if (existing !== null) {
+                if (typeof context.focusWindowById === "function") {
+                    context.focusWindowById(existing.windowId);
+                } else if (typeof shellApi.focusWindow === "function") {
+                    shellApi.focusWindow(existing.windowId);
+                }
+                existing.entry.lastFocusedAtMs = nextFocusTimestamp();
+                existing.entry.handle.sendEvent("shell:command-run", eventPayload);
+                return;
+            }
+            const spawnTypeId = targetTypeId ?? primaryWindowTypeId;
+            if (spawnTypeId === null) {
+                return;
+            }
+            /** @type {string | null} */
+            let spawnedWindowId = null;
+            if (typeof context.spawnWindowByType === "function") {
+                const record = context.spawnWindowByType(spawnTypeId);
+                spawnedWindowId = record?.windowId ?? null;
+            } else if (typeof shellApi.spawnWindow === "function") {
+                const result = shellApi.spawnWindow(spawnTypeId);
+                spawnedWindowId = typeof result === "string" && result.length > 0 ? result : null;
+            }
+            if (spawnedWindowId !== null) {
+                const spawnedEntry = windowHandlesById.get(spawnedWindowId);
+                if (spawnedEntry) {
+                    spawnedEntry.lastFocusedAtMs = nextFocusTimestamp();
+                    spawnedEntry.handle.sendEvent("shell:command-run", eventPayload);
+                }
+            }
+            return;
+        }
+
+        const targetWindow = pickBestMatchingWindow();
+        if (targetWindow !== null) {
+            targetWindow.entry.handle.sendEvent("shell:command-run", eventPayload);
+            return;
+        }
+        if (targetTypeId === null) {
+            for (const holderFrameId of entry.holders) {
+                const sender = frameSendersById.get(holderFrameId);
+                if (typeof sender === "function") {
+                    sender("shell:command-run", eventPayload);
+                    return;
+                }
+            }
+        }
+    };
+    const sharedCommandState = {
+        activeCount: 0,
+        dispatchCommand: dispatchCoordinatedCommand,
+        entries: new Map(),
+        frameSendersById,
+        windowHandlesById,
+    };
     const sharedModalState = { activeCount: 0 };
+    if (typeof on === "function") {
+        const stopFocusWatch = on("window:focused", (payload) => {
+            const focusedId = typeof payload?.windowId === "string" ? payload.windowId : "";
+            const focusedEntry = focusedId.length > 0 ? windowHandlesById.get(focusedId) : null;
+            if (focusedEntry) {
+                focusedEntry.lastFocusedAtMs = nextFocusTimestamp();
+            }
+        });
+        registrationDisposers.add(stopFocusWatch);
+    }
     const isModalOpen = () =>
         Boolean(
             (typeof context.isModalOpen === "function" && context.isModalOpen()) ||
@@ -127,6 +243,42 @@ export function activateSandboxedExternalPluginWithMount(
         let stopInitialVaultWatch = null;
         /** @type {SandboxedIframeMountHandle | null} */
         let handle = null;
+        const frameId = `${plugin.id}:frame-${++nextFrameSeq}`;
+        const boundWindowId =
+            surface === "window" &&
+            typeof extraOptions.windowId === "string" &&
+            extraOptions.windowId.length > 0
+                ? extraOptions.windowId
+                : null;
+        const sessionStateController = context.sessionStateController ?? null;
+        const scopedWindowState =
+            boundWindowId !== null && sessionStateController !== null
+                ? {
+                      /** @param {number | null} [expectedVaultEpoch] */
+                      clear: (expectedVaultEpoch = null) =>
+                          sessionStateController.clearWindowState(
+                              plugin.id,
+                              boundWindowId,
+                              { expectedVaultEpoch }
+                          ),
+                      load: () =>
+                          sessionStateController.loadWindowState(plugin.id, boundWindowId),
+                      /**
+                       * @param {unknown} data
+                       * @param {{ expectedVaultEpoch?: number | null, immediate?: boolean, version?: number }} [saveOptions]
+                       */
+                      save: (data, saveOptions = {}) =>
+                          sessionStateController.saveWindowState(
+                              plugin.id,
+                              boundWindowId,
+                              { data, version: saveOptions?.version },
+                              {
+                                  expectedVaultEpoch: saveOptions?.expectedVaultEpoch ?? null,
+                                  immediate: true,
+                              }
+                          ),
+                  }
+                : null;
         const pushVaultEpoch = (nextEpoch) => {
             if (Number.isFinite(nextEpoch)) {
                 handle?.sendEvent("vault:epoch", { vaultEpoch: nextEpoch });
@@ -163,7 +315,9 @@ export function activateSandboxedExternalPluginWithMount(
 
         handle = mountIframe(container, {
             documentObject,
+            entryPath: extraOptions.entryPath ?? plugin.ui?.entry ?? null,
             fetchAssetText: context.fetchPluginAssetText,
+            frameId,
             getPluginDescriptor: () => state.pluginDescriptors.get(plugin.id) ?? null,
             getVaultEpoch: () => capturedVaultEpoch,
             globalObject,
@@ -173,7 +327,7 @@ export function activateSandboxedExternalPluginWithMount(
             isCurrentEpoch,
             isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
-            launchParams: extraOptions.launchParams ?? null,
+            launchParams: sanitizeLaunchParamsForSandbox(extraOptions.launchParams ?? null),
             onCustomShellEvent: (eventName, payload) => {
                 for (const siblingHandle of activeHandles) {
                     siblingHandle.sendEvent("plugin:custom-event", { eventName, payload });
@@ -197,11 +351,16 @@ export function activateSandboxedExternalPluginWithMount(
             scopedState,
             scopedSystemFs,
             scopedTransport,
+            scopedWindowState,
             sharedClipboardActionState,
             sharedCommandState,
             sharedModalState,
             shellApi,
             slotId,
+            stylesPath:
+                extraOptions.stylesPath !== undefined
+                    ? extraOptions.stylesPath
+                    : (plugin.ui?.styles ?? null),
             surface,
             title: extraOptions.title ?? plugin.name ?? plugin.id,
             transport: state.transport,
@@ -234,6 +393,7 @@ export function activateSandboxedExternalPluginWithMount(
                     unmountingHandles.delete(handle);
                 });
             },
+            frameId,
             handle,
         };
     };
@@ -243,13 +403,30 @@ export function activateSandboxedExternalPluginWithMount(
         context,
         documentObject,
         mountSlotFrame,
+        nextFocusTimestamp,
         plugin,
+        primaryWindowTypeId,
+        registerWindowType,
         registrationDisposers,
         shellApi,
         uiSlots,
+        windowHandlesById,
     });
 
     const disposeAll = () => {
+        for (const [registryKey, entry] of [...sharedCommandState.entries.entries()]) {
+            sharedCommandState.entries.delete(registryKey);
+            if (typeof entry.disposeHost === "function") {
+                try {
+                    entry.disposeHost();
+                } catch {
+                    // Isolate host command teardown errors on plugin unload.
+                }
+            }
+        }
+        sharedCommandState.activeCount = 0;
+        windowHandlesById.clear();
+        frameSendersById.clear();
         for (const handle of [...activeHandles]) {
             activeHandles.delete(handle);
             handle.dispose({ immediate: true });
@@ -274,8 +451,10 @@ export function activateSandboxedExternalPluginWithMount(
  *   hostCleanups: Array<() => void>,
  *   onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void,
  *   plugin: Record<string, any>,
+ *   requestStateFlush?: ((captureAll?: boolean) => Promise<void>) | null,
  *   sendEvent: (eventName: string, payload?: unknown) => boolean,
  *   setLastSentTheme: (theme: string) => void,
+ *   surface?: string,
  *   wrapper: HTMLElement,
  * }} args Bound host listeners and frame elements.
  */
@@ -288,10 +467,13 @@ export function attachSandboxHostObservers(args) {
         hostCleanups,
         onShellEvent,
         plugin,
+        requestStateFlush = null,
         sendEvent,
         setLastSentTheme,
+        surface = "window",
         wrapper,
     } = args;
+    const allowsSessionStateLifecycle = surface === "window" || surface === "background";
     const resolveLivePlugin = () =>
         typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
 
@@ -326,14 +508,31 @@ export function attachSandboxHostObservers(args) {
             onShellEvent("session-state:changed", (payload) => {
                 sendEvent("session-state:changed", { enabled: Boolean(payload?.enabled) });
             }),
-            onShellEvent("session-state:flush", (payload) => {
-                sendEvent("session-state:flush", { captureAll: Boolean(payload?.captureAll) });
-            }),
-            onShellEvent("session-state:reset", (payload) => {
-                sendEvent("session-state:reset", {
-                    vaultEpoch: Number.isFinite(payload?.vaultEpoch) ? payload.vaultEpoch : null,
-                });
-            }),
+            ...(allowsSessionStateLifecycle
+                ? [
+                      onShellEvent("session-state:flush", (payload) => {
+                          if (
+                              typeof requestStateFlush === "function" &&
+                              typeof payload?.registerBarrier === "function"
+                          ) {
+                              payload.registerBarrier(
+                                  requestStateFlush(Boolean(payload?.captureAll))
+                              );
+                              return;
+                          }
+                          sendEvent("session-state:flush", {
+                              captureAll: Boolean(payload?.captureAll),
+                          });
+                      }),
+                      onShellEvent("session-state:reset", (payload) => {
+                          sendEvent("session-state:reset", {
+                              vaultEpoch: Number.isFinite(payload?.vaultEpoch)
+                                  ? payload.vaultEpoch
+                                  : null,
+                          });
+                      }),
+                  ]
+                : []),
             onShellEvent("clipboard:changed", (payload) => {
                 const livePlugin = resolveLivePlugin();
                 const perms = resolvePluginEventPermissions(livePlugin);
@@ -726,32 +925,64 @@ function registerManifestSlotsInSandbox(args) {
         context,
         documentObject,
         mountSlotFrame,
+        nextFocusTimestamp,
         plugin,
+        primaryWindowTypeId,
+        registerWindowType,
         registrationDisposers,
         shellApi,
         uiSlots,
+        windowHandlesById,
     } = args;
-    const windowSlots = uiSlots.filter((slot) => slot?.region === "window");
-    const primaryWindowTypeId = windowSlots[0] ? `${plugin.id}:${windowSlots[0].id}` : null;
-    /** @type {Map<string, SandboxedIframeMountHandle>} */
-    const windowHandlesById = new Map();
+    /** @type {Map<string, Array<() => void>>} */
+    const systemFileRevokersByWindowId = new Map();
+    const revokeSystemFilesForWindow = (windowId) => {
+        const revokers = systemFileRevokersByWindowId.get(windowId);
+        if (!revokers) {
+            return;
+        }
+        systemFileRevokersByWindowId.delete(windowId);
+        for (const revokeFn of revokers) {
+            try {
+                revokeFn();
+            } catch {
+                // Isolate system file grant revocation errors on window unmount.
+            }
+        }
+    };
+    const trackSystemFileRevoker = (windowId, rawSystemFile) => {
+        if (typeof rawSystemFile?.revoke !== "function") {
+            return;
+        }
+        let revokers = systemFileRevokersByWindowId.get(windowId);
+        if (!revokers) {
+            revokers = [];
+            systemFileRevokersByWindowId.set(windowId, revokers);
+        }
+        revokers.push(() => {
+            void Promise.resolve(rawSystemFile.revoke()).catch(() => {});
+        });
+    };
     let hasMountableUiSlot = false;
 
     for (const slot of uiSlots) {
         if (!slot || typeof slot.region !== "string" || typeof slot.id !== "string") {
             continue;
         }
+        const slotEntryPath =
+            typeof slot.entry === "string" && slot.entry.trim().length > 0
+                ? slot.entry.trim()
+                : (plugin.ui?.entry ?? null);
+        const slotStylesPath =
+            typeof slot.styles === "string" && slot.styles.trim().length > 0
+                ? slot.styles.trim()
+                : (plugin.ui?.styles ?? null);
+
         if (slot.region === "window") {
             hasMountableUiSlot = true;
             const fullTypeId = `${plugin.id}:${slot.id}`;
-            shellApi.registerWindowType({
-                capabilities: Array.isArray(slot.capabilities) ? slot.capabilities : [],
-                default: Boolean(slot.default),
-                description: plugin.description || plugin.name || plugin.id,
-                icon: slot.icon ?? "plug",
-                id: fullTypeId,
-                minHeight: slot.minHeight ?? undefined,
-                minWidth: slot.minWidth ?? undefined,
+            const placement = slot.placement === "none" ? "none" : "top";
+            const windowCallbacks = {
                 mount(windowContext) {
                     const {
                         container,
@@ -761,6 +992,9 @@ function registerManifestSlotsInSandbox(args) {
                         windowShell,
                         workspaceId,
                     } = windowContext;
+                    if (launchParams && typeof launchParams === "object" && "systemFile" in launchParams) {
+                        trackSystemFileRevoker(windowId, launchParams.systemFile);
+                    }
                     const initialDrawerState =
                         context.workspaceStore?.getWindow?.(windowId)?.drawerState ?? null;
                     /** @type {(() => void) | null} */
@@ -775,9 +1009,16 @@ function registerManifestSlotsInSandbox(args) {
                         }
                     };
                     const mounted = mountSlotFrame(container, "window", slot.id, {
+                        entryPath: slotEntryPath,
                         initialDrawerState,
                         launchParams,
-                        onFocusFromSandbox: () => context.focusWindowFromSandbox?.(windowId),
+                        onFocusFromSandbox: () => {
+                            const winEntry = windowHandlesById.get(windowId);
+                            if (winEntry) {
+                                winEntry.lastFocusedAtMs = nextFocusTimestamp();
+                            }
+                            context.focusWindowFromSandbox?.(windowId);
+                        },
                         onIframeReplaced: (nextIframe) =>
                             context.registerWindowIframe?.(windowId, nextIframe),
                         onTransferCancel: (payload) =>
@@ -789,6 +1030,7 @@ function registerManifestSlotsInSandbox(args) {
                         onTransferMove: (payload) =>
                             context.dataTransferBridge?.updateExternalDragMove(windowId, payload),
                         restoredState,
+                        stylesPath: slotStylesPath,
                         title: slot.title || plugin.name || plugin.id,
                         windowId,
                         windowShellCallbacks: {
@@ -913,7 +1155,12 @@ function registerManifestSlotsInSandbox(args) {
                         },
                         workspaceId,
                     });
-                    windowHandlesById.set(windowId, mounted.handle);
+                    windowHandlesById.set(windowId, {
+                        frameId: mounted.frameId,
+                        handle: mounted.handle,
+                        lastFocusedAtMs: nextFocusTimestamp(),
+                        slotTypeId: fullTypeId,
+                    });
                     const unsubscribeBeforeClose =
                         typeof windowShell?.onBeforeClose === "function"
                             ? windowShell.onBeforeClose(async () => {
@@ -968,6 +1215,7 @@ function registerManifestSlotsInSandbox(args) {
                     context.registerWindowIframe?.(windowId, mounted.handle.element);
                     return () => {
                         windowHandlesById.delete(windowId);
+                        revokeSystemFilesForWindow(windowId);
                         clearClipboardTarget();
                         unregisterExternalTransferBridge();
                         unsubscribeBeforeClose();
@@ -978,21 +1226,55 @@ function registerManifestSlotsInSandbox(args) {
                     };
                 },
                 onOpenEntity(payload) {
-                    windowHandlesById.get(payload.windowId)?.sendEvent("shell:open-entity", payload);
+                    windowHandlesById
+                        .get(payload.windowId)
+                        ?.handle.sendEvent("shell:open-entity", payload);
                 },
                 onOpenLink(payload) {
-                    windowHandlesById.get(payload.windowId)?.sendEvent("shell:open-link", payload);
+                    windowHandlesById
+                        .get(payload.windowId)
+                        ?.handle.sendEvent("shell:open-link", payload);
+                },
+                onOpenSystemFile(payload) {
+                    if (payload && typeof payload.windowId === "string") {
+                        trackSystemFileRevoker(payload.windowId, payload.systemFile);
+                    }
+                    windowHandlesById
+                        .get(payload.windowId)
+                        ?.handle.sendEvent(
+                            "shell:open-system-file",
+                            sanitizeOpenSystemFilePayload(payload)
+                        );
                 },
                 onOpenVaultFile(payload) {
                     windowHandlesById
                         .get(payload.windowId)
-                        ?.sendEvent("shell:open-vault-file", payload);
+                        ?.handle.sendEvent("shell:open-vault-file", payload);
                 },
-                order: slot.order,
-                placement: slot.placement === "none" ? "none" : "top",
-                title: slot.title || plugin.name || plugin.id,
-                windowMode: slot.windowMode === "single" ? "single" : "multi",
-            });
+            };
+
+            if (typeof registerWindowType === "function") {
+                const disposeType = registerWindowType({
+                    capabilities: Array.isArray(slot.capabilities) ? slot.capabilities : [],
+                    default: Boolean(slot.default),
+                    description: plugin.description || plugin.name || plugin.id,
+                    icon: slot.icon ?? "plug",
+                    id: fullTypeId,
+                    minHeight: slot.minHeight ?? undefined,
+                    minWidth: slot.minWidth ?? undefined,
+                    ...windowCallbacks,
+                    order: slot.order,
+                    placement,
+                    ribbonVisible: placement !== "none",
+                    title: slot.title || plugin.name || plugin.id,
+                    windowMode: slot.windowMode === "single" ? "single" : "multi",
+                });
+                if (typeof disposeType === "function") {
+                    registrationDisposers.add(disposeType);
+                }
+            } else if (typeof shellApi.mountWindowSlot === "function") {
+                shellApi.mountWindowSlot(slot.id, windowCallbacks);
+            }
         } else if (slot.region === "settings") {
             hasMountableUiSlot = true;
             /** @type {ReturnType<typeof mountSlotFrame> | null} */
@@ -1004,7 +1286,11 @@ function registerManifestSlotsInSandbox(args) {
             shellApi.registerSettingsSection({
                 id: scopedSettingsId,
                 mount(container) {
-                    mountedSlot = mountSlotFrame(container, "settings", slot.id);
+                    mountedSlot = mountSlotFrame(container, "settings", slot.id, {
+                        entryPath: slotEntryPath,
+                        stylesPath: slotStylesPath,
+                        title: slot.title || plugin.name || plugin.id,
+                    });
                     return () => {
                         mountedSlot?.dispose();
                         mountedSlot = null;
@@ -1021,16 +1307,62 @@ function registerManifestSlotsInSandbox(args) {
             shellApi.registerTopBarStatusItem({
                 id: slot.id,
                 mount(container) {
-                    const mounted = mountSlotFrame(container, "top_bar", slot.id);
+                    const mounted = mountSlotFrame(container, "top_bar", slot.id, {
+                        entryPath: slotEntryPath,
+                        stylesPath: slotStylesPath,
+                        title: slot.title || plugin.name || plugin.id,
+                    });
                     return () => mounted.dispose();
                 },
                 order: slot.order,
             });
         } else if (slot.region === "ribbon_action") {
+            const hasDedicatedSlotEntry =
+                typeof slot.entry === "string" && slot.entry.trim().length > 0;
+            /** @type {ReturnType<typeof mountSlotFrame> | null} */
+            let dedicatedActionFrame = null;
+            /** @type {HTMLElement | null} */
+            let dedicatedActionHost = null;
+            if (hasDedicatedSlotEntry) {
+                hasMountableUiSlot = true;
+                registrationDisposers.add(() => {
+                    dedicatedActionFrame?.dispose();
+                    dedicatedActionFrame = null;
+                    if (dedicatedActionHost?.parentNode) {
+                        dedicatedActionHost.parentNode.removeChild(dedicatedActionHost);
+                    }
+                    dedicatedActionHost = null;
+                });
+            }
             shellApi.registerRibbonAction({
                 icon: slot.icon ?? "plug",
                 id: slot.id,
                 onClick() {
+                    if (hasDedicatedSlotEntry) {
+                        if (dedicatedActionFrame === null) {
+                            const actionHost = documentObject.createElement("div");
+                            actionHost.hidden = true;
+                            actionHost.setAttribute("aria-hidden", "true");
+                            actionHost.setAttribute(
+                                "data-plugin-sandbox-ribbon-action",
+                                `${plugin.id}:${slot.id}`
+                            );
+                            documentObject.body?.appendChild(actionHost);
+                            dedicatedActionHost = actionHost;
+                            dedicatedActionFrame = mountSlotFrame(
+                                actionHost,
+                                "ribbon_action",
+                                slot.id,
+                                {
+                                    entryPath: slotEntryPath,
+                                    stylesPath: slotStylesPath,
+                                    title: slot.title || plugin.name || plugin.id,
+                                }
+                            );
+                        }
+                        dedicatedActionFrame.handle.sendEvent("slot:action", { slotId: slot.id });
+                        return;
+                    }
                     if (primaryWindowTypeId !== null) {
                         shellApi.spawnWindow(primaryWindowTypeId);
                     }
@@ -1052,7 +1384,10 @@ function registerManifestSlotsInSandbox(args) {
         backgroundHost.setAttribute("aria-hidden", "true");
         backgroundHost.setAttribute("data-plugin-sandbox-background", plugin.id);
         documentObject.body?.appendChild(backgroundHost);
-        const mounted = mountSlotFrame(backgroundHost, "background", null);
+        const mounted = mountSlotFrame(backgroundHost, "background", null, {
+            entryPath: plugin.ui?.entry ?? null,
+            stylesPath: plugin.ui?.styles ?? null,
+        });
         registrationDisposers.add(() => {
             mounted.dispose();
             if (backgroundHost.parentNode) {
@@ -1060,6 +1395,59 @@ function registerManifestSlotsInSandbox(args) {
             }
         });
     }
+}
+
+function sanitizeCloneableSystemFile(rawSystemFile) {
+    if (!rawSystemFile || typeof rawSystemFile !== "object" || Array.isArray(rawSystemFile)) {
+        return null;
+    }
+    /** @type {Record<string, unknown>} */
+    const clean = {};
+    for (const [key, value] of Object.entries(rawSystemFile)) {
+        if (
+            key === "__proto__" ||
+            key === "constructor" ||
+            key === "prototype" ||
+            typeof value === "function" ||
+            typeof value === "symbol" ||
+            value === undefined
+        ) {
+            continue;
+        }
+        if (
+            value === null ||
+            typeof value === "boolean" ||
+            typeof value === "number" ||
+            typeof value === "string"
+        ) {
+            clean[key] = value;
+        }
+    }
+    return clean;
+}
+
+function sanitizeLaunchParamsForSandbox(rawLaunchParams) {
+    if (!rawLaunchParams || typeof rawLaunchParams !== "object" || Array.isArray(rawLaunchParams)) {
+        return rawLaunchParams;
+    }
+    if (!Object.hasOwn(rawLaunchParams, "systemFile")) {
+        return rawLaunchParams;
+    }
+    return {
+        ...rawLaunchParams,
+        systemFile: sanitizeCloneableSystemFile(rawLaunchParams.systemFile),
+    };
+}
+
+function sanitizeOpenSystemFilePayload(payload) {
+    if (!payload || typeof payload !== "object") {
+        return { newWindow: false, systemFile: null, windowId: null };
+    }
+    return {
+        newWindow: Boolean(payload.newWindow),
+        systemFile: sanitizeCloneableSystemFile(payload.systemFile),
+        windowId: typeof payload.windowId === "string" ? payload.windowId : null,
+    };
 }
 
 function sanitizeClassSuffix(surface) {

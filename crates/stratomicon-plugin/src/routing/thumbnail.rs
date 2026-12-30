@@ -155,7 +155,7 @@ mod tests {
             r#"NOM 1.0.0
 
 plugin 9tHuMb1234 2026-12-28T00:00:00Z {{
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id {id}
     name "Thumb {id}"
     version 0.1.0
@@ -195,7 +195,7 @@ plugin 9tHuMb1234 2026-12-28T00:00:00Z {{
 
         let missing_perm = r#"NOM 1.0.0
 plugin 9tHuMb1235 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id bad-perm
     name "Bad"
     version 0.1.0
@@ -220,7 +220,7 @@ plugin 9tHuMb1235 2026-12-28T00:00:00Z {
 
         let unknown_command = r#"NOM 1.0.0
 plugin 9tHuMb1236 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id bad-cmd
     name "Bad"
     version 0.1.0

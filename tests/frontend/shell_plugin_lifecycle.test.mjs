@@ -1253,14 +1253,8 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
                         capturedPermShell = context.shell;
                         const hasRead = typeof context.systemFs?.listDirectory === "function";
                         activationSnapshots.push({ attempt, hasRead });
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: `ext-perm-race:perm-vp-${attempt}`,
-                            mount({ container }) {
-                                container.textContent = `Attempt ${attempt}`;
-                            },
-                            title: "Perm",
-                            windowMode: "multi",
+                        context.shell.mountWindowSlot("perm-vp", ({ container }) => {
+                            container.textContent = `Attempt ${attempt}`;
                         });
                         if (attempt === 1) {
                             context.shell.showDialog({
@@ -1301,13 +1295,7 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
             if (url.includes("dispose-race")) {
                 return {
                     async activate(context) {
-                        context.shell.registerWindowType({
-                            default: true,
-                            id: "ext-dispose-race:dispose-vp",
-                            mount() {},
-                            title: "Dispose",
-                            windowMode: "multi",
-                        });
+                        context.shell.mountWindowSlot("dispose-vp", () => {});
                         context.shell.showDialog({
                             body() {
                                 return () => {
@@ -1428,41 +1416,35 @@ test("mid-load host-permission revocation, dispose/vault-close teardown, overlay
         globalObject: { addEventListener() {}, innerHeight: 860, innerWidth: 1344, removeEventListener() {} },
         importPluginModule: async () => ({
             activate(context) {
-                context.shell.registerWindowType({
-                    default: true,
-                    id: "panel-tester:panel-check",
-                    mount({ windowShell }) {
-                        capturedWindowShell = windowShell;
-                        windowShell.registerDrawerView("right", {
-                            default: true,
-                            id: "right-only-view",
-                            mount(container) {
-                                container.textContent = "Right view";
-                            },
-                            title: "Right view",
-                        });
-                        windowShell.registerDrawerView("bottom", {
-                            default: true,
-                            id: "bottom-only-view",
-                            mount(container) {
-                                container.textContent = "Bottom view";
-                            },
-                            title: "Bottom view",
-                        });
-                        windowShell.registerDrawerView(/** @type {any} */ ("top"), {
-                            id: "illegal-top-view",
-                            mount(container) {
-                                container.textContent = "Illegal top view";
-                            },
-                            title: "Top view",
-                        });
-                        windowShell.setDrawerOpen("right", true);
-                        windowShell.setDrawerOpen("bottom", true);
-                        windowShell.setDrawerOpen(/** @type {any} */ ("top"), true);
-                        windowShell.activateDrawerView(/** @type {any} */ ("top"), "right-only-view");
-                    },
-                    title: "Panel check",
-                    windowMode: "multi",
+                context.shell.mountWindowSlot("panel-check", ({ windowShell }) => {
+                    capturedWindowShell = windowShell;
+                    windowShell.registerDrawerView("right", {
+                        default: true,
+                        id: "right-only-view",
+                        mount(container) {
+                            container.textContent = "Right view";
+                        },
+                        title: "Right view",
+                    });
+                    windowShell.registerDrawerView("bottom", {
+                        default: true,
+                        id: "bottom-only-view",
+                        mount(container) {
+                            container.textContent = "Bottom view";
+                        },
+                        title: "Bottom view",
+                    });
+                    windowShell.registerDrawerView(/** @type {any} */ ("top"), {
+                        id: "illegal-top-view",
+                        mount(container) {
+                            container.textContent = "Illegal top view";
+                        },
+                        title: "Top view",
+                    });
+                    windowShell.setDrawerOpen("right", true);
+                    windowShell.setDrawerOpen("bottom", true);
+                    windowShell.setDrawerOpen(/** @type {any} */ ("top"), true);
+                    windowShell.activateDrawerView(/** @type {any} */ ("top"), "right-only-view");
                 });
                 return { dispose() {} };
             },
@@ -2292,23 +2274,16 @@ test("window blur schedules backend-only trimMemory without blanking visible plu
         idleMemoryTrimDelayMs: 20,
         importPluginModule: async () => ({
             activate(context) {
-                const disposeWindow = context.shell.registerWindowType({
-                    default: true,
-                    id: "vis-core:vis-win",
-                    mount({ container }) {
-                        const onVisibility = (event) => {
-                            tileVisibilityEvents.push(Boolean(event?.detail?.visible));
-                        };
-                        container.addEventListener("stratomicon:tile-visibility", onVisibility);
-                        return () =>
-                            container.removeEventListener(
-                                "stratomicon:tile-visibility",
-                                onVisibility
-                            );
-                    },
-                    order: 10,
-                    title: "Vis",
-                    windowMode: "multi",
+                const disposeWindow = context.shell.mountWindowSlot("vis-win", ({ container }) => {
+                    const onVisibility = (event) => {
+                        tileVisibilityEvents.push(Boolean(event?.detail?.visible));
+                    };
+                    container.addEventListener("stratomicon:tile-visibility", onVisibility);
+                    return () =>
+                        container.removeEventListener(
+                            "stratomicon:tile-visibility",
+                            onVisibility
+                        );
                 });
                 return {
                     dispose() {

@@ -159,19 +159,9 @@ export async function activate(context) {
     }
 
     disposers.push(
-        shell.registerWindowType({
-            default: false,
-            description: "Browse, filter, organize, and import vault images.",
-            icon: "gallery",
-            id: APP_GALLERY_WINDOW_TYPE_ID,
-            minHeight: 260,
-            minWidth: 360,
-            mount: (windowContext) => workspaceController.mount(windowContext),
-            order: 20,
-            placement: "top",
-            title: "Gallery",
-            windowMode: "single",
-        })
+        shell.mountWindowSlot(APP_GALLERY_WINDOW_TYPE_ID, (windowContext) =>
+            workspaceController.mount(windowContext)
+        )
     );
 
     if (typeof context.state?.registerProvider === "function") {

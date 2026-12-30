@@ -52,7 +52,7 @@ fn seed_plugin_persistence_fixture(vault_dir: &Path) -> Result<(), Box<dyn std::
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 6rEqWaSm01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id req-wasm-ext\n",
             "    name \"Required WASM tool\"\n",
             "    version 0.1.0\n",
@@ -195,7 +195,7 @@ fn core_api_loads_external_vault_plugins_and_enforces_wasm_trust_policy() {
         r#"NOM 1.0.0
 
 plugin 1cUsTwSm01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id custom-wasm
     name "Custom WASM"
     version 0.1.0
@@ -270,7 +270,7 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
     fs::create_dir_all(&external_dir).expect("external plugin dir must create");
     fs::write(
         external_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 4cUsTnOt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id custom-note-tool\n    name \"Custom note tool\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("external manifest must write");
 
@@ -568,7 +568,7 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
     fs::create_dir_all(&late_dir).expect("create late-external dir");
     fs::write(
         late_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
+        "NOM 1.0.0\n\nplugin 7lAtEeXt01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id late-external\n    name \"Late External\"\n    version 0.1.0\n    origin external\n    description \"Added after startup.\"\n}\n",
     )
     .expect("write late-external manifest");
 
@@ -736,7 +736,7 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
     fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
     fs::write(
         plugin_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7fIlEsHo01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id files-host\n    name \"Files Host\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read system_fs:write os:launch\n\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/entry.js\"\n    }\n}\n",
     )
     .expect("write plugin.nom");
     fs::write(
@@ -934,7 +934,7 @@ fn write_synthetic_optional_block_plugin(core_dir: &Path) -> std::io::Result<()>
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7dIaGrAm01 2026-12-09T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id diagram-opt\n",
             "    name \"Optional diagrams\"\n",
             "    version 0.1.0\n",
@@ -1160,7 +1160,7 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7hOsTcOr01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id host-core\n",
             "    name \"Host Core\"\n",
             "    version 0.1.0\n",
@@ -1192,7 +1192,7 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7hOsTeXt01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id host-ext\n",
             "    name \"Host External\"\n",
             "    version 0.1.0\n",
@@ -1420,7 +1420,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(decl_dir.join("rulesets")).expect("create declarative plugin dir");
     fs::write(
         decl_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7dEcLaR001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-declarative\n    name \"Declarative schema\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-main 2026-12-06T00:00:00Z {\n        path \"rulesets/schema.nom\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7dEcLaR001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-declarative\n    name \"Declarative schema\"\n    version 0.1.0\n    origin external\n    ruleset_file rs-main 2026-12-06T00:00:00Z {\n        path \"rulesets/schema.nom\"\n    }\n}\n",
     )
     .expect("write declarative manifest");
     fs::write(
@@ -1433,7 +1433,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(&wasm_dir).expect("create wasm plugin dir");
     fs::write(
         wasm_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7wAsMoNl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-wasm-only\n    name \"External WASM only\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"tool.wasm\"\n        mode required\n        commands run\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7wAsMoNl01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-wasm-only\n    name \"External WASM only\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"tool.wasm\"\n        mode required\n        commands run\n    }\n}\n",
     )
     .expect("write wasm-only manifest");
     fs::write(wasm_dir.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write dummy wasm");
@@ -1442,7 +1442,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(ui_dir.join("ui")).expect("create ui-only plugin dir");
     fs::write(
         ui_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7uIoNlY001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-ui-only\n    name \"External UI only\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7uIoNlY001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-ui-only\n    name \"External UI only\"\n    version 0.1.0\n    origin external\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n}\n",
     )
     .expect("write ui-only manifest");
     fs::write(
@@ -1455,7 +1455,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
     fs::create_dir_all(combo_dir.join("ui")).expect("create combined plugin dir");
     fs::write(
         combo_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7uIwAsM001 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-ui-wasm\n    name \"External UI and WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"helper.wasm\"\n        mode optional\n        commands run\n    }\n}\n",
+        "NOM 1.0.0\n\nplugin 7uIwAsM001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-ui-wasm\n    name \"External UI and WASM\"\n    version 0.1.0\n    origin external\n    permissions wasm:execute\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/panel.js\"\n    }\n    wasm wasm-main 2026-12-06T00:00:00Z {\n        path \"helper.wasm\"\n        mode optional\n        commands run\n    }\n}\n",
     )
     .expect("write combined manifest");
     fs::write(
@@ -1587,7 +1587,7 @@ fn disabling_external_plugins_succeeds_even_with_malformed_external_package_on_d
     fs::create_dir_all(&valid_ext).expect("create valid ext");
     fs::write(
         valid_ext.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7vAlIdEx01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id valid-ext\n    name \"Valid External\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7vAlIdEx01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id valid-ext\n    name \"Valid External\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write valid manifest");
 
@@ -1644,7 +1644,7 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtRuLe01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-rules\n",
             "    name \"External rules\"\n",
             "    version 0.1.0\n",
@@ -1744,7 +1744,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     fs::create_dir_all(&ext_dir).expect("create ext dir");
     fs::write(
         ext_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXtToGg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-toggle\n    name \"Ext toggle\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtToGg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-toggle\n    name \"Ext toggle\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write ext manifest");
 
@@ -1758,7 +1758,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     fs::create_dir_all(&opt_toggle_dir).expect("create opt-toggle dir");
     fs::write(
         opt_toggle_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7oPtToGg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 7oPtToGg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write opt-toggle manifest");
 
@@ -2062,7 +2062,7 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     fs::create_dir_all(&opt_dir).expect("create opt-toggle dir");
     fs::write(
         opt_dir.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7oPtPoL001 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 7oPtPoL001 2026-12-23T00:00:00Z {\n    plugin_spec 0.5.0\n    id opt-toggle\n    name \"Opt toggle\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write opt-toggle manifest");
 
@@ -2076,7 +2076,7 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtHoSt01 2026-12-23T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-host\n",
             "    name \"External host tool\"\n",
             "    version 0.1.0\n",
@@ -2368,7 +2368,7 @@ fn failed_configure_core_plugins_dir_preserves_existing_core_plugins_and_ruleset
     fs::create_dir_all(&ext_collide).expect("create colliding external plugin");
     fs::write(
         ext_collide.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7eXtCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-collide\n    name \"Ext collide\"\n    version 0.1.0\n    origin external\n}\n",
+        "NOM 1.0.0\n\nplugin 7eXtCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-collide\n    name \"Ext collide\"\n    version 0.1.0\n    origin external\n}\n",
     )
     .expect("write ext-collide manifest");
     let _ = core
@@ -2380,7 +2380,7 @@ fn failed_configure_core_plugins_dir_preserves_existing_core_plugins_and_ruleset
     fs::create_dir_all(&core_collide).expect("create colliding core dir");
     fs::write(
         core_collide.join("plugin.nom"),
-        "NOM 1.0.0\n\nplugin 7cOrCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.4.0\n    id ext-collide\n    name \"Core collide\"\n    version 0.1.0\n    origin core\n}\n",
+        "NOM 1.0.0\n\nplugin 7cOrCoLl01 2026-12-23T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-collide\n    name \"Core collide\"\n    version 0.1.0\n    origin core\n}\n",
     )
     .expect("write colliding core manifest");
     let hash = stratomicon_plugin::compute_directory_package_sha256(&core_collide)
@@ -2423,7 +2423,7 @@ fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansi
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtHoSt01 2026-12-23T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-host\n",
             "    name \"External host tool\"\n",
             "    version 0.1.0\n",
@@ -2569,7 +2569,7 @@ fn every_extension_listed_by_list_file_handlers_must_be_configurable_via_set_fil
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7cPpViEw01 2026-12-23T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id cpp-viewer\n",
             "    name \"C++ viewer\"\n",
             "    version 0.1.0\n",
@@ -2644,7 +2644,7 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtRuLe01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-rules\n",
             "    name \"External rules\"\n",
             "    version 0.1.0\n",
@@ -2780,7 +2780,7 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtFuLl01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-full\n",
             "    name \"External full\"\n",
             "    version 0.1.0\n",

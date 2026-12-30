@@ -32,7 +32,7 @@ import {
 import {
     createRibbonActionRegistrar,
     createTopBarStatusItemRegistrar,
-    createWindowTypeRegistrar,
+    createWindowSlotMounter,
 } from "./plugin_registrars.js";
 
 const MAX_VAULT_SNAPSHOT_FREEZE_DEPTH = 8;
@@ -105,9 +105,9 @@ export function createShellApiForPlugin(
         isPluginSettingsTabActive
     );
 
+    const mountWindowSlot = createWindowSlotMounter(context, plugin);
     const registerRibbonAction = createRibbonActionRegistrar(context, plugin);
     const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
-    const registerWindowType = createWindowTypeRegistrar(context, plugin);
 
     const hasLiveHostPermission = (permission) => {
         const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
@@ -475,6 +475,9 @@ export function createShellApiForPlugin(
                 )
             );
         },
+        mountWindowSlot(slotId, mountOrOptions) {
+            return isAlive() ? trackDisposer(mountWindowSlot(slotId, mountOrOptions)) : () => {};
+        },
         nomViews: buildNomViewsApi(context, plugin, isAlive, isAuthorizedInteractive),
         /**
          * @param {string} message
@@ -781,6 +784,7 @@ export function createShellApiForPlugin(
                     : commandRegistry.registerCommand;
             return trackDisposer(
                 registerFn(pluginId, spec, {
+                    declaredWindowSlotIds: collectDeclaredWindowTypeIds(latestDescriptor),
                     isCore,
                     permissions: Array.isArray(latestDescriptor?.permissions)
                         ? latestDescriptor.permissions
@@ -795,6 +799,7 @@ export function createShellApiForPlugin(
             const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
             return trackDisposer(
                 commandRegistry.registerCommand(pluginId, spec, {
+                    declaredWindowSlotIds: collectDeclaredWindowTypeIds(latestDescriptor),
                     isCore,
                     permissions: Array.isArray(latestDescriptor?.permissions)
                         ? latestDescriptor.permissions
@@ -837,9 +842,6 @@ export function createShellApiForPlugin(
         },
         registerTopBarStatusItem(spec) {
             return isAlive() ? trackDisposer(registerTopBarStatusItem(spec)) : () => {};
-        },
-        registerWindowType(spec) {
-            return isAlive() ? trackDisposer(registerWindowType(spec)) : () => {};
         },
         setTheme(nextTheme) {
             requireCoreShellAction("setTheme");
@@ -1301,6 +1303,26 @@ function buildVerifiedOpenedFileSnapshot(openedFile, targetDescriptor) {
  */
 function cloneFrozenVaultSnapshot(snapshot) {
     return /** @type {VaultSnapshot} */ (deepCloneAndFreezeValue(snapshot, 0));
+}
+
+function collectDeclaredWindowTypeIds(plugin) {
+    /** @type {Set<string>} */
+    const typeIds = new Set();
+    const pluginId = String(plugin?.id ?? "");
+    if (!Array.isArray(plugin?.uiSlots)) {
+        return typeIds;
+    }
+    for (const slot of plugin.uiSlots) {
+        if (slot?.region !== "window" || typeof slot.id !== "string" || slot.id.length === 0) {
+            continue;
+        }
+        const qualified =
+            pluginId.length > 0 && !slot.id.startsWith(`${pluginId}:`)
+                ? `${pluginId}:${slot.id}`
+                : slot.id;
+        typeIds.add(qualified);
+    }
+    return typeIds;
 }
 
 function createCapabilityGuards(

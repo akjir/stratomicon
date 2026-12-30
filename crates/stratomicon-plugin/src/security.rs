@@ -816,7 +816,7 @@ mod tests {
             r#"NOM 1.0.0
 
 plugin 1dEcLaR123 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id declarative
     name "Declarative"
     version 0.1.0
@@ -854,7 +854,7 @@ plugin 1dEcLaR123 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 2cOrEuI456 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id core-ui
     name "Core UI"
     version 0.1.0
@@ -890,7 +890,7 @@ plugin 2cOrEuI456 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 2sCrIpT456 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id script-ui
     name "Script UI"
     version 0.1.0
@@ -935,7 +935,7 @@ plugin 2sCrIpT456 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 3wAsMpL789 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id wasm-plugin
     name "WASM plugin"
     version 0.1.0
@@ -974,7 +974,7 @@ plugin 3wAsMpL789 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 3uIwAsM999 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id ui-and-wasm
     name "UI and WASM"
     version 0.1.0
@@ -1119,7 +1119,7 @@ plugin 3uIwAsM999 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id stratomicon-files
     name "Stratomicon files"
     version 0.1.0
@@ -1171,7 +1171,7 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4cOmBiNe01 2026-12-06T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id combined-risk
     name "Combined risk"
     version 0.1.0
@@ -1205,7 +1205,7 @@ plugin 4cOmBiNe01 2026-12-06T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4cOrEhOsT1 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id core-clip
     name "Core clipboard"
     version 0.1.0
@@ -1224,7 +1224,7 @@ plugin 4cOrEhOsT1 2026-12-28T00:00:00Z {
             r#"NOM 1.0.0
 
 plugin 4eXtClIp01 2026-12-28T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id ext-clip
     name "External clipboard"
     version 0.1.0
@@ -1302,5 +1302,50 @@ plugin 4eXtClIp01 2026-12-28T00:00:00Z {
         );
         assert!(!registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardRead));
         assert!(registry.has_approved_host_permission("ext-clip", PluginPermission::ClipboardWrite));
+    }
+
+    #[test]
+    fn external_plugin_with_only_ui_slot_entry_classifies_as_isolated_iframe_inspectable_script() {
+        let slot_only_manifest = parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 5sLoTtRuSt 2026-12-30T00:00:00Z {
+    plugin_spec 0.5.0
+    id slot-only-ext
+    name "Slot only external"
+    version 0.1.0
+    origin external
+
+    ui_slot slot-settings 2026-12-30T00:00:00Z {
+        id settings
+        region settings
+        title "Settings"
+        entry "ui/settings.js"
+        styles "ui/settings.css"
+    }
+}
+"#,
+        )
+        .expect("external manifest with per-slot entry and no root ui must parse");
+        assert!(slot_only_manifest.ui.is_none());
+        assert!(slot_only_manifest.has_ui_script());
+
+        let profile = classify_trust_profile(&slot_only_manifest, PluginOrigin::External);
+        assert_eq!(
+            profile.execution_model,
+            PluginExecutionModel::IsolatedIframeContext
+        );
+        assert_eq!(profile.isolation_level, PluginIsolationLevel::IframeSandbox);
+        assert_eq!(
+            profile.code_auditability,
+            PluginCodeAuditability::InspectableScript
+        );
+        assert_eq!(
+            profile.trust_requirement,
+            PluginTrustRequirement::ExplicitUserTrust
+        );
+        assert_eq!(profile.risk_level, RiskLevel::Medium);
+        assert_eq!(profile.risk_category, "isolated_ui_context");
+        assert_eq!(profile.risk_label, "Medium (Sandboxed UI)");
     }
 }

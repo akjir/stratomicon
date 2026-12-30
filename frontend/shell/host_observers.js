@@ -660,8 +660,39 @@ export function subscribeWorkspaceStore(context) {
 
     let lastEmittedFocusedWorkspaceId = workspaceStore.getActiveWorkspaceId();
     let lastEmittedFocusedWindowId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
+    /** @type {Map<string, string>} */
+    let knownWindowsById = new Map();
+    if (typeof workspaceStore.getAllWindows === "function") {
+        for (const record of workspaceStore.getAllWindows()) {
+            if (record && typeof record.windowId === "string" && typeof record.pluginId === "string") {
+                knownWindowsById.set(record.windowId, record.pluginId);
+            }
+        }
+    }
 
     return workspaceStore.subscribe(({ reason }) => {
+        if (typeof workspaceStore.getAllWindows === "function") {
+            /** @type {Map<string, string>} */
+            const nextWindowsById = new Map();
+            for (const record of workspaceStore.getAllWindows()) {
+                if (
+                    record &&
+                    typeof record.windowId === "string" &&
+                    typeof record.pluginId === "string"
+                ) {
+                    nextWindowsById.set(record.windowId, record.pluginId);
+                }
+            }
+            if (reason === "window-closed") {
+                const sessionController = getSessionStateController?.();
+                for (const [closedWindowId, closedPluginId] of knownWindowsById.entries()) {
+                    if (!nextWindowsById.has(closedWindowId)) {
+                        sessionController?.pruneWindowState?.(closedPluginId, closedWindowId);
+                    }
+                }
+            }
+            knownWindowsById = nextWindowsById;
+        }
         if (STRUCTURAL_CANCEL_REASONS.has(reason)) {
             getDragController()?.cancel();
             getExternalFileDrop()?.clearHighlight();

@@ -1381,7 +1381,7 @@ mod tests {
             fs::write(
                 plugin_dir.join("plugin.nom"),
                 format!(
-                    "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {plugin_id}\n    name \"{plugin_id}\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}}\n"
+                    "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.5.0\n    id {plugin_id}\n    name \"{plugin_id}\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}}\n"
                 ),
             )
             .expect("write plugin.nom");
@@ -1596,7 +1596,7 @@ mod tests {
             fs::write(
                 plugin_dir.join("plugin.nom"),
                 format!(
-                    "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.4.0\n    id {plugin_id}\n    name \"{plugin_id}\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}}\n"
+                    "NOM 1.0.0\n\nplugin {entity_id} 2026-12-06T00:00:00Z {{\n    plugin_spec 0.5.0\n    id {plugin_id}\n    name \"{plugin_id}\"\n    version 0.1.0\n    origin external\n    permissions system_fs:read\n}}\n"
                 ),
             )
             .expect("write plugin.nom");

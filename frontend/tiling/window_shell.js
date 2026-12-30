@@ -24,7 +24,7 @@ const MAX_MOUNT_ERROR_LENGTH = 280;
 
 /**
  * Creates one mounted Window Shell DOM frame and frozen plugin capability handle.
- * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
+ * @param {{ callbacks: { onClose: (windowId: string) => void, onDrawerStateChange: (windowId: string, patch: Record<string, unknown>, changeOptions?: WindowDrawerStateUpdateOptions) => void, onDropTargetsChanged?: (windowId: string, acceptedTypes: ReadonlyArray<string>) => void, onFocus: (windowId: string) => void, onOpenActionMenu: (windowId: string, anchorElement: HTMLElement) => void, onRegisterClipboardTarget?: (windowId: string, pluginId: string, spec: ClipboardTargetSpec) => () => void, onRegisterStateProvider?: (windowId: string, pluginId: string, provider: WindowStateProvider, isAlive: () => boolean) => WindowStateProviderHandle, onStartDrawerResize: (event: PointerEvent, windowId: string, side: "left" | "right" | "bottom") => void, onStartTransferDrag?: (windowId: string, pointerEvent: PointerEvent, spec: WindowTransferDragSpec) => Promise<Readonly<WindowTransferResult>>, onStartWindowDrag: (event: PointerEvent, windowId: string) => void, onToggleMaximize: (windowId: string) => void, onUnregisterClipboardWindow?: (windowId: string) => void, onUpdateMeta: (windowId: string, patch: Record<string, unknown>) => void }, documentObject: Document, record: TileWindowRecord }} options Shell construction options.
  * @returns {MountedWindowShell & { captureCloseState: () => unknown, focusTile: () => void }}
  */
 export function createWindowShell(options) {
@@ -42,6 +42,8 @@ export function createWindowShell(options) {
     const dropTargets = new Set();
     /** @type {Set<(event: ExternalFileDropEvent) => void>} */
     const externalFileDropHandlers = new Set();
+    /** @type {Set<() => void>} */
+    const stateProviderDisposers = new Set();
 
     let currentWidthPx = 800;
     let currentHeightPx = 600;
@@ -357,6 +359,47 @@ export function createWindowShell(options) {
                 }
             };
         },
+        registerStateProvider(provider) {
+            const makeNoopHandle = () => {
+                const noop = () => {};
+                /** @type {any} */ (noop).dispose = noop;
+                /** @type {any} */ (noop).markDirty = () => {};
+                return /** @type {WindowStateProviderHandle} */ (noop);
+            };
+            if (isDisposed || typeof callbacks?.onRegisterStateProvider !== "function") {
+                return makeNoopHandle();
+            }
+            const handle = callbacks.onRegisterStateProvider(
+                windowId,
+                record.pluginId,
+                provider,
+                () => !isDisposed
+            );
+            if (typeof handle !== "function") {
+                return makeNoopHandle();
+            }
+            stateProviderDisposers.add(handle);
+            let removed = false;
+            const dispose = () => {
+                if (removed) {
+                    return;
+                }
+                removed = true;
+                stateProviderDisposers.delete(handle);
+                handle();
+            };
+            /** @type {any} */ (dispose).dispose = dispose;
+            /** @type {any} */ (dispose).markDirty = () => {
+                if (
+                    !removed &&
+                    !isDisposed &&
+                    typeof (/** @type {any} */ (handle).markDirty) === "function"
+                ) {
+                    /** @type {any} */ (handle).markDirty();
+                }
+            };
+            return /** @type {WindowStateProviderHandle} */ (dispose);
+        },
         setDirty(dirty) {
             headerController.setDirty(dirty);
         },
@@ -549,6 +592,14 @@ export function createWindowShell(options) {
                 }
             }
             clipboardTargetDisposers.clear();
+            for (const disposeProvider of [...stateProviderDisposers]) {
+                try {
+                    disposeProvider();
+                } catch {
+                    // Ignore window state provider disposal errors.
+                }
+            }
+            stateProviderDisposers.clear();
             callbacks?.onUnregisterClipboardWindow?.(windowId);
             dropTargets.clear();
             externalFileDropHandlers.clear();

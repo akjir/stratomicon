@@ -149,20 +149,9 @@ export async function activate(context) {
     }
 
     disposers.push(
-        shell.registerWindowType({
-            default: false,
-            description:
-                "Explore global vault links and local N-hop document neighborhoods with color and filter groups.",
-            icon: "graph",
-            id: APP_GRAPH_WINDOW_TYPE_ID,
-            minHeight: 260,
-            minWidth: 360,
-            mount: (windowContext) => workspaceController.mount(windowContext),
-            order: 25,
-            placement: "top",
-            title: "Graph",
-            windowMode: "multi",
-        })
+        shell.mountWindowSlot(APP_GRAPH_WINDOW_TYPE_ID, (windowContext) =>
+            workspaceController.mount(windowContext)
+        )
     );
 
     if (typeof shell.registerCommand === "function") {

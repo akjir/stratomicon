@@ -133,7 +133,7 @@
   <!-- Abstraction Box 1: context.shell -->
   <rect x="44" y="398" width="268" height="140" rx="7" class="api-card" />
   <text x="58" y="418" class="title-sm">context.shell</text>
-  <text x="58" y="438" class="mono">• registerWindowType(spec)</text>
+  <text x="58" y="438" class="mono">• mountWindowSlot(slotId, mount)</text>
   <text x="58" y="455" class="mono">• registerCommand(spec) (Palette)</text>
   <text x="58" y="472" class="mono">• spawnWindow / focus / close</text>
   <text x="58" y="489" class="mono">• openEntity(id, blockId)</text>

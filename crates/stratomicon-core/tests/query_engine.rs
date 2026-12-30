@@ -32,7 +32,7 @@ mod tests {
     const ACME_PLUGIN_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9aCmEpLg01 2026-12-01T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id acme
     name "Acme Work"
     version 0.1.0
@@ -1672,7 +1672,7 @@ document 4gRoCrY001 2026-12-20T00:00:00Z {
         const WIDGET_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9wDgPlG001 2026-12-01T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id widget
     name "Widget"
     version 0.1.0
@@ -2466,7 +2466,7 @@ custom_note 4cStHdG001 2026-12-20T00:00:00Z {
         const ADDRESS_PLUGIN_MANIFEST: &str = r#"NOM 1.0.0
 
 plugin 9aDrPlG001 2026-12-01T00:00:00Z {
-    plugin_spec 0.4.0
+    plugin_spec 0.5.0
     id addr
     name "Address Test"
     version 0.1.0

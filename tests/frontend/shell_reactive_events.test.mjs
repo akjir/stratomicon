@@ -924,13 +924,7 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
         importPluginModule: async () => ({
             activate(context) {
                 coreShell = context.shell;
-                context.shell.registerWindowType({
-                    default: true,
-                    id: "listener-tester:tester-vp",
-                    mount() {},
-                    title: "Tester",
-                    windowMode: "multi",
-                });
+                context.shell.mountWindowSlot("tester-vp", () => {});
                 context.shell.on("vault:opened", async () => {
                     throw new Error("Rogue async vault:opened listener");
                 });

@@ -1107,7 +1107,7 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtRuLe01 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-rules\n",
             "    name \"External rules\"\n",
             "    version 0.1.0\n",
@@ -1260,7 +1260,7 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
         concat!(
             "NOM 1.0.0\n\n",
             "plugin 7eXtRuLe02 2026-12-06T00:00:00Z {\n",
-            "    plugin_spec 0.4.0\n",
+            "    plugin_spec 0.5.0\n",
             "    id ext-rules\n",
             "    name \"External rules\"\n",
             "    version 0.1.0\n",

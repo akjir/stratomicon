@@ -77,6 +77,7 @@ const MENU_GROUP_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
 const MIN_MENU_ORDER = -10_000;
 const OWNER_ONLY_CONTEXT_KEYS = new Set(["selectedText"]);
 const STANDARD_ACTION_CONTEXT_SET = new Set(STANDARD_ACTION_CONTEXTS);
+const VALID_ACTION_ROUTINGS = new Set(["focused_window", "spawn_or_focus"]);
 const WHEN_CONTEXT_KEY_PATTERN = /^[a-zA-Z0-9_.-]{1,32}$/;
 const WHITESPACE_COLLAPSE_PATTERN = /\s+/g;
 
@@ -181,7 +182,13 @@ export function createShellActionRegistry(options = {}) {
         const contexts = normalizeActionContexts(spec.contexts, normalizedPluginId, isExternal);
         const menuGroup = normalizeMenuGroup(spec.menuGroup, isExternal);
         const menuOrder = normalizeMenuOrder(spec.menuOrder);
+        const routing = normalizeActionRouting(spec.routing, isExternal);
         const whenContext = normalizeWhenContext(spec.whenContext);
+        const windowTypeId = normalizeActionWindowTypeId(
+            spec.windowTypeId,
+            normalizedPluginId,
+            registerOptions?.declaredWindowSlotIds ?? null
+        );
         const allowDynamicCallbacks = !isExternal;
 
         /** @type {InternalActionEntry} */
@@ -214,12 +221,14 @@ export function createShellActionRegistry(options = {}) {
                 allowDynamicCallbacks && typeof spec.resolveLabel === "function"
                     ? spec.resolveLabel
                     : null,
+            routing,
             run: spec.run,
             shortLabel: sanitizeBoundedText(spec.shortLabel, MAX_SHORT_LABEL_LENGTH),
             shortcut: sanitizeBoundedText(spec.shortcut, MAX_SHORTCUT_LENGTH),
             title,
             when: allowDynamicCallbacks && typeof spec.when === "function" ? spec.when : null,
             whenContext,
+            windowTypeId,
         };
         actions.set(resolvedId, entry);
 
@@ -721,6 +730,47 @@ function normalizeActionContexts(rawContexts, pluginId, isExternal) {
         }
     }
     return Object.freeze(normalized);
+}
+
+function normalizeActionRouting(rawRouting, isExternal) {
+    if (rawRouting === undefined || rawRouting === null) {
+        return isExternal ? "focused_window" : null;
+    }
+    if (typeof rawRouting !== "string" || !VALID_ACTION_ROUTINGS.has(rawRouting)) {
+        throw new Error('Action routing must be "focused_window" or "spawn_or_focus".');
+    }
+    return /** @type {"focused_window" | "spawn_or_focus"} */ (rawRouting);
+}
+
+function normalizeActionWindowTypeId(rawWindowTypeId, pluginId, declaredWindowSlotIds) {
+    if (rawWindowTypeId === undefined || rawWindowTypeId === null) {
+        return null;
+    }
+    if (typeof rawWindowTypeId !== "string") {
+        throw new Error("Action windowTypeId must be a non-empty string.");
+    }
+    const trimmed = rawWindowTypeId.trim();
+    if (
+        trimmed.length === 0 ||
+        trimmed.length > MAX_COMMAND_ID_LENGTH ||
+        CONTROL_CHARS_PATTERN.test(trimmed) ||
+        FORBIDDEN_KEYS.has(trimmed)
+    ) {
+        throw new Error("Action windowTypeId is invalid.");
+    }
+    if (pluginId !== null && !trimmed.startsWith(`${pluginId}:`)) {
+        throw new Error(`Action windowTypeId must start with "${pluginId}:".`);
+    }
+    if (
+        declaredWindowSlotIds instanceof Set &&
+        declaredWindowSlotIds.size > 0 &&
+        !declaredWindowSlotIds.has(trimmed)
+    ) {
+        throw new Error(
+            `Action windowTypeId "${trimmed}" does not match a declared window slot for ${pluginId ?? "plugin"}.`
+        );
+    }
+    return trimmed;
 }
 
 function normalizeContextInputPairs(rawContexts) {
