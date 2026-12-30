@@ -226,6 +226,6 @@ pub(crate) fn stat_path(_raw_path: &str) -> Result<SystemFsEntryDto, IpcError> {
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
-pub(crate) fn trash_entries(_paths: &[String]) -> Result<(), IpcError> {
+pub(crate) fn trash_entries(_paths: &[String]) -> Result<Vec<String>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }

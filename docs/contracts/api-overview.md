@@ -160,7 +160,7 @@
 | `plugin_system_fs_search_directory` | `system_fs` | `read` | `none` | `plugin_system_fs_search_directory` | off | off | `pluginSystemFsSearchDirectory` | `Vec<SystemFsEntryDto>` | `desktop_host_only` |
 | `plugin_system_fs_set_executable` | `system_fs` | `write` | `none` | `plugin_system_fs_set_executable` | off | off | `pluginSystemFsSetExecutable` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_stat_path` | `system_fs` | `read` | `none` | `plugin_system_fs_stat_path` | off | off | `pluginSystemFsStatPath` | `SystemFsEntryDto` | `desktop_host_only` |
-| `plugin_system_fs_trash_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_trash_entries` | off | off | `pluginSystemFsTrashEntries` | `null` | `desktop_host_only` |
+| `plugin_system_fs_trash_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_trash_entries` | off | off | `pluginSystemFsTrashEntries` | `Vec<String>` | `desktop_host_only` |
 | `plugin_system_fs_unwatch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_unwatch_directory` | off | off | `pluginSystemFsUnwatchDirectory` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_watch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_directory` | off | off | `pluginSystemFsWatchDirectory` | `string` | `desktop_host_only` |
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |

@@ -290,6 +290,25 @@ export function normalizeSystemPlaceList(payload, transportKind) {
 }
 
 /**
+ * Normalizes created OS Trash / Recycle Bin entry IDs returned by `plugin_system_fs_trash_entries`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<string>}
+ */
+export function normalizeSystemTrashIds(payload, transportKind) {
+    const message = "Backend returned an invalid Trash ID list.";
+    const rawItems = requireArray(payload, message, transportKind);
+    const ids = [];
+    for (const item of rawItems) {
+        if (typeof item !== "string" || item.trim().length === 0) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        ids.push(item);
+    }
+    return ids;
+}
+
+/**
  * Normalizes OS Trash / Recycle Bin entries returned by `plugin_system_fs_list_trash`.
  * @param {unknown} payload Raw IPC response.
  * @param {string} transportKind Origin transport identifier.

@@ -20,6 +20,7 @@ import {
     normalizeSystemFsEntry,
     normalizeSystemFsEntryList,
     normalizeSystemPlaceList,
+    normalizeSystemTrashIds,
     normalizeSystemTrashList,
 } from "./system_fs.js";
 
@@ -198,8 +199,8 @@ export function createTauriSystemFsMethods(invoke) {
             return normalizeSystemFsEntry(payload, "tauri");
         },
         async pluginSystemFsTrashEntries(pluginId, paths) {
-            await invoke("plugin_system_fs_trash_entries", { paths, pluginId });
-            return null;
+            const payload = await invoke("plugin_system_fs_trash_entries", { paths, pluginId });
+            return normalizeSystemTrashIds(payload, "tauri");
         },
         async pluginSystemFsUnwatchDirectory(pluginId, watchId) {
             const payload = await invoke("plugin_system_fs_unwatch_directory", {

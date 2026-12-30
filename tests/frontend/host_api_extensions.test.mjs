@@ -512,7 +512,7 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
         },
         async pluginSystemFsTrashEntries(pluginId, paths) {
             rawCalls.push({ op: "sysfs:trash", paths, pluginId });
-            return null;
+            return paths.map((_entryPath, index) => `trash-id-${index + 1}`);
         },
         async pluginSystemFsOpenTerminal(pluginId, directoryPath) {
             rawCalls.push({ directoryPath, op: "sysfs:term", pluginId });
@@ -880,6 +880,8 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                                     trashPath: "/home/demo/.local/share/Trash/files/old.txt",
                                 },
                             ];
+                        case "plugin_system_fs_trash_entries":
+                            return ["trash-created-1", "trash-created-2"];
                         case "plugin_system_fs_list_open_with_apps":
                             return [{ id: "org.gnome.TextEditor.desktop", isDefault: true, name: "Text Editor" }];
                         case "plugin_system_fs_copy_entries":
@@ -1020,6 +1022,10 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
     assert.equal((await tauriTransport.pluginSystemFsListPlaces("files"))[0].path, "/home/demo");
     assert.equal((await tauriTransport.pluginSystemFsListDirectory("files", "/home/demo")).entries.length, 1);
     assert.equal((await tauriTransport.pluginSystemFsListTrash("files"))[0].id, "trash-1");
+    assert.deepEqual(
+        await tauriTransport.pluginSystemFsTrashEntries("files", ["/home/demo/a.txt", "/home/demo/b.txt"]),
+        ["trash-created-1", "trash-created-2"]
+    );
     assert.equal((await tauriTransport.pluginSystemFsListOpenWithApps("files", "/home/demo/hello.txt"))[0].isDefault, true);
     assert.equal(
         (await tauriTransport.pluginSystemFsCopyEntries("files", ["/home/demo/hello.txt"], "/tmp/dst"))[0].status,
@@ -1524,4 +1530,108 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
         await httpHandle.disposeAsync();
         await desktopHandle.disposeAsync();
     }
+});
+
+test("pluginSystemFsTrashEntries normalizes created Trash IDs across Tauri, scoped API, and sandboxed iframe RPC", async (t) => {
+    let nextTrashPayload = ["/trash/info/a.txt.trashinfo", "/trash/info/b.txt.trashinfo"];
+    const restoredBatches = [];
+    const tauriTransport = createTauriTransport({
+        core: {
+            invoke: async (command, args) => {
+                if (command === "plugin_system_fs_trash_entries") {
+                    return nextTrashPayload;
+                }
+                if (command === "plugin_system_fs_restore_trash_entries") {
+                    restoredBatches.push(args.ids);
+                    return null;
+                }
+                if (command === "plugin_system_fs_get_capabilities") {
+                    return {
+                        canChmod: false,
+                        canCompress: false,
+                        canOpenTerminal: false,
+                        canOpenWith: false,
+                        canRead: false,
+                        canRecents: false,
+                        canTrash: true,
+                        canWatch: false,
+                        canWrite: false,
+                        pathSeparator: "/",
+                        platform: "linux",
+                    };
+                }
+                throw new Error(`Unexpected Tauri command: ${command}`);
+            },
+        },
+    });
+
+    const createdIds = await tauriTransport.pluginSystemFsTrashEntries("ext-files", [
+        "/home/demo/a.txt",
+        "/home/demo/b.txt",
+    ]);
+    assert.deepEqual(createdIds, ["/trash/info/a.txt.trashinfo", "/trash/info/b.txt.trashinfo"]);
+
+    // Empty array is valid when backend degrades gracefully without captured IDs.
+    nextTrashPayload = [];
+    assert.deepEqual(
+        await tauriTransport.pluginSystemFsTrashEntries("ext-files", ["/home/demo/a.txt"]),
+        []
+    );
+
+    // Malformed payloads (null, non-array, non-string element, empty/whitespace string) must fail strictly.
+    for (const invalidPayload of [null, "trash-1", [123], [""], ["   "], ["valid-id", null]]) {
+        nextTrashPayload = /** @type {any} */ (invalidPayload);
+        await assert.rejects(
+            () => tauriTransport.pluginSystemFsTrashEntries("ext-files", ["/home/demo/a.txt"]),
+            (err) => err instanceof TransportError && err.code === "invalid_response"
+        );
+    }
+
+    // Scoped API and sandboxed external iframe RPC forward created Trash IDs into undo restore.
+    nextTrashPayload = ["undo-id-1", "undo-id-2"];
+    const plugin = {
+        approvedHostPermissions: ["system_fs:trash"],
+        id: "ext-files",
+        origin: "external",
+        permissions: ["system_fs:trash"],
+    };
+    const scopedSystemFs = createScopedPluginSystemFsApi(tauriTransport, plugin);
+    const scopedIds = await scopedSystemFs.trashEntries(["/home/demo/a.txt", "/home/demo/b.txt"]);
+    assert.deepEqual(scopedIds, ["undo-id-1", "undo-id-2"]);
+
+    const doc = createMockDocumentFromIndexHtml();
+    const container = doc.createElement("div");
+    doc.body.append(container);
+    const iframeUndoResults = [];
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-files": {
+                async activate(ctx) {
+                    const ids = await ctx.systemFs.trashEntries(["/home/demo/c.txt"]);
+                    iframeUndoResults.push(ids);
+                    await ctx.systemFs.restoreTrashEntries(ids);
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+    nextTrashPayload = ["iframe-undo-id-1"];
+    const handle = mountSandboxedPluginIframe(container, {
+        documentObject: doc,
+        entrySource: "mock-ext-files-trash",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin,
+        surface: "window",
+        transport: tauriTransport,
+    });
+    t.after(async () => {
+        await handle.disposeAsync();
+    });
+
+    await handle.ready;
+    await settleSandboxMessages();
+    assert.deepEqual(iframeUndoResults, [["iframe-undo-id-1"]]);
+    assert.deepEqual(restoredBatches, [["iframe-undo-id-1"]]);
 });

@@ -1350,3 +1350,189 @@ fn copy_entries_rename_policy_handles_near_max_length_filenames_without_enametoo
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn extract_created_trash_ids_preserves_order_and_ignores_stale_or_foreign_entries() {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+
+    let make_item = |id: &str, parent: &str, name: &str, time_deleted: i64| trash::TrashItem {
+        id: OsString::from(id),
+        name: OsString::from(name),
+        original_parent: PathBuf::from(parent),
+        time_deleted,
+    };
+
+    let mut before_ids = HashSet::new();
+    before_ids.insert(OsString::from("trash-old-same-path"));
+    before_ids.insert(OsString::from("trash-old-unrelated"));
+
+    let after_items = vec![
+        // Pre-existing copy of the exact same path must never be returned as newly created.
+        make_item("trash-old-same-path", "/work/docs", "beta.txt", 100),
+        make_item("trash-old-unrelated", "/work/other", "old.txt", 100),
+        // Newly created items in scrambled OS listing order plus one concurrent unrelated entry.
+        make_item("trash-new-alpha", "/work/docs", "alpha.txt", 200),
+        make_item(
+            "trash-foreign-concurrent",
+            "/work/other",
+            "foreign.pdf",
+            201,
+        ),
+        make_item("trash-new-beta-older", "/work/docs", "beta.txt", 199),
+        make_item("trash-new-beta-newest", "/work/docs", "beta.txt", 202),
+    ];
+
+    let expected_paths = vec![
+        PathBuf::from("/work/docs/beta.txt"),
+        PathBuf::from("/work/docs/alpha.txt"),
+    ];
+    let created = trash_ops::extract_created_trash_ids(&before_ids, after_items, &expected_paths);
+    assert_eq!(
+        created,
+        vec![
+            "trash-new-beta-newest".to_owned(),
+            "trash-new-alpha".to_owned()
+        ],
+        "created Trash IDs must preserve input order, pick newest match, and ignore stale/foreign items"
+    );
+
+    let empty = trash_ops::extract_created_trash_ids(&before_ids, Vec::new(), &[]);
+    assert_eq!(empty, Vec::<String>::new());
+}
+
+#[test]
+fn normalize_windows_trash_path_str_matches_verbatim_unc_and_mixed_case_paths() {
+    assert_eq!(
+        trash_ops::normalize_windows_trash_path_str(r"\\?\C:\Users\Alice\Docs\Report.txt"),
+        trash_ops::normalize_windows_trash_path_str(r"c:\users\alice\docs\report.txt")
+    );
+    assert_eq!(
+        trash_ops::normalize_windows_trash_path_str(r"\\?\UNC\FileSrv\Share\Dir\Note.txt"),
+        trash_ops::normalize_windows_trash_path_str(r"\\filesrv\share\dir\NOTE.TXT")
+    );
+    assert_eq!(
+        trash_ops::normalize_windows_trash_path_str(r"\\?\unc\FileSrv\Share\Sub\"),
+        r"\\filesrv\share\sub"
+    );
+    assert_eq!(
+        trash_ops::normalize_windows_trash_path_str("C:/Users/Alice/Sub/"),
+        r"c:\users\alice\sub"
+    );
+    assert_eq!(
+        trash_ops::normalize_windows_trash_path_str(r"\\?\C:\"),
+        r"c:\"
+    );
+}
+
+#[test]
+fn trash_entries_returns_created_ids_that_restore_entries_end_to_end() {
+    struct TrashCleanupGuard {
+        root: PathBuf,
+        trash_ids: Vec<String>,
+    }
+
+    impl Drop for TrashCleanupGuard {
+        fn drop(&mut self) {
+            if !self.trash_ids.is_empty() {
+                let _ = fs::remove_dir_all(&self.root);
+                let _ = restore_trash_entries(&self.trash_ids);
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    assert!(matches!(
+        trash_entries(&[]),
+        Err(IpcError::SystemFsInvalidPath)
+    ));
+    #[cfg(unix)]
+    assert!(matches!(
+        trash_entries(&["/".to_owned()]),
+        Err(IpcError::SystemFsInvalidPath)
+    ));
+
+    let root = unique_temp_dir("trash-undo-ids").expect("temp dir");
+    let mut guard = TrashCleanupGuard {
+        root: root.clone(),
+        trash_ids: Vec::new(),
+    };
+
+    let real_dir = root.join("real");
+    fs::create_dir_all(&real_dir).expect("create real dir");
+
+    // Pre-trash one version of `reused.txt` to verify re-trashing returns only the new Trash ID.
+    let reused_path = real_dir.join("reused.txt");
+    let reused_str = reused_path.to_str().expect("utf8 reused").to_owned();
+    fs::write(&reused_path, "v1").expect("write v1");
+    let first_ids = trash_entries(std::slice::from_ref(&reused_str)).expect("trash v1");
+    assert_eq!(first_ids.len(), 1, "first trash must return one Trash ID");
+    guard.trash_ids.extend(first_ids.iter().cloned());
+
+    // Recreate `reused.txt` with v2 content alongside a second file (addressed via symlinked
+    // parent on Unix) and a non-empty subdirectory sharing `real_dir` as its parent.
+    fs::write(&reused_path, "v2").expect("write v2");
+    let second_real_path = real_dir.join("second.txt");
+    fs::write(&second_real_path, "second payload").expect("write second");
+    let nested_dir = real_dir.join("folder-bundle");
+    let nested_child = nested_dir.join("inside.txt");
+    fs::create_dir_all(&nested_dir).expect("create nested dir");
+    fs::write(&nested_child, "nested payload").expect("write nested child");
+    let nested_dir_str = nested_dir.to_str().expect("utf8 nested dir").to_owned();
+
+    #[cfg(unix)]
+    let second_input_str = {
+        let link_dir = root.join("link-parent");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("create symlink parent");
+        link_dir
+            .join("second.txt")
+            .to_str()
+            .expect("utf8 symlinked second")
+            .to_owned()
+    };
+    #[cfg(not(unix))]
+    let second_input_str = second_real_path.to_str().expect("utf8 second").to_owned();
+
+    let batch_ids = trash_entries(&[second_input_str, reused_str.clone(), nested_dir_str])
+        .expect("trash three-entry batch");
+    assert_eq!(
+        batch_ids.len(),
+        3,
+        "batch trash must return one Trash ID per trashed entry"
+    );
+    assert_ne!(batch_ids[0], batch_ids[1], "batch IDs must be distinct");
+    assert_ne!(batch_ids[0], batch_ids[2], "batch IDs must be distinct");
+    assert_ne!(batch_ids[1], batch_ids[2], "batch IDs must be distinct");
+    assert_ne!(
+        batch_ids[1], first_ids[0],
+        "re-trashed path must return the new Trash ID rather than the older copy"
+    );
+    assert!(!reused_path.exists());
+    assert!(!second_real_path.exists());
+    assert!(!nested_dir.exists());
+    guard.trash_ids.extend(batch_ids.iter().cloned());
+
+    // Undo batch via returned Trash IDs and confirm exact files and directory contents are restored.
+    restore_trash_entries(&batch_ids).expect("restore batch via returned Trash IDs");
+    assert_eq!(
+        fs::read_to_string(&second_real_path).expect("read restored second"),
+        "second payload"
+    );
+    assert_eq!(
+        fs::read_to_string(&reused_path).expect("read restored v2"),
+        "v2"
+    );
+    assert_eq!(
+        fs::read_to_string(&nested_child).expect("read restored nested child"),
+        "nested payload"
+    );
+
+    // Cleanly remove the older v1 item from OS Trash via its own ID so the host Trash stays spotless.
+    fs::remove_file(&reused_path).expect("remove v2 before restoring v1 for cleanup");
+    restore_trash_entries(&first_ids).expect("restore v1 for cleanup");
+    assert_eq!(
+        fs::read_to_string(&reused_path).expect("read restored v1"),
+        "v1"
+    );
+    guard.trash_ids.clear();
+}

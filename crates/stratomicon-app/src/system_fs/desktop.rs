@@ -225,12 +225,12 @@ pub(crate) fn stat_path(raw_path: &str) -> Result<SystemFsEntryDto, IpcError> {
     read_ops::stat_path(raw_path)
 }
 
-/// Moves validated paths into the desktop OS Trash / Recycle Bin.
+/// Moves validated paths into the desktop OS Trash / Recycle Bin and returns the created Trash IDs.
 ///
 /// # Errors
 ///
 /// Returns [`IpcError`] on invalid/root paths, missing files, or Trash failure.
-pub(crate) fn trash_entries(paths: &[String]) -> Result<(), IpcError> {
+pub(crate) fn trash_entries(paths: &[String]) -> Result<Vec<String>, IpcError> {
     trash_ops::trash_entries(paths)
 }
 

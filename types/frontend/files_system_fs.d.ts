@@ -219,7 +219,7 @@ interface SystemFsHostApi {
     ) => Promise<SystemFsEntry[]>;
     setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry>;
     statPath?: (path: string) => Promise<SystemFsEntry>;
-    trashEntries?: (paths: string[]) => Promise<null>;
+    trashEntries?: (paths: string[]) => Promise<string[]>;
     unwatchDirectory?: (watchId: string) => Promise<boolean>;
     watchDirectory?: (path: string) => Promise<string | null>;
 }

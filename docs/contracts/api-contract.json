@@ -5462,7 +5462,7 @@
       "mutating": true,
       "occPolicy": "none",
       "requestType": "{ pluginId: string, paths: Vec<String> }",
-      "responseType": "null",
+      "responseType": "Vec<String>",
       "securityBoundary": "desktop_host_only",
       "transports": {
         "http": {

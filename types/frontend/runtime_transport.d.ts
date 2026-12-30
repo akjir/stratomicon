@@ -589,7 +589,7 @@ interface StratomiconTransport {
         executable: boolean
     ) => Promise<SystemFsEntry>;
     pluginSystemFsStatPath?: (pluginId: string, path: string) => Promise<SystemFsEntry>;
-    pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<null>;
+    pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<string[]>;
     pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
     pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
     purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;

@@ -286,7 +286,7 @@ Desktop Tauri IPC only (`cfg(not(target_os = "android"))`; omitted on HTTP/MCP/A
 | **Any of `system_fs:read`, `system_fs:write`, `system_fs:trash`** | `cancelJob(jobId)` (matches Rust `ipc.rs`). |
 | **`system_fs:read`** | `listPlaces()`, `listDirectory(path, opts?)`, `statPath(path)`, `searchDirectory(rootPath, opts?)`, `listRecents(opts?)`, `watchDirectory(path)`, `unwatchDirectory(watchId)`. |
 | **`system_fs:write`** | `createDirectory(parentPath, name)`, `createFile(parentPath, name)`, `renameEntry(path, newName)`, `moveEntries(sourcePaths, targetDir, opts?)`, `copyEntries(sourcePaths, targetDir, opts?)`, `deletePermanently(paths, opts?)`, `compressEntries(paths, targetArchivePath, opts?)`, `setExecutable(path, executable)`. |
-| **`system_fs:trash`** | `trashEntries(paths)`, `listTrash()`, `restoreTrashEntries(ids)`, `emptyTrash()`. |
+| **`system_fs:trash`** | `trashEntries(paths) -> Promise<string[]>` (returns created Trash IDs in input order for undo), `listTrash()`, `restoreTrashEntries(ids)`, `emptyTrash()`. |
 | **`os:launch`** | `listOpenWithApps(path)`, `openWithApp(path, appId?)`, `openTerminal(directoryPath)`. |
 
 ### 6.7 Central Thumbnails (`context.thumbnails`) and Tier B Previews (`context.previews`)
