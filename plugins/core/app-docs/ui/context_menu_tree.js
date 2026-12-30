@@ -7,7 +7,7 @@
  */
 
 import { collectBookmarkGroupPaths, findBookmarkItem } from "./bookmarks_model.js";
-import { buildHierarchicalTagTree, collectTagTreeKeys } from "./tags_model.js";
+import { getCachedTagTreeKeys } from "./tags_model.js";
 import { collectFolderPaths, parentFolderPath } from "./workspace_model.js";
 
 /**
@@ -655,7 +655,7 @@ export function buildBookmarksEmptyMenuItems(context) {
 export function buildTagNodeMenuItems(tagKey, tagPath, context) {
     const { actions, paneId, state } = context;
     const isCollapsed = state.collapsedTagKeys.has(tagKey);
-    const allTagKeys = collectTagTreeKeys(buildHierarchicalTagTree(state.allEntities));
+    const allTagKeys = getCachedTagTreeKeys(state);
     const allCollapsed =
         allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
     return [
@@ -695,7 +695,7 @@ export function buildTagNodeMenuItems(tagKey, tagPath, context) {
  */
 export function buildTagsEmptyMenuItems(context) {
     const { actions, state } = context;
-    const allTagKeys = collectTagTreeKeys(buildHierarchicalTagTree(state.allEntities));
+    const allTagKeys = getCachedTagTreeKeys(state);
     const allCollapsed =
         allTagKeys.length > 0 && allTagKeys.every((key) => state.collapsedTagKeys.has(key));
     return [

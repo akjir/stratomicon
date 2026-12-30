@@ -550,3 +550,353 @@ test("bookmarks controller falls back cleanly to vault_shared get/set/remove whe
         true
     );
 });
+
+test("tags drawer clicks, single-tag toggles, non-tag edits, and vault-file switches preserve DOM nodes and scroll position", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport({ includeRawTextFile: true });
+
+    const welcome = await transport.getEntity(WELCOME_ENTITY_ID);
+    welcome.file.entity.fields = [
+        { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+        {
+            arguments: [
+                { kind: "bare", value: "work" },
+                { kind: "bare", value: "work/rust" },
+            ],
+            name: "tags",
+        },
+    ];
+    await transport.saveEntity(welcome.file, welcome.revision);
+
+    const coreDoc = await transport.getEntity(CORE_DESIGN_ENTITY_ID);
+    coreDoc.file.entity.fields = [
+        { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+        {
+            arguments: [
+                { kind: "bare", value: "work" },
+                { kind: "bare", value: "work/rust/parser" },
+            ],
+            name: "tags",
+        },
+    ];
+    await transport.saveEntity(coreDoc.file, coreDoc.revision);
+
+    const app = mountApp({
+        documentObject,
+        globalObject: makeGlobalStub(),
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+
+    // Activate Tags drawer.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="tags"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const tagsList = documentObject.getElementById("tags-list");
+    const tagsPane = documentObject.querySelector('.tile-drawer-view-pane[data-drawer-view-id="tags"]');
+    const tagsScroll = tagsPane?.querySelector(".file-tree-scroll");
+    assert.ok(tagsList && tagsScroll, "Tags drawer list and scroll container must exist");
+
+    // Simulate a scrolled Tags drawer and real WebKitGTK behavior where replaceChildren clamps scrollTop to 0.
+    tagsScroll.scrollTop = 240;
+    let replaceChildrenCalls = 0;
+    const originalReplaceChildren = tagsList.replaceChildren.bind(tagsList);
+    tagsList.replaceChildren = (...nodes) => {
+        replaceChildrenCalls += 1;
+        tagsScroll.scrollTop = 0;
+        return originalReplaceChildren(...nodes);
+    };
+
+    const workGroupBefore = tagsList.querySelector('[data-tag-group-key="work"]');
+    const rustToggleBefore = tagsList.querySelector('[data-tag-key="work/rust"]');
+    const coreButtonsBefore = tagsList.querySelectorAll(
+        `button[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`
+    );
+    const welcomeButtonsBefore = tagsList.querySelectorAll(
+        `button[data-entity-id="${WELCOME_ENTITY_ID}"]`
+    );
+    assert.equal(coreButtonsBefore.length, 2, "Core document must appear under both direct tags");
+    assert.equal(welcomeButtonsBefore.length, 2, "Welcome document must appear under both direct tags");
+    assert.equal(
+        welcomeButtonsBefore.every((button) => button.classList.contains("tree-file-item-active")),
+        true,
+        "Initial active entity must be highlighted across all tag occurrences"
+    );
+
+    // 1. Clicking a document in Tags must take the O(1) active-row fast path without replaceChildren or scroll jump.
+    coreButtonsBefore[1].dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    assert.equal(documentObject.getElementById("doc-id-badge")?.textContent, CORE_DESIGN_ENTITY_ID);
+    assert.equal(
+        replaceChildrenCalls,
+        0,
+        "Clicking a document in Tags must not tear down #tags-list via replaceChildren"
+    );
+    assert.equal(tagsScroll.scrollTop, 240, "Clicking a document in Tags must preserve scrollTop");
+    assert.equal(
+        tagsList.querySelector('[data-tag-group-key="work"]') === workGroupBefore,
+        true,
+        "Tag group DOM node identity must be preserved across document clicks"
+    );
+    assert.equal(
+        coreButtonsBefore.every((button) => button.classList.contains("tree-file-item-active")),
+        true,
+        "Clicked document must be highlighted across every rendered tag occurrence"
+    );
+    assert.equal(
+        welcomeButtonsBefore.every((button) => !button.classList.contains("tree-file-item-active")),
+        true,
+        "Previously active document must lose active highlight across every tag occurrence"
+    );
+
+    // 2. Toggling a single tag collapses/expands in place without replaceChildren or scroll jump.
+    rustToggleBefore.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        replaceChildrenCalls,
+        0,
+        "Toggling a single tag must patch that tag node in place instead of rebuilding the whole tree"
+    );
+    assert.equal(tagsScroll.scrollTop, 240, "Single-tag collapse must preserve scrollTop");
+    assert.equal(
+        tagsList.querySelector('[data-tag-group-key="work/rust"]')?.getAttribute("aria-expanded"),
+        "false"
+    );
+    assert.equal(
+        tagsList.querySelector('[data-tag-key="work/rust"]') === rustToggleBefore,
+        true,
+        "Clicked tag toggle button identity must stay intact when collapsing"
+    );
+
+    rustToggleBefore.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(replaceChildrenCalls, 0, "Single-tag expand must patch in place");
+    assert.equal(tagsScroll.scrollTop, 240, "Single-tag expand must preserve scrollTop");
+    const coreButtonsAfterExpand = tagsList.querySelectorAll(
+        `button[data-entity-id="${CORE_DESIGN_ENTITY_ID}"]`
+    );
+    assert.equal(coreButtonsAfterExpand.length, 2);
+    assert.equal(
+        coreButtonsAfterExpand.every((button) => button.classList.contains("tree-file-item-active")),
+        true,
+        "Re-expanded tag subtree must highlight the currently active entity"
+    );
+
+    // 3. Switching back to Tags tab after visiting Files must not rebuild unchanged Tags DOM or reset scroll.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="tags"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        replaceChildrenCalls,
+        0,
+        "Re-activating Tags tab with unchanged tree must not rebuild #tags-list"
+    );
+    assert.equal(tagsScroll.scrollTop, 240);
+
+    // 4. Opening a non-.nom vault file must clear active selection in Tags in O(1) without jumping scroll.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="files"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const rawFileButton = documentObject
+        .getElementById("document-list")
+        ?.querySelector('[data-vault-file-path="scratch/notes.txt"]');
+    assert.ok(rawFileButton, "Files drawer must list scratch/notes.txt");
+    rawFileButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="tags"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    assert.equal(replaceChildrenCalls, 0, "Opening a non-.nom file must update Tags active highlight in O(1)");
+    assert.equal(tagsScroll.scrollTop, 240);
+    assert.equal(
+        tagsList.querySelectorAll(".tree-file-item-active").length,
+        0,
+        "Opening a non-.nom file must clear stale active document highlights in Tags"
+    );
+
+    // 5. Filtering Tags and clicking a filtered document preserves DOM nodes and scrollTop in O(1).
+    const tagsFilterInput = documentObject.getElementById("tags-filter-input");
+    assert.ok(tagsFilterInput);
+    tagsFilterInput.value = "work";
+    tagsFilterInput.dispatchEvent({ type: "input" });
+    await flushMicrotasks();
+
+    const replaceCallsAfterFilter = replaceChildrenCalls;
+    tagsScroll.scrollTop = 140;
+    const filteredWelcomeButton = tagsList.querySelector(
+        `button[data-entity-id="${WELCOME_ENTITY_ID}"]`
+    );
+    assert.ok(filteredWelcomeButton, "Filtered Tags tree must show matching Welcome document");
+    filteredWelcomeButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(
+        replaceChildrenCalls,
+        replaceCallsAfterFilter,
+        "Clicking a document while a Tags filter is active must reuse the cached filtered tree without replaceChildren"
+    );
+    assert.equal(tagsScroll.scrollTop, 140, "Filtered Tags document click must preserve scrollTop");
+    assert.equal(
+        tagsList.querySelector(`button[data-entity-id="${WELCOME_ENTITY_ID}"]`) ===
+            filteredWelcomeButton,
+        true
+    );
+
+    // 6. Body-only Raw save without tag edits skips Tags DOM rebuild; tag edit rebuilds while preserving scrollTop.
+    tagsFilterInput.value = "";
+    tagsFilterInput.dispatchEvent({ type: "input" });
+    await flushMicrotasks();
+
+    const modeToggleButton = documentObject.getElementById("mode-toggle-button");
+    const modeRawButton = documentObject.getElementById("mode-raw-button");
+    const rawEditor = documentObject.getElementById("raw-nom-editor");
+    assert.ok(modeToggleButton && modeRawButton && rawEditor);
+    modeToggleButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    modeRawButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const replaceCallsBeforeBodySave = replaceChildrenCalls;
+    tagsScroll.scrollTop = 215;
+    rawEditor.value = `${rawEditor.value}\n`;
+    rawEditor.dispatchEvent({ type: "input" });
+    documentObject.dispatchEvent({
+        ctrlKey: true,
+        key: "s",
+        preventDefault() {},
+        type: "keydown",
+    });
+    await flushMicrotasks();
+    assert.equal(
+        replaceChildrenCalls,
+        replaceCallsBeforeBodySave,
+        "Saving an entity whose tags did not change must not rebuild #tags-list"
+    );
+    assert.equal(tagsScroll.scrollTop, 215, "Body-only save must keep Tags scrollTop untouched");
+
+    // Now switch back to Edit mode and add a new tag via the inline tag editor: Tags tree updates AND restores scrollTop.
+    modeRawButton.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    const addTagChipButton = documentObject.querySelector(".tag-chip-add");
+    assert.ok(addTagChipButton, "Edit mode must expose .tag-chip-add button");
+    addTagChipButton.dispatchEvent({ stopPropagation() {}, type: "click" });
+    await flushMicrotasks();
+    const inlineTagInput = documentObject.querySelector(".inline-tag-input");
+    const inlineTagForm = documentObject.querySelector(".inline-tag-form");
+    assert.ok(inlineTagInput && inlineTagForm, "Inline tag form must mount");
+    inlineTagInput.value = "newtag";
+    inlineTagForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+    await flushMicrotasks();
+    assert.ok(
+        tagsList.querySelector('[data-tag-key="newtag"]'),
+        "Saving a new tag must add #newtag to the Tags tree"
+    );
+    assert.equal(
+        tagsScroll.scrollTop,
+        215,
+        "Rebuilding Tags after a tag edit must preserve scrollTop"
+    );
+});
+
+test("bookmarks drawer document clicks and single-group toggles preserve DOM nodes and scroll position", async (t) => {
+    const documentObject = createMockDocumentFromIndexHtml();
+    const transport = createFakeTransport();
+    const app = mountApp({
+        documentObject,
+        globalObject: makeGlobalStub(),
+        transport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+
+    // Bookmark Welcome into Work/Q4 and Core architecture into Work/Q4.
+    const headerBookmarkBtn = documentObject.getElementById("bookmark-toggle-button");
+    assert.ok(headerBookmarkBtn);
+    headerBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject.querySelector("[data-bookmark-group-input]").value = "Work/Q4";
+    documentObject.querySelector(".bookmark-dialog-form").dispatchEvent({
+        preventDefault() {},
+        type: "submit",
+    });
+    await flushMicrotasks();
+
+    const coreDocItem = documentObject
+        .getElementById("document-list")
+        .querySelectorAll(".tree-file-item")
+        .find((button) => button.textContent.includes("Core architecture"));
+    assert.ok(coreDocItem);
+    coreDocItem.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    headerBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    documentObject.querySelector("[data-bookmark-group-input]").value = "Work/Q4";
+    documentObject.querySelector(".bookmark-dialog-form").dispatchEvent({
+        preventDefault() {},
+        type: "submit",
+    });
+    await flushMicrotasks();
+
+    // Open Bookmarks drawer and set scrollTop.
+    documentObject
+        .querySelector('.tile-drawer-tab[data-drawer-view-id="bookmarks"]')
+        .dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+
+    const bookmarksList = documentObject.getElementById("bookmarks-list");
+    const bookmarksPane = documentObject.querySelector(
+        '.tile-drawer-view-pane[data-drawer-view-id="bookmarks"]'
+    );
+    const bookmarksScroll = bookmarksPane?.querySelector(".file-tree-scroll");
+    assert.ok(bookmarksList && bookmarksScroll);
+
+    bookmarksScroll.scrollTop = 180;
+    let replaceChildrenCalls = 0;
+    const originalReplaceChildren = bookmarksList.replaceChildren.bind(bookmarksList);
+    bookmarksList.replaceChildren = (...nodes) => {
+        replaceChildrenCalls += 1;
+        bookmarksScroll.scrollTop = 0;
+        return originalReplaceChildren(...nodes);
+    };
+
+    const welcomeBookmarkBtn = bookmarksList.querySelector(
+        `[data-bookmark-kind="entity"][data-bookmark-target="${WELCOME_ENTITY_ID}"]`
+    );
+    const coreBookmarkBtn = bookmarksList.querySelector(
+        `[data-bookmark-kind="entity"][data-bookmark-target="${CORE_DESIGN_ENTITY_ID}"]`
+    );
+    const groupToggleBtn = bookmarksList.querySelector('[data-bookmark-group-path="Work/Q4"]');
+    assert.ok(welcomeBookmarkBtn && coreBookmarkBtn && groupToggleBtn);
+
+    // Clicking Welcome bookmark must switch active highlight in O(1) without replaceChildren or scroll jump.
+    welcomeBookmarkBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(documentObject.getElementById("doc-id-badge")?.textContent, WELCOME_ENTITY_ID);
+    assert.equal(replaceChildrenCalls, 0);
+    assert.equal(bookmarksScroll.scrollTop, 180);
+    assert.equal(welcomeBookmarkBtn.classList.contains("tree-file-item-active"), true);
+    assert.equal(coreBookmarkBtn.classList.contains("tree-file-item-active"), false);
+
+    // Toggling single bookmark group patches in place and preserves scrollTop.
+    groupToggleBtn.dispatchEvent({ type: "click" });
+    await flushMicrotasks();
+    assert.equal(replaceChildrenCalls, 0);
+    assert.equal(bookmarksScroll.scrollTop, 180);
+    assert.equal(
+        bookmarksList
+            .querySelector('[data-bookmark-group-wrapper="Work/Q4"]')
+            ?.getAttribute("aria-expanded"),
+        "false"
+    );
+});

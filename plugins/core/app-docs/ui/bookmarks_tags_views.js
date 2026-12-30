@@ -10,6 +10,8 @@ import { normalizeBookmarkGroupPath } from "./bookmarks_model.js";
 import { buildIconButton, buildTextButton } from "./panel_dom.js";
 import { focusAndPlaceCaret } from "./workspace_helpers.js";
 
+export { DEFAULT_TAG_ENTITY_PAGE_SIZE, renderTagsTree } from "./tags_tree_view.js";
+
 const CUSTOM_GROUP_SENTINEL = "__custom__";
 
 /**
@@ -17,14 +19,36 @@ const CUSTOM_GROUP_SENTINEL = "__custom__";
  * @typedef {import("./bookmarks_model.js").BookmarkTreeGroup} BookmarkTreeGroup
  * @typedef {import("./bookmarks_model.js").BookmarkTreeRoot} BookmarkTreeRoot
  * @typedef {import("./bookmarks_model.js").ResolvedBookmarkItem} ResolvedBookmarkItem
- * @typedef {import("./tags_model.js").TagTreeNode} TagTreeNode
- * @typedef {import("./tags_model.js").TagTreeRoot} TagTreeRoot
  */
 
-/** @type {WeakMap<HTMLElement, { callbacks: Record<string, any> }>} */
+/**
+ * @typedef {{
+ *   chevron: HTMLElement,
+ *   childrenContainer: HTMLElement | null,
+ *   group: BookmarkTreeGroup,
+ *   toggleButton: HTMLButtonElement,
+ *   wrapper: HTMLElement,
+ * }} BookmarkGroupDomRecord
+ */
+
+/**
+ * @typedef {{
+ *   activeElement: HTMLButtonElement | null,
+ *   activeKey: string | null,
+ *   callbacks: { onOpenItem: (item: { kind: BookmarkTargetKind, target: string }, openInNewWindow: boolean) => void, onToggleGroup: (groupPath: string) => void },
+ *   collapsedGroupsSnapshot: Set<string>,
+ *   collapsedKey: string,
+ *   delegatedBound: boolean,
+ *   filterQuery: string,
+ *   groupsByPath: Map<string, BookmarkGroupDomRecord>,
+ *   itemRowsByKey: Map<string, HTMLButtonElement>,
+ *   lastViewState: { activeEntityId?: string | null, activeVaultFilePath?: string | null, collapsedGroups: Set<string>, filterQuery?: string, scrollContainer?: HTMLElement | null } | null,
+ *   treeRef: BookmarkTreeRoot | null,
+ * }} BookmarksTreeDomCache
+ */
+
+/** @type {WeakMap<HTMLElement, BookmarksTreeDomCache>} */
 const BOOKMARKS_TREE_CACHE = new WeakMap();
-/** @type {WeakMap<HTMLElement, { callbacks: Record<string, any> }>} */
-const TAGS_TREE_CACHE = new WeakMap();
 
 /**
  * Builds the Left drawer `Bookmarks` pane DOM inside `container`.
@@ -416,74 +440,191 @@ export function mountDeleteBookmarkGroupDialog(dialogBody, model, callbacks) {
 }
 
 /**
- * Renders the hierarchical `Bookmarks` tree into `container` with delegated listeners.
+ * Renders the hierarchical `Bookmarks` tree into `container` with delegated listeners,
+ * `O(1)` active-row updates, in-place single-group collapse/expand, and scroll preservation.
  * @param {HTMLElement} container Bookmarks tree container element.
  * @param {BookmarkTreeRoot} tree Resolved bookmark tree root.
- * @param {{ activeEntityId?: string | null, activeVaultFilePath?: string | null, collapsedGroups: Set<string>, filterQuery?: string }} viewState Visual state.
+ * @param {{ activeEntityId?: string | null, activeVaultFilePath?: string | null, collapsedGroups: Set<string>, filterQuery?: string, scrollContainer?: HTMLElement | null }} viewState Visual state.
  * @param {{ onOpenItem: (item: { kind: BookmarkTargetKind, target: string }, openInNewWindow: boolean) => void, onToggleGroup: (groupPath: string) => void }} callbacks Interaction callbacks.
  */
 export function renderBookmarksTree(container, tree, viewState, callbacks) {
-    ensureBookmarksListeners(container, callbacks);
+    const cache = acquireBookmarksCache(container, callbacks);
+    cache.lastViewState = viewState;
     const documentObject = container.ownerDocument;
+    const trimmedFilter =
+        typeof viewState.filterQuery === "string" ? viewState.filterQuery.trim() : "";
+    const forceExpanded = trimmedFilter.length > 0;
+    const scrollContainer = resolveBookmarksScrollContainer(container, viewState.scrollContainer);
+    const filterChanged = cache.treeRef !== null && cache.filterQuery !== trimmedFilter;
     const hasEntries = (tree.groups?.length ?? 0) > 0 || (tree.items?.length ?? 0) > 0;
+
     if (!hasEntries) {
+        resetBookmarksTreeCache(cache);
+        cache.filterQuery = trimmedFilter;
         const empty = documentObject.createElement("p");
         empty.className = "muted-note tree-empty-note";
         empty.textContent =
-            viewState.filterQuery && viewState.filterQuery.trim().length > 0
+            trimmedFilter.length > 0
                 ? "No bookmarks match this filter."
                 : "No bookmarks yet. Bookmark the active file or right-click a file or folder.";
         container.replaceChildren(empty);
+        if (filterChanged && scrollContainer !== null) {
+            scrollContainer.scrollTop = 0;
+        }
         return;
     }
 
-    const forceExpanded = Boolean(viewState.filterQuery && viewState.filterQuery.trim().length > 0);
-    const fragment = documentObject.createDocumentFragment();
-    appendBookmarkChildren(documentObject, fragment, tree, viewState, forceExpanded);
-    container.replaceChildren(fragment);
-}
+    const collapsedKey = forceExpanded ? "" : serializeBookmarksKeySet(viewState.collapsedGroups);
+    const sameTreeAndFilter =
+        cache.treeRef === tree &&
+        cache.filterQuery === trimmedFilter &&
+        container.childNodes.length > 0;
 
-/**
- * Renders the hierarchical `Tags` tree (`tag1/subtag`) into `container` with delegated listeners.
- * @param {HTMLElement} container Tags tree container element.
- * @param {TagTreeRoot} tree Resolved hierarchical tag tree.
- * @param {{ activeEntityId?: string | null, collapsedTags: Set<string>, createIcon?: (name: string, extraClass?: string) => SVGElement, filterQuery?: string }} viewState Visual state.
- * @param {{ onFilterTagInSearch: (tagPath: string) => void, onSelectEntity: (entityId: string, openInNewWindow: boolean) => void, onToggleTag: (tagKey: string) => void }} callbacks Interaction callbacks.
- */
-export function renderTagsTree(container, tree, viewState, callbacks) {
-    ensureTagsListeners(container, callbacks);
-    const documentObject = container.ownerDocument;
-    if (!tree.children || tree.children.length === 0) {
-        const empty = documentObject.createElement("p");
-        empty.className = "muted-note tree-empty-note";
-        empty.textContent =
-            viewState.filterQuery && viewState.filterQuery.trim().length > 0
-                ? "No tags match this filter."
-                : "No tags in this vault yet. Add tags such as work/backend to any document.";
-        container.replaceChildren(empty);
+    if (sameTreeAndFilter && cache.collapsedKey === collapsedKey) {
+        syncBookmarksTreeActiveRow(cache, viewState);
         return;
     }
 
-    const forceExpanded = Boolean(viewState.filterQuery && viewState.filterQuery.trim().length > 0);
-    const fragment = documentObject.createDocumentFragment();
-    for (const node of tree.children) {
-        fragment.appendChild(buildTagNodeElement(documentObject, node, viewState, forceExpanded));
+    if (sameTreeAndFilter && !forceExpanded) {
+        const changedPaths = diffBookmarksKeySets(
+            cache.collapsedGroupsSnapshot,
+            viewState.collapsedGroups
+        );
+        if (changedPaths.length === 1) {
+            const changedPath = changedPaths[0];
+            const groupRecord = cache.groupsByPath.get(changedPath) ?? null;
+            if (groupRecord !== null) {
+                patchBookmarkGroupCollapsedState(
+                    documentObject,
+                    groupRecord,
+                    viewState.collapsedGroups.has(changedPath),
+                    viewState,
+                    cache
+                );
+            }
+            cache.collapsedKey = collapsedKey;
+            cache.collapsedGroupsSnapshot = new Set(viewState.collapsedGroups);
+            syncBookmarksTreeActiveRow(cache, viewState);
+            return;
+        }
     }
+
+    const savedScrollTop =
+        !filterChanged && scrollContainer !== null && Number.isFinite(scrollContainer.scrollTop)
+            ? scrollContainer.scrollTop
+            : null;
+
+    cache.groupsByPath.clear();
+    cache.itemRowsByKey.clear();
+    cache.activeElement = null;
+    cache.activeKey = null;
+
+    const fragment = documentObject.createDocumentFragment();
+    appendBookmarkChildren(documentObject, fragment, tree, viewState, forceExpanded, cache);
     container.replaceChildren(fragment);
+
+    if (scrollContainer !== null) {
+        if (filterChanged) {
+            scrollContainer.scrollTop = 0;
+        } else if (savedScrollTop !== null) {
+            scrollContainer.scrollTop = savedScrollTop;
+        }
+    }
+
+    cache.treeRef = tree;
+    cache.filterQuery = trimmedFilter;
+    cache.collapsedKey = collapsedKey;
+    cache.collapsedGroupsSnapshot = forceExpanded ? new Set() : new Set(viewState.collapsedGroups);
+    syncBookmarksTreeActiveRow(cache, viewState);
 }
 
-function appendBookmarkChildren(documentObject, parentFragment, node, viewState, forceExpanded) {
+function acquireBookmarksCache(container, callbacks) {
+    let cache = BOOKMARKS_TREE_CACHE.get(container);
+    if (!cache) {
+        cache = {
+            activeElement: null,
+            activeKey: null,
+            callbacks,
+            collapsedGroupsSnapshot: new Set(),
+            collapsedKey: "",
+            delegatedBound: false,
+            filterQuery: "",
+            groupsByPath: new Map(),
+            itemRowsByKey: new Map(),
+            lastViewState: null,
+            treeRef: null,
+        };
+        BOOKMARKS_TREE_CACHE.set(container, cache);
+    } else {
+        cache.callbacks = callbacks;
+    }
+    if (!cache.delegatedBound) {
+        cache.delegatedBound = true;
+        bindBookmarksTreeListeners(container, cache);
+    }
+    return cache;
+}
+
+function appendBookmarkChildren(documentObject, parentContainer, node, viewState, forceExpanded, cache) {
     for (const group of node.groups ?? []) {
-        parentFragment.appendChild(
-            buildBookmarkGroupElement(documentObject, group, viewState, forceExpanded)
+        parentContainer.appendChild(
+            buildBookmarkGroupElement(documentObject, group, viewState, forceExpanded, cache)
         );
     }
     for (const item of node.items ?? []) {
-        parentFragment.appendChild(buildBookmarkItemElement(documentObject, item, viewState));
+        parentContainer.appendChild(buildBookmarkItemElement(documentObject, item, viewState, cache));
     }
 }
 
-function buildBookmarkGroupElement(documentObject, group, viewState, forceExpanded) {
+function bindBookmarksTreeListeners(container, cache) {
+    container.addEventListener("click", (event) => {
+        const button = findClosestTreeButton(event.target, container);
+        if (!button) {
+            return;
+        }
+        const groupPath = button.getAttribute("data-bookmark-group-path");
+        if (groupPath !== null) {
+            cache.callbacks.onToggleGroup?.(groupPath);
+            return;
+        }
+        const kind = /** @type {BookmarkTargetKind | null} */ (
+            button.getAttribute("data-bookmark-kind")
+        );
+        const target = button.getAttribute("data-bookmark-target");
+        if (kind && target) {
+            const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
+            cache.callbacks.onOpenItem?.({ kind, target }, openInNewWindow);
+        }
+    });
+
+    container.addEventListener("auxclick", (event) => {
+        if (event.button !== 1) {
+            return;
+        }
+        const button = findClosestTreeButton(event.target, container);
+        if (!button) {
+            return;
+        }
+        const kind = /** @type {BookmarkTargetKind | null} */ (
+            button.getAttribute("data-bookmark-kind")
+        );
+        const target = button.getAttribute("data-bookmark-target");
+        if (kind && target) {
+            event.preventDefault();
+            cache.callbacks.onOpenItem?.({ kind, target }, true);
+        }
+    });
+
+    container.addEventListener("keydown", (event) => {
+        const button = findClosestTreeButton(event.target, container);
+        if (!button) {
+            return;
+        }
+        handleBookmarksArrowNavigation(event, container, button, cache);
+    });
+}
+
+function buildBookmarkGroupElement(documentObject, group, viewState, forceExpanded, cache) {
     const isCollapsed = !forceExpanded && viewState.collapsedGroups.has(group.path);
     const wrapper = documentObject.createElement("div");
     wrapper.className = "tree-folder-group";
@@ -515,27 +656,39 @@ function buildBookmarkGroupElement(documentObject, group, viewState, forceExpand
     toggleButton.append(chevron, nameSpan, countSpan);
     wrapper.appendChild(toggleButton);
 
+    /** @type {HTMLElement | null} */
+    let childrenContainer = null;
     if (!isCollapsed) {
-        const children = documentObject.createElement("div");
-        children.className = "tree-folder-children";
-        children.setAttribute("role", "group");
-        appendBookmarkChildren(documentObject, children, group, viewState, forceExpanded);
-        wrapper.appendChild(children);
+        childrenContainer = documentObject.createElement("div");
+        childrenContainer.className = "tree-folder-children";
+        childrenContainer.setAttribute("role", "group");
+        appendBookmarkChildren(
+            documentObject,
+            childrenContainer,
+            group,
+            viewState,
+            forceExpanded,
+            cache
+        );
+        wrapper.appendChild(childrenContainer);
     }
+
+    cache.groupsByPath.set(group.path, {
+        chevron,
+        childrenContainer,
+        group,
+        toggleButton,
+        wrapper,
+    });
     return wrapper;
 }
 
-function buildBookmarkItemElement(documentObject, item, viewState) {
-    const isActive =
-        (item.kind === "entity" && item.target === (viewState.activeEntityId ?? null)) ||
-        (item.kind === "file" && item.target === (viewState.activeVaultFilePath ?? null));
+function buildBookmarkItemElement(documentObject, item, _viewState, cache) {
+    const itemKey = `${item.kind}:${item.target}`;
 
     const button = documentObject.createElement("button");
     button.type = "button";
     const classes = ["tree-file-item", "bookmark-tree-item"];
-    if (isActive) {
-        classes.push("tree-file-item-active");
-    }
     if (item.missing) {
         classes.push("bookmark-tree-item-missing");
     }
@@ -564,186 +717,26 @@ function buildBookmarkItemElement(documentObject, item, viewState) {
         button.appendChild(badge);
     }
 
+    cache.itemRowsByKey.set(itemKey, button);
     return button;
 }
 
-function buildTagNodeElement(documentObject, node, viewState, forceExpanded) {
-    const isCollapsed = !forceExpanded && viewState.collapsedTags.has(node.key);
-    const wrapper = documentObject.createElement("div");
-    wrapper.className = "tree-folder-group tag-tree-group";
-    wrapper.setAttribute("role", "treeitem");
-    wrapper.setAttribute("aria-expanded", String(!isCollapsed));
-    wrapper.setAttribute("data-tag-group-key", node.key);
-
-    const rowWrap = documentObject.createElement("div");
-    rowWrap.className = "tag-tree-row-wrap";
-
-    const toggleButton = documentObject.createElement("button");
-    toggleButton.type = "button";
-    toggleButton.className = isCollapsed
-        ? "tree-folder-row tree-folder-collapsed tag-tree-row"
-        : "tree-folder-row tag-tree-row";
-    toggleButton.setAttribute("data-tag-key", node.key);
-    toggleButton.setAttribute("data-tag-path", node.path);
-    toggleButton.title = `#${node.path}`;
-
-    const chevron = documentObject.createElement("span");
-    chevron.className = "tree-folder-chevron";
-    chevron.textContent = isCollapsed ? "▸" : "▾";
-    chevron.setAttribute("aria-hidden", "true");
-
-    const nameSpan = documentObject.createElement("span");
-    nameSpan.className = "tree-folder-name";
-    nameSpan.textContent = `#${node.name}`;
-
-    const countSpan = documentObject.createElement("span");
-    countSpan.className = "tree-count-badge";
-    countSpan.textContent = String(node.totalEntityCount);
-
-    toggleButton.append(chevron, nameSpan, countSpan);
-
-    const searchButton = documentObject.createElement("button");
-    searchButton.type = "button";
-    searchButton.className = "icon-btn icon-btn-sm tag-search-trigger";
-    searchButton.setAttribute("data-tag-search-path", node.path);
-    searchButton.setAttribute("aria-label", `Filter Search by #${node.path}`);
-    searchButton.title = `Filter Search by #${node.path}`;
-    if (typeof viewState.createIcon === "function") {
-        searchButton.appendChild(viewState.createIcon("search", "ui-icon-xs"));
-    } else {
-        searchButton.textContent = "?";
+function diffBookmarksKeySets(previousSet, nextSet) {
+    /** @type {Array<string>} */
+    const changed = [];
+    for (const key of previousSet) {
+        if (!nextSet?.has(key)) {
+            changed.push(key);
+        }
     }
-
-    rowWrap.append(toggleButton, searchButton);
-    wrapper.appendChild(rowWrap);
-
-    if (!isCollapsed) {
-        const children = documentObject.createElement("div");
-        children.className = "tree-folder-children";
-        children.setAttribute("role", "group");
-        for (const childNode of node.children) {
-            children.appendChild(
-                buildTagNodeElement(documentObject, childNode, viewState, forceExpanded)
-            );
+    if (nextSet) {
+        for (const key of nextSet) {
+            if (!previousSet.has(key)) {
+                changed.push(key);
+            }
         }
-        for (const entity of node.directEntities) {
-            const isActive = entity.id === (viewState.activeEntityId ?? null);
-            const itemButton = documentObject.createElement("button");
-            itemButton.type = "button";
-            itemButton.className = isActive
-                ? "tree-file-item tree-file-item-active"
-                : "tree-file-item";
-            itemButton.setAttribute("role", "treeitem");
-            itemButton.setAttribute("data-entity-id", entity.id);
-            itemButton.setAttribute("data-relative-path", entity.relativePath);
-            itemButton.title = entity.relativePath;
-
-            const label = documentObject.createElement("span");
-            label.className = "tree-file-label";
-            label.textContent = entity.titlePlain || entity.id;
-            itemButton.appendChild(label);
-            children.appendChild(itemButton);
-        }
-        wrapper.appendChild(children);
     }
-
-    return wrapper;
-}
-
-function ensureBookmarksListeners(container, callbacks) {
-    let record = BOOKMARKS_TREE_CACHE.get(container);
-    if (record) {
-        record.callbacks = callbacks;
-        return;
-    }
-    record = { callbacks };
-    BOOKMARKS_TREE_CACHE.set(container, record);
-
-    container.addEventListener("click", (event) => {
-        const button = findClosestTreeButton(event.target, container);
-        if (!button) {
-            return;
-        }
-        const groupPath = button.getAttribute("data-bookmark-group-path");
-        if (groupPath !== null) {
-            record.callbacks.onToggleGroup?.(groupPath);
-            return;
-        }
-        const kind = /** @type {BookmarkTargetKind | null} */ (
-            button.getAttribute("data-bookmark-kind")
-        );
-        const target = button.getAttribute("data-bookmark-target");
-        if (kind && target) {
-            const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
-            record.callbacks.onOpenItem?.({ kind, target }, openInNewWindow);
-        }
-    });
-
-    container.addEventListener("auxclick", (event) => {
-        if (event.button !== 1) {
-            return;
-        }
-        const button = findClosestTreeButton(event.target, container);
-        if (!button) {
-            return;
-        }
-        const kind = /** @type {BookmarkTargetKind | null} */ (
-            button.getAttribute("data-bookmark-kind")
-        );
-        const target = button.getAttribute("data-bookmark-target");
-        if (kind && target) {
-            event.preventDefault();
-            record.callbacks.onOpenItem?.({ kind, target }, true);
-        }
-    });
-}
-
-function ensureTagsListeners(container, callbacks) {
-    let record = TAGS_TREE_CACHE.get(container);
-    if (record) {
-        record.callbacks = callbacks;
-        return;
-    }
-    record = { callbacks };
-    TAGS_TREE_CACHE.set(container, record);
-
-    container.addEventListener("click", (event) => {
-        const button = findClosestTreeButton(event.target, container);
-        if (!button) {
-            return;
-        }
-        const searchTagPath = button.getAttribute("data-tag-search-path");
-        if (searchTagPath !== null) {
-            event.stopPropagation();
-            record.callbacks.onFilterTagInSearch?.(searchTagPath);
-            return;
-        }
-        const tagKey = button.getAttribute("data-tag-key");
-        if (tagKey !== null) {
-            record.callbacks.onToggleTag?.(tagKey);
-            return;
-        }
-        const entityId = button.getAttribute("data-entity-id");
-        if (entityId !== null) {
-            const openInNewWindow = Boolean(event.ctrlKey || event.metaKey);
-            record.callbacks.onSelectEntity?.(entityId, openInNewWindow);
-        }
-    });
-
-    container.addEventListener("auxclick", (event) => {
-        if (event.button !== 1) {
-            return;
-        }
-        const button = findClosestTreeButton(event.target, container);
-        if (!button) {
-            return;
-        }
-        const entityId = button.getAttribute("data-entity-id");
-        if (entityId !== null) {
-            event.preventDefault();
-            record.callbacks.onSelectEntity?.(entityId, true);
-        }
-    });
+    return changed;
 }
 
 function findClosestTreeButton(rawTarget, boundary) {
@@ -758,4 +751,225 @@ function findClosestTreeButton(rawTarget, boundary) {
         current = current.parentNode ?? null;
     }
     return null;
+}
+
+function findParentBookmarkGroup(element, boundary) {
+    let current = element.parentNode ?? null;
+    const isGroupButton = element.getAttribute("data-bookmark-group-path") !== null;
+    let skippedOwn = false;
+    while (current !== null && current !== undefined && current !== boundary) {
+        if (
+            current.nodeType === 1 &&
+            /** @type {HTMLElement} */ (current).getAttribute("data-bookmark-group-wrapper") !== null
+        ) {
+            if (isGroupButton && !skippedOwn) {
+                skippedOwn = true;
+            } else {
+                return /** @type {HTMLElement} */ (current);
+            }
+        }
+        current = current.parentNode ?? null;
+    }
+    return null;
+}
+
+function handleBookmarksArrowNavigation(event, container, targetButton, cache) {
+    const key = event.key;
+    if (
+        key !== "ArrowDown" &&
+        key !== "ArrowUp" &&
+        key !== "ArrowLeft" &&
+        key !== "ArrowRight" &&
+        key !== "Home" &&
+        key !== "End"
+    ) {
+        return;
+    }
+    if (typeof container.querySelectorAll !== "function") {
+        return;
+    }
+    const items = /** @type {Array<HTMLButtonElement>} */ (
+        Array.from(
+            container.querySelectorAll(
+                "button[data-bookmark-group-path], button[data-bookmark-target]"
+            )
+        )
+    );
+    const currentIndex = items.indexOf(targetButton);
+    if (currentIndex === -1) {
+        return;
+    }
+    if (key === "ArrowDown") {
+        event.preventDefault();
+        items[Math.min(items.length - 1, currentIndex + 1)]?.focus?.();
+        return;
+    }
+    if (key === "ArrowUp") {
+        event.preventDefault();
+        items[Math.max(0, currentIndex - 1)]?.focus?.();
+        return;
+    }
+    if (key === "Home") {
+        event.preventDefault();
+        items[0]?.focus?.();
+        return;
+    }
+    if (key === "End") {
+        event.preventDefault();
+        items[items.length - 1]?.focus?.();
+        return;
+    }
+    const groupPath = targetButton.getAttribute("data-bookmark-group-path");
+    const forceExpanded =
+        typeof cache.lastViewState?.filterQuery === "string" &&
+        cache.lastViewState.filterQuery.trim().length > 0;
+    if (key === "ArrowRight" && groupPath !== null) {
+        event.preventDefault();
+        const isCollapsed =
+            !forceExpanded && Boolean(cache.lastViewState?.collapsedGroups?.has(groupPath));
+        if (isCollapsed) {
+            cache.callbacks.onToggleGroup?.(groupPath);
+        } else {
+            items[Math.min(items.length - 1, currentIndex + 1)]?.focus?.();
+        }
+        return;
+    }
+    if (key === "ArrowLeft") {
+        event.preventDefault();
+        if (
+            groupPath !== null &&
+            !forceExpanded &&
+            !cache.lastViewState?.collapsedGroups?.has(groupPath)
+        ) {
+            cache.callbacks.onToggleGroup?.(groupPath);
+            return;
+        }
+        const parentGroup = findParentBookmarkGroup(targetButton, container);
+        const parentToggle = parentGroup?.querySelector?.("button[data-bookmark-group-path]") ?? null;
+        if (parentToggle && parentToggle !== targetButton) {
+            /** @type {HTMLElement} */ (parentToggle).focus?.();
+        }
+    }
+}
+
+function patchBookmarkGroupCollapsedState(
+    documentObject,
+    groupRecord,
+    isCollapsed,
+    viewState,
+    cache
+) {
+    groupRecord.wrapper.setAttribute("aria-expanded", String(!isCollapsed));
+    groupRecord.toggleButton.classList.toggle("tree-folder-collapsed", isCollapsed);
+    groupRecord.chevron.textContent = isCollapsed ? "▸" : "▾";
+
+    if (isCollapsed) {
+        unregisterBookmarkSubtreeCache(cache, groupRecord.group);
+        if (groupRecord.childrenContainer !== null) {
+            groupRecord.childrenContainer.remove();
+            groupRecord.childrenContainer = null;
+        }
+        return;
+    }
+
+    if (groupRecord.childrenContainer === null) {
+        const childrenContainer = documentObject.createElement("div");
+        childrenContainer.className = "tree-folder-children";
+        childrenContainer.setAttribute("role", "group");
+        appendBookmarkChildren(
+            documentObject,
+            childrenContainer,
+            groupRecord.group,
+            viewState,
+            false,
+            cache
+        );
+        groupRecord.wrapper.appendChild(childrenContainer);
+        groupRecord.childrenContainer = childrenContainer;
+    }
+}
+
+function resetBookmarksTreeCache(cache) {
+    cache.activeElement = null;
+    cache.activeKey = null;
+    cache.collapsedGroupsSnapshot.clear();
+    cache.collapsedKey = "";
+    cache.groupsByPath.clear();
+    cache.itemRowsByKey.clear();
+    cache.treeRef = null;
+}
+
+function resolveActiveBookmarkKey(viewState) {
+    if (viewState.activeEntityId) {
+        return `entity:${viewState.activeEntityId}`;
+    }
+    if (viewState.activeVaultFilePath) {
+        return `file:${viewState.activeVaultFilePath}`;
+    }
+    return null;
+}
+
+function resolveBookmarksScrollContainer(container, explicitScrollContainer) {
+    if (explicitScrollContainer !== null && explicitScrollContainer !== undefined) {
+        return explicitScrollContainer;
+    }
+    const parent = /** @type {HTMLElement | null} */ (
+        container.parentElement ?? container.parentNode ?? null
+    );
+    if (parent && parent.nodeType === 1 && Number.isFinite(parent.scrollTop)) {
+        return parent;
+    }
+    return null;
+}
+
+function serializeBookmarksKeySet(keySet) {
+    if (!keySet || keySet.size === 0) {
+        return "";
+    }
+    return [...keySet].sort().join("\0");
+}
+
+function syncBookmarksTreeActiveRow(cache, viewState) {
+    const nextKey = resolveActiveBookmarkKey(viewState);
+    const nextElement = nextKey !== null ? (cache.itemRowsByKey.get(nextKey) ?? null) : null;
+    if (cache.activeElement === nextElement && cache.activeKey === nextKey) {
+        return;
+    }
+    cache.activeElement?.classList?.remove("tree-file-item-active");
+    nextElement?.classList?.add("tree-file-item-active");
+    cache.activeElement = nextElement;
+    cache.activeKey = nextKey;
+}
+
+function unregisterBookmarkSubtreeCache(cache, rootGroup) {
+    /** @type {Array<BookmarkTreeGroup>} */
+    const stack = [...(rootGroup.groups ?? [])];
+    for (const item of rootGroup.items ?? []) {
+        const key = `${item.kind}:${item.target}`;
+        const row = cache.itemRowsByKey.get(key) ?? null;
+        if (row !== null && row === cache.activeElement) {
+            cache.activeElement = null;
+            cache.activeKey = null;
+        }
+        cache.itemRowsByKey.delete(key);
+    }
+    while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current) {
+            continue;
+        }
+        cache.groupsByPath.delete(current.path);
+        for (const item of current.items ?? []) {
+            const key = `${item.kind}:${item.target}`;
+            const row = cache.itemRowsByKey.get(key) ?? null;
+            if (row !== null && row === cache.activeElement) {
+                cache.activeElement = null;
+                cache.activeKey = null;
+            }
+            cache.itemRowsByKey.delete(key);
+        }
+        for (const childGroup of current.groups ?? []) {
+            stack.push(childGroup);
+        }
+    }
 }

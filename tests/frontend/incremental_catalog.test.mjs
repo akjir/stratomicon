@@ -1341,3 +1341,102 @@ test("folder_deleted event skips redundant window title updates when no open win
         app.dispose();
     }
 });
+
+test("applyEntityDetailCatalogDelta sets tagsChanged false for body-only edits and true when tags change", () => {
+    const state = {
+        allEntities: [
+            {
+                blockCount: 1,
+                directive: "document",
+                fields: [
+                    { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+                    {
+                        arguments: [
+                            { kind: "bare", value: "work" },
+                            { kind: "bare", value: "work/rust" },
+                        ],
+                        name: "tags",
+                    },
+                ],
+                id: WELCOME_ENTITY_ID,
+                modified: "2026-12-23T00:00:00Z",
+                relativePath: "Welcome.nom",
+                titlePlain: "Welcome",
+            },
+        ],
+        entityLookup: new Map(),
+        entityPathLookup: new Map(),
+        entityRevisions: new Map(),
+        vaultFiles: [
+            {
+                entityDirective: "document",
+                entityId: WELCOME_ENTITY_ID,
+                fileName: "Welcome.nom",
+                isNom: true,
+                relativePath: "Welcome.nom",
+                sizeBytes: 120,
+            },
+        ],
+        vaultFolders: [],
+    };
+    syncCatalogIndexes(state);
+
+    // Body-only save with identical tags (including equivalent normalization/order).
+    const bodyOnlyDelta = applyEntityDetailCatalogDelta(state, {
+        file: {
+            entity: {
+                blocks: [makeBlock("text", "b1", []), makeBlock("text", "b2", [])],
+                directive: "document",
+                fields: [
+                    { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+                    {
+                        arguments: [
+                            { kind: "bare", value: "#work/rust" },
+                            { kind: "bare", value: "work" },
+                        ],
+                        name: "tags",
+                    },
+                ],
+                id: WELCOME_ENTITY_ID,
+                modified: "2026-12-23T00:01:00Z",
+            },
+        },
+        rawNom: "NOM 1.0.0\n",
+        relativePath: "Welcome.nom",
+        revision: "sha256:bodyonly",
+        title: "Welcome",
+    });
+    assert.equal(bodyOnlyDelta.changed, true);
+    assert.equal(bodyOnlyDelta.structureChanged, false);
+    assert.equal(bodyOnlyDelta.tagsChanged, false);
+
+    // Save modifying the tags field must mark tagsChanged = true.
+    const tagEditDelta = applyEntityDetailCatalogDelta(state, {
+        file: {
+            entity: {
+                blocks: [makeBlock("text", "b1", []), makeBlock("text", "b2", [])],
+                directive: "document",
+                fields: [
+                    { arguments: [{ kind: "bare", value: "0.2.0" }], name: "doc_spec" },
+                    {
+                        arguments: [
+                            { kind: "bare", value: "work" },
+                            { kind: "bare", value: "work/rust" },
+                            { kind: "bare", value: "urgent" },
+                        ],
+                        name: "tags",
+                    },
+                ],
+                id: WELCOME_ENTITY_ID,
+                modified: "2026-12-23T00:02:00Z",
+            },
+        },
+        rawNom: "NOM 1.0.0\n",
+        relativePath: "Welcome.nom",
+        revision: "sha256:tagedit",
+        title: "Welcome",
+    });
+    assert.equal(tagEditDelta.changed, true);
+    assert.equal(tagEditDelta.structureChanged, false);
+    assert.equal(tagEditDelta.tagsChanged, true);
+});

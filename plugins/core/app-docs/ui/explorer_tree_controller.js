@@ -675,6 +675,8 @@ export function openFolderDrawer(runtime, folderPrefix = "", paneId) {
 export function rebuildLookupAndSelectors(runtime, controllers) {
     const { documentObject, state } = runtime;
     syncCatalogIndexes(state);
+    state.bookmarksCatalogVersion = (state.bookmarksCatalogVersion ?? 0) + 1;
+    state.tagsVersion = (state.tagsVersion ?? 0) + 1;
     state.fileTree = buildVaultFileTree(
         state.allEntities,
         state.vaultFolders,

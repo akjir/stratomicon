@@ -12,6 +12,7 @@
 import { extractTitleFromRelativePath } from "./editor_model.js";
 import { buildVaultFileTree } from "./file_tree_model.js";
 import { invalidateSearchCache } from "./search_inspector_controller.js";
+import { haveSameNormalizedTags } from "./tags_model.js";
 import {
     collectAncestorFolders,
     computeUtf8ByteLength,
@@ -36,6 +37,7 @@ import {
  *   deletedFilePaths?: Array<string>,
  *   needsResync?: boolean,
  *   structureChanged: boolean,
+ *   tagsChanged?: boolean,
  *   templateAffected: boolean,
  * }} CatalogDeltaOutcome
  */
@@ -115,6 +117,12 @@ export function applyEntityDetailCatalogDelta(state, detail) {
         hadInvalidMarker ||
         foldersChanged ||
         displacedAnotherEntity;
+    const tagsChanged =
+        existing === null ||
+        previousPath !== normalizedPath ||
+        existing.titlePlain !== titlePlain ||
+        displacedAnotherEntity ||
+        !haveSameNormalizedTags(existing.fields, nextSummary.fields);
     const templateAffected =
         existing?.directive === "template" ||
         directive === "template" ||
@@ -138,6 +146,7 @@ export function applyEntityDetailCatalogDelta(state, detail) {
         changed: true,
         changedEntityId: entityId,
         structureChanged,
+        tagsChanged,
         templateAffected,
     };
 }
@@ -228,6 +237,7 @@ export function applyEntityCreatedCatalogDelta(state, event) {
         changed: true,
         changedEntityId: entityId,
         structureChanged,
+        tagsChanged: structureChanged,
         templateAffected,
     };
 }
@@ -255,8 +265,10 @@ export function applyEntityDeletedCatalogDelta(state, entityId, relativePath = n
     const targetPath =
         target !== null ? normalizeVaultRelativePath(target.relativePath) : normalizedPath;
 
+    let removedEntity = false;
     let removedAny = false;
     if (targetId.length > 0 && removeEntitySummaryRecord(state, targetId)) {
+        removedEntity = true;
         removedAny = true;
     }
     if (targetId.length > 0) {
@@ -269,6 +281,7 @@ export function applyEntityDeletedCatalogDelta(state, entityId, relativePath = n
     return {
         changed: removedAny,
         structureChanged: removedAny,
+        tagsChanged: removedEntity,
         templateAffected: target?.directive === "template",
     };
 }
@@ -360,6 +373,7 @@ export function applyEntityMovedCatalogDelta(state, payload) {
     return {
         changed: true,
         structureChanged: true,
+        tagsChanged: true,
         templateAffected: existing?.directive === "template" || directive === "template",
     };
 }
@@ -465,6 +479,7 @@ export function applyEntityUpdatedCatalogDelta(state, event) {
         changed: true,
         changedEntityId: entityId,
         structureChanged,
+        tagsChanged: structureChanged,
         templateAffected,
     };
 }
@@ -485,6 +500,7 @@ export function applyFolderCreatedCatalogDelta(state, relativePath) {
     return {
         changed: added,
         structureChanged: added,
+        tagsChanged: false,
         templateAffected: false,
     };
 }
@@ -563,6 +579,7 @@ export function applyFolderDeletedCatalogDelta(state, relativePath) {
         deletedEntityIds,
         deletedFilePaths,
         structureChanged: changed,
+        tagsChanged: deletedEntityIds.length > 0,
         templateAffected,
     };
 }
@@ -624,6 +641,7 @@ export function applyFolderRenamedCatalogDelta(
         }
     }
 
+    let entitiesRenamed = false;
     for (let index = 0; index < state.allEntities.length; index += 1) {
         const summary = state.allEntities[index];
         const currentPath = normalizeVaultRelativePath(summary.relativePath);
@@ -644,6 +662,7 @@ export function applyFolderRenamedCatalogDelta(
         if (updatedSummary.directive === "template") {
             templateAffected = true;
         }
+        entitiesRenamed = true;
         changed = true;
     }
 
@@ -670,6 +689,7 @@ export function applyFolderRenamedCatalogDelta(
     return {
         changed,
         structureChanged: changed,
+        tagsChanged: entitiesRenamed,
         templateAffected,
     };
 }
@@ -730,6 +750,7 @@ export function applyInvalidNomCatalogDelta(state, relativePath, sizeBytes = 0) 
     return {
         changed: structureChanged,
         structureChanged,
+        tagsChanged: removedEntity,
         templateAffected,
     };
 }
@@ -750,12 +771,14 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
 
     if (changeKind === "deleted") {
         let removedAny = false;
+        let removedEntity = false;
         let templateAffected = false;
         const existingEntity = state.entityPathLookup.get(normalizedPath) ?? null;
         if (existingEntity !== null) {
             removeEntitySummaryRecord(state, existingEntity.id);
             state.entityRevisions.delete(existingEntity.id);
             templateAffected = existingEntity.directive === "template";
+            removedEntity = true;
             removedAny = true;
         }
         if (removeVaultFileEntriesForEntityOrPath(state, "", normalizedPath)) {
@@ -764,6 +787,7 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         return {
             changed: removedAny,
             structureChanged: removedAny,
+            tagsChanged: removedEntity,
             templateAffected,
         };
     }
@@ -778,6 +802,7 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
         return {
             changed: foldersChanged,
             structureChanged: foldersChanged,
+            tagsChanged: false,
             templateAffected: false,
         };
     }
@@ -797,6 +822,7 @@ export function applyVaultFileChangedCatalogDelta(state, event) {
     return {
         changed: true,
         structureChanged: true,
+        tagsChanged: false,
         templateAffected: false,
     };
 }
@@ -880,13 +906,15 @@ export function applyVaultFileMovedCatalogDelta(
     return {
         changed: true,
         structureChanged: true,
+        tagsChanged: false,
         templateAffected: false,
     };
 }
 
 /**
- * Applies the minimal UI updates required after a catalog delta, skipping file-tree rebuilds
- * when `delta.structureChanged` is false (for example on regular text block edits/autosaves).
+ * Applies the minimal UI updates required after a catalog delta, skipping file-tree and tag-tree
+ * rebuilds when `delta.structureChanged` / `delta.tagsChanged` are false (for example on regular
+ * text block edits/autosaves).
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {CatalogDeltaOutcome} delta Delta outcome returned by an `apply*CatalogDelta` function.
@@ -902,6 +930,7 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
         skipRefresh: Boolean(options?.skipUnlinkedMentionsRefresh),
     });
     if (delta.structureChanged) {
+        state.bookmarksCatalogVersion = (state.bookmarksCatalogVersion ?? 0) + 1;
         state.fileTree = buildVaultFileTree(
             state.allEntities,
             state.vaultFolders,
@@ -926,7 +955,10 @@ export function commitCatalogDeltaUi(runtime, controllers, delta, options = null
             controllers.renderer?.syncStubTemplateBar?.(pane.paneId);
         }
     }
-    controllers.bookmarksTags?.renderTagsDrawers?.();
+    if (delta.tagsChanged !== false) {
+        state.tagsVersion = (state.tagsVersion ?? 0) + 1;
+        controllers.bookmarksTags?.renderTagsDrawers?.();
+    }
     if (state.quickSwitcherOpen) {
         controllers.explorer?.updateQuickSwitcherList?.();
     }
@@ -992,6 +1024,7 @@ function createNoOpOutcome() {
     return {
         changed: false,
         structureChanged: false,
+        tagsChanged: false,
         templateAffected: false,
     };
 }

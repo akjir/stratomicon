@@ -471,6 +471,7 @@ function renderActiveVaultFilePane(runtime, controllers, paneId) {
     controllers.explorer.renderFileTree(pane.paneId);
     controllers.bookmarksTags?.syncHeaderBookmarkButton(pane.paneId);
     controllers.bookmarksTags?.renderBookmarksDrawers(pane.paneId);
+    controllers.bookmarksTags?.renderTagsDrawers(pane.paneId);
     controllers.navigation.syncWindowShellMeta(pane.paneId);
     controllers.navigation.refreshHistoryButtons(pane.paneId);
 }

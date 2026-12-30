@@ -33,7 +33,12 @@ import {
     renderBookmarksTree,
     renderTagsTree,
 } from "./bookmarks_tags_views.js";
-import { buildHierarchicalTagTree, collectTagTreeKeys, normalizeTagString } from "./tags_model.js";
+import {
+    buildHierarchicalTagTree,
+    getCachedTagTree,
+    getCachedTagTreeKeys,
+    normalizeTagString,
+} from "./tags_model.js";
 import { addListener } from "./workspace_bindings.js";
 import {
     focusAndPlaceCaret,
@@ -63,6 +68,26 @@ export function createBookmarksTagsController(runtime, controllers) {
     let bookmarkMutationSeq = 0;
     let bookmarkSaveTail = Promise.resolve();
     let inFlightLocalWrites = 0;
+    /** @type {import("./bookmarks_model.js").BookmarkTreeRoot | null} */
+    let cachedBookmarkTree = null;
+    /** @type {import("./bookmarks_model.js").BookmarksStore | null} */
+    let cachedBookmarkStoreRef = null;
+    let cachedBookmarkCatalogVersion = -1;
+    let cachedBookmarkEntitiesLength = -1;
+    /** @type {Array<EntitySummary> | null} */
+    let cachedBookmarkEntitiesRef = null;
+    /** @type {Map<string, EntitySummary> | null} */
+    let cachedBookmarkEntityLookupRef = null;
+    let cachedBookmarkFilesLength = -1;
+    /** @type {Array<VaultFileEntry> | null} */
+    let cachedBookmarkFilesRef = null;
+    let cachedBookmarkFoldersLength = -1;
+    /** @type {Array<string> | null} */
+    let cachedBookmarkFoldersRef = null;
+    /** @type {WeakMap<AppBasePaneRuntime, { baseTree: import("./bookmarks_model.js").BookmarkTreeRoot, filterQuery: string, tree: import("./bookmarks_model.js").BookmarkTreeRoot }>} */
+    const filteredBookmarkCache = new WeakMap();
+    /** @type {WeakMap<AppBasePaneRuntime, { baseTree: import("./tags_model.js").TagTreeRoot, filterQuery: string, tree: import("./tags_model.js").TagTreeRoot }>} */
+    const filteredTagCache = new WeakMap();
 
     const closeBookmarkDialog = () => {
         if (runtime.bookmarkDialogHandle !== null && runtime.bookmarkDialogHandle !== undefined) {
@@ -77,6 +102,39 @@ export function createBookmarksTagsController(runtime, controllers) {
         vaultFiles: runtime.state.vaultFiles,
         vaultFolders: runtime.state.vaultFolders,
     });
+
+    const getCachedUnfilteredBookmarkTree = () => {
+        const { state } = runtime;
+        const catalogVersion = state.bookmarksCatalogVersion ?? 0;
+        const entitiesLength = Array.isArray(state.allEntities) ? state.allEntities.length : 0;
+        const filesLength = Array.isArray(state.vaultFiles) ? state.vaultFiles.length : 0;
+        const foldersLength = Array.isArray(state.vaultFolders) ? state.vaultFolders.length : 0;
+        if (
+            cachedBookmarkTree !== null &&
+            cachedBookmarkStoreRef === state.bookmarks &&
+            cachedBookmarkCatalogVersion === catalogVersion &&
+            cachedBookmarkEntitiesRef === state.allEntities &&
+            cachedBookmarkEntitiesLength === entitiesLength &&
+            cachedBookmarkEntityLookupRef === state.entityLookup &&
+            cachedBookmarkFilesRef === state.vaultFiles &&
+            cachedBookmarkFilesLength === filesLength &&
+            cachedBookmarkFoldersRef === state.vaultFolders &&
+            cachedBookmarkFoldersLength === foldersLength
+        ) {
+            return cachedBookmarkTree;
+        }
+        cachedBookmarkTree = buildBookmarkTree(state.bookmarks, getCatalog(), "");
+        cachedBookmarkStoreRef = state.bookmarks;
+        cachedBookmarkCatalogVersion = catalogVersion;
+        cachedBookmarkEntitiesRef = state.allEntities;
+        cachedBookmarkEntitiesLength = entitiesLength;
+        cachedBookmarkEntityLookupRef = state.entityLookup;
+        cachedBookmarkFilesRef = state.vaultFiles;
+        cachedBookmarkFilesLength = filesLength;
+        cachedBookmarkFoldersRef = state.vaultFolders;
+        cachedBookmarkFoldersLength = foldersLength;
+        return cachedBookmarkTree;
+    };
 
     const persistBookmarks = () => {
         const { settingsApi, state } = runtime;
@@ -231,6 +289,9 @@ export function createBookmarksTagsController(runtime, controllers) {
         runtime.state.bookmarks = createEmptyBookmarksStore();
         runtime.state.collapsedBookmarkGroups.clear();
         runtime.state.collapsedTagKeys.clear();
+        runtime.state.bookmarksCatalogVersion = (runtime.state.bookmarksCatalogVersion ?? 0) + 1;
+        runtime.state.tagsVersion = (runtime.state.tagsVersion ?? 0) + 1;
+        cachedBookmarkTree = null;
         bookmarkMutationSeq += 1;
         for (const pane of runtime.getVisiblePanes()) {
             pane.bookmarksFilter = "";
@@ -242,8 +303,8 @@ export function createBookmarksTagsController(runtime, controllers) {
                 pane.drawers.tags.filterInput.value = "";
             }
         }
-        renderBookmarksDrawers();
-        renderTagsDrawers();
+        renderBookmarksDrawers(null, { includeHidden: true });
+        renderTagsDrawers(null, { includeHidden: true });
         syncHeaderBookmarkButton();
     };
 
@@ -271,29 +332,40 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
     };
 
-    const renderBookmarksDrawers = (paneId = null) => {
+    const renderBookmarksDrawers = (paneId = null, options = {}) => {
+        const includeHidden = Boolean(options?.includeHidden);
         const mountedPanes = resolveTargetPanes(runtime, paneId).filter(
-            (pane) => pane?.drawers?.bookmarks !== null && pane?.drawers?.bookmarks !== undefined
+            (pane) =>
+                pane?.drawers?.bookmarks !== null &&
+                pane?.drawers?.bookmarks !== undefined &&
+                (includeHidden || pane.drawerContainers?.bookmarks?.hidden !== true)
         );
         if (mountedPanes.length === 0) {
             return;
         }
         const { state } = runtime;
-        const catalog = getCatalog();
-        /** @type {import("./bookmarks_model.js").BookmarkTreeRoot | null} */
-        let unfilteredTree = null;
+        const unfilteredTree = getCachedUnfilteredBookmarkTree();
         for (const pane of mountedPanes) {
             const elements = pane.drawers.bookmarks;
             const filterQuery = pane.bookmarksFilter ?? "";
             const trimmedFilter = filterQuery.trim();
-            let tree;
-            if (trimmedFilter.length === 0) {
-                if (unfilteredTree === null) {
-                    unfilteredTree = buildBookmarkTree(state.bookmarks, catalog, "");
+            let tree = unfilteredTree;
+            if (trimmedFilter.length > 0) {
+                const cachedFiltered = filteredBookmarkCache.get(pane);
+                if (
+                    cachedFiltered &&
+                    cachedFiltered.baseTree === unfilteredTree &&
+                    cachedFiltered.filterQuery === trimmedFilter
+                ) {
+                    tree = cachedFiltered.tree;
+                } else {
+                    tree = buildBookmarkTree(state.bookmarks, getCatalog(), trimmedFilter);
+                    filteredBookmarkCache.set(pane, {
+                        baseTree: unfilteredTree,
+                        filterQuery: trimmedFilter,
+                        tree,
+                    });
                 }
-                tree = unfilteredTree;
-            } else {
-                tree = buildBookmarkTree(state.bookmarks, catalog, trimmedFilter);
             }
             renderBookmarksTree(
                 elements.treeList,
@@ -306,6 +378,7 @@ export function createBookmarksTagsController(runtime, controllers) {
                         null,
                     collapsedGroups: state.collapsedBookmarkGroups,
                     filterQuery,
+                    scrollContainer: elements.treeScroll,
                 },
                 {
                     onOpenItem: (item, openInNewWindow) => {
@@ -319,35 +392,44 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
     };
 
-    const renderTagsDrawers = (paneId = null) => {
+    const renderTagsDrawers = (paneId = null, options = {}) => {
+        const includeHidden = Boolean(options?.includeHidden);
         const mountedPanes = resolveTargetPanes(runtime, paneId).filter(
-            (pane) => pane?.drawers?.tags !== null && pane?.drawers?.tags !== undefined
+            (pane) =>
+                pane?.drawers?.tags !== null &&
+                pane?.drawers?.tags !== undefined &&
+                (includeHidden || pane.drawerContainers?.tags?.hidden !== true)
         );
         if (mountedPanes.length === 0) {
             return;
         }
         const { shell, state } = runtime;
         const sortBy = state.tagSortBy === "count" ? "count" : "name";
-        /** @type {import("./tags_model.js").TagTreeRoot | null} */
-        let unfilteredTree = null;
+        const unfilteredTree = getCachedTagTree(state, sortBy);
         for (const pane of mountedPanes) {
             const elements = pane.drawers.tags;
             const filterQuery = pane.tagsFilter ?? "";
             const trimmedFilter = filterQuery.trim();
-            let tree;
-            if (trimmedFilter.length === 0) {
-                if (unfilteredTree === null) {
-                    unfilteredTree = buildHierarchicalTagTree(state.allEntities, {
-                        filterQuery: "",
+            let tree = unfilteredTree;
+            if (trimmedFilter.length > 0) {
+                const cachedFiltered = filteredTagCache.get(pane);
+                if (
+                    cachedFiltered &&
+                    cachedFiltered.baseTree === unfilteredTree &&
+                    cachedFiltered.filterQuery === trimmedFilter
+                ) {
+                    tree = cachedFiltered.tree;
+                } else {
+                    tree = buildHierarchicalTagTree(state.allEntities, {
+                        filterQuery: trimmedFilter,
                         sortBy,
                     });
+                    filteredTagCache.set(pane, {
+                        baseTree: unfilteredTree,
+                        filterQuery: trimmedFilter,
+                        tree,
+                    });
                 }
-                tree = unfilteredTree;
-            } else {
-                tree = buildHierarchicalTagTree(state.allEntities, {
-                    filterQuery: trimmedFilter,
-                    sortBy,
-                });
             }
             if (elements.countPill) {
                 elements.countPill.textContent = String(tree.totalTagCount);
@@ -364,6 +446,7 @@ export function createBookmarksTagsController(runtime, controllers) {
                     collapsedTags: state.collapsedTagKeys,
                     createIcon: shell.createIcon,
                     filterQuery,
+                    scrollContainer: elements.treeScroll,
                 },
                 {
                     onFilterTagInSearch: (tagPath) => {
@@ -751,7 +834,7 @@ export function createBookmarksTagsController(runtime, controllers) {
 
     const toggleCollapseAllGroups = () => {
         const { state } = runtime;
-        const tree = buildBookmarkTree(state.bookmarks, getCatalog(), "");
+        const tree = getCachedUnfilteredBookmarkTree();
         const allGroups = collectBookmarkTreeGroupPaths(tree);
         const allCollapsed =
             allGroups.length > 0 &&
@@ -777,10 +860,7 @@ export function createBookmarksTagsController(runtime, controllers) {
 
     const toggleCollapseAllTags = () => {
         const { state } = runtime;
-        const tree = buildHierarchicalTagTree(state.allEntities, {
-            sortBy: state.tagSortBy === "count" ? "count" : "name",
-        });
-        const allKeys = collectTagTreeKeys(tree);
+        const allKeys = getCachedTagTreeKeys(state);
         const allCollapsed =
             allKeys.length > 0 && allKeys.every((key) => state.collapsedTagKeys.has(key));
         state.collapsedTagKeys.clear();

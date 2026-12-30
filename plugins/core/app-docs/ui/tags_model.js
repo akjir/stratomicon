@@ -13,7 +13,22 @@ export const MAX_TAG_LENGTH = 64;
 
 const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
+const KEY_COLLATOR = new Intl.Collator();
 const LEADING_HASH_PATTERN = /^#+/;
+
+/**
+ * @typedef {{
+ *   entitiesLength: number,
+ *   entitiesRef: Array<EntitySummary>,
+ *   keys: Array<string> | null,
+ *   sortBy: "count" | "name",
+ *   tagsVersion: number,
+ *   tree: TagTreeRoot,
+ * }} CachedTagTreeEntry
+ */
+
+/** @type {WeakMap<object, CachedTagTreeEntry>} */
+const TAG_TREE_CACHE = new WeakMap();
 
 /**
  * @typedef {{
@@ -123,6 +138,41 @@ export function collectTagTreeKeys(tree) {
 }
 
 /**
+ * Returns a cached unfiltered `TagTreeRoot` for `state` and `sortBy`, rebuilding only when
+ * `state.allEntities`, `state.tagsVersion`, or `sortBy` changes.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * @param {"count" | "name" | null} [sortBy] Optional sort override (defaults to `state.tagSortBy`).
+ * @returns {TagTreeRoot}
+ */
+export function getCachedTagTree(state, sortBy = null) {
+    return acquireCachedTagTreeEntry(state, sortBy).tree;
+}
+
+/**
+ * Returns cached pre-order tag keys for `state`'s unfiltered tag tree.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * @param {"count" | "name" | null} [sortBy] Optional sort override (defaults to `state.tagSortBy`).
+ * @returns {Array<string>}
+ */
+export function getCachedTagTreeKeys(state, sortBy = null) {
+    const entry = acquireCachedTagTreeEntry(state, sortBy);
+    if (entry.keys === null) {
+        entry.keys = collectTagTreeKeys(entry.tree);
+    }
+    return entry.keys;
+}
+
+/**
+ * Returns true when two entity `fields` arrays yield the same normalized tag set.
+ * @param {Array<NomField> | null | undefined} leftFields Previous entity fields.
+ * @param {Array<NomField> | null | undefined} rightFields Updated entity fields.
+ * @returns {boolean}
+ */
+export function haveSameNormalizedTags(leftFields, rightFields) {
+    return buildNormalizedTagSignature(leftFields) === buildNormalizedTagSignature(rightFields);
+}
+
+/**
  * Normalizes a single flat or hierarchical (`tag1/subtag`) tag string by stripping leading `#`,
  * trimming segments, collapsing empty slash segments, and enforcing bounds/control-char hygiene.
  * @param {unknown} rawTag Candidate tag string.
@@ -151,6 +201,85 @@ export function normalizeTagString(rawTag) {
     return joined.length <= MAX_TAG_LENGTH ? joined : "";
 }
 
+/**
+ * Returns or computes the `WeakMap`-cached unfiltered tag tree entry for `state`.
+ * @param {{ allEntities?: Array<EntitySummary> | null, tagSortBy?: "count" | "name", tagsVersion?: number } | null | undefined} state Shared workspace state.
+ * @param {"count" | "name" | null} [sortBy] Optional sort override.
+ * @returns {CachedTagTreeEntry}
+ */
+function acquireCachedTagTreeEntry(state, sortBy = null) {
+    /** @type {"count" | "name"} */
+    const effectiveSortBy = (sortBy ?? state?.tagSortBy) === "count" ? "count" : "name";
+    const entities = Array.isArray(state?.allEntities) ? state.allEntities : [];
+    const tagsVersion =
+        typeof state?.tagsVersion === "number" && Number.isFinite(state.tagsVersion)
+            ? state.tagsVersion
+            : 0;
+    if (state !== null && state !== undefined && typeof state === "object") {
+        const cached = TAG_TREE_CACHE.get(state);
+        if (
+            cached !== undefined &&
+            cached.entitiesRef === entities &&
+            cached.entitiesLength === entities.length &&
+            cached.tagsVersion === tagsVersion &&
+            cached.sortBy === effectiveSortBy
+        ) {
+            return cached;
+        }
+        const tree = buildHierarchicalTagTree(entities, {
+            filterQuery: "",
+            sortBy: effectiveSortBy,
+        });
+        /** @type {CachedTagTreeEntry} */
+        const nextEntry = {
+            entitiesLength: entities.length,
+            entitiesRef: entities,
+            keys: null,
+            sortBy: effectiveSortBy,
+            tagsVersion,
+            tree,
+        };
+        TAG_TREE_CACHE.set(state, nextEntry);
+        return nextEntry;
+    }
+    const tree = buildHierarchicalTagTree(entities, {
+        filterQuery: "",
+        sortBy: effectiveSortBy,
+    });
+    return {
+        entitiesLength: entities.length,
+        entitiesRef: entities,
+        keys: null,
+        sortBy: effectiveSortBy,
+        tagsVersion,
+        tree,
+    };
+}
+
+/**
+ * Builds a canonical deduplicated signature string for an entity's normalized tags.
+ * @param {Array<NomField> | null | undefined} fields Entity fields array.
+ * @returns {string}
+ */
+function buildNormalizedTagSignature(fields) {
+    const rawTags = getEntityTags(fields);
+    if (rawTags.length === 0) {
+        return "";
+    }
+    /** @type {Set<string>} */
+    const uniqueTags = new Set();
+    for (const rawTag of rawTags) {
+        const normalized = normalizeTagString(rawTag);
+        if (normalized.length > 0) {
+            uniqueTags.add(normalized);
+        }
+    }
+    if (uniqueTags.size === 0) {
+        return "";
+    }
+    return [...uniqueTags].sort().join("\0");
+}
+
 function compareTagNodes(left, right, sortBy) {
     if (sortBy === "count") {
         const countDiff = right.totalEntityCount - left.totalEntityCount;
@@ -170,7 +299,9 @@ function finalizeTagChildren(childrenMap, sortBy, needle) {
                 left.titlePlain || left.id,
                 right.titlePlain || right.id
             );
-            return titleDiff !== 0 ? titleDiff : left.relativePath.localeCompare(right.relativePath);
+            return titleDiff !== 0
+                ? titleDiff
+                : KEY_COLLATOR.compare(left.relativePath, right.relativePath);
         });
         const tagMatchesNeedle =
             needle.length === 0 || internalNode.path.toLowerCase().includes(needle);
