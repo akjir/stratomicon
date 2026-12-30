@@ -161,10 +161,12 @@ export function mountSandboxedPluginIframe(container, options) {
             ? options.scopedFiles
             : createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = options.scopedLog ?? createPluginLogApi(scopedTransport, pluginId);
+    const getPluginDescriptor =
+        typeof options.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
     const scopedSystemFs =
         options.scopedSystemFs !== undefined
             ? options.scopedSystemFs
-            : createScopedPluginSystemFsApi(options.transport, plugin);
+            : createScopedPluginSystemFsApi(options.transport, plugin, getPluginDescriptor);
     const scopedPreviews =
         options.scopedPreviews ?? createScopedPluginPreviewsApi(options.transport, plugin);
     const scopedThumbnailRpc =
@@ -348,6 +350,7 @@ export function mountSandboxedPluginIframe(container, options) {
                 typeof currentIframe?.getBoundingClientRect === "function"
                     ? currentIframe.getBoundingClientRect()
                     : null,
+            getPluginDescriptor,
             globalObject,
             isAlive: () =>
                 sessionId === sessionGeneration &&
@@ -985,6 +988,7 @@ export function mountSandboxedPluginIframe(container, options) {
         attachSandboxHostObservers({
             container,
             documentObject,
+            getPluginDescriptor,
             globalObject,
             hostCleanups,
             onShellEvent: options.onShellEvent,

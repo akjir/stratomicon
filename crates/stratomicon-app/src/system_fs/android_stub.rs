@@ -10,9 +10,9 @@ use tauri::AppHandle;
 use crate::error::IpcError;
 
 use super::dto::{
-    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto,
-    SystemFsEntryDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto,
-    SystemTrashEntryDto,
+    SystemAppInfoDto, SystemDeviceEntryDto, SystemDirListingDto, SystemDiskSpaceDto,
+    SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto, SystemFsEntryDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 
 /// Mobile stub rejecting archive compression on Android.
@@ -76,12 +76,39 @@ pub(crate) fn delete_permanently(
     Err(IpcError::SystemFsUnavailable)
 }
 
+/// Mobile stub rejecting removable device eject on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn eject_device(_device_id: &str) -> Result<(), IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
 /// Mobile stub rejecting OS Trash empty on Android.
 ///
 /// # Errors
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 pub(crate) fn empty_trash() -> Result<(), IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting disk space inspection on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn get_disk_space(_raw_path: &str) -> Result<SystemDiskSpaceDto, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting storage device listing on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -130,6 +157,15 @@ pub(crate) fn list_recents(_limit: Option<usize>) -> Result<Vec<SystemFsEntryDto
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 pub(crate) fn list_trash() -> Result<Vec<SystemTrashEntryDto>, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting removable device mount on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn mount_device(_device_id: &str) -> Result<SystemDeviceEntryDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -227,5 +263,14 @@ pub(crate) fn stat_path(_raw_path: &str) -> Result<SystemFsEntryDto, IpcError> {
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 pub(crate) fn trash_entries(_paths: &[String]) -> Result<Vec<String>, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting removable device unmount on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn unmount_device(_device_id: &str) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }

@@ -546,8 +546,11 @@ interface StratomiconTransport {
         paths: string[],
         options?: SystemDeleteOptions | null
     ) => Promise<null>;
+    pluginSystemFsEjectDevice?: (pluginId: string, deviceId: string) => Promise<null>;
     pluginSystemFsEmptyTrash?: (pluginId: string) => Promise<null>;
     pluginSystemFsGetCapabilities?: (pluginId: string) => Promise<SystemFsCapabilities>;
+    pluginSystemFsGetDiskSpace?: (pluginId: string, path: string) => Promise<SystemDiskSpace>;
+    pluginSystemFsListDevices?: (pluginId: string) => Promise<SystemDeviceEntry[]>;
     pluginSystemFsListDirectory?: (
         pluginId: string,
         path: string,
@@ -560,6 +563,7 @@ interface StratomiconTransport {
         options?: SystemRecentsOptions | null
     ) => Promise<SystemFsEntry[]>;
     pluginSystemFsListTrash?: (pluginId: string) => Promise<SystemTrashEntry[]>;
+    pluginSystemFsMountDevice?: (pluginId: string, deviceId: string) => Promise<SystemDeviceEntry>;
     pluginSystemFsMoveEntries?: (
         pluginId: string,
         sourcePaths: string[],
@@ -590,7 +594,10 @@ interface StratomiconTransport {
     ) => Promise<SystemFsEntry>;
     pluginSystemFsStatPath?: (pluginId: string, path: string) => Promise<SystemFsEntry>;
     pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<string[]>;
+    pluginSystemFsUnmountDevice?: (pluginId: string, deviceId: string) => Promise<null>;
+    pluginSystemFsUnwatchDevices?: (pluginId: string, watchId: string) => Promise<boolean>;
     pluginSystemFsUnwatchDirectory?: (pluginId: string, watchId: string) => Promise<boolean>;
+    pluginSystemFsWatchDevices?: (pluginId: string) => Promise<string | null>;
     pluginSystemFsWatchDirectory?: (pluginId: string, path: string) => Promise<string | null>;
     purgeDocumentHistory?: (request: PurgeDocumentHistoryRequest) => Promise<PurgeHistoryResult>;
     purgeVaultHistory?: () => Promise<PurgeHistoryResult>;

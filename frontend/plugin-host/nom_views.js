@@ -655,6 +655,7 @@ function mountSandboxedNomPluginElement(container, match, nomContext, hostOption
         entryPath,
         entrySource: hostOptions.entrySource,
         fetchAssetText: hostOptions.fetchAssetText,
+        getPluginDescriptor: hostOptions.getPluginDescriptor ?? null,
         globalObject: hostOptions.globalObject ?? globalThis,
         handler: freezeHandlerSpec(match.handler),
         handshakeTimeoutMs: hostOptions.handshakeTimeoutMs,

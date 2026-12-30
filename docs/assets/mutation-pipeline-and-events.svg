@@ -202,16 +202,16 @@
   <text x="306" y="578" class="mono-green">GET /api/events</text>
   <text x="306" y="598" class="label-muted">• Streams JSON envelopes live to</text>
   <text x="306" y="614" class="label-muted">  browser / local HTTP clients</text>
-  <text x="306" y="632" class="label-muted">• Replays missed sequence window</text>
-  <text x="306" y="654" class="mono-green">Parity with Tauri event bus</text>
+  <text x="306" y="632" class="label-muted">• Replays seq window; omits host-only</text>
+  <text x="306" y="654" class="mono-green">  seq: 0 desktop fs/device events</text>
 
   <!-- Delivery 3: Plugin Sandboxes -->
   <rect x="540" y="538" width="234" height="138" rx="7" class="sub-card" />
   <text x="554" y="560" class="title-sm">Plugin Subscriptions</text>
   <text x="554" y="578" class="mono-purple">shell.on("core:*")</text>
-  <text x="554" y="598" class="label-muted">• Filtered per plugin permissions</text>
-  <text x="554" y="616" class="label-muted">• Core plugins direct; External</text>
-  <text x="554" y="632" class="label-muted">  iframes over plugin-bridge/1</text>
+  <text x="554" y="598" class="label-muted">• Filtered per perm &amp; ownerPluginId</text>
+  <text x="554" y="616" class="label-muted">• Core direct; External iframes via</text>
+  <text x="554" y="632" class="label-muted">  plugin-bridge/1 (fs/devices scoped)</text>
   <text x="554" y="654" class="mono-purple">Declarative views auto-refresh</text>
 
   <!-- Safety Guards Card -->

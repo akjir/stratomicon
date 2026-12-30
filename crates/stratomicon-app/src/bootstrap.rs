@@ -98,7 +98,7 @@ enum EventBridgeBatchStatus {
     Closed,
     /// Batch swapped into the caller's scratch queue, optionally followed by a synthetic resync.
     Ready {
-        resync: Option<CoreEventEnvelopeDto>,
+        resync: Option<Box<CoreEventEnvelopeDto>>,
     },
 }
 
@@ -194,14 +194,14 @@ impl EventBridgeReceiver {
             let vault_epoch = guard.latest_vault_epoch.max(*last_vault_epoch);
             *last_sequence = seq;
             *last_vault_epoch = vault_epoch;
-            Some(CoreEventEnvelopeDto {
+            Some(Box::new(CoreEventEnvelopeDto {
                 event: CoreEventDto::ResyncRequired {
                     reason: STREAM_LAGGED_RESYNC_REASON.to_owned(),
                 },
                 seq,
                 source: "core",
                 vault_epoch,
-            })
+            }))
         } else {
             None
         };
@@ -759,7 +759,7 @@ where
             emit_envelope(envelope);
         }
         if let Some(resync_envelope) = resync {
-            emit_envelope(resync_envelope);
+            emit_envelope(*resync_envelope);
         }
     }
 }

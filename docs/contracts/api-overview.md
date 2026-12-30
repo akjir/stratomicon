@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `183` |
-| Tauri IPC commands (`tauri.enabled`) | `183` |
+| Total public RPC commands | `190` |
+| Tauri IPC commands (`tauri.enabled`) | `190` |
 | HTTP RPC commands (`http.enabled`) | `135` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `207` |
+| Registered wire error codes | `208` |
 
 ## 2. Auxiliary Endpoints
 
@@ -145,13 +145,17 @@
 | `plugin_system_fs_create_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_create_directory` | off | off | `pluginSystemFsCreateDirectory` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_create_file` | `system_fs` | `write` | `none` | `plugin_system_fs_create_file` | off | off | `pluginSystemFsCreateFile` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_delete_permanently` | `system_fs` | `write` | `none` | `plugin_system_fs_delete_permanently` | off | off | `pluginSystemFsDeletePermanently` | `null` | `desktop_host_only` |
+| `plugin_system_fs_eject_device` | `system_fs` | `write` | `none` | `plugin_system_fs_eject_device` | off | off | `pluginSystemFsEjectDevice` | `null` | `desktop_host_only` |
 | `plugin_system_fs_empty_trash` | `system_fs` | `write` | `none` | `plugin_system_fs_empty_trash` | off | off | `pluginSystemFsEmptyTrash` | `null` | `desktop_host_only` |
 | `plugin_system_fs_get_capabilities` | `system_fs` | `read` | `none` | `plugin_system_fs_get_capabilities` | off | off | `pluginSystemFsGetCapabilities` | `SystemFsCapabilitiesDto` | `desktop_host_only` |
+| `plugin_system_fs_get_disk_space` | `system_fs` | `read` | `none` | `plugin_system_fs_get_disk_space` | off | off | `pluginSystemFsGetDiskSpace` | `SystemDiskSpaceDto` | `desktop_host_only` |
+| `plugin_system_fs_list_devices` | `system_fs` | `read` | `none` | `plugin_system_fs_list_devices` | off | off | `pluginSystemFsListDevices` | `Vec<SystemDeviceEntryDto>` | `desktop_host_only` |
 | `plugin_system_fs_list_directory` | `system_fs` | `read` | `none` | `plugin_system_fs_list_directory` | off | off | `pluginSystemFsListDirectory` | `SystemDirListingDto` | `desktop_host_only` |
 | `plugin_system_fs_list_open_with_apps` | `system_fs` | `read` | `none` | `plugin_system_fs_list_open_with_apps` | off | off | `pluginSystemFsListOpenWithApps` | `Vec<SystemAppInfoDto>` | `desktop_host_only` |
 | `plugin_system_fs_list_places` | `system_fs` | `read` | `none` | `plugin_system_fs_list_places` | off | off | `pluginSystemFsListPlaces` | `Vec<SystemPlaceEntryDto>` | `desktop_host_only` |
 | `plugin_system_fs_list_recents` | `system_fs` | `read` | `none` | `plugin_system_fs_list_recents` | off | off | `pluginSystemFsListRecents` | `Vec<SystemFsEntryDto>` | `desktop_host_only` |
 | `plugin_system_fs_list_trash` | `system_fs` | `read` | `none` | `plugin_system_fs_list_trash` | off | off | `pluginSystemFsListTrash` | `Vec<SystemTrashEntryDto>` | `desktop_host_only` |
+| `plugin_system_fs_mount_device` | `system_fs` | `write` | `none` | `plugin_system_fs_mount_device` | off | off | `pluginSystemFsMountDevice` | `SystemDeviceEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_move_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_move_entries` | off | off | `pluginSystemFsMoveEntries` | `Vec<SystemFsBatchOutcomeDto>` | `desktop_host_only` |
 | `plugin_system_fs_open_terminal` | `system_fs` | `write` | `none` | `plugin_system_fs_open_terminal` | off | off | `pluginSystemFsOpenTerminal` | `null` | `desktop_host_only` |
 | `plugin_system_fs_open_with_app` | `system_fs` | `write` | `none` | `plugin_system_fs_open_with_app` | off | off | `pluginSystemFsOpenWithApp` | `null` | `desktop_host_only` |
@@ -161,7 +165,10 @@
 | `plugin_system_fs_set_executable` | `system_fs` | `write` | `none` | `plugin_system_fs_set_executable` | off | off | `pluginSystemFsSetExecutable` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_stat_path` | `system_fs` | `read` | `none` | `plugin_system_fs_stat_path` | off | off | `pluginSystemFsStatPath` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_trash_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_trash_entries` | off | off | `pluginSystemFsTrashEntries` | `Vec<String>` | `desktop_host_only` |
+| `plugin_system_fs_unmount_device` | `system_fs` | `write` | `none` | `plugin_system_fs_unmount_device` | off | off | `pluginSystemFsUnmountDevice` | `null` | `desktop_host_only` |
+| `plugin_system_fs_unwatch_devices` | `system_fs` | `write` | `none` | `plugin_system_fs_unwatch_devices` | off | off | `pluginSystemFsUnwatchDevices` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_unwatch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_unwatch_directory` | off | off | `pluginSystemFsUnwatchDirectory` | `boolean` | `desktop_host_only` |
+| `plugin_system_fs_watch_devices` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_devices` | off | off | `pluginSystemFsWatchDevices` | `string` | `desktop_host_only` |
 | `plugin_system_fs_watch_directory` | `system_fs` | `write` | `none` | `plugin_system_fs_watch_directory` | off | off | `pluginSystemFsWatchDirectory` | `string` | `desktop_host_only` |
 | `purge_document_history` | `history` | `write` | `none` | `purge_document_history` | `POST /api/history/purge-document` | off | `purgeDocumentHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |
 | `purge_vault_history` | `history` | `write` | `none` | `purge_vault_history` | `POST /api/history/purge-vault` | off | `purgeVaultHistory` | `PurgeHistoryResultDto` | `privileged_history_purge` |

@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use stratomicon_library::percent_decode_utf8;
 
-use super::dto::{SystemFsEntryDto, SystemPlaceEntryDto};
+use super::devices;
+use super::dto::{SystemDeviceEntryDto, SystemFsEntryDto, SystemPlaceEntryDto};
 #[cfg(target_os = "linux")]
 use super::shared::validate_system_path;
 use super::shared::{build_system_fs_entry, read_bounded_follow_symlinks, MAX_RECENTS};
@@ -37,32 +38,8 @@ const MAX_XDG_METADATA_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const MAX_XDG_METADATA_BYTES_U64: u64 = 8 * 1024 * 1024;
 
-/// Decodes standard octal escapes (`\040`, `\011`, `\012`, `\134`) in `/proc/mounts` in one pass.
 #[cfg(target_os = "linux")]
-pub(super) fn decode_proc_mount_path(raw: &str) -> String {
-    if !raw.contains('\\') {
-        return raw.to_owned();
-    }
-    let bytes = raw.as_bytes();
-    let mut decoded = String::with_capacity(raw.len());
-    let mut index = 0_usize;
-    while index < bytes.len() {
-        if let Some(replacement) = match_proc_mount_escape(bytes, index) {
-            decoded.push(replacement);
-            index += 4;
-            continue;
-        }
-        let Some(rest) = raw.get(index..) else {
-            break;
-        };
-        let Some(character) = rest.chars().next() else {
-            break;
-        };
-        decoded.push(character);
-        index += character.len_utf8();
-    }
-    decoded
-}
+pub(super) use super::devices_common::decode_proc_mount_path;
 
 /// Returns the first candidate path that is both absolute and an existing directory.
 #[must_use]
@@ -77,10 +54,12 @@ where
         .find(|path| path.is_absolute() && path.is_dir())
 }
 
-/// Lists standard desktop OS places: Home, user directories, and local drives or mounts.
+/// Lists standard desktop OS places: Home, user directories, and local drives or mounts,
+/// enriched with batched disk capacity and storage device metadata.
 pub(super) fn list_places() -> Vec<SystemPlaceEntryDto> {
     let mut places = Vec::new();
     let mut seen_paths = BTreeSet::new();
+    let devices = devices::list_devices_for_places();
 
     if let Some(home) = resolve_home_directory() {
         push_place_if_dir(
@@ -94,7 +73,8 @@ pub(super) fn list_places() -> Vec<SystemPlaceEntryDto> {
         );
         append_user_directories(&mut places, &mut seen_paths, &home);
     }
-    append_drives_and_mounts(&mut places, &mut seen_paths);
+    append_drives_and_mounts(&mut places, &mut seen_paths, &devices);
+    enrich_places_with_disk_space_and_devices(&mut places, &devices);
 
     places
 }
@@ -138,9 +118,13 @@ pub(super) fn parse_recently_used_xbel(content: &str, limit: usize) -> Vec<PathB
         .collect()
 }
 
-/// Appends Linux root and removable/local mount points from `/proc/mounts` with a bounded read.
+/// Appends Linux root, removable device mounts, and `/proc/mounts` user mounts with deterministic IDs.
 #[cfg(target_os = "linux")]
-fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BTreeSet<String>) {
+fn append_drives_and_mounts(
+    places: &mut Vec<SystemPlaceEntryDto>,
+    seen: &mut BTreeSet<String>,
+    devices: &[SystemDeviceEntryDto],
+) {
     push_place_if_dir(
         places,
         seen,
@@ -150,10 +134,30 @@ fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BT
         "Filesystem",
         Path::new("/"),
     );
+    for device in devices {
+        if !device.is_mounted || !device.is_removable {
+            continue;
+        }
+        let Some(mount_path) = device.mount_path.as_deref() else {
+            continue;
+        };
+        if mount_path == "/" {
+            continue;
+        }
+        let id = devices::deterministic_mount_place_id(mount_path);
+        push_place_if_dir(
+            places,
+            seen,
+            &id,
+            "hard-drive",
+            "mount",
+            &device.label,
+            Path::new(mount_path),
+        );
+    }
     let Some(raw_mounts) = read_proc_mounts_bounded() else {
         return;
     };
-    let mut mount_index = 1_usize;
     for line in raw_mounts.lines() {
         let mut parts = line.split_whitespace();
         let _device = parts.next();
@@ -169,15 +173,19 @@ fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BT
             || decoded.clone(),
             |name| name.to_string_lossy().into_owned(),
         );
-        let id = format!("mount-{mount_index}");
-        mount_index = mount_index.saturating_add(1);
+        let id = devices::deterministic_mount_place_id(&decoded);
         push_place_if_dir(places, seen, &id, "hard-drive", "mount", &label, &path);
     }
 }
 
 /// Appends existing Windows drive letters (`A:\` through `Z:\`).
 #[cfg(target_os = "windows")]
-fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BTreeSet<String>) {
+fn append_drives_and_mounts(
+    places: &mut Vec<SystemPlaceEntryDto>,
+    seen: &mut BTreeSet<String>,
+    devices: &[SystemDeviceEntryDto],
+) {
+    let _ = devices;
     for letter in b'A'..=b'Z' {
         let drive_char = char::from(letter);
         let path_text = format!("{drive_char}:\\");
@@ -192,7 +200,12 @@ fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BT
 
 /// Fallback stub for other non-Android desktop targets.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn append_drives_and_mounts(places: &mut Vec<SystemPlaceEntryDto>, seen: &mut BTreeSet<String>) {
+fn append_drives_and_mounts(
+    places: &mut Vec<SystemPlaceEntryDto>,
+    seen: &mut BTreeSet<String>,
+    devices: &[SystemDeviceEntryDto],
+) {
+    let _ = devices;
     push_place_if_dir(
         places,
         seen,
@@ -383,18 +396,6 @@ fn is_user_visible_mount(path: &str) -> bool {
     path.starts_with("/mnt/") || path.starts_with("/media/") || path.starts_with("/run/media/")
 }
 
-/// Matches a four-byte `/proc/mounts` octal escape sequence at `index`.
-#[cfg(target_os = "linux")]
-fn match_proc_mount_escape(bytes: &[u8], index: usize) -> Option<char> {
-    match bytes.get(index..index + 4) {
-        Some(b"\\040") => Some(' '),
-        Some(b"\\011") => Some('\t'),
-        Some(b"\\012") => Some('\n'),
-        Some(b"\\134") => Some('\\'),
-        _ => None,
-    }
-}
-
 /// Normalizes a place path by collapsing redundant separators and stripping non-root trailing
 /// slashes while preserving filesystem roots such as `/` and `C:\`.
 fn normalize_place_path(path: &Path) -> PathBuf {
@@ -462,6 +463,83 @@ fn parse_xdg_user_dirs_content(content: &str, home: &Path) -> BTreeMap<String, P
     map
 }
 
+/// Enriches collected places with batched disk space and matching storage device metadata.
+fn enrich_places_with_disk_space_and_devices(
+    places: &mut [SystemPlaceEntryDto],
+    devices: &[SystemDeviceEntryDto],
+) {
+    let mut devices_by_mount: BTreeMap<String, &SystemDeviceEntryDto> = BTreeMap::new();
+    for device in devices {
+        if let Some(mount_path) = device.mount_path.as_deref() {
+            let normalized = normalize_place_path(Path::new(mount_path))
+                .to_string_lossy()
+                .into_owned();
+            #[cfg(windows)]
+            let key = normalized.to_lowercase();
+            #[cfg(not(windows))]
+            let key = normalized;
+            devices_by_mount.insert(key, device);
+        }
+    }
+
+    let unpopulated_place_paths: Vec<PathBuf> = places
+        .iter()
+        .filter(|place| {
+            #[cfg(windows)]
+            let key = place.path.to_lowercase();
+            #[cfg(not(windows))]
+            let key = place.path.clone();
+            !devices_by_mount
+                .get(&key)
+                .is_some_and(|device| device.total_bytes.is_some() && device.free_bytes.is_some())
+        })
+        .map(|place| PathBuf::from(&place.path))
+        .collect();
+    let disk_spaces =
+        devices::batch_disk_space_for_paths_with_devices(&unpopulated_place_paths, devices);
+
+    for place in places.iter_mut() {
+        if let Some(space) = disk_spaces.get(&place.path) {
+            place.total_bytes = Some(space.total_bytes);
+            place.free_bytes = Some(space.free_bytes);
+            place.available_bytes = Some(space.available_bytes);
+            place.fs_type = space.fs_type.clone();
+            place.is_read_only = space.is_read_only;
+        }
+
+        if place.kind == "drive" || place.kind == "mount" {
+            #[cfg(windows)]
+            let lookup_key = place.path.to_lowercase();
+            #[cfg(not(windows))]
+            let lookup_key = place.path.clone();
+            if let Some(device) = devices_by_mount.get(&lookup_key) {
+                place.device_id = Some(device.device_id.clone());
+                place.bus_type = Some(device.bus_type.clone());
+                place.volume_label.clone_from(&device.volume_label);
+                place.is_removable = device.is_removable;
+                place.can_unmount = device.can_unmount;
+                place.can_eject = device.can_eject;
+                place.is_read_only = place.is_read_only || device.is_read_only;
+                if place.fs_type.is_none() {
+                    place.fs_type.clone_from(&device.fs_type);
+                }
+                if place.total_bytes.is_none() {
+                    place.total_bytes = device.total_bytes;
+                }
+                if place.free_bytes.is_none() {
+                    place.free_bytes = device.free_bytes;
+                }
+                if place.available_bytes.is_none() {
+                    place.available_bytes = device.available_bytes;
+                }
+                if place.kind == "drive" && device.volume_label.is_some() && place.path != "/" {
+                    place.label.clone_from(&device.label);
+                }
+            }
+        }
+    }
+}
+
 /// Appends one place entry when `path` exists as a directory and has not been added yet.
 fn push_place_if_dir(
     places: &mut Vec<SystemPlaceEntryDto>,
@@ -483,11 +561,22 @@ fn push_place_if_dir(
     let deduplication_key = path_text.clone();
     if seen.insert(deduplication_key) {
         places.push(SystemPlaceEntryDto {
+            available_bytes: None,
+            bus_type: None,
+            can_eject: false,
+            can_unmount: false,
+            device_id: None,
+            free_bytes: None,
+            fs_type: None,
             icon: icon.to_owned(),
             id: id.to_owned(),
+            is_read_only: false,
+            is_removable: false,
             kind: kind.to_owned(),
             label: label.to_owned(),
             path: path_text,
+            total_bytes: None,
+            volume_label: None,
         });
     }
 }

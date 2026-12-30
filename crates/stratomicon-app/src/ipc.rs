@@ -514,6 +514,21 @@ impl AppState {
         Ok(system_fs::get_capabilities(&approved))
     }
 
+    /// Stops a desktop storage device watcher owned by `plugin_id` (`system_devices:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when host permission approval is missing or `watch_id` is invalid.
+    pub fn plugin_system_fs_unwatch_devices(
+        &self,
+        plugin_id: &str,
+        watch_id: &str,
+    ) -> Result<bool, IpcError> {
+        self.bridge
+            .require_plugin_host_permission(plugin_id, PluginPermission::SystemDevicesRead)?;
+        self.system_fs.unwatch_devices(plugin_id, watch_id)
+    }
+
     /// Stops a desktop OS directory watcher owned by `plugin_id` (`system_fs:read`).
     ///
     /// # Errors
@@ -529,6 +544,31 @@ impl AppState {
         self.system_fs.unwatch_directory(plugin_id, watch_id)
     }
 
+    /// Starts a desktop storage/removable device hotplug watcher owned by `plugin_id` (`system_devices:read`).
+    ///
+    /// Re-verifies plugin permission and open-vault state after inserting the watcher so a
+    /// concurrent permission revocation or vault close during monitor setup cannot leak a handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when host permission approval is missing, no vault is open, or watching fails.
+    pub fn plugin_system_fs_watch_devices(&self, plugin_id: &str) -> Result<String, IpcError> {
+        let expected_epoch =
+            self.verify_host_watch_precondition(plugin_id, PluginPermission::SystemDevicesRead)?;
+        let watch_id = self
+            .system_fs
+            .watch_devices(plugin_id, self.bridge.shared_core())?;
+        if let Err(error) = self.verify_host_watch_postcondition(
+            plugin_id,
+            PluginPermission::SystemDevicesRead,
+            expected_epoch,
+        ) {
+            let _ = self.system_fs.unwatch_devices(plugin_id, &watch_id);
+            return Err(error);
+        }
+        Ok(watch_id)
+    }
+
     /// Starts a non-recursive desktop OS directory watcher owned by `plugin_id` (`system_fs:read`).
     ///
     /// Re-verifies plugin permission and open-vault state after inserting the watcher so a
@@ -542,11 +582,16 @@ impl AppState {
         plugin_id: &str,
         raw_path: &str,
     ) -> Result<String, IpcError> {
-        let expected_epoch = self.verify_watch_precondition(plugin_id)?;
+        let expected_epoch =
+            self.verify_host_watch_precondition(plugin_id, PluginPermission::SystemFsRead)?;
         let watch_id =
             self.system_fs
                 .watch_directory(plugin_id, raw_path, self.bridge.shared_core())?;
-        if let Err(error) = self.verify_watch_postcondition(plugin_id, expected_epoch) {
+        if let Err(error) = self.verify_host_watch_postcondition(
+            plugin_id,
+            PluginPermission::SystemFsRead,
+            expected_epoch,
+        ) {
             let _ = self.system_fs.unwatch_directory(plugin_id, &watch_id);
             return Err(error);
         }
@@ -593,6 +638,8 @@ impl AppState {
                 self.reconcile_system_fs_for_descriptors(&descriptors);
             } else {
                 self.system_fs.unwatch_all_for_plugin(&descriptor.id);
+                self.system_fs
+                    .unwatch_all_devices_for_plugin(&descriptor.id);
                 self.system_fs.cancel_all_jobs_for_plugin(&descriptor.id);
                 self.system_fs.revoke_grants_for_plugin(&descriptor.id);
                 self.thumbnail_grants.revoke_for_caller(&descriptor.id);
@@ -623,6 +670,13 @@ impl AppState {
             self.system_fs.unwatch_all_for_plugin(&descriptor.id);
             self.system_fs.revoke_grants_for_caller(&descriptor.id);
             self.thumbnail_grants.revoke_for_caller(&descriptor.id);
+        }
+        if !descriptor
+            .approved_host_permissions
+            .contains(&PluginPermission::SystemDevicesRead.as_str())
+        {
+            self.system_fs
+                .unwatch_all_devices_for_plugin(&descriptor.id);
         }
         self.system_fs.cancel_unauthorized_jobs_for_plugin(
             &descriptor.id,
@@ -902,10 +956,10 @@ impl AppState {
         self.bridge.shutdown_thumbnail_workers();
     }
 
-    /// Reconciles active `system_fs` watches, jobs, single-file grants, and thumbnail grants
-    /// against an updated full plugin descriptor snapshot.
+    /// Reconciles active `system_fs` watches, device watches, jobs, single-file grants, and
+    /// thumbnail grants against an updated full plugin descriptor snapshot.
     fn reconcile_system_fs_for_descriptors(&self, descriptors: &[PluginDescriptorDto]) {
-        let revoked_plugin_ids: Vec<String> = descriptors
+        let revoked_fs_plugin_ids: Vec<String> = descriptors
             .iter()
             .filter(|descriptor| {
                 !descriptor.active
@@ -915,7 +969,20 @@ impl AppState {
             })
             .map(|descriptor| descriptor.id.clone())
             .collect();
-        self.system_fs.unwatch_all_for_plugins(&revoked_plugin_ids);
+        let revoked_device_plugin_ids: Vec<String> = descriptors
+            .iter()
+            .filter(|descriptor| {
+                !descriptor.active
+                    || !descriptor
+                        .approved_host_permissions
+                        .contains(&PluginPermission::SystemDevicesRead.as_str())
+            })
+            .map(|descriptor| descriptor.id.clone())
+            .collect();
+        self.system_fs
+            .unwatch_all_for_plugins(&revoked_fs_plugin_ids);
+        self.system_fs
+            .unwatch_all_devices_for_plugins(&revoked_device_plugin_ids);
         self.system_fs.cancel_jobs_for_descriptors(descriptors);
         self.system_fs.revoke_grants_for_descriptors(descriptors);
         self.thumbnail_grants.revoke_for_descriptors(descriptors);
@@ -1023,10 +1090,11 @@ impl AppState {
         Ok(core.get_runtime_status().vault_epoch)
     }
 
-    /// Re-verifies open-vault epoch and `system_fs:read` approval after inserting an OS watcher.
-    fn verify_watch_postcondition(
+    /// Re-verifies open-vault epoch and `permission` approval after inserting an OS watcher.
+    fn verify_host_watch_postcondition(
         &self,
         plugin_id: &str,
+        permission: PluginPermission,
         expected_epoch: u64,
     ) -> Result<(), IpcError> {
         let core = self.bridge.lock_core()?;
@@ -1037,14 +1105,18 @@ impl AppState {
         if status.vault_epoch != expected_epoch {
             return Err(IpcError::Core(CoreError::StaleVaultEpoch));
         }
-        core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        core.require_plugin_host_permission(plugin_id, permission)?;
         Ok(())
     }
 
-    /// Verifies open-vault state and `system_fs:read` approval before initializing an OS watcher.
-    fn verify_watch_precondition(&self, plugin_id: &str) -> Result<u64, IpcError> {
+    /// Verifies open-vault state and `permission` approval before initializing an OS watcher.
+    fn verify_host_watch_precondition(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> Result<u64, IpcError> {
         let core = self.bridge.lock_core()?;
-        core.require_plugin_host_permission(plugin_id, PluginPermission::SystemFsRead)?;
+        core.require_plugin_host_permission(plugin_id, permission)?;
         let status = core.get_runtime_status();
         if status.vault_state != CoreVaultPhase::Open {
             return Err(IpcError::Core(CoreError::VaultNotOpen));
@@ -1103,10 +1175,12 @@ fn handle_system_fs_revocation_event(
         #[cfg(not(target_os = "android"))]
         CoreEvent::PluginsChanged => {
             let needs_watch_check = runtime.has_active_watches();
+            let needs_device_watch_check = runtime.has_active_device_watches();
             let needs_job_check = runtime.has_active_jobs();
             let needs_grant_check = runtime.has_active_grants();
             let needs_thumb_grant_check = thumbnail_grants.has_active_grants();
             if !needs_watch_check
+                && !needs_device_watch_check
                 && !needs_job_check
                 && !needs_grant_check
                 && !needs_thumb_grant_check
@@ -1116,6 +1190,9 @@ fn handle_system_fs_revocation_event(
             if let Some(core) = weak_core.upgrade() {
                 if needs_watch_check {
                     runtime.schedule_plugin_revocation_check(Arc::clone(&core));
+                }
+                if needs_device_watch_check {
+                    runtime.schedule_device_watch_revocation_check(Arc::clone(&core));
                 }
                 if needs_job_check {
                     runtime.schedule_job_revocation_check(Arc::clone(&core));

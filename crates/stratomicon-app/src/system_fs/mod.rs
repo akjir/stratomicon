@@ -17,6 +17,16 @@ mod archive_tar;
 mod archive_zip;
 #[cfg(not(target_os = "android"))]
 mod desktop;
+#[cfg(not(target_os = "android"))]
+mod device_watcher;
+#[cfg(not(target_os = "android"))]
+mod devices;
+#[cfg(not(target_os = "android"))]
+mod devices_common;
+#[cfg(target_os = "linux")]
+mod devices_linux;
+#[cfg(target_os = "windows")]
+mod devices_windows;
 pub(crate) mod dto;
 pub(crate) mod grants;
 mod jobs;
@@ -47,17 +57,19 @@ use self::dto::SystemFsCapabilitiesDto;
 
 #[cfg(target_os = "android")]
 pub(crate) use android_stub::{
-    compress_entries, copy_entries, create_directory, create_file, delete_permanently, empty_trash,
-    list_directory, list_open_with_apps, list_places, list_recents, list_trash, move_entries,
-    open_terminal, open_with_app, rename_entry, restore_trash_entries, search_directory,
-    set_executable, stat_path, trash_entries,
+    compress_entries, copy_entries, create_directory, create_file, delete_permanently,
+    eject_device, empty_trash, get_disk_space, list_devices, list_directory, list_open_with_apps,
+    list_places, list_recents, list_trash, mount_device, move_entries, open_terminal,
+    open_with_app, rename_entry, restore_trash_entries, search_directory, set_executable,
+    stat_path, trash_entries, unmount_device,
 };
 #[cfg(not(target_os = "android"))]
 pub(crate) use desktop::{
-    compress_entries, copy_entries, create_directory, create_file, delete_permanently, empty_trash,
-    list_directory, list_open_with_apps, list_places, list_recents, list_trash, move_entries,
-    open_terminal, open_with_app, rename_entry, restore_trash_entries, search_directory,
-    set_executable, stat_path, trash_entries,
+    compress_entries, copy_entries, create_directory, create_file, delete_permanently,
+    eject_device, empty_trash, get_disk_space, list_devices, list_directory, list_open_with_apps,
+    list_places, list_recents, list_trash, mount_device, move_entries, open_terminal,
+    open_with_app, rename_entry, restore_trash_entries, search_directory, set_executable,
+    stat_path, trash_entries, unmount_device,
 };
 pub(crate) use grants::is_valid_grant_token;
 pub(crate) use jobs::JobLease;

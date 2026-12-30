@@ -83,7 +83,12 @@ export function activateSandboxedExternalPluginWithMount(
               isContextAlive
           )
         : null;
-    const scopedSystemFs = createScopedPluginSystemFsApi(state.transport, plugin);
+    const getLivePluginDescriptor = () => state.pluginDescriptors.get(plugin.id) ?? plugin;
+    const scopedSystemFs = createScopedPluginSystemFsApi(
+        state.transport,
+        plugin,
+        getLivePluginDescriptor
+    );
 
     /** @type {Set<SandboxedIframeMountHandle>} */
     const activeHandles = new Set();
@@ -158,6 +163,7 @@ export function activateSandboxedExternalPluginWithMount(
         handle = mountIframe(container, {
             documentObject,
             fetchAssetText: context.fetchPluginAssetText,
+            getPluginDescriptor: getLivePluginDescriptor,
             getVaultEpoch: () => capturedVaultEpoch,
             globalObject,
             initialDrawerState: extraOptions.initialDrawerState ?? null,
@@ -262,6 +268,7 @@ export function activateSandboxedExternalPluginWithMount(
  * @param {{
  *   container: HTMLElement,
  *   documentObject: Document,
+ *   getPluginDescriptor?: (() => Record<string, any> | null | undefined) | null,
  *   globalObject: Record<string, any>,
  *   hostCleanups: Array<() => void>,
  *   onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void,
@@ -275,6 +282,7 @@ export function attachSandboxHostObservers(args) {
     const {
         container,
         documentObject,
+        getPluginDescriptor = null,
         globalObject,
         hostCleanups,
         onShellEvent,
@@ -283,6 +291,8 @@ export function attachSandboxHostObservers(args) {
         setLastSentTheme,
         wrapper,
     } = args;
+    const resolveLivePlugin = () =>
+        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
 
     if (typeof onShellEvent === "function") {
         hostCleanups.push(
@@ -298,13 +308,16 @@ export function attachSandboxHostObservers(args) {
                 sendEvent("theme:changed", themePayload);
             }),
             onShellEvent("core:event", (envelope) => {
-                const filtered = filterCoreEventForPlugin(envelope, plugin);
+                const filtered = filterCoreEventForPlugin(envelope, resolveLivePlugin());
                 if (filtered !== null) {
                     sendEvent("core:event", filtered);
                 }
             }),
             onShellEvent("core:resync", (envelope) => {
-                const filtered = filterCoreEventForPlugin(normalizeResyncEnvelope(envelope), plugin);
+                const filtered = filterCoreEventForPlugin(
+                    normalizeResyncEnvelope(envelope),
+                    resolveLivePlugin()
+                );
                 if (filtered !== null) {
                     sendEvent("core:resync", filtered);
                 }
@@ -321,8 +334,9 @@ export function attachSandboxHostObservers(args) {
                 });
             }),
             onShellEvent("clipboard:changed", (payload) => {
-                const perms = resolvePluginEventPermissions(plugin);
-                const isCore = plugin?.origin === "core";
+                const livePlugin = resolveLivePlugin();
+                const perms = resolvePluginEventPermissions(livePlugin);
+                const isCore = livePlugin?.origin === "core";
                 if (
                     perms.permissions.has("clipboard:read") &&
                     (isCore || perms.approvedHost.has("clipboard:read"))
@@ -331,11 +345,12 @@ export function attachSandboxHostObservers(args) {
                 }
             }),
             onShellEvent("clipboard:consumed", (payload) => {
-                if (payload?.sourcePluginId !== plugin?.id) {
+                const livePlugin = resolveLivePlugin();
+                if (payload?.sourcePluginId !== livePlugin?.id) {
                     return;
                 }
-                const perms = resolvePluginEventPermissions(plugin);
-                const isCore = plugin?.origin === "core";
+                const perms = resolvePluginEventPermissions(livePlugin);
+                const isCore = livePlugin?.origin === "core";
                 const canObserve =
                     (perms.permissions.has("clipboard:write") &&
                         (isCore || perms.approvedHost.has("clipboard:write"))) ||

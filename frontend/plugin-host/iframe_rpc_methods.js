@@ -106,6 +106,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     const {
         fileCallbacks = null,
         getFrameClientRect = null,
+        getPluginDescriptor = null,
         globalObject = globalThis,
         isAuthorizedInteractive: explicitInteractiveCheck = null,
         isModalOpen: explicitModalCheck = null,
@@ -132,6 +133,8 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     } = options;
     const pluginId = String(plugin?.id ?? "");
     const isCore = plugin?.origin === "core";
+    const resolveLivePlugin = () =>
+        typeof getPluginDescriptor === "function" ? (getPluginDescriptor() ?? plugin) : plugin;
     const clipboardActionState =
         sharedClipboardActionState && typeof sharedClipboardActionState === "object"
             ? sharedClipboardActionState
@@ -339,6 +342,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
 
     attachFilesRpcMethods(table, scopedFiles);
     attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, {
+        getPluginDescriptor: typeof getPluginDescriptor === "function" ? resolveLivePlugin : null,
         isCore,
         isInteractiveAuthorized,
         requireExternalLaunchActivation,
@@ -377,7 +381,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     attachShellRpcMethods(
         table,
         shellApi,
-        plugin,
+        resolveLivePlugin,
         pluginId,
         isCore,
         clipboardActionState,
@@ -476,7 +480,7 @@ function attachFilesRpcMethods(table, scopedFiles) {
 function attachShellRpcMethods(
     table,
     shellApi,
-    plugin,
+    resolveLivePlugin,
     pluginId,
     isCore,
     clipboardActionState,
@@ -494,13 +498,14 @@ function attachShellRpcMethods(
     if (shellApi === null) {
         return;
     }
-    const pluginPermissions = resolvePluginEventPermissions(plugin);
+    const getLivePluginPermissions = () => resolvePluginEventPermissions(resolveLivePlugin());
     /** @type {Map<string, () => void>} */
     const registeredCommands = new Map();
     /** @type {Map<string, () => void>} */
     const registeredClipboardActions = new Map();
     const shellRecord = /** @type {Record<string, any>} */ (shellApi);
     const hasClipboardPermission = (permission) => {
+        const pluginPermissions = getLivePluginPermissions();
         if (!pluginPermissions.permissions.has(permission)) {
             return false;
         }
@@ -721,6 +726,7 @@ function attachShellRpcMethods(
         table.set(`shell.${methodName}`, () => shellApi[methodName]());
     }
     table.set("shell.getVaultSnapshot", () => {
+        const pluginPermissions = getLivePluginPermissions();
         if (!isCore && !pluginPermissions.permissions.has("file:read")) {
             throw bridgeError("permission_denied", `Plugin ${pluginId} lacks required permission file:read.`);
         }
@@ -811,9 +817,10 @@ function attachShellRpcMethods(
                 `Plugin ${pluginId} requires active focus to invoke shell.openSystemFile.`
             );
         }
+        const pluginPermissions = getLivePluginPermissions();
         if (
             !pluginPermissions.permissions.has("system_fs:read") ||
-            !pluginPermissions.approvedHost.has("system_fs:read")
+            (!isCore && !pluginPermissions.approvedHost.has("system_fs:read"))
         ) {
             throw bridgeError(
                 "permission_denied",

@@ -10,12 +10,13 @@ use tauri::AppHandle;
 use crate::error::IpcError;
 
 use super::dto::{
-    SystemAppInfoDto, SystemDirListingDto, SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto,
-    SystemFsEntryDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto,
-    SystemTrashEntryDto,
+    SystemAppInfoDto, SystemDeviceEntryDto, SystemDirListingDto, SystemDiskSpaceDto,
+    SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto, SystemFsEntryDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 use super::{
-    archive_ops, launch_ops, places_recents, read_ops, shared, transfer_ops, trash_ops, write_ops,
+    archive_ops, devices, launch_ops, places_recents, read_ops, shared, transfer_ops, trash_ops,
+    write_ops,
 };
 
 /// Compresses selected OS entries into a `.zip` or `.tar.gz` archive on desktop targets.
@@ -85,6 +86,15 @@ pub(crate) fn delete_permanently(
     write_ops::delete_permanently(paths, cancel_flag)
 }
 
+/// Safely unmounts and ejects or powers off a removable desktop storage device.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid, protected, missing, busy, or OS eject failure.
+pub(crate) fn eject_device(device_id: &str) -> Result<(), IpcError> {
+    devices::eject_device(device_id)
+}
+
 /// Permanently empties the desktop OS Trash / Recycle Bin.
 ///
 /// # Errors
@@ -92,6 +102,24 @@ pub(crate) fn delete_permanently(
 /// Returns [`IpcError`] on Trash backend failure.
 pub(crate) fn empty_trash() -> Result<(), IpcError> {
     trash_ops::empty_trash()
+}
+
+/// Queries total, free, and available disk space plus filesystem metadata for `raw_path`.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid/missing path or OS query failure.
+pub(crate) fn get_disk_space(raw_path: &str) -> Result<SystemDiskSpaceDto, IpcError> {
+    devices::get_disk_space(raw_path)
+}
+
+/// Lists attached desktop storage and removable devices bounded to `MAX_SYSTEM_DEVICES`.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on unsupported platform or OS enumeration failure.
+pub(crate) fn list_devices() -> Result<Vec<SystemDeviceEntryDto>, IpcError> {
+    devices::list_devices()
 }
 
 /// Lists immediate children of an OS directory bounded by `MAX_DIR_ENTRIES`.
@@ -134,6 +162,15 @@ pub(crate) fn list_recents(limit: Option<usize>) -> Vec<SystemFsEntryDto> {
 /// Returns [`IpcError`] on Trash backend failure.
 pub(crate) fn list_trash() -> Result<Vec<SystemTrashEntryDto>, IpcError> {
     trash_ops::list_trash()
+}
+
+/// Mounts an unmounted removable desktop storage device and returns its refreshed descriptor.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid, missing, unsupported, or OS mount failure.
+pub(crate) fn mount_device(device_id: &str) -> Result<SystemDeviceEntryDto, IpcError> {
+    devices::mount_device(device_id)
 }
 
 /// Moves OS files and directories into `target_dir` with conflict policy handling.
@@ -232,6 +269,15 @@ pub(crate) fn stat_path(raw_path: &str) -> Result<SystemFsEntryDto, IpcError> {
 /// Returns [`IpcError`] on invalid/root paths, missing files, or Trash failure.
 pub(crate) fn trash_entries(paths: &[String]) -> Result<Vec<String>, IpcError> {
     trash_ops::trash_entries(paths)
+}
+
+/// Unmounts a currently mounted non-system desktop storage device.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid, protected, missing, busy, or OS unmount failure.
+pub(crate) fn unmount_device(device_id: &str) -> Result<(), IpcError> {
+    devices::unmount_device(device_id)
 }
 
 #[cfg(test)]

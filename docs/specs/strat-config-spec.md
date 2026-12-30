@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 **Status:** Active (Layer 2 Entity Specification on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config`
@@ -304,7 +304,7 @@ Controls runtime plugin trust, external plugin opt-in, per-plugin enablement, an
   - `wasm_approved` (`bool`, Optional, default `false`): Explicit user approval for an **External** plugin to execute its sandboxed `.wasm` binary. Setting `wasm_approved` on a `Core` plugin MUST fail with `OriginMismatch`.
   - `wasm_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `wasm_approved == true` and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved external plugin package as specified by [`STRAT-PLUGIN 0.4.0`](strat-plugin-spec.md). If the external plugin on disk or after sync produces a different SHA-256 digest, effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) until the user explicitly approves the new digest.
   - `wasm_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user granted `wasm_approved true`. Permitted ONLY when `wasm_approved == true` (`ConfigValidationFailed` otherwise).
-  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `system_fs:read`, `system_fs:write`, `system_fs:trash`, `os:launch`): Explicit user-approved desktop host permissions for the plugin (Core or External). Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared by the manifest.
+  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `clipboard:read`, `clipboard:write`, `os:launch`, `system_devices:manage`, `system_devices:read`, `system_fs:read`, `system_fs:trash`, `system_fs:write`): Explicit user-approved host-privileged permissions for an External plugin. Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared, and approving `system_devices:manage` implies `system_devices:read` when `system_devices:read` is declared.
   - `permissions_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `approved_permissions` is non-empty and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved plugin package. If the plugin package changes on disk or after sync, effective host permissions MUST evaluate to empty until the user explicitly re-approves the new package digest.
   - `permissions_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user approved `approved_permissions`. Permitted ONLY when `approved_permissions` is non-empty (`ConfigValidationFailed` otherwise).
 
@@ -1058,9 +1058,9 @@ ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
             cardinality 0 1
             arg rest {
                 type enum
-                values os:launch system_fs:read system_fs:trash system_fs:write
+                values clipboard:read clipboard:write os:launch system_devices:manage system_devices:read system_fs:read system_fs:trash system_fs:write
                 min_args 1
-                max_args 4
+                max_args 8
             }
         }
         field permissions_sha256 {

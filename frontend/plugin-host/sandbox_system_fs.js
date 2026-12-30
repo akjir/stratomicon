@@ -6,15 +6,23 @@
  * manifest declarations and hash-pinned user host-permission approvals.
  */
 
+import { TransportError } from "../transport/errors.js";
+
 const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canChmod: false,
     canCompress: false,
+    canDiskSpace: false,
+    canEject: false,
+    canMountDevice: false,
     canOpenTerminal: false,
     canOpenWith: false,
     canRead: false,
+    canReadDevices: false,
     canRecents: false,
     canTrash: false,
+    canUnmount: false,
     canWatch: false,
+    canWatchDevices: false,
     canWrite: false,
     pathSeparator: "/",
     platform: "browser",
@@ -26,6 +34,12 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
  */
 const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
     ["system_fs:read", "listPlaces", "pluginSystemFsListPlaces", (pluginId) => [pluginId]],
+    [
+        "system_fs:read",
+        "getDiskSpace",
+        "pluginSystemFsGetDiskSpace",
+        (pluginId, path) => [pluginId, path],
+    ],
     [
         "system_fs:read",
         "listDirectory",
@@ -163,6 +177,32 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         "pluginSystemFsOpenTerminal",
         (pluginId, directoryPath) => [pluginId, directoryPath],
     ],
+    ["system_devices:read", "listDevices", "pluginSystemFsListDevices", (pluginId) => [pluginId]],
+    ["system_devices:read", "watchDevices", "pluginSystemFsWatchDevices", (pluginId) => [pluginId]],
+    [
+        "system_devices:read",
+        "unwatchDevices",
+        "pluginSystemFsUnwatchDevices",
+        (pluginId, watchId) => [pluginId, watchId],
+    ],
+    [
+        "system_devices:manage",
+        "mountDevice",
+        "pluginSystemFsMountDevice",
+        (pluginId, deviceId) => [pluginId, deviceId],
+    ],
+    [
+        "system_devices:manage",
+        "unmountDevice",
+        "pluginSystemFsUnmountDevice",
+        (pluginId, deviceId) => [pluginId, deviceId],
+    ],
+    [
+        "system_devices:manage",
+        "ejectDevice",
+        "pluginSystemFsEjectDevice",
+        (pluginId, deviceId) => [pluginId, deviceId],
+    ],
 ]);
 
 /**
@@ -173,16 +213,37 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
  * so plugins feature-detect `typeof context.systemFs?.listDirectory === "function"` and degrade
  * cleanly to Vault v1 mode without throwing during activation.
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
- * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
+ * @param {(() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver enforcing immediate post-revocation denial.
  * @returns {Readonly<SystemFsHostApi>}
  */
-export function createScopedPluginSystemFsApi(rawTransport, plugin) {
+export function createScopedPluginSystemFsApi(rawTransport, plugin, getLivePluginDescriptor = null) {
     const pluginId = String(plugin?.id ?? "");
     const declared = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
     const approved = new Set(
         Array.isArray(plugin?.approvedHostPermissions) ? plugin.approvedHostPermissions : []
     );
     const rawRecord = /** @type {Record<string, any>} */ (rawTransport);
+    const transportKind = typeof rawRecord?.kind === "string" ? rawRecord.kind : "plugin";
+
+    const isLivePermissionAuthorized = (requiredPermission) => {
+        if (typeof getLivePluginDescriptor !== "function") {
+            return true;
+        }
+        const livePlugin = getLivePluginDescriptor();
+        if (!livePlugin) {
+            return false;
+        }
+        const liveDeclared = new Set(
+            Array.isArray(livePlugin.permissions) ? livePlugin.permissions : []
+        );
+        const liveApproved = new Set(
+            Array.isArray(livePlugin.approvedHostPermissions)
+                ? livePlugin.approvedHostPermissions
+                : []
+        );
+        return hasApprovedSystemFsPermission(requiredPermission, liveDeclared, liveApproved);
+    };
 
     /** @type {Record<string, any>} */
     const api = {
@@ -197,8 +258,18 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin) {
     for (const [requiredPermission, publicName, transportMethod, buildArgs] of SYSTEM_FS_METHOD_BINDINGS) {
         const isApproved = hasApprovedSystemFsPermission(requiredPermission, declared, approved);
         if (isApproved && typeof rawRecord?.[transportMethod] === "function") {
-            api[publicName] = (...args) =>
-                rawRecord[transportMethod](...buildArgs(pluginId, ...args));
+            api[publicName] = (...args) => {
+                if (!isLivePermissionAuthorized(requiredPermission)) {
+                    return Promise.reject(
+                        new TransportError(
+                            "permission_denied",
+                            `Plugin ${pluginId} is no longer authorized for systemFs.${publicName}.`,
+                            transportKind
+                        )
+                    );
+                }
+                return rawRecord[transportMethod](...buildArgs(pluginId, ...args));
+            };
         }
     }
 
@@ -207,7 +278,7 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin) {
 
 /**
  * Returns true when at least one required permission is both declared in the manifest and
- * present in hash-pinned user host-permission approvals.
+ * present in hash-pinned user host-permission approvals (always populated by Rust for Core plugins).
  * @param {string | ReadonlyArray<string>} requiredPermission Single permission or any-of permission list.
  * @param {Set<string>} declared Manifest-declared permissions.
  * @param {Set<string>} approved Hash-pinned approved host permissions.

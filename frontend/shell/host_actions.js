@@ -331,6 +331,7 @@ export function createShellHostActions(context) {
         emit,
         getSettingsController,
         notify,
+        overlayController,
         spawnWindowByType,
         state,
         workspaceStore,

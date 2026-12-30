@@ -46,6 +46,8 @@ pub enum IpcError {
     StateUnavailable,
     /// System filesystem target path already exists or conflicts with the requested mutation.
     SystemFsConflict,
+    /// Removable storage device is currently busy and cannot be unmounted or ejected.
+    SystemFsDeviceBusy,
     /// System filesystem path, filename segment, or option failed validation.
     SystemFsInvalidPath,
     /// Cancelable system filesystem job was cancelled by caller request.
@@ -81,6 +83,7 @@ impl IpcError {
             Self::ServerUnavailableOnMobile => "server_unavailable_on_mobile",
             Self::StateUnavailable => "state_unavailable",
             Self::SystemFsConflict => "system_fs_conflict",
+            Self::SystemFsDeviceBusy => "system_fs_device_busy",
             Self::SystemFsInvalidPath => "system_fs_invalid_path",
             Self::SystemFsJobCancelled => "system_fs_job_cancelled",
             Self::SystemFsNotFound => "system_fs_not_found",
@@ -124,6 +127,9 @@ impl IpcError {
             }
             Self::StateUnavailable => "Application state is unavailable.",
             Self::SystemFsConflict => "Target path already exists or conflicts with an existing entry.",
+            Self::SystemFsDeviceBusy => {
+                "Device is currently in use and cannot be unmounted or ejected."
+            }
             Self::SystemFsInvalidPath => {
                 "Filesystem path or name contains invalid, forbidden, or unsupported characters."
             }
@@ -158,6 +164,7 @@ impl IpcError {
             | Self::ServerUnavailableOnMobile
             | Self::StateUnavailable
             | Self::SystemFsConflict
+            | Self::SystemFsDeviceBusy
             | Self::SystemFsInvalidPath
             | Self::SystemFsJobCancelled
             | Self::SystemFsNotFound
@@ -193,6 +200,7 @@ impl Error for IpcError {
             | Self::ServerUnavailableOnMobile
             | Self::StateUnavailable
             | Self::SystemFsConflict
+            | Self::SystemFsDeviceBusy
             | Self::SystemFsInvalidPath
             | Self::SystemFsJobCancelled
             | Self::SystemFsNotFound
@@ -265,6 +273,7 @@ mod tests {
             IpcError::ServerUnavailableOnMobile,
             IpcError::StateUnavailable,
             IpcError::SystemFsConflict,
+            IpcError::SystemFsDeviceBusy,
             IpcError::SystemFsInvalidPath,
             IpcError::SystemFsJobCancelled,
             IpcError::SystemFsNotFound,

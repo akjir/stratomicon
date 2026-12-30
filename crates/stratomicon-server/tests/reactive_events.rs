@@ -599,3 +599,82 @@ async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
     assert_eq!(unlocked_status, StatusCode::OK);
     let _ = fs::remove_dir_all(&workspace);
 }
+
+#[tokio::test]
+async fn sse_events_stream_excludes_desktop_host_only_fs_and_device_events_without_seq_gaps() {
+    use stratomicon_core::SystemDeviceChangeEvent;
+
+    let vault_dir = unique_temp_dir("sse-host-only-filter");
+    let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+    let seq_before = {
+        let mut core = shared_core.lock().expect("core lock");
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+        core.current_event_seq()
+    };
+
+    let state = ServerState::from_shared_core(Arc::clone(&shared_core));
+    let app = build_router(state);
+
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/events?since={seq_before}"))
+        .body(Body::empty())
+        .expect("sse req");
+    let sse_resp = app.clone().oneshot(sse_req).await.expect("sse resp");
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    // Emit desktop host-only events while SSE client is connected, followed by a regular vault event.
+    {
+        let mut core = shared_core.lock().expect("core lock");
+        core.emit_system_fs_changed(
+            "watch-secret".to_owned(),
+            "/home/private/secret.txt".to_owned(),
+            "modified".to_owned(),
+            Some("ext-files".to_owned()),
+        );
+        core.emit_system_devices_changed(SystemDeviceChangeEvent {
+            bus_type: "usb".to_owned(),
+            change_kind: "added".to_owned(),
+            device_id: "dev-usb-secret".to_owned(),
+            fs_type: Some("exfat".to_owned()),
+            is_mounted: true,
+            is_removable: true,
+            label: "Private USB".to_owned(),
+            mount_path: Some("/run/media/private/usb".to_owned()),
+            owner_plugin_id: Some("ext-files".to_owned()),
+            watch_id: "dev-watch-secret".to_owned(),
+        });
+        assert_eq!(
+            core.current_event_seq(),
+            seq_before,
+            "desktop host-only events must not advance core sequence"
+        );
+        let _ = core
+            .create_folder("sentinel-after-host-events")
+            .expect("create folder");
+    }
+
+    let streamed = read_sse_until(sse_resp.into_body(), "sentinel-after-host-events")
+        .await
+        .expect("read sse stream");
+    assert!(
+        streamed.contains("event: folder_created")
+            && streamed.contains("sentinel-after-host-events"),
+        "regular vault event must arrive over SSE: {streamed}"
+    );
+    assert!(
+        !streamed.contains("system_fs_changed")
+            && !streamed.contains("system_devices_changed")
+            && !streamed.contains("secret.txt")
+            && !streamed.contains("dev-usb-secret"),
+        "HTTP SSE must never leak desktop host-only fs/device events: {streamed}"
+    );
+    let expected_next_seq = seq_before + 1;
+    assert!(
+        streamed.contains(&format!("id: {expected_next_seq}")),
+        "next vault event must keep contiguous SSE sequence id {expected_next_seq}: {streamed}"
+    );
+    let _ = fs::remove_dir_all(&vault_dir);
+}

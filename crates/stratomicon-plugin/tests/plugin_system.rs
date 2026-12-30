@@ -2723,6 +2723,110 @@ plugin 9rDwRt0001 2026-12-06T00:00:00Z {
 }
 
 #[test]
+fn system_devices_permissions_parse_classify_as_host_privileged_and_couple_manage_with_read() {
+    let manage_only_manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 4dEvMnG001 2026-12-30T00:00:00Z {
+    plugin_spec 0.4.0
+    id device-manage-only
+    name "Device manage only"
+    version 0.1.0
+    origin external
+    permissions system_devices:manage
+}
+"#,
+    )
+    .expect("parse manage-only device manifest");
+    assert!(PluginPermission::SystemDevicesRead.is_host_privileged());
+    assert!(PluginPermission::SystemDevicesManage.is_host_privileged());
+    assert_eq!(
+        manage_only_manifest.host_privileged_permissions(),
+        vec![PluginPermission::SystemDevicesManage]
+    );
+
+    let full_device_manifest = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 4dEvFul002 2026-12-30T00:00:00Z {
+    plugin_spec 0.4.0
+    id device-full-host
+    name "Device full host"
+    version 0.1.0
+    origin external
+    permissions system_devices:read system_devices:manage
+}
+"#,
+    )
+    .expect("parse read+manage device manifest");
+    assert_eq!(
+        full_device_manifest.host_privileged_permissions(),
+        vec![
+            PluginPermission::SystemDevicesManage,
+            PluginPermission::SystemDevicesRead,
+        ]
+    );
+
+    // Duplicate system_devices permission tokens must be rejected by the u32 deduplication bitmask.
+    assert!(matches!(
+        parse_plugin_manifest(
+            r#"NOM 1.0.0
+
+plugin 4dEvDup003 2026-12-30T00:00:00Z {
+    plugin_spec 0.4.0
+    id device-dup
+    name "Device dup"
+    version 0.1.0
+    origin external
+    permissions system_devices:read system_devices:read
+}
+"#,
+        ),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    registry
+        .register_plugin(manage_only_manifest, PluginOrigin::External, None, None)
+        .expect("register manage-only");
+    registry
+        .register_plugin(full_device_manifest, PluginOrigin::External, None, None)
+        .expect("register full-device");
+
+    let manage_only_desc = registry
+        .set_host_permissions_approval(
+            "device-manage-only",
+            &[PluginPermission::SystemDevicesManage],
+        )
+        .expect("approve manage-only");
+    assert_eq!(
+        manage_only_desc.approved_host_permissions,
+        vec![PluginPermission::SystemDevicesManage]
+    );
+    assert!(
+        !registry
+            .policy()
+            .is_host_permission_approved("device-manage-only", PluginPermission::SystemDevicesRead),
+        "undeclared system_devices:read must not be synthesized for manage-only plugin"
+    );
+
+    let full_desc = registry
+        .set_host_permissions_approval("device-full-host", &[PluginPermission::SystemDevicesManage])
+        .expect("approve manage implies read when declared");
+    assert_eq!(
+        full_desc.approved_host_permissions,
+        vec![
+            PluginPermission::SystemDevicesManage,
+            PluginPermission::SystemDevicesRead,
+        ]
+    );
+    assert!(registry
+        .policy()
+        .is_host_permission_approved("device-full-host", PluginPermission::SystemDevicesRead));
+}
+
+#[test]
 fn manifest_validate_rejects_unnormalized_uppercase_extensions_and_mime_types() {
     let mut manifest = parse_plugin_manifest(
         r#"NOM 1.0.0

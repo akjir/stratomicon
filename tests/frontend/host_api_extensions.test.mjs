@@ -1621,6 +1621,7 @@ test("pluginSystemFsTrashEntries normalizes created Trash IDs across Tauri, scop
         documentObject: doc,
         entrySource: "mock-ext-files-trash",
         globalObject: harness.globalObject,
+        isAuthorizedInteractive: () => true,
         onIframeMounted: harness.onSandboxIframeMounted,
         plugin,
         surface: "window",

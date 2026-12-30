@@ -765,7 +765,8 @@ pub(crate) fn sync_rules_for(
 }
 
 /// Validates requested desktop host permission approvals against `entry.manifest`, adding
-/// `system_fs:read` only when `system_fs:write` is approved and `system_fs:read` is declared.
+/// `system_fs:read` when `system_fs:write` is approved (and declared) and `system_devices:read`
+/// when `system_devices:manage` is approved (and declared).
 pub(crate) fn validate_host_permissions_approval(
     entry: &RegisteredPlugin,
     approved_permissions: &[PluginPermission],
@@ -785,6 +786,13 @@ pub(crate) fn validate_host_permissions_approval(
             .has_permission(PluginPermission::SystemFsRead)
     {
         validated.push(PluginPermission::SystemFsRead);
+    }
+    if validated.contains(&PluginPermission::SystemDevicesManage)
+        && entry
+            .manifest
+            .has_permission(PluginPermission::SystemDevicesRead)
+    {
+        validated.push(PluginPermission::SystemDevicesRead);
     }
     Ok(validated)
 }

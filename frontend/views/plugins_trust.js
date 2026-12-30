@@ -22,6 +22,8 @@ export const HOST_PERMISSION_LABELS = new Map([
     ["clipboard:read", "Read Stratomicon and OS clipboard (clipboard:read)"],
     ["clipboard:write", "Write Stratomicon and OS clipboard (clipboard:write)"],
     ["os:launch", "Launch apps and terminal (os:launch)"],
+    ["system_devices:manage", "Mount, unmount, and eject removable devices (system_devices:manage)"],
+    ["system_devices:read", "List and watch attached storage devices (system_devices:read)"],
     ["system_fs:read", "Read host filesystem (system_fs:read)"],
     ["system_fs:trash", "Move to and manage OS Trash (system_fs:trash)"],
     ["system_fs:write", "Modify host filesystem (system_fs:write)"],

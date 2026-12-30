@@ -60,11 +60,52 @@ interface DeletedFolder {
 
 /** OS well-known sidebar place or mount point DTO (`context.systemFs.listPlaces`). */
 interface SystemPlaceEntry {
+    availableBytes: number | null;
+    busType: string | null;
+    canEject: boolean;
+    canUnmount: boolean;
+    deviceId: string | null;
+    freeBytes: number | null;
+    fsType: string | null;
     icon: string;
     id: string;
+    isReadOnly: boolean;
+    isRemovable: boolean;
     kind: string;
     label: string;
     path: string;
+    totalBytes: number | null;
+    volumeLabel: string | null;
+}
+
+/** Disk space and mount filesystem metadata DTO (`context.systemFs.getDiskSpace`). */
+interface SystemDiskSpace {
+    availableBytes: number;
+    freeBytes: number;
+    fsType: string | null;
+    isReadOnly: boolean;
+    path: string;
+    totalBytes: number;
+}
+
+/** Attached desktop storage or removable device DTO (`context.systemFs.listDevices`). */
+interface SystemDeviceEntry {
+    availableBytes: number | null;
+    busType: string;
+    canEject: boolean;
+    canMount: boolean;
+    canUnmount: boolean;
+    deviceId: string;
+    freeBytes: number | null;
+    fsType: string | null;
+    isMounted: boolean;
+    isReadOnly: boolean;
+    isRemovable: boolean;
+    label: string;
+    model: string | null;
+    mountPath: string | null;
+    totalBytes: number | null;
+    volumeLabel: string | null;
 }
 
 /** OS filesystem entry metadata DTO (`context.systemFs`). */
@@ -116,12 +157,18 @@ interface SystemAppInfo {
 interface SystemFsCapabilities {
     canChmod: boolean;
     canCompress: boolean;
+    canDiskSpace: boolean;
+    canEject: boolean;
+    canMountDevice: boolean;
     canOpenTerminal: boolean;
     canOpenWith: boolean;
     canRead: boolean;
+    canReadDevices: boolean;
     canRecents: boolean;
     canTrash: boolean;
+    canUnmount: boolean;
     canWatch: boolean;
+    canWatchDevices: boolean;
     canWrite: boolean;
     pathSeparator: "/" | "\\";
     platform: string;
@@ -194,8 +241,11 @@ interface SystemFsHostApi {
     createDirectory?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
     createFile?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
     deletePermanently?: (paths: string[], options?: SystemDeleteOptions | null) => Promise<null>;
+    ejectDevice?: (deviceId: string) => Promise<null>;
     emptyTrash?: () => Promise<null>;
     getCapabilities: () => Promise<SystemFsCapabilities>;
+    getDiskSpace?: (path: string) => Promise<SystemDiskSpace>;
+    listDevices?: () => Promise<SystemDeviceEntry[]>;
     listDirectory?: (
         path: string,
         options?: SystemListDirectoryOptions | null
@@ -204,6 +254,7 @@ interface SystemFsHostApi {
     listPlaces?: () => Promise<SystemPlaceEntry[]>;
     listRecents?: (options?: SystemRecentsOptions | null) => Promise<SystemFsEntry[]>;
     listTrash?: () => Promise<SystemTrashEntry[]>;
+    mountDevice?: (deviceId: string) => Promise<SystemDeviceEntry>;
     moveEntries?: (
         sourcePaths: string[],
         targetDir: string,
@@ -220,7 +271,10 @@ interface SystemFsHostApi {
     setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry>;
     statPath?: (path: string) => Promise<SystemFsEntry>;
     trashEntries?: (paths: string[]) => Promise<string[]>;
+    unmountDevice?: (deviceId: string) => Promise<null>;
+    unwatchDevices?: (watchId: string) => Promise<boolean>;
     unwatchDirectory?: (watchId: string) => Promise<boolean>;
+    watchDevices?: () => Promise<string | null>;
     watchDirectory?: (path: string) => Promise<string | null>;
 }
 

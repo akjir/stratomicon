@@ -108,7 +108,7 @@ export function createShellApiForPlugin(
     const registerTopBarStatusItem = createTopBarStatusItemRegistrar(context, pluginId);
     const registerWindowType = createWindowTypeRegistrar(context, plugin);
 
-    const hasClipboardPermission = (permission) => {
+    const hasLiveHostPermission = (permission) => {
         const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
         const declared = Array.isArray(latestDescriptor?.permissions)
             ? latestDescriptor.permissions
@@ -124,6 +124,7 @@ export function createShellApiForPlugin(
             : [];
         return approved.includes(permission);
     };
+    const hasClipboardPermission = (permission) => hasLiveHostPermission(permission);
 
     const hasExternalUserActivation = () => {
         if (isCore) {
@@ -455,7 +456,13 @@ export function createShellApiForPlugin(
                 if (!hasClipboardPermission("clipboard:read")) {
                     return () => {};
                 }
-                return trackDisposer(on(eventName, handler));
+                return trackDisposer(
+                    on(eventName, (payload) => {
+                        if (hasClipboardPermission("clipboard:read")) {
+                            handler(payload);
+                        }
+                    })
+                );
             }
             if (eventName === "clipboard:consumed") {
                 return trackDisposer(
@@ -463,6 +470,50 @@ export function createShellApiForPlugin(
                         if (payload && payload.sourcePluginId === pluginId) {
                             handler(payload);
                         }
+                    })
+                );
+            }
+            if (eventName === "core:fs:changed" || eventName === "core:devices:changed") {
+                const requiredPermission =
+                    eventName === "core:devices:changed"
+                        ? "system_devices:read"
+                        : "system_fs:read";
+                return trackDisposer(
+                    on(eventName, (envelope) => {
+                        const sanitized = sanitizeHostScopedEventEnvelope(
+                            envelope,
+                            pluginId,
+                            hasLiveHostPermission(requiredPermission)
+                        );
+                        if (sanitized !== null) {
+                            handler(sanitized);
+                        }
+                    })
+                );
+            }
+            if (eventName === "core:event") {
+                return trackDisposer(
+                    on(eventName, (envelope) => {
+                        const eventType = envelope?.event?.type;
+                        if (
+                            eventType === "system_fs_changed" ||
+                            eventType === "system_devices_changed"
+                        ) {
+                            const requiredPermission =
+                                eventType === "system_devices_changed"
+                                    ? "system_devices:read"
+                                    : "system_fs:read";
+                            const sanitized = sanitizeHostScopedEventEnvelope(
+                                envelope,
+                                pluginId,
+                                hasLiveHostPermission(requiredPermission)
+                            );
+                            if (sanitized !== null) {
+                                handler(sanitized);
+                            }
+                            return;
+                        }
+                        handler(envelope);
                     })
                 );
             }
@@ -526,7 +577,12 @@ export function createShellApiForPlugin(
                     return Promise.resolve(false);
                 }
             }
-            return Promise.resolve(openExternalLink(kind, target.trim(), openOptions));
+            const callerContext = buildExternalLinkCallerContext(state, plugin);
+            return Promise.resolve(
+                /** @type {(kind: LinkTargetKind, target: string, openOptions?: ShellOpenExternalLinkOptions, callerContext?: { hasOsLaunch: boolean, isCore: boolean, pluginId: string, pluginName: string }) => Promise<boolean> | boolean} */ (
+                    openExternalLink
+                )(kind, target.trim(), openOptions, callerContext)
+            );
         },
         openFileHandlerWindow(openedFile, openOptions = {}) {
             if (!isAlive() || !isCore || typeof openFileHandlerWindow !== "function") {
@@ -943,7 +999,10 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             return Promise.resolve(null);
         }
         const sanitizeNomContext =
-            match.plugin.origin === "core" ? null : stripCorePrivilegedNomCallbacks;
+            match.plugin.origin === "core"
+                ? null
+                : (rawNomContext) =>
+                      sanitizeExternalNomContext(rawNomContext, match.plugin, context);
         const sanitizedNomContext = sanitizeNomContext
             ? sanitizeNomContext(nomContext)
             : nomContext;
@@ -973,6 +1032,7 @@ function buildNomViewsApi(context, callerPlugin, isAlive, isAuthorizedInteractiv
             fetchAssetText: callerIsCore
                 ? (mountOptions?.fetchAssetText ?? context.fetchPluginAssetText)
                 : context.fetchPluginAssetText,
+            getPluginDescriptor: () => state.pluginDescriptors.get(match.plugin.id) ?? match.plugin,
             globalObject: callerIsCore ? (mountOptions?.globalObject ?? globalObject) : globalObject,
             importModule: callerIsCore
                 ? (mountOptions?.importModule ?? importPluginModule)
@@ -1302,6 +1362,93 @@ function sanitizeExternalSpawnOptions(spawnOptions, pluginId, workspaceStore) {
         sanitized.title = spawnOptions.title;
     }
     return sanitized;
+}
+
+/**
+ * Builds caller provenance for `shell.openExternalLink` from the live plugin descriptor so
+ * OS-level browser/file-manager launches prompt external plugins lacking approved `os:launch`.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {PluginDescriptor} plugin Registered plugin descriptor.
+ * @returns {{ hasOsLaunch: boolean, isCore: boolean, pluginId: string, pluginName: string }}
+ */
+function buildExternalLinkCallerContext(state, plugin) {
+    const pluginId = String(plugin?.id ?? "");
+    const latest = state.pluginDescriptors?.get(pluginId) ?? plugin;
+    const isCore = latest?.origin === "core";
+    const declared = Array.isArray(latest?.permissions) ? latest.permissions : [];
+    const approved = Array.isArray(latest?.approvedHostPermissions)
+        ? latest.approvedHostPermissions
+        : [];
+    const hasOsLaunch = isCore || (declared.includes("os:launch") && approved.includes("os:launch"));
+    const pluginName =
+        typeof latest?.name === "string" && latest.name.trim().length > 0
+            ? latest.name.trim()
+            : pluginId || "External plugin";
+    return {
+        hasOsLaunch,
+        isCore,
+        pluginId,
+        pluginName,
+    };
+}
+
+/**
+ * Enforces permission and `ownerPluginId` isolation on desktop host-only `CoreEventEnvelope`s and
+ * strips the internal `ownerPluginId` field before delivering to a plugin handler.
+ * @param {CoreEventEnvelope | null | undefined} envelope Incoming core event envelope.
+ * @param {string} pluginId Subscribing plugin identifier.
+ * @param {boolean} isAuthorized Whether the subscribing plugin holds the required live host permission.
+ * @returns {CoreEventEnvelope | null}
+ */
+function sanitizeHostScopedEventEnvelope(envelope, pluginId, isAuthorized) {
+    if (!isAuthorized || !envelope || typeof envelope !== "object" || !envelope.event) {
+        return null;
+    }
+    const ownerPluginId =
+        typeof envelope.event.ownerPluginId === "string" ? envelope.event.ownerPluginId : null;
+    if (ownerPluginId !== null && ownerPluginId !== pluginId) {
+        return null;
+    }
+    const { ownerPluginId: _strippedOwner, ...sanitizedEvent } = envelope.event;
+    return {
+        ...envelope,
+        event: sanitizedEvent,
+    };
+}
+
+/**
+ * Strips Core-privileged callbacks from an external `.nom` handler context and rebinds
+ * `onOpenExternalLink` so external block/entity handlers cannot inherit Core OS-launch privilege.
+ * @param {NomHandlerViewContext} nomContext Candidate `.nom` handler context.
+ * @param {PluginDescriptor} targetPlugin Matched external `.nom` handler plugin descriptor.
+ * @param {ShellPluginManagerContext} shellContext Host shell context.
+ * @returns {NomHandlerViewContext}
+ */
+function sanitizeExternalNomContext(nomContext, targetPlugin, shellContext) {
+    const stripped = stripCorePrivilegedNomCallbacks(nomContext);
+    if (!stripped || typeof stripped !== "object") {
+        return stripped;
+    }
+    if (
+        typeof stripped.onOpenExternalLink !== "function" ||
+        typeof shellContext.openExternalLink !== "function"
+    ) {
+        return stripped;
+    }
+    const hostOpenExternalLink =
+        /** @type {(kind: LinkTargetKind, target: string, openOptions?: ShellOpenExternalLinkOptions, callerContext?: { hasOsLaunch: boolean, isCore: boolean, pluginId: string, pluginName: string }) => Promise<boolean> | boolean} */ (
+            shellContext.openExternalLink
+        );
+    return /** @type {NomHandlerViewContext} */ ({
+        ...stripped,
+        onOpenExternalLink: (kind, target, openOptions = {}) =>
+            hostOpenExternalLink(
+                kind,
+                target,
+                openOptions,
+                buildExternalLinkCallerContext(shellContext.state, targetPlugin)
+            ),
+    });
 }
 
 function stripCorePrivilegedNomCallbacks(nomContext) {

@@ -13,7 +13,10 @@ import {
 import {
     normalizeResolvedSystemFileOpen,
     normalizeSystemAppList,
+    normalizeSystemDeviceEntry,
+    normalizeSystemDeviceList,
     normalizeSystemDirListing,
+    normalizeSystemDiskSpace,
     normalizeSystemFileBinary,
     normalizeSystemFsBatchOutcomes,
     normalizeSystemFsCapabilities,
@@ -111,6 +114,10 @@ export function createTauriSystemFsMethods(invoke) {
             });
             return null;
         },
+        async pluginSystemFsEjectDevice(pluginId, deviceId) {
+            await invoke("plugin_system_fs_eject_device", { deviceId, pluginId });
+            return null;
+        },
         async pluginSystemFsEmptyTrash(pluginId) {
             await invoke("plugin_system_fs_empty_trash", { pluginId });
             return null;
@@ -118,6 +125,14 @@ export function createTauriSystemFsMethods(invoke) {
         async pluginSystemFsGetCapabilities(pluginId) {
             const payload = await invoke("plugin_system_fs_get_capabilities", { pluginId });
             return normalizeSystemFsCapabilities(payload, "tauri");
+        },
+        async pluginSystemFsGetDiskSpace(pluginId, path) {
+            const payload = await invoke("plugin_system_fs_get_disk_space", { path, pluginId });
+            return normalizeSystemDiskSpace(payload, "tauri");
+        },
+        async pluginSystemFsListDevices(pluginId) {
+            const payload = await invoke("plugin_system_fs_list_devices", { pluginId });
+            return normalizeSystemDeviceList(payload, "tauri");
         },
         async pluginSystemFsListDirectory(pluginId, path, options = null) {
             const payload = await invoke("plugin_system_fs_list_directory", {
@@ -148,6 +163,10 @@ export function createTauriSystemFsMethods(invoke) {
         async pluginSystemFsListTrash(pluginId) {
             const payload = await invoke("plugin_system_fs_list_trash", { pluginId });
             return normalizeSystemTrashList(payload, "tauri");
+        },
+        async pluginSystemFsMountDevice(pluginId, deviceId) {
+            const payload = await invoke("plugin_system_fs_mount_device", { deviceId, pluginId });
+            return normalizeSystemDeviceEntry(payload, "tauri");
         },
         async pluginSystemFsMoveEntries(pluginId, sourcePaths, targetDir, options = null) {
             const payload = await invoke("plugin_system_fs_move_entries", {
@@ -202,12 +221,27 @@ export function createTauriSystemFsMethods(invoke) {
             const payload = await invoke("plugin_system_fs_trash_entries", { paths, pluginId });
             return normalizeSystemTrashIds(payload, "tauri");
         },
+        async pluginSystemFsUnmountDevice(pluginId, deviceId) {
+            await invoke("plugin_system_fs_unmount_device", { deviceId, pluginId });
+            return null;
+        },
+        async pluginSystemFsUnwatchDevices(pluginId, watchId) {
+            const payload = await invoke("plugin_system_fs_unwatch_devices", {
+                pluginId,
+                watchId,
+            });
+            return Boolean(payload);
+        },
         async pluginSystemFsUnwatchDirectory(pluginId, watchId) {
             const payload = await invoke("plugin_system_fs_unwatch_directory", {
                 pluginId,
                 watchId,
             });
             return Boolean(payload);
+        },
+        async pluginSystemFsWatchDevices(pluginId) {
+            const payload = await invoke("plugin_system_fs_watch_devices", { pluginId });
+            return typeof payload === "string" && payload.length > 0 ? payload : null;
         },
         async pluginSystemFsWatchDirectory(pluginId, path) {
             const payload = await invoke("plugin_system_fs_watch_directory", {

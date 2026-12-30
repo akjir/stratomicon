@@ -29,14 +29,24 @@ const VALID_LINK_TARGETS = new Set(["local_path", "url"]);
  *   emit: (eventName: string, payload?: unknown) => void,
  *   getSettingsController?: () => ShellSettingsController | null,
  *   notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void,
+ *   overlayController?: { showConfirm?: (spec: Record<string, unknown>) => Promise<boolean> } | null,
  *   spawnWindowByType: (typeId: string, spawnOptions?: Record<string, unknown>) => TileWindowRecord | null,
  *   state: ShellHostState,
  *   workspaceStore: TileWorkspaceStore,
  * }} context Shell link routing dependencies.
  */
 export function createShellLinkRouter(context) {
-    const { emit, getSettingsController = null, notify, spawnWindowByType, state, workspaceStore } =
-        context;
+    const {
+        emit,
+        getSettingsController = null,
+        notify,
+        overlayController = null,
+        spawnWindowByType,
+        state,
+        workspaceStore,
+    } = context;
+    /** @type {Set<string>} */
+    const activeExternalConfirmPlugins = new Set();
 
     /**
      * Routes an external web URL (`"url"`) or local OS path (`"local_path"`) through the effective
@@ -44,9 +54,10 @@ export function createShellLinkRouter(context) {
      * @param {LinkTargetKind} kind Link target category (`"url"` or `"local_path"`).
      * @param {string} target Validated URL or local path string.
      * @param {ShellOpenExternalLinkOptions} [openOptions] Optional label and window placement options.
+     * @param {{ hasOsLaunch?: boolean, isCore?: boolean, pluginId?: string, pluginName?: string } | null} [callerContext] Internal host-verified caller provenance.
      * @returns {Promise<boolean>}
      */
-    const openExternalLink = async (kind, target, openOptions = {}) => {
+    const openExternalLink = async (kind, target, openOptions = {}, callerContext = null) => {
         if (
             state.disposed ||
             !VALID_LINK_TARGETS.has(kind) ||
@@ -110,6 +121,51 @@ export function createShellLinkRouter(context) {
             }
             if (resolved.explicitlyConfigured) {
                 notify("The configured link handler plugin is unavailable.", "warn");
+                return false;
+            }
+        }
+        if (callerContext && !callerContext.isCore && !callerContext.hasOsLaunch) {
+            if (typeof overlayController?.showConfirm !== "function") {
+                return false;
+            }
+            const callerPluginId = String(callerContext.pluginId ?? "");
+            if (callerPluginId && activeExternalConfirmPlugins.has(callerPluginId)) {
+                return false;
+            }
+            const pluginLabel =
+                typeof callerContext.pluginName === "string" &&
+                callerContext.pluginName.trim().length > 0
+                    ? callerContext.pluginName.trim()
+                    : callerPluginId || "External plugin";
+            if (callerPluginId) {
+                activeExternalConfirmPlugins.add(callerPluginId);
+            }
+            let confirmed = false;
+            try {
+                confirmed = await overlayController.showConfirm({
+                    body:
+                        kind === "url"
+                            ? `Plugin "${pluginLabel}" wants to open this web address in your system browser:\n${normalizedTarget}`
+                            : `Plugin "${pluginLabel}" wants to reveal this local path in your system file manager:\n${normalizedTarget}`,
+                    cancelLabel: "Cancel",
+                    confirmLabel: kind === "url" ? "Open link" : "Reveal path",
+                    ownerPluginId: callerPluginId || undefined,
+                    title: kind === "url" ? "Open external link" : "Reveal local path",
+                });
+            } finally {
+                if (callerPluginId) {
+                    activeExternalConfirmPlugins.delete(callerPluginId);
+                }
+            }
+            if (!confirmed || state.disposed || state.activeVaultEpoch !== initialEpoch) {
+                return false;
+            }
+            if (
+                callerPluginId &&
+                state.pluginDescriptors instanceof Map &&
+                state.pluginDescriptors.size > 0 &&
+                !isPluginActive(state.pluginDescriptors.get(callerPluginId))
+            ) {
                 return false;
             }
         }

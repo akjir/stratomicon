@@ -29,6 +29,7 @@ const CORE_EVENT_TOPIC_BY_TYPE = new Map([
     ["index_rebuilt", "core:index:rebuilt"],
     ["plugins_changed", "core:plugins:changed"],
     ["resync_required", "core:resync"],
+    ["system_devices_changed", "core:devices:changed"],
     ["system_fs_changed", "core:fs:changed"],
     ["vault_closed", "core:vault:closed"],
     ["vault_closing", "core:vault:closing"],
@@ -79,6 +80,7 @@ const RATE_WINDOW_MS = 1_000;
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
  *   getFrameClientRect?: (() => { bottom?: number, height: number, left: number, right?: number, top: number, width: number } | null) | null,
+ *   getPluginDescriptor?: (() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null,
  *   globalObject?: typeof globalThis | Record<string, any> | null,
  *   isAlive: () => boolean,
  *   isAuthorizedInteractive?: () => boolean,
@@ -415,7 +417,7 @@ export function extractValidRequestId(rawId) {
  * Filters and sanitizes a `CoreEventEnvelope` for forwarding to an external plugin sandbox
  * according strictly to the plugin's verified permissions and approved host permissions.
  * @param {CoreEventEnvelope | null | undefined} envelope Committed core event envelope.
- * @param {{ approvedHostPermissions?: Array<string>, id?: string, permissions?: Array<string> } | null | undefined} plugin Verified plugin descriptor.
+ * @param {{ approvedHostPermissions?: Array<string>, id?: string, origin?: string, permissions?: Array<string> } | null | undefined} plugin Verified plugin descriptor.
  * @returns {{ envelope: CoreEventEnvelope, topic: string, vaultEpoch: number } | null}
  */
 export function filterCoreEventForPlugin(envelope, plugin) {
@@ -463,11 +465,28 @@ export function filterCoreEventForPlugin(envelope, plugin) {
         return { envelope, topic, vaultEpoch: envelope.vaultEpoch };
     }
 
-    if (eventType === "system_fs_changed") {
-        if (!permissions.has("system_fs:read") || !approvedHost.has("system_fs:read")) {
+    if (eventType === "system_fs_changed" || eventType === "system_devices_changed") {
+        const requiredPermission =
+            eventType === "system_devices_changed" ? "system_devices:read" : "system_fs:read";
+        if (!permissions.has(requiredPermission) || !approvedHost.has(requiredPermission)) {
             return null;
         }
-        return { envelope, topic, vaultEpoch: envelope.vaultEpoch };
+        const ownerPluginId =
+            typeof envelope.event.ownerPluginId === "string" ? envelope.event.ownerPluginId : null;
+        if (ownerPluginId !== null && ownerPluginId !== pluginId) {
+            return null;
+        }
+        const { ownerPluginId: _strippedOwner, ...sanitizedEvent } = envelope.event;
+        return {
+            envelope: {
+                event: sanitizedEvent,
+                seq: envelope.seq,
+                source: envelope.source,
+                vaultEpoch: envelope.vaultEpoch,
+            },
+            topic,
+            vaultEpoch: envelope.vaultEpoch,
+        };
     }
 
     return null;

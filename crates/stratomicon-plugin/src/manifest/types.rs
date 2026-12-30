@@ -57,7 +57,7 @@ pub const MAX_MANIFEST_LINK_HANDLERS: usize = 16;
 pub const MAX_MANIFEST_NAME_SCALARS: usize = 128;
 
 /// Maximum permitted capability tokens inside `plugin.permissions`.
-pub const MAX_MANIFEST_PERMISSIONS: usize = 16;
+pub const MAX_MANIFEST_PERMISSIONS: usize = 32;
 
 /// Maximum permitted `ruleset_file` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_RULESETS: usize = 16;
@@ -471,6 +471,12 @@ pub enum PluginPermission {
     /// Provide declarative sync rules and programmatic sync hook decisions.
     #[serde(rename = "sync:rules")]
     SyncRules,
+    /// Mount, unmount, and eject removable desktop storage devices.
+    #[serde(rename = "system_devices:manage")]
+    SystemDevicesManage,
+    /// List and watch desktop storage and removable devices for hotplug changes.
+    #[serde(rename = "system_devices:read")]
+    SystemDevicesRead,
     /// Read desktop OS directory listings, file metadata, places, recents, and directory watches outside the vault.
     #[serde(rename = "system_fs:read")]
     SystemFsRead,
@@ -501,6 +507,8 @@ impl PluginPermission {
             Self::OsLaunch => "os:launch",
             Self::SyncManage => "sync:manage",
             Self::SyncRules => "sync:rules",
+            Self::SystemDevicesManage => "system_devices:manage",
+            Self::SystemDevicesRead => "system_devices:read",
             Self::SystemFsRead => "system_fs:read",
             Self::SystemFsTrash => "system_fs:trash",
             Self::SystemFsWrite => "system_fs:write",
@@ -523,6 +531,8 @@ impl PluginPermission {
             "os:launch" => Some(Self::OsLaunch),
             "sync:manage" => Some(Self::SyncManage),
             "sync:rules" => Some(Self::SyncRules),
+            "system_devices:manage" => Some(Self::SystemDevicesManage),
+            "system_devices:read" => Some(Self::SystemDevicesRead),
             "system_fs:read" => Some(Self::SystemFsRead),
             "system_fs:trash" => Some(Self::SystemFsTrash),
             "system_fs:write" => Some(Self::SystemFsWrite),
@@ -540,6 +550,8 @@ impl PluginPermission {
             Self::ClipboardRead
                 | Self::ClipboardWrite
                 | Self::OsLaunch
+                | Self::SystemDevicesManage
+                | Self::SystemDevicesRead
                 | Self::SystemFsRead
                 | Self::SystemFsTrash
                 | Self::SystemFsWrite

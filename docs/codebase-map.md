@@ -37,12 +37,12 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
 | `stratomicon-library` | `0.18.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
-| `stratomicon-plugin` | `0.22.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
+| `stratomicon-plugin` | `0.23.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.13.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
-| `stratomicon-core` | `0.44.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.25.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
-| `stratomicon-server` | `0.23.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.52.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-core` | `0.45.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.26.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-server` | `0.24.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
+| `stratomicon-app` | `0.53.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.12.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
@@ -62,13 +62,13 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | :--- | :--- | :--- | :--- |
 | `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
-| `strat-config-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
-| `strat-core-state-events-spec` | `category-3` | `0.13.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
+| `strat-config-spec` | `category-2` | `0.15.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
+| `strat-core-state-events-spec` | `category-3` | `0.14.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.10.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.15.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.16.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
-| `strat-server-mcp-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
+| `strat-server-mcp-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.12.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
 | `strat-ui-framework-spec` | `category-3` | `0.14.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
@@ -134,7 +134,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - Crate root `build.rs` + `src/core_plugins/{mod,bundle,whitelist}.rs`: Compile-time Core SHA-256 whitelist and embedded bundle materialization.
 - `lib.rs`, `main.rs`, `bootstrap.rs`, `dto.rs`, `error.rs`, `fs_open_flags.rs`, `ipc.rs`, `platform_os.rs`, `protocol.rs`, `server_manager.rs`, `thumbnails_android.rs`, `thumbnails_system.rs`, `window_state.rs` (plus extracted unit test modules `{ipc,platform_os,protocol}_tests.rs`): Tauri entry (`lib.rs` invoking `AppState::shutdown_for_exit` on exit to stop the embedded server, active `system_fs` jobs/watches/grants, thumbnail grants, and live vault watcher), runtime isolation & lag-recovering event bridge, app DTOs, `IpcError`, centralized cross-arch `O_NOFOLLOW | O_NONBLOCK` / `O_DIRECTORY` and Windows reparse-point open flags (`fs_open_flags.rs`), `AppState`, native pickers/opener/clipboard, `stratomicon-plugin://` protocol (`OPTIONS`/`Range`/`304`, static `/sandbox` external-plugin loader route with SHA-256 CSP and zero CORS, `/system-file/<token>` single-file capability grants, untrusted JS MIME downgrade to `text/plain; charset=utf-8` + `nosniff` on `/vault/*` and `/system-file/*`, and `/thumb/vault/<bucket>/<path>` + `/thumb/system/<token>` sanitized PNG/animated-raster routes with WebView-only CORS), Android Kotlin thumbnail plugin bridge (`thumbnails_android.rs`), desktop `system_fs` thumbnail & Tier B preview handler (`thumbnails_system.rs` with 512-entry LRU capability grants), desktop embedded server manager, disposable desktop `window_state.json` persistence and multi-monitor restore.
 - `commands/{mod,change_groups,vault,entities,entity_patches,files,history,config_logs,context_menus,plugins,platform_window,sync,system_fs,thumbnails,workspace_state}.rs`: `run_blocking_ipc` helper, command registration, domain `#[tauri::command]` handlers.
-- `system_fs/{mod,dto,grants,shared,desktop,desktop_tests,android_stub,runtime,jobs,watcher,read_ops,places_recents,write_ops,transfer_ops,archive_ops,archive_zip,archive_tar,trash_ops,launch_ops,linux_desktop_apps}.rs`: Desktop-only permission-gated OS filesystem, bounded single-file capability grant registry (`grants.rs`), job ownership registry, shared multiplexed coalesced watcher runtime, `.zip`/`.tar.gz` archivers, Trash, app/terminal launcher, Android stubs.
+- `system_fs/{mod,dto,grants,shared,desktop,desktop_tests,android_stub,runtime,jobs,watcher,device_watcher,devices,devices_common,devices_linux,devices_windows,read_ops,places_recents,write_ops,transfer_ops,archive_ops,archive_zip,archive_tar,trash_ops,launch_ops,linux_desktop_apps}.rs`: Desktop-only permission-gated OS filesystem, disk-space & removable-device inventory (`UDisks2`/D-Bus on Linux, bounded PowerShell/Shell COM on Windows) with hotplug watcher (`device_watcher.rs`), bounded single-file capability grant registry (`grants.rs`), job ownership registry, shared multiplexed coalesced watcher runtime, `.zip`/`.tar.gz` archivers, Trash, app/terminal launcher, Android stubs.
 - `vault_watcher/{mod,desktop,platform,state,desktop_tests}.rs`: Desktop-only live vault filesystem watcher (`notify`, Windows single recursive watch, Linux selective non-recursive watches up to `8_192` dirs skipping `.git`/`.stratomicon`/symlinks/exclusions, synchronous `VaultClosing` handle release, ancestor-contained hash-verified self-echo suppression, `sync_in_progress` deferral, bulk `IndexRebuilt` escalation, `app.vault_watch_enabled` toggle, focus catch-up; compiled out on Android).
 
 ## 3. Frontend App Shell (`frontend/`)

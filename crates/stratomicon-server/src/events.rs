@@ -166,6 +166,9 @@ pub(crate) fn subscribe_core_event_bus(
     sequence_tracker.store(core.current_event_seq(), Ordering::Release);
     epoch_tracker.store(core.vault_epoch(), Ordering::Release);
     match core.subscribe_events(Arc::new(move |envelope| {
+        if envelope.event.is_desktop_host_only() {
+            return;
+        }
         sequence_tracker.store(envelope.seq, Ordering::Release);
         epoch_tracker.store(envelope.vault_epoch, Ordering::Release);
         if event_sender.receiver_count() == 0 {
@@ -250,6 +253,9 @@ async fn replay_missed_events(
     match replay {
         EventReplay::Events(envelopes) => {
             for envelope in envelopes {
+                if envelope.event.is_desktop_host_only() {
+                    continue;
+                }
                 cursor.last_sent_sequence = envelope.seq;
                 cursor.last_vault_epoch = envelope.vault_epoch;
                 let Some(prepared) = PreparedSseEvent::from_envelope(envelope) else {

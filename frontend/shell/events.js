@@ -33,6 +33,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["sync_conflicts_detected", "core:sync:conflicts_detected"],
     ["sync_failed", "core:sync:failed"],
     ["sync_started", "core:sync:started"],
+    ["system_devices_changed", "core:devices:changed"],
     ["system_fs_changed", "core:fs:changed"],
     ["vault_closed", "core:vault:closed"],
     ["vault_closing", "core:vault:closing"],

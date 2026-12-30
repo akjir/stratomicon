@@ -1341,18 +1341,29 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
         .plugin_system_fs_capabilities("files-host")
         .expect("approved capabilities");
     assert!(approved_caps.can_read);
+    assert!(approved_caps.can_disk_space);
     assert!(approved_caps.can_write);
     assert!(!approved_caps.can_trash);
     assert!(!approved_caps.can_open_terminal);
+    assert!(!approved_caps.can_read_devices);
+    assert!(!approved_caps.can_watch_devices);
+    assert!(!approved_caps.can_unmount);
+    assert!(!approved_caps.can_eject);
+    assert!(!approved_caps.can_mount_device);
 
-    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
     let captured_clone = Arc::clone(&captured);
     let _sub_id = state
         .core()
         .subscribe_events(Arc::new(move |envelope| {
-            if let CoreEvent::SystemFsChanged { watch_id, .. } = &envelope.event {
+            if let CoreEvent::SystemFsChanged {
+                owner_plugin_id,
+                watch_id,
+                ..
+            } = &envelope.event
+            {
                 if let Ok(mut list) = captured_clone.lock() {
-                    list.push(watch_id.clone());
+                    list.push((watch_id.clone(), owner_plugin_id.clone()));
                 }
             }
         }))
@@ -1369,7 +1380,7 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
             .lock()
             .expect("lock captured")
             .iter()
-            .any(|id| id == &watch_id)
+            .any(|(id, owner)| id == &watch_id && owner.as_deref() == Some("files-host"))
         {
             received = true;
             break;
@@ -1378,7 +1389,7 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
     }
     assert!(
         received,
-        "directory watcher must emit SystemFsChanged event"
+        "directory watcher must emit owner-scoped SystemFsChanged event"
     );
 
     let _ = state
@@ -1388,6 +1399,110 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
         .plugin_system_fs_capabilities("files-host")
         .expect("post-revoke capabilities");
     assert!(!after_revoke_caps.can_read);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn system_devices_permissions_gate_capabilities_disk_space_and_device_watch_revocation() {
+    let root = unique_temp_vault("appstate-devices-perms");
+    let vault_dir = root.join("vault");
+    let plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("devices-host");
+    fs::create_dir_all(plugin_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugin_dir.join("plugin.nom"),
+        r#"NOM 1.0.0
+
+plugin 9dEvIpC001 2026-12-30T00:00:00Z {
+    plugin_spec 0.4.0
+    id devices-host
+    name "Devices host"
+    version 1.0.0
+    origin external
+    permissions system_fs:read system_devices:read system_devices:manage
+    ui ui-main 2026-12-30T00:00:00Z {
+        entry "ui/index.js"
+    }
+}
+"#,
+    )
+    .expect("write plugin manifest");
+    fs::write(
+        plugin_dir.join("ui/index.js"),
+        "export function activate() {}\n",
+    )
+    .expect("write ui entry");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config");
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external");
+
+    // Unapproved plugin cannot start a device watch.
+    assert!(state
+        .plugin_system_fs_watch_devices("devices-host")
+        .is_err());
+
+    // Approving system_devices:manage automatically grants declared system_devices:read.
+    let approved = state
+        .set_plugin_host_permissions("devices-host", &["system_devices:manage".to_owned()])
+        .expect("approve system_devices:manage");
+    assert!(approved
+        .approved_host_permissions
+        .contains(&"system_devices:read"));
+    assert!(approved
+        .approved_host_permissions
+        .contains(&"system_devices:manage"));
+
+    let caps = state
+        .plugin_system_fs_capabilities("devices-host")
+        .expect("device capabilities");
+    assert!(caps.can_read_devices);
+    assert!(caps.can_watch_devices);
+    assert!(caps.can_unmount);
+    assert!(caps.can_eject);
+    assert_eq!(caps.can_mount_device, cfg!(target_os = "linux"));
+    assert!(!caps.can_disk_space);
+
+    let watch_id = state
+        .plugin_system_fs_watch_devices("devices-host")
+        .expect("watch devices");
+    assert!(state.system_fs_runtime().has_active_device_watch(&watch_id));
+
+    // Revoking host permissions detaches active device watches immediately.
+    let _ = state
+        .set_plugin_host_permissions("devices-host", &[])
+        .expect("revoke device permissions");
+    assert!(
+        !state.system_fs_runtime().has_active_device_watch(&watch_id),
+        "revoking system_devices:read must detach active device watches"
+    );
+
+    // Verify desktop disk space and enriched places return populated capacity on temp dir.
+    let space = crate::system_fs::get_disk_space(vault_dir.to_str().expect("utf8 vault"))
+        .expect("get disk space");
+    assert!(space.total_bytes > 0, "expected positive total_bytes");
+    assert!(space.available_bytes <= space.total_bytes);
+
+    let places = crate::system_fs::list_places();
+    assert!(
+        places
+            .iter()
+            .any(|place| place.total_bytes.unwrap_or(0) > 0),
+        "list_places must enrich places with disk space metadata"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

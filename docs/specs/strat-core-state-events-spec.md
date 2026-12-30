@@ -1,6 +1,6 @@
 # Stratomicon Core State Machine and Reactive Event Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (Internal Architecture)
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 
@@ -117,7 +117,7 @@ Each Stratomicon process owns one `CoreApi` instance and permits **at most one a
      4. Transition state to `Closed`, clear the session vault path, and increment `vault_epoch`.
      5. Clear logger vault context.
      6. Emit `VaultClosed { previous_vault_path }` under the new `vault_epoch` and, if external plugins were unloaded, emit `PluginsChanged`.
-     7. On desktop `stratomicon-app`, `VaultClosed` (and explicit `close_vault` calls) synchronously stops all active desktop `context.systemFs.watchDirectory` OS watchers; `PluginsChanged` triggers an off-lock revocation sweep that stops watchers owned by disabled or unapproved plugins without re-locking `CoreApi` inside the synchronous event callback.
+     7. On desktop `stratomicon-app`, `VaultClosed` (and explicit `close_vault` calls) synchronously stops all active desktop `context.systemFs.watchDirectory` and `context.systemFs.watchDevices` OS watchers; `PluginsChanged` triggers an off-lock revocation sweep that stops directory and device watchers owned by disabled or unapproved plugins without re-locking `CoreApi` inside the synchronous event callback.
 3. **Vault activation (`open_vault` / `open_existing_vault`):**
    - After pre-flight validation and clean `close_vault()` teardown:
      1. Ensure `.stratomicon/` and `.stratomicon/plugins/` exist.
@@ -162,7 +162,7 @@ Every committed mutation tags its event envelope with a `MutationSource`:
 - `api`: Local HTTP REST API request.
 - `mcp`: Model Context Protocol tool call.
 - `sync`: `WebDavRemote` and `SyncEngine` synchronization pipeline (`stratomicon-core::sync`).
-- `file_watcher`: Local filesystem watcher (desktop OS directory watchers via `emit_system_fs_changed` and the desktop live vault watcher in `stratomicon-app/src/vault_watcher/`).
+- `file_watcher`: Local filesystem and storage device watcher (desktop OS directory watchers via `emit_system_fs_changed`, desktop OS storage device watchers via `emit_system_devices_changed`, and the desktop live vault watcher in `stratomicon-app/src/vault_watcher/`).
 
 `CoreApi::reconcile_external_file_change(relative_path, source)` provides the single-path entry point for sync engines and vault filesystem watchers to reconcile an external `.nom` or non-`.nom` file addition, modification, or deletion against disk and `SQLite` (`VaultNotOpen` when no vault is active; `InvalidRelativeVaultPath` / `InvalidRelativeNomPath` for unsafe paths):
 
@@ -182,7 +182,7 @@ For coalesced external bursts and live OS watchers, `stratomicon-core` and `stra
 `stratomicon-core` implements a zero-dependency, `std`-only event bus:
 
 - **Envelope (`CoreEventEnvelope` / wire `CoreEventEnvelopeDto`):**
-  - `seq: u64`: Monotonic event sequence number (`>= 1` for committed events; `0` only on synthetic `resync_required` envelopes when no events have been committed yet).
+  - `seq: u64`: Monotonic event sequence number (`>= 1` for committed events; `0` on synthetic `resync_required` envelopes when no events have been committed yet, and `0` on desktop host-only ephemeral events where `CoreEvent::is_desktop_host_only()` is `true`, which dispatch live to subscribers without advancing `event_seq` or entering the replay ring buffer and are excluded from `stratomicon-server` HTTP SSE `/api/events`).
   - `vaultEpoch: u64`: Active vault epoch at the moment of emission.
   - `source: MutationSource`: Lowercase origin string (`"core"`, `"ui"`, `"api"`, `"mcp"`, `"sync"`, `"file_watcher"`).
   - `event: CoreEvent`: Tagged domain event payload with `type` discriminator in `snake_case` and `camelCase` fields.
@@ -201,7 +201,8 @@ For coalesced external bursts and live OS watchers, `stratomicon-core` and `stra
   - `folder_renamed`: `{ oldRelativePath, newRelativePath }`
   - `vault_file_changed`: `{ relativePath, changeKind, revision }` (`"created"` | `"modified"` | `"deleted"`; `revision` is `string | null`, `null` on `"deleted"`)
   - `vault_file_moved`: `{ oldRelativePath, newRelativePath }`
-  - `system_fs_changed`: `{ watchId, path, changeKind }` (`"created"` | `"modified"` | `"deleted"` | `"renamed"`, desktop-only via `context.systemFs.watchDirectory`, always tagged `source: "file_watcher"`)
+  - `system_fs_changed`: `{ watchId, path, changeKind, ownerPluginId? }` (`"created"` | `"modified"` | `"deleted"` | `"renamed"`, desktop host-only ephemeral `seq: 0` via `context.systemFs.watchDirectory`, always tagged `source: "file_watcher"`; `ownerPluginId` scopes delivery exclusively to the owning plugin and is stripped before reaching plugin listeners)
+  - `system_devices_changed`: `{ watchId, changeKind, device, ownerPluginId? }` (`"added"` | `"changed"` | `"mounted"` | `"unmounted"` | `"removed"`, desktop host-only ephemeral `seq: 0` via `context.systemFs.watchDevices`, always tagged `source: "file_watcher"`; `ownerPluginId` scopes delivery exclusively to the owning plugin and is stripped before reaching plugin listeners)
   - `index_health_changed`: `{ health }` (`health` is `IndexHealthSnapshotDto`: `{ status, dirtyPaths, dirtyPrefixes, fullRebuildRequired, lastError, recoveryRequired, revision }`)
   - `index_rebuilt`: `{ stats }`
   - `config_changed`: `{ scope, keys }` (`scope` is `{ kind: "module" | "plugin", name: string }`; `keys` is `string[]`, empty when raw `config.nom` is replaced)
@@ -246,7 +247,7 @@ Both transports deliver identical normalized `CoreEventEnvelope` payloads throug
   - On `config_changed`: reloads `config.nom`, applies live shell preference updates (`global.theme`, `global.language`, `app.reduced_motion`, `app.window_frame`, `app.window_header_mode`, `app.restore_workspace_state`, `app.vault_watch_enabled`, `plugins.allow_external`, `plugins.wasm_enabled`, `server.*`, `file-handling`, and `link-handling`), reconciles UI plugins when `scope.name === "plugins"`, and emits `config:changed` plus `core:config:changed`.
   - On `plugins_changed`: refreshes plugin descriptors and file handlers, reconciles active UI plugins, and emits `plugins:changed` (`{ plugins }`) plus `core:plugins:changed`.
   - On `resync_required`: coalesces overlapping resync triggers into a single pass that fetches fresh runtime status, config, window state, server status, vault registry, plugins, and file handlers. When the same vault remains open, preserves open tile windows and unsaved edits and emits `core:resync` so active UI plugins perform one coalesced catalog resync; when the active vault changed, hydrates the new vault snapshot (`vault:opened`) and tags `core:resync` with `catalogAlreadyHydrated: true` to avoid duplicate list fetches.
-  - Forwards every envelope onto the shell bus under `core:event` and its mapped topic (`core:change_group:updated`, `core:vault:closing`, `core:vault:closed`, `core:vault:opened`, `core:vault:registry_changed`, `core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:deleted`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:fs:changed`, `core:index:health_changed`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:resync`, `core:sync:started`, `core:sync:completed`, `core:sync:failed`, `core:sync:conflicts_changed`, `core:sync:conflicts_detected`).
+  - Forwards every envelope onto the shell bus under `core:event` and its mapped topic (`core:change_group:updated`, `core:vault:closing`, `core:vault:closed`, `core:vault:opened`, `core:vault:registry_changed`, `core:entity:created`, `core:entity:updated`, `core:entity:moved`, `core:entity:deleted`, `core:folder:created`, `core:folder:deleted`, `core:folder:renamed`, `core:file:changed`, `core:file:moved`, `core:fs:changed`, `core:devices:changed`, `core:index:health_changed`, `core:index:rebuilt`, `core:config:changed`, `core:plugins:changed`, `core:logs:updated`, `core:logs:cleared`, `core:resync`, `core:sync:started`, `core:sync:completed`, `core:sync:failed`, `core:sync:conflicts_changed`, `core:sync:conflicts_detected`).
 - **Core Documents Plugin (`plugins/core/app-docs/`):**
   - Subscribes to `core:event` and `core:*` vault, entity, folder, file, index health, index rebuild, plugins, and resync events, plus `app-sync:conflicts-updated` / `app-sync:conflict-resolved` from `app-sync`.
   - **Incremental catalog updates (`catalog_store.js`):** Applies local saves, autosaves, creates, renames, moves, deletes, and folder/file `CoreEvent` deltas directly against `allEntities`, `entityLookup`, `entityPathLookup`, `entityRevisions`, `vaultFiles`, and `vaultFolders` without calling `listEntities({})`, `listFolders()`, or `listVaultFiles()`. Pure text block edits and autosaves update metadata in place (`structureChanged: false`) without rebuilding `fileTree` or the explorer DOM; duplicate and same-revision events are idempotent no-ops.

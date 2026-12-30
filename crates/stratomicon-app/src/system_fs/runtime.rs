@@ -11,14 +11,19 @@ use crate::dto::PluginDescriptorDto;
 use crate::error::IpcError;
 
 #[cfg(not(target_os = "android"))]
+use super::device_watcher::DeviceWatchRegistry;
+#[cfg(not(target_os = "android"))]
 use super::grants::SystemFileGrant;
 use super::grants::SystemFileGrantRegistry;
 use super::jobs::{JobLease, JobRegistry};
 #[cfg(not(target_os = "android"))]
 use super::watcher::WatchRegistry;
 
-/// Off-lock runtime managing cancelable desktop System-FS jobs, capability grants, and OS watches.
+/// Off-lock runtime managing cancelable desktop System-FS jobs, capability grants, directory watches,
+/// and storage device inventory watches.
 pub struct SystemFsRuntime {
+    #[cfg(not(target_os = "android"))]
+    device_watches: Arc<DeviceWatchRegistry>,
     grants: Arc<SystemFileGrantRegistry>,
     jobs: Arc<JobRegistry>,
     #[cfg(not(target_os = "android"))]
@@ -30,6 +35,8 @@ impl SystemFsRuntime {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(not(target_os = "android"))]
+            device_watches: Arc::new(DeviceWatchRegistry::new()),
             grants: Arc::new(SystemFileGrantRegistry::new()),
             jobs: Arc::new(JobRegistry::new()),
             #[cfg(not(target_os = "android"))]
@@ -78,6 +85,20 @@ impl SystemFsRuntime {
     ) {
         self.jobs
             .cancel_unauthorized_for_plugin(plugin_id, active, approved_permissions);
+    }
+
+    /// Returns true when the specific device watcher identifier is currently active.
+    #[cfg(all(test, not(target_os = "android")))]
+    #[must_use]
+    pub(crate) fn has_active_device_watch(&self, watch_id: &str) -> bool {
+        self.device_watches.has_active_watch(watch_id)
+    }
+
+    /// Returns true when at least one desktop device-inventory watcher is currently registered.
+    #[cfg(not(target_os = "android"))]
+    #[must_use]
+    pub fn has_active_device_watches(&self) -> bool {
+        self.device_watches.has_active_watches()
     }
 
     /// Returns true when at least one single-file capability grant is currently live.
@@ -195,6 +216,12 @@ impl SystemFsRuntime {
             .register_job_with_permission(plugin_id, required_permission, requested_id)
     }
 
+    /// Schedules an off-lock plugin permission and active-state reconciliation for device watchers.
+    #[cfg(not(target_os = "android"))]
+    pub fn schedule_device_watch_revocation_check(&self, core: Arc<Mutex<CoreApi>>) {
+        self.device_watches.schedule_plugin_revocation_check(core);
+    }
+
     /// Schedules an off-lock plugin permission and active-state reconciliation for active grants.
     #[cfg(not(target_os = "android"))]
     pub fn schedule_grant_revocation_check(&self, core: Arc<Mutex<CoreApi>>) {
@@ -213,10 +240,29 @@ impl SystemFsRuntime {
         self.watches.schedule_plugin_revocation_check(core);
     }
 
-    /// Stops and removes all currently registered directory watchers across all plugins.
+    /// Stops and removes all currently registered directory and device watchers across all plugins.
     pub fn unwatch_all(&self) {
         #[cfg(not(target_os = "android"))]
-        self.watches.unwatch_all();
+        {
+            self.watches.unwatch_all();
+            self.device_watches.unwatch_all();
+        }
+    }
+
+    /// Stops and removes all currently registered device watchers for `plugin_id`.
+    pub fn unwatch_all_devices_for_plugin(&self, plugin_id: &str) {
+        #[cfg(not(target_os = "android"))]
+        self.device_watches.unwatch_all_for_plugin(plugin_id);
+        #[cfg(target_os = "android")]
+        let _ = plugin_id;
+    }
+
+    /// Stops and removes all device watchers owned by any plugin in `plugin_ids` under one lock.
+    pub fn unwatch_all_devices_for_plugins(&self, plugin_ids: &[String]) {
+        #[cfg(not(target_os = "android"))]
+        self.device_watches.unwatch_all_for_plugins(plugin_ids);
+        #[cfg(target_os = "android")]
+        let _ = plugin_ids;
     }
 
     /// Stops and removes all directory watchers currently registered for `plugin_id`.
@@ -233,6 +279,54 @@ impl SystemFsRuntime {
         self.watches.unwatch_all_for_plugins(plugin_ids);
         #[cfg(target_os = "android")]
         let _ = plugin_ids;
+    }
+
+    /// Stops and removes one device watcher belonging to `plugin_id`, returning true if matched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on Android, invalid watch IDs, or lock poisoning.
+    #[cfg(not(target_os = "android"))]
+    pub fn unwatch_devices(&self, plugin_id: &str, watch_id: &str) -> Result<bool, IpcError> {
+        self.device_watches.unwatch_devices(plugin_id, watch_id)
+    }
+
+    /// Mobile stub rejecting desktop device watch removal on Android.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`IpcError::SystemFsUnavailable`].
+    #[cfg(target_os = "android")]
+    pub fn unwatch_devices(&self, _plugin_id: &str, _watch_id: &str) -> Result<bool, IpcError> {
+        Err(IpcError::SystemFsUnavailable)
+    }
+
+    /// Starts a desktop storage/removable device hotplug watcher forwarding events into `CoreApi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] on Android, capacity exhaustion, or monitor spawn failure.
+    #[cfg(not(target_os = "android"))]
+    pub fn watch_devices(
+        &self,
+        plugin_id: &str,
+        core: Arc<Mutex<CoreApi>>,
+    ) -> Result<String, IpcError> {
+        self.device_watches.watch_devices(plugin_id, core)
+    }
+
+    /// Mobile stub rejecting desktop device watching on Android.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`IpcError::SystemFsUnavailable`].
+    #[cfg(target_os = "android")]
+    pub fn watch_devices(
+        &self,
+        _plugin_id: &str,
+        _core: Arc<Mutex<CoreApi>>,
+    ) -> Result<String, IpcError> {
+        Err(IpcError::SystemFsUnavailable)
     }
 
     /// Stops and removes one watcher belonging to `plugin_id`, returning true if it existed.

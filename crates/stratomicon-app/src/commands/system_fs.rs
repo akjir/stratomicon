@@ -214,6 +214,23 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
     .await
 }
 
+/// Handles the `plugin_system_fs_eject_device` IPC command (`system_devices:manage`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_eject_device(
+    plugin_id: String,
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemDevicesManage,
+        "Handled plugin_system_fs_eject_device IPC request.",
+        move || system_fs::eject_device(&device_id),
+    )
+    .await
+}
+
 /// Handles the `plugin_system_fs_empty_trash` IPC command (`system_fs:trash`).
 #[tauri::command]
 pub(crate) async fn plugin_system_fs_empty_trash(
@@ -240,6 +257,39 @@ pub(crate) async fn plugin_system_fs_get_capabilities(
         state.inner(),
         "Handled plugin_system_fs_get_capabilities IPC request.",
         move |app_state| app_state.plugin_system_fs_capabilities(&plugin_id),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_get_disk_space` IPC command (`system_fs:read`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_get_disk_space(
+    plugin_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
+        "Handled plugin_system_fs_get_disk_space IPC request.",
+        move || system_fs::get_disk_space(&path),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_list_devices` IPC command (`system_devices:read`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_list_devices(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemDevicesRead,
+        "Handled plugin_system_fs_list_devices IPC request.",
+        system_fs::list_devices,
     )
     .await
 }
@@ -344,6 +394,23 @@ pub(crate) async fn plugin_system_fs_list_trash(
         PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_list_trash IPC request.",
         system_fs::list_trash,
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_mount_device` IPC command (`system_devices:manage`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_mount_device(
+    plugin_id: String,
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemDevicesManage,
+        "Handled plugin_system_fs_mount_device IPC request.",
+        move || system_fs::mount_device(&device_id),
     )
     .await
 }
@@ -516,6 +583,38 @@ pub(crate) async fn plugin_system_fs_trash_entries(
     .await
 }
 
+/// Handles the `plugin_system_fs_unmount_device` IPC command (`system_devices:manage`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_unmount_device(
+    plugin_id: String,
+    device_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemDevicesManage,
+        "Handled plugin_system_fs_unmount_device IPC request.",
+        move || system_fs::unmount_device(&device_id),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_unwatch_devices` IPC command (`system_devices:read`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_unwatch_devices(
+    plugin_id: String,
+    watch_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled plugin_system_fs_unwatch_devices IPC request.",
+        move |app_state| app_state.plugin_system_fs_unwatch_devices(&plugin_id, &watch_id),
+    )
+    .await
+}
+
 /// Handles the `plugin_system_fs_unwatch_directory` IPC command (`system_fs:read`).
 #[tauri::command]
 pub(crate) async fn plugin_system_fs_unwatch_directory(
@@ -527,6 +626,20 @@ pub(crate) async fn plugin_system_fs_unwatch_directory(
         state.inner(),
         "Handled plugin_system_fs_unwatch_directory IPC request.",
         move |app_state| app_state.plugin_system_fs_unwatch_directory(&plugin_id, &watch_id),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_watch_devices` IPC command (`system_devices:read`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_watch_devices(
+    plugin_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs_state(
+        state.inner(),
+        "Handled plugin_system_fs_watch_devices IPC request.",
+        move |app_state| app_state.plugin_system_fs_watch_devices(&plugin_id),
     )
     .await
 }

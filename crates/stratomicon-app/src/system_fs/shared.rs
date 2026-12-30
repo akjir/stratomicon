@@ -271,6 +271,9 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
     let can_write = is_desktop && approved.contains(&PluginPermission::SystemFsWrite);
     let can_trash = is_desktop && approved.contains(&PluginPermission::SystemFsTrash);
     let can_launch = is_desktop && approved.contains(&PluginPermission::OsLaunch);
+    let can_read_devices = is_desktop && approved.contains(&PluginPermission::SystemDevicesRead);
+    let can_manage_devices =
+        is_desktop && approved.contains(&PluginPermission::SystemDevicesManage);
 
     let platform = if is_windows {
         "windows"
@@ -284,12 +287,18 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
     SystemFsCapabilitiesDto {
         can_chmod: is_linux && can_write,
         can_compress: can_write,
+        can_disk_space: can_read,
+        can_eject: can_manage_devices,
+        can_mount_device: is_linux && can_manage_devices,
         can_open_terminal: can_launch,
         can_open_with: can_launch,
         can_read,
+        can_read_devices,
         can_recents: can_read,
         can_trash,
+        can_unmount: can_manage_devices,
         can_watch: can_read,
+        can_watch_devices: can_read_devices,
         can_write,
         path_separator: path_separator.to_owned(),
         platform: platform.to_owned(),

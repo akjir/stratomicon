@@ -8,8 +8,8 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{
     CoreEvent, EventCallback, EventReplay, EventSubscriptionId, ExternalFileReconcileOutcome,
-    ExternalVaultChangeBatch, ExternalVaultReconcileReport, MutationSource, VaultWatchTarget,
-    MAX_EVENT_SUBSCRIBERS,
+    ExternalVaultChangeBatch, ExternalVaultReconcileReport, MutationSource,
+    SystemDeviceChangeEvent, VaultWatchTarget, MAX_EVENT_SUBSCRIBERS,
 };
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::mutation::MutationOrigin;
@@ -34,11 +34,36 @@ impl CoreApi {
         self.events.current_seq()
     }
 
+    /// Emits a desktop storage/removable device inventory change notification onto the core event bus.
+    pub fn emit_system_devices_changed(&mut self, change: SystemDeviceChangeEvent) {
+        self.with_mutation_source(MutationSource::FileWatcher, |api| {
+            api.emit_event(CoreEvent::SystemDevicesChanged {
+                bus_type: change.bus_type,
+                change_kind: change.change_kind,
+                device_id: change.device_id,
+                fs_type: change.fs_type,
+                is_mounted: change.is_mounted,
+                is_removable: change.is_removable,
+                label: change.label,
+                mount_path: change.mount_path,
+                owner_plugin_id: change.owner_plugin_id,
+                watch_id: change.watch_id,
+            });
+        });
+    }
+
     /// Emits a desktop filesystem watch change notification onto the core event bus.
-    pub fn emit_system_fs_changed(&mut self, watch_id: String, path: String, change_kind: String) {
+    pub fn emit_system_fs_changed(
+        &mut self,
+        watch_id: String,
+        path: String,
+        change_kind: String,
+        owner_plugin_id: Option<String>,
+    ) {
         self.with_mutation_source(MutationSource::FileWatcher, |api| {
             api.emit_event(CoreEvent::SystemFsChanged {
                 change_kind,
+                owner_plugin_id,
                 path,
                 watch_id,
             });

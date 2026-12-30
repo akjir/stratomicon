@@ -414,14 +414,14 @@ fn parse_permissions_field(field: &FieldNode) -> Result<Vec<PluginPermission>, P
         });
     }
     let mut parsed = Vec::with_capacity(field.arguments.len());
-    let mut seen_mask: u16 = 0;
+    let mut seen_mask: u32 = 0;
     for token in &field.arguments {
         let ArgumentToken::BareWord(raw) = token else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
         let permission = PluginPermission::from_str_name(raw)
             .ok_or(PluginError::ManifestInvalidValue { line })?;
-        let bit = permission_bit(permission);
+        let bit = validate::permission_bit(permission);
         if (seen_mask & bit) != 0 {
             return Err(PluginError::ManifestInvalidValue { line });
         }
@@ -457,27 +457,6 @@ fn parse_requires_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
         parsed.push(raw.clone());
     }
     Ok(parsed)
-}
-
-/// Maps each [`PluginPermission`] variant to its unique deduplication bit.
-const fn permission_bit(permission: PluginPermission) -> u16 {
-    match permission {
-        PluginPermission::ClipboardRead => 1 << 13,
-        PluginPermission::ClipboardWrite => 1 << 14,
-        PluginPermission::ConfigRead => 1 << 0,
-        PluginPermission::ConfigWrite => 1 << 1,
-        PluginPermission::FileRead => 1 << 2,
-        PluginPermission::FileWrite => 1 << 3,
-        PluginPermission::LogManage => 1 << 4,
-        PluginPermission::LogRead => 1 << 5,
-        PluginPermission::OsLaunch => 1 << 6,
-        PluginPermission::SyncManage => 1 << 12,
-        PluginPermission::SyncRules => 1 << 7,
-        PluginPermission::SystemFsRead => 1 << 8,
-        PluginPermission::SystemFsTrash => 1 << 9,
-        PluginPermission::SystemFsWrite => 1 << 10,
-        PluginPermission::WasmExecute => 1 << 11,
-    }
 }
 
 /// Pushes one parsed repeatable Top-Level Block onto `items` after enforcing `limit`.

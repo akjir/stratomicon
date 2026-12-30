@@ -647,7 +647,8 @@ function resolvePluginSwitchState(plugin, allowExternalPlugins, pluginNamesById 
 }
 
 /**
- * Enforces `system_fs:write` -> `system_fs:read` coupling directly on live permission checkboxes.
+ * Enforces `system_fs:write` -> `system_fs:read` and `system_devices:manage` -> `system_devices:read`
+ * coupling directly on live permission checkboxes.
  * @param {Map<string, HTMLInputElement>} checkboxByPermission Live checkbox map.
  * @param {string} permission Changed permission key.
  * @param {boolean} checked Next checked state of `permission`.
@@ -662,6 +663,16 @@ function syncReadWriteCoupling(checkboxByPermission, permission, checked) {
         const writeCheckbox = checkboxByPermission.get("system_fs:write");
         if (writeCheckbox) {
             writeCheckbox.checked = false;
+        }
+    } else if (permission === "system_devices:manage" && checked) {
+        const readDevicesCheckbox = checkboxByPermission.get("system_devices:read");
+        if (readDevicesCheckbox) {
+            readDevicesCheckbox.checked = true;
+        }
+    } else if (permission === "system_devices:read" && !checked) {
+        const manageDevicesCheckbox = checkboxByPermission.get("system_devices:manage");
+        if (manageDevicesCheckbox) {
+            manageDevicesCheckbox.checked = false;
         }
     }
 }

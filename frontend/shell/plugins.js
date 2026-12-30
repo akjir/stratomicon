@@ -683,7 +683,11 @@ async function loadSingleUiPlugin(
                               isContextAlive
                           )
                         : undefined,
-                    systemFs: createScopedPluginSystemFsApi(state.transport, plugin),
+                    systemFs: createScopedPluginSystemFsApi(
+                        state.transport,
+                        plugin,
+                        () => state.pluginDescriptors.get(plugin.id) ?? null
+                    ),
                     thumbnails: createScopedPluginThumbnailsApi(state.transport, plugin, {
                         globalObject,
                     }),

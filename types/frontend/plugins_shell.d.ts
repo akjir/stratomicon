@@ -348,16 +348,24 @@ interface LogDeltaSnapshot extends LogSnapshot {
 /** Tagged core domain event payload delivered inside `CoreEventEnvelope`. */
 interface CoreEvent {
     blockCount?: number | null;
+    busType?: string;
     changeKind?: string;
     crashCount?: number;
+    deviceId?: string;
     entityDirective?: string;
     entityId?: string;
     errorCount?: number;
+    fsType?: string | null;
     health?: IndexHealthSnapshot;
+    isMounted?: boolean;
+    isRemovable?: boolean;
     keys?: string[];
+    label?: string;
     modified?: string | null;
+    mountPath?: string | null;
     newRelativePath?: string;
     oldRelativePath?: string;
+    ownerPluginId?: string;
     path?: string;
     previousVaultPath?: string;
     reason?: string;
@@ -1562,6 +1570,7 @@ interface MountNomPluginElementOptions {
         rawAssetUrl: string,
         options?: { baseHref?: string | null; signal?: AbortSignal | null }
     ) => Promise<string>;
+    getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null;
     globalObject?: StratomiconGlobalObject;
     handshakeTimeoutMs?: number;
     importModule?: (url: string) => Promise<unknown>;
@@ -1631,6 +1640,7 @@ interface MountSandboxedPluginIframeOptions {
     ) => Promise<string>;
     fileCallbacks?: { onOpenExternally?: () => void } | null;
     fileContext?: Record<string, unknown> | null;
+    getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null;
     getVaultEpoch?: () => number;
     globalObject?: StratomiconGlobalObject;
     handler?: Record<string, unknown> | null;

@@ -167,6 +167,29 @@ pub(crate) fn normalize_mime_type(raw: &str, line: usize) -> Result<String, Plug
     Ok(lowered)
 }
 
+/// Maps each [`PluginPermission`] variant to its unique deduplication bit.
+pub(crate) const fn permission_bit(permission: PluginPermission) -> u32 {
+    match permission {
+        PluginPermission::ClipboardRead => 1 << 13,
+        PluginPermission::ClipboardWrite => 1 << 14,
+        PluginPermission::ConfigRead => 1 << 0,
+        PluginPermission::ConfigWrite => 1 << 1,
+        PluginPermission::FileRead => 1 << 2,
+        PluginPermission::FileWrite => 1 << 3,
+        PluginPermission::LogManage => 1 << 4,
+        PluginPermission::LogRead => 1 << 5,
+        PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SyncManage => 1 << 12,
+        PluginPermission::SyncRules => 1 << 7,
+        PluginPermission::SystemDevicesManage => 1 << 15,
+        PluginPermission::SystemDevicesRead => 1 << 16,
+        PluginPermission::SystemFsRead => 1 << 8,
+        PluginPermission::SystemFsTrash => 1 << 9,
+        PluginPermission::SystemFsWrite => 1 << 10,
+        PluginPermission::WasmExecute => 1 << 11,
+    }
+}
+
 /// Maps each [`SyncHookKind`] variant to its unique deduplication bit.
 pub(crate) const fn sync_hook_bit(hook: SyncHookKind) -> u8 {
     match hook {
@@ -250,27 +273,6 @@ const fn link_target_bit(target: LinkTargetKind) -> u8 {
     match target {
         LinkTargetKind::LocalPath => 1 << 0,
         LinkTargetKind::Url => 1 << 1,
-    }
-}
-
-/// Maps each [`PluginPermission`] variant to its unique deduplication bit.
-const fn permission_bit(permission: PluginPermission) -> u16 {
-    match permission {
-        PluginPermission::ClipboardRead => 1 << 13,
-        PluginPermission::ClipboardWrite => 1 << 14,
-        PluginPermission::ConfigRead => 1 << 0,
-        PluginPermission::ConfigWrite => 1 << 1,
-        PluginPermission::FileRead => 1 << 2,
-        PluginPermission::FileWrite => 1 << 3,
-        PluginPermission::LogManage => 1 << 4,
-        PluginPermission::LogRead => 1 << 5,
-        PluginPermission::OsLaunch => 1 << 6,
-        PluginPermission::SyncManage => 1 << 12,
-        PluginPermission::SyncRules => 1 << 7,
-        PluginPermission::SystemFsRead => 1 << 8,
-        PluginPermission::SystemFsTrash => 1 << 9,
-        PluginPermission::SystemFsWrite => 1 << 10,
-        PluginPermission::WasmExecute => 1 << 11,
     }
 }
 
@@ -637,7 +639,7 @@ fn validate_permissions_list(permissions: &[PluginPermission]) -> Result<(), Plu
             limit: MAX_MANIFEST_PERMISSIONS,
         });
     }
-    let mut seen_permissions: u16 = 0;
+    let mut seen_permissions: u32 = 0;
     for permission in permissions {
         let bit = permission_bit(*permission);
         if (seen_permissions & bit) != 0 {

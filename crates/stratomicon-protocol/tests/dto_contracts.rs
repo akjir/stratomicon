@@ -438,8 +438,21 @@ fn sample_runtime_and_vault_events(stats: IndexStats) -> Vec<CoreEvent> {
         CoreEvent::ResyncRequired {
             reason: "event_buffer_lagged".to_owned(),
         },
+        CoreEvent::SystemDevicesChanged {
+            bus_type: "usb".to_owned(),
+            change_kind: "added".to_owned(),
+            device_id: "dev-usb-7".to_owned(),
+            fs_type: Some("exfat".to_owned()),
+            is_mounted: true,
+            is_removable: true,
+            label: "USB Drive".to_owned(),
+            mount_path: Some("/run/media/user/USB".to_owned()),
+            owner_plugin_id: Some("files-host".to_owned()),
+            watch_id: "dev-watch-7".to_owned(),
+        },
         CoreEvent::SystemFsChanged {
             change_kind: "modified".to_owned(),
+            owner_plugin_id: Some("files-host".to_owned()),
             path: "/tmp/external".to_owned(),
             watch_id: "watch-7".to_owned(),
         },
@@ -487,8 +500,8 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
     events.extend(sample_runtime_and_vault_events(stats));
     assert_eq!(
         events.len(),
-        21,
-        "all 21 CoreEvent variants must be covered"
+        22,
+        "all 22 CoreEvent variants must be covered"
     );
 
     for (index, event) in events.into_iter().enumerate() {

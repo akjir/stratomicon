@@ -221,11 +221,39 @@ pub enum CoreEventDto {
         /// Trigger source identifier (for example `"manual"` or `"interval"`).
         trigger: String,
     },
+    /// A desktop storage or removable device was attached, mounted, unmounted, removed, or updated.
+    #[serde(rename_all = "camelCase")]
+    SystemDevicesChanged {
+        /// Transport bus classification (`"usb"`, `"nvme"`, `"sata"`, `"sd"`, `"network"`, `"virtual"`, or `"unknown"`).
+        bus_type: String,
+        /// Lowercase inventory transition (`"added"`, `"mounted"`, `"unmounted"`, `"removed"`, or `"changed"`).
+        change_kind: String,
+        /// Stable host-generated device identifier.
+        device_id: String,
+        /// Filesystem type identifier when mounted or probed.
+        fs_type: Option<String>,
+        /// True when the volume is currently mounted at `mount_path`.
+        is_mounted: bool,
+        /// True when the host classifies the device or media as removable.
+        is_removable: bool,
+        /// Human-readable device or volume display label.
+        label: String,
+        /// Canonical mount point path when mounted.
+        mount_path: Option<String>,
+        /// Owning plugin identifier scoped to this active device watch (stripped before plugin delivery).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_plugin_id: Option<String>,
+        /// Active watch handle identifier.
+        watch_id: String,
+    },
     /// A watched desktop OS directory reported a filesystem change.
     #[serde(rename_all = "camelCase")]
     SystemFsChanged {
         /// Lowercase change kind (`created`, `modified`, `deleted`, or `renamed`).
         change_kind: String,
+        /// Owning plugin identifier scoped to this active directory watch (stripped before plugin delivery).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_plugin_id: Option<String>,
         /// Absolute filesystem path reported by the watcher.
         path: String,
         /// Active watch handle identifier.
@@ -332,7 +360,24 @@ impl From<CoreEvent> for CoreEventDto {
                 SyncConflictsDetected { conflict_ids, unresolved_count },
                 SyncFailed { error_code, message },
                 SyncStarted { trigger },
-                SystemFsChanged { change_kind, path, watch_id },
+                SystemDevicesChanged {
+                    bus_type,
+                    change_kind,
+                    device_id,
+                    fs_type,
+                    is_mounted,
+                    is_removable,
+                    label,
+                    mount_path,
+                    owner_plugin_id,
+                    watch_id,
+                },
+                SystemFsChanged {
+                    change_kind,
+                    owner_plugin_id,
+                    path,
+                    watch_id,
+                },
                 VaultClosed { previous_vault_path },
                 VaultClosing { vault_path },
                 VaultFileMoved { new_relative_path, old_relative_path },

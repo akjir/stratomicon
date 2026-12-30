@@ -203,10 +203,35 @@ pub enum CoreEvent {
         /// Trigger source identifier (for example `"manual"` or `"interval"`).
         trigger: String,
     },
+    /// A desktop storage or removable device was attached, mounted, unmounted, removed, or updated.
+    SystemDevicesChanged {
+        /// Transport bus classification (`"usb"`, `"nvme"`, `"sata"`, `"sd"`, `"network"`, `"virtual"`, or `"unknown"`).
+        bus_type: String,
+        /// Lowercase inventory transition (`"added"`, `"mounted"`, `"unmounted"`, `"removed"`, or `"changed"`).
+        change_kind: String,
+        /// Stable host-generated device identifier.
+        device_id: String,
+        /// Filesystem type identifier when mounted or probed.
+        fs_type: Option<String>,
+        /// True when the volume is currently mounted at `mount_path`.
+        is_mounted: bool,
+        /// True when the host classifies the device or media as removable.
+        is_removable: bool,
+        /// Human-readable device or volume display label.
+        label: String,
+        /// Canonical mount point path when mounted.
+        mount_path: Option<String>,
+        /// Owning plugin identifier scoped to this active device watch (stripped before plugin delivery).
+        owner_plugin_id: Option<String>,
+        /// Active watch handle identifier returned by `watchDevices`.
+        watch_id: String,
+    },
     /// A watched desktop OS directory outside the active vault reported a filesystem change.
     SystemFsChanged {
         /// Lowercase filesystem change kind (`created`, `modified`, `deleted`, or `renamed`).
         change_kind: String,
+        /// Owning plugin identifier scoped to this active directory watch (stripped before plugin delivery).
+        owner_plugin_id: Option<String>,
         /// Absolute path reported by the OS directory watcher.
         path: String,
         /// Active watch handle identifier returned by `watchDirectory`.
@@ -276,6 +301,7 @@ impl CoreEvent {
             Self::SyncConflictsDetected { .. } => "sync_conflicts_detected",
             Self::SyncFailed { .. } => "sync_failed",
             Self::SyncStarted { .. } => "sync_started",
+            Self::SystemDevicesChanged { .. } => "system_devices_changed",
             Self::SystemFsChanged { .. } => "system_fs_changed",
             Self::VaultClosed { .. } => "vault_closed",
             Self::VaultClosing { .. } => "vault_closing",
@@ -284,6 +310,16 @@ impl CoreEvent {
             Self::VaultOpened { .. } => "vault_opened",
             Self::VaultRegistryChanged => "vault_registry_changed",
         }
+    }
+
+    /// Returns true when this event is restricted strictly to the local desktop Tauri host
+    /// and must never enter the replay ring buffer or stream over HTTP SSE.
+    #[must_use]
+    pub const fn is_desktop_host_only(&self) -> bool {
+        matches!(
+            self,
+            Self::SystemDevicesChanged { .. } | Self::SystemFsChanged { .. }
+        )
     }
 }
 
@@ -457,6 +493,31 @@ impl ExternalVaultReconcileReport {
     }
 }
 
+/// Payload describing one desktop storage or removable device change emitted onto `EventBus`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemDeviceChangeEvent {
+    /// Transport bus classification (`"usb"`, `"nvme"`, `"sata"`, `"sd"`, `"network"`, `"virtual"`, or `"unknown"`).
+    pub bus_type: String,
+    /// Lowercase inventory transition (`"added"`, `"mounted"`, `"unmounted"`, `"removed"`, or `"changed"`).
+    pub change_kind: String,
+    /// Stable host-generated device identifier.
+    pub device_id: String,
+    /// Filesystem type identifier when mounted or probed.
+    pub fs_type: Option<String>,
+    /// True when the volume is currently mounted at `mount_path`.
+    pub is_mounted: bool,
+    /// True when the host classifies the device or media as removable.
+    pub is_removable: bool,
+    /// Human-readable device or volume display label.
+    pub label: String,
+    /// Canonical mount point path when mounted.
+    pub mount_path: Option<String>,
+    /// Owning plugin identifier scoped to this active device watch (stripped before plugin delivery).
+    pub owner_plugin_id: Option<String>,
+    /// Active watch handle identifier returned by `watchDevices`.
+    pub watch_id: String,
+}
+
 /// Lightweight immutable snapshot of the active vault's filesystem watch configuration and state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultWatchTarget {
@@ -563,12 +624,28 @@ impl EventBus {
 
     /// Commits one domain event, moves it directly into the bounded ring buffer without cloning,
     /// and notifies all subscribers with a borrowed reference to the stored envelope.
+    ///
+    /// Desktop host-only events (`SystemFsChanged`, `SystemDevicesChanged`) dispatch live with
+    /// `seq: 0` without advancing `next_seq` or entering the replay ring buffer so they cannot
+    /// leak over HTTP SSE, create sequence gaps, or evict vault events.
     pub(crate) fn emit_and_notify(
         &mut self,
         vault_epoch: u64,
         source: MutationSource,
         event: CoreEvent,
     ) {
+        if event.is_desktop_host_only() {
+            let envelope = CoreEventEnvelope {
+                event,
+                seq: 0,
+                source,
+                vault_epoch,
+            };
+            for subscriber in &self.subscribers {
+                (subscriber.callback)(&envelope);
+            }
+            return;
+        }
         if advances_content_revision(&event) {
             self.content_revision = self.content_revision.wrapping_add(1);
         }
@@ -851,8 +928,24 @@ mod tests {
                 "sync_started",
             ),
             (
+                CoreEvent::SystemDevicesChanged {
+                    bus_type: "usb".to_owned(),
+                    change_kind: "added".to_owned(),
+                    device_id: "dev-usb-1".to_owned(),
+                    fs_type: Some("exfat".to_owned()),
+                    is_mounted: true,
+                    is_removable: true,
+                    label: "Backup USB".to_owned(),
+                    mount_path: Some("/run/media/user/BACKUP".to_owned()),
+                    owner_plugin_id: Some("files-host".to_owned()),
+                    watch_id: "dev-watch-1".to_owned(),
+                },
+                "system_devices_changed",
+            ),
+            (
                 CoreEvent::SystemFsChanged {
                     change_kind: "modified".to_owned(),
+                    owner_plugin_id: Some("files-host".to_owned()),
                     path: "/tmp/demo".to_owned(),
                     watch_id: "watch-1".to_owned(),
                 },
@@ -1044,5 +1137,65 @@ mod tests {
             EventReplay::Events(ref list) if list.len() == 1 && list[0].seq == current
         ));
         assert_eq!(bus.events_since(current), EventReplay::Events(Vec::new()));
+    }
+
+    #[test]
+    fn desktop_host_only_events_dispatch_live_with_zero_seq_without_replay_buffering() {
+        let mut bus = EventBus::new();
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_handle = Arc::clone(&observed);
+        let _subscription_id = bus
+            .subscribe(Arc::new(move |envelope| {
+                if let Ok(mut guard) = observed_handle.lock() {
+                    guard.push(envelope.clone());
+                }
+            }))
+            .expect("subscribe must succeed");
+
+        bus.emit_and_notify(2, MutationSource::Core, CoreEvent::PluginsChanged);
+        assert_eq!(bus.current_seq(), 1);
+
+        let fs_event = CoreEvent::SystemFsChanged {
+            change_kind: "created".to_owned(),
+            owner_plugin_id: Some("files-host".to_owned()),
+            path: "/tmp/watched".to_owned(),
+            watch_id: "watch-1".to_owned(),
+        };
+        let device_event = CoreEvent::SystemDevicesChanged {
+            bus_type: "usb".to_owned(),
+            change_kind: "mounted".to_owned(),
+            device_id: "dev-1".to_owned(),
+            fs_type: Some("vfat".to_owned()),
+            is_mounted: true,
+            is_removable: true,
+            label: "USB Stick".to_owned(),
+            mount_path: Some("/media/usb".to_owned()),
+            owner_plugin_id: Some("files-host".to_owned()),
+            watch_id: "dev-watch-1".to_owned(),
+        };
+        assert!(fs_event.is_desktop_host_only());
+        assert!(device_event.is_desktop_host_only());
+        assert!(!CoreEvent::PluginsChanged.is_desktop_host_only());
+
+        bus.emit_and_notify(2, MutationSource::FileWatcher, fs_event);
+        bus.emit_and_notify(2, MutationSource::FileWatcher, device_event);
+        assert_eq!(
+            bus.current_seq(),
+            1,
+            "desktop host-only events must not advance core event sequence"
+        );
+
+        let live = observed.lock().expect("lock observed");
+        assert_eq!(live.len(), 3);
+        assert_eq!(live[0].seq, 1);
+        assert_eq!(live[1].seq, 0);
+        assert_eq!(live[2].seq, 0);
+        drop(live);
+
+        assert!(matches!(
+            bus.events_since(0),
+            EventReplay::Events(ref list)
+                if list.len() == 1 && matches!(list[0].event, CoreEvent::PluginsChanged)
+        ));
     }
 }

@@ -126,6 +126,86 @@ export function normalizeSystemAppList(payload, transportKind) {
 }
 
 /**
+ * Normalizes a single storage or removable device descriptor DTO.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemDeviceEntry}
+ */
+export function normalizeSystemDeviceEntry(payload, transportKind) {
+    const message = "Backend returned an invalid system storage device entry.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.deviceId !== "string" || typeof record.label !== "string") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        availableBytes: Number.isFinite(record.availableBytes)
+            ? /** @type {number} */ (record.availableBytes)
+            : null,
+        busType: typeof record.busType === "string" ? record.busType : "unknown",
+        canEject: Boolean(record.canEject),
+        canMount: Boolean(record.canMount),
+        canUnmount: Boolean(record.canUnmount),
+        deviceId: record.deviceId,
+        freeBytes: Number.isFinite(record.freeBytes)
+            ? /** @type {number} */ (record.freeBytes)
+            : null,
+        fsType: typeof record.fsType === "string" ? record.fsType : null,
+        isMounted: Boolean(record.isMounted),
+        isReadOnly: Boolean(record.isReadOnly),
+        isRemovable: Boolean(record.isRemovable),
+        label: record.label,
+        model: typeof record.model === "string" ? record.model : null,
+        mountPath: typeof record.mountPath === "string" ? record.mountPath : null,
+        totalBytes: Number.isFinite(record.totalBytes)
+            ? /** @type {number} */ (record.totalBytes)
+            : null,
+        volumeLabel: typeof record.volumeLabel === "string" ? record.volumeLabel : null,
+    };
+}
+
+/**
+ * Normalizes a list of storage and removable devices returned by `plugin_system_fs_list_devices`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<SystemDeviceEntry>}
+ */
+export function normalizeSystemDeviceList(payload, transportKind) {
+    const rawItems = requireArray(
+        payload,
+        "Backend returned an invalid system storage device list.",
+        transportKind
+    );
+    return rawItems.map((entry) => normalizeSystemDeviceEntry(entry, transportKind));
+}
+
+/**
+ * Normalizes disk space metadata returned by `plugin_system_fs_get_disk_space`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemDiskSpace}
+ */
+export function normalizeSystemDiskSpace(payload, transportKind) {
+    const message = "Backend returned an invalid disk space payload.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.path !== "string" ||
+        !Number.isFinite(record.totalBytes) ||
+        !Number.isFinite(record.freeBytes) ||
+        !Number.isFinite(record.availableBytes)
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        availableBytes: /** @type {number} */ (record.availableBytes),
+        freeBytes: /** @type {number} */ (record.freeBytes),
+        fsType: typeof record.fsType === "string" ? record.fsType : null,
+        isReadOnly: Boolean(record.isReadOnly),
+        path: record.path,
+        totalBytes: /** @type {number} */ (record.totalBytes),
+    };
+}
+
+/**
  * Normalizes a directory listing payload returned by `plugin_system_fs_list_directory`.
  * @param {unknown} payload Raw IPC response.
  * @param {string} transportKind Origin transport identifier.
@@ -190,12 +270,18 @@ export function normalizeSystemFsCapabilities(payload, transportKind) {
     return {
         canChmod: Boolean(record.canChmod),
         canCompress: Boolean(record.canCompress),
+        canDiskSpace: Boolean(record.canDiskSpace),
+        canEject: Boolean(record.canEject),
+        canMountDevice: Boolean(record.canMountDevice),
         canOpenTerminal: Boolean(record.canOpenTerminal),
         canOpenWith: Boolean(record.canOpenWith),
         canRead: Boolean(record.canRead),
+        canReadDevices: Boolean(record.canReadDevices),
         canRecents: Boolean(record.canRecents),
         canTrash: Boolean(record.canTrash),
+        canUnmount: Boolean(record.canUnmount),
         canWatch: Boolean(record.canWatch),
+        canWatchDevices: Boolean(record.canWatchDevices),
         canWrite: Boolean(record.canWrite),
         pathSeparator: record.pathSeparator === "\\" ? "\\" : "/",
         platform: typeof record.platform === "string" ? record.platform : "linux",
@@ -277,11 +363,28 @@ export function normalizeSystemPlaceList(payload, transportKind) {
                 typeof record.path === "string"
             ) {
                 places.push({
+                    availableBytes: Number.isFinite(record.availableBytes)
+                        ? /** @type {number} */ (record.availableBytes)
+                        : null,
+                    busType: typeof record.busType === "string" ? record.busType : null,
+                    canEject: Boolean(record.canEject),
+                    canUnmount: Boolean(record.canUnmount),
+                    deviceId: typeof record.deviceId === "string" ? record.deviceId : null,
+                    freeBytes: Number.isFinite(record.freeBytes)
+                        ? /** @type {number} */ (record.freeBytes)
+                        : null,
+                    fsType: typeof record.fsType === "string" ? record.fsType : null,
                     icon: typeof record.icon === "string" ? record.icon : "folder",
                     id: record.id,
+                    isReadOnly: Boolean(record.isReadOnly),
+                    isRemovable: Boolean(record.isRemovable),
                     kind: typeof record.kind === "string" ? record.kind : "user_dir",
                     label: record.label,
                     path: record.path,
+                    totalBytes: Number.isFinite(record.totalBytes)
+                        ? /** @type {number} */ (record.totalBytes)
+                        : null,
+                    volumeLabel: typeof record.volumeLabel === "string" ? record.volumeLabel : null,
                 });
             }
         }

@@ -10,11 +10,25 @@ import { TransportError } from "../transport/errors.js";
 import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
 
 const SYSTEM_FS_INTERACTIVE_METHODS = new Set([
+    "compressEntries",
+    "copyEntries",
+    "createDirectory",
+    "createFile",
     "deletePermanently",
     "emptyTrash",
+    "moveEntries",
+    "renameEntry",
+    "restoreTrashEntries",
     "setExecutable",
+    "trashEntries",
 ]);
-const SYSTEM_FS_LAUNCH_METHODS = new Set(["openTerminal", "openWithApp"]);
+const SYSTEM_FS_LAUNCH_METHODS = new Set([
+    "ejectDevice",
+    "mountDevice",
+    "openTerminal",
+    "openWithApp",
+    "unmountDevice",
+]);
 /** @type {ReadonlyArray<readonly [string, (api: Record<string, any>, params: Record<string, any>) => unknown]>} */
 const SYSTEM_FS_MULTI_ARG_METHODS = Object.freeze([
     ["compressEntries", (api, params) => api.compressEntries(params.paths, params.targetArchivePath, params.options ?? null)],
@@ -33,42 +47,98 @@ const SYSTEM_FS_MULTI_ARG_METHODS = Object.freeze([
 const SYSTEM_FS_NO_ARG_METHODS = Object.freeze([
     "emptyTrash",
     "getCapabilities",
+    "listDevices",
     "listPlaces",
     "listTrash",
+    "watchDevices",
 ]);
+/** @type {Map<string, string | ReadonlyArray<string>>} */
+const SYSTEM_FS_REQUIRED_PERMISSION_BY_METHOD = new Map(
+    /** @type {Array<[string, string | ReadonlyArray<string>]>} */ ([
+        ["cancelJob", Object.freeze(["system_fs:read", "system_fs:write", "system_fs:trash"])],
+        ["compressEntries", "system_fs:write"],
+        ["copyEntries", "system_fs:write"],
+        ["createDirectory", "system_fs:write"],
+        ["createFile", "system_fs:write"],
+        ["deletePermanently", "system_fs:write"],
+        ["ejectDevice", "system_devices:manage"],
+        ["emptyTrash", "system_fs:trash"],
+        ["getDiskSpace", "system_fs:read"],
+        ["listDevices", "system_devices:read"],
+        ["listDirectory", "system_fs:read"],
+        ["listOpenWithApps", "os:launch"],
+        ["listPlaces", "system_fs:read"],
+        ["listRecents", "system_fs:read"],
+        ["listTrash", "system_fs:trash"],
+        ["mountDevice", "system_devices:manage"],
+        ["moveEntries", "system_fs:write"],
+        ["openTerminal", "os:launch"],
+        ["openWithApp", "os:launch"],
+        ["renameEntry", "system_fs:write"],
+        ["restoreTrashEntries", "system_fs:trash"],
+        ["searchDirectory", "system_fs:read"],
+        ["setExecutable", "system_fs:write"],
+        ["statPath", "system_fs:read"],
+        ["trashEntries", "system_fs:trash"],
+        ["unmountDevice", "system_devices:manage"],
+        ["unwatchDevices", "system_devices:read"],
+        ["unwatchDirectory", "system_fs:read"],
+        ["watchDevices", "system_devices:read"],
+        ["watchDirectory", "system_fs:read"],
+    ])
+);
 /** @type {ReadonlyArray<readonly [string, string]>} */
 const SYSTEM_FS_SINGLE_KEY_METHODS = Object.freeze([
     ["cancelJob", "jobId"],
+    ["ejectDevice", "deviceId"],
+    ["getDiskSpace", "path"],
     ["listOpenWithApps", "path"],
+    ["mountDevice", "deviceId"],
     ["openTerminal", "directoryPath"],
     ["restoreTrashEntries", "ids"],
     ["statPath", "path"],
     ["trashEntries", "paths"],
+    ["unmountDevice", "deviceId"],
+    ["unwatchDevices", "watchId"],
     ["unwatchDirectory", "watchId"],
     ["watchDirectory", "path"],
 ]);
 
 /**
- * Registers all capability-scoped `systemFs.*` RPC handlers on `table`, enforcing interactive
- * focus for destructive mutations and user activation for OS launch methods on non-Core plugins.
+ * Registers all capability-scoped `systemFs.*` RPC handlers on `table`, enforcing live host
+ * permissions, interactive focus for all mutating write/trash methods, and focus plus user
+ * activation for OS launch and removable-device mount/unmount/eject actions on non-Core plugins.
  * @param {Map<string, (params: Record<string, any>) => unknown>} table Target RPC method map.
  * @param {Readonly<SystemFsHostApi> | null | undefined} scopedSystemFs Capability-scoped desktop systemFs API.
  * @param {string} pluginId Verified calling plugin identifier.
  * @param {{
+ *   getPluginDescriptor?: (() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null,
  *   isCore: boolean,
  *   isInteractiveAuthorized: () => boolean,
  *   requireExternalLaunchActivation: (methodLabel: string) => void,
- * }} guards Host provenance, interactive focus, and external launch activation checks.
+ * }} guards Host provenance, live permission resolver, interactive focus, and launch activation checks.
  */
 export function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, guards) {
     const apiRecord = /** @type {Record<string, any> | null} */ (scopedSystemFs ?? null);
     const registerMethod = (localName, invoke) => {
         const rpcMethod = `systemFs.${localName}`;
+        const requiredPermission = SYSTEM_FS_REQUIRED_PERMISSION_BY_METHOD.get(localName) ?? null;
         table.set(rpcMethod, (params) => {
             if (!apiRecord || typeof apiRecord[localName] !== "function") {
                 throw new TransportError(
                     "permission_denied",
                     `Plugin ${pluginId} is not authorized for ${rpcMethod}.`,
+                    PLUGIN_BRIDGE_PROTOCOL
+                );
+            }
+            if (
+                requiredPermission !== null &&
+                typeof guards.getPluginDescriptor === "function" &&
+                !isLivePluginAuthorizedForMethod(guards.getPluginDescriptor(), requiredPermission)
+            ) {
+                throw new TransportError(
+                    "permission_denied",
+                    `Plugin ${pluginId} is no longer authorized for ${rpcMethod}.`,
                     PLUGIN_BRIDGE_PROTOCOL
                 );
             }
@@ -98,4 +168,30 @@ export function attachSystemFsRpcMethods(table, scopedSystemFs, pluginId, guards
     for (const [localName, invoke] of SYSTEM_FS_MULTI_ARG_METHODS) {
         registerMethod(localName, invoke);
     }
+}
+
+/**
+ * Checks whether the live plugin descriptor still declares and holds approval for `requiredPermission`.
+ * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, origin?: string, permissions?: Array<string> } | null | undefined} livePlugin Live descriptor snapshot.
+ * @param {string | ReadonlyArray<string>} requiredPermission Single or any-of host permission requirement.
+ * @returns {boolean}
+ */
+function isLivePluginAuthorizedForMethod(livePlugin, requiredPermission) {
+    if (!livePlugin) {
+        return false;
+    }
+    const declared = Array.isArray(livePlugin.permissions) ? livePlugin.permissions : [];
+    const approved = Array.isArray(livePlugin.approvedHostPermissions)
+        ? livePlugin.approvedHostPermissions
+        : [];
+    const hasOne = (permission) => declared.includes(permission) && approved.includes(permission);
+    if (typeof requiredPermission === "string") {
+        return hasOne(requiredPermission);
+    }
+    for (const permission of requiredPermission) {
+        if (hasOne(permission)) {
+            return true;
+        }
+    }
+    return false;
 }

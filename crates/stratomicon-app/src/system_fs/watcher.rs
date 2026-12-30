@@ -81,7 +81,7 @@ impl WatchRegistry {
     pub(super) fn has_active_watch(&self, watch_id: &str) -> bool {
         self.watches
             .lock()
-            .is_ok_and(|table| table.contains_key(watch_id))
+            .is_ok_and(|table| table.by_id.contains_key(watch_id))
     }
 
     /// Returns true when at least one OS directory watcher is currently registered.
@@ -343,11 +343,6 @@ impl WatchTable {
         }
     }
 
-    /// Returns true when `watch_id` is currently registered.
-    fn contains_key(&self, watch_id: &str) -> bool {
-        self.by_id.contains_key(watch_id)
-    }
-
     /// Inserts a validated watch entry and registers its directory reference.
     fn insert(&mut self, watch_id: String, entry: ActiveWatch) {
         self.by_directory
@@ -607,20 +602,24 @@ fn emit_watch_event_batch(
                 deferred_revocation = Some(target);
             }
         }
-        let surviving: Vec<WatchEmitRecord> = watches.lock().map_or_else(
+        let surviving: Vec<(WatchEmitRecord, String)> = watches.lock().map_or_else(
             |_| Vec::new(),
             |table| {
                 events
                     .into_iter()
-                    .filter(|record| table.contains_key(&record.watch_id))
+                    .filter_map(|record| {
+                        let owner_plugin_id = table.by_id.get(&record.watch_id)?.plugin_id.clone();
+                        Some((record, owner_plugin_id))
+                    })
                     .collect()
             },
         );
-        for record in surviving {
+        for (record, owner_plugin_id) in surviving {
             core_guard.emit_system_fs_changed(
                 record.watch_id,
                 record.path,
                 record.change_kind.to_owned(),
+                Some(owner_plugin_id),
             );
         }
     }
@@ -866,7 +865,7 @@ mod tests {
         let registry = Arc::new(WatchRegistry::new());
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
 
-        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
         let captured_clone = Arc::clone(&captured);
         let _ = core
             .lock()
@@ -875,11 +874,16 @@ mod tests {
                 if let CoreEvent::SystemFsChanged {
                     watch_id,
                     change_kind,
+                    owner_plugin_id,
                     ..
                 } = &envelope.event
                 {
                     if let Ok(mut list) = captured_clone.lock() {
-                        list.push((watch_id.clone(), change_kind.clone()));
+                        list.push((
+                            watch_id.clone(),
+                            change_kind.clone(),
+                            owner_plugin_id.clone(),
+                        ));
                     }
                 }
             }))
@@ -926,8 +930,12 @@ mod tests {
         let emitted = captured.lock().expect("lock captured").clone();
         assert_eq!(
             emitted,
-            vec![(active_id, "renamed".to_owned())],
-            "revoked watcher must never emit buffered events to CoreApi"
+            vec![(
+                active_id,
+                "renamed".to_owned(),
+                Some("plugin-active".to_owned())
+            )],
+            "revoked watcher must never emit buffered events to CoreApi and must tag owner_plugin_id"
         );
 
         registry.unwatch_all();
@@ -999,7 +1007,7 @@ mod tests {
         let registry = Arc::new(WatchRegistry::new());
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
 
-        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
         let captured_clone = Arc::clone(&captured);
         let _ = core
             .lock()
@@ -1008,11 +1016,16 @@ mod tests {
                 if let CoreEvent::SystemFsChanged {
                     watch_id,
                     change_kind,
+                    owner_plugin_id,
                     ..
                 } = &envelope.event
                 {
                     if let Ok(mut list) = captured_clone.lock() {
-                        list.push((watch_id.clone(), change_kind.clone()));
+                        list.push((
+                            watch_id.clone(),
+                            change_kind.clone(),
+                            owner_plugin_id.clone(),
+                        ));
                     }
                 }
             }))
@@ -1071,7 +1084,7 @@ mod tests {
         let registry = Arc::new(WatchRegistry::new());
         let core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
 
-        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let captured = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
         let captured_clone = Arc::clone(&captured);
         let _ = core
             .lock()
@@ -1080,11 +1093,16 @@ mod tests {
                 if let CoreEvent::SystemFsChanged {
                     watch_id,
                     change_kind,
+                    owner_plugin_id,
                     ..
                 } = &envelope.event
                 {
                     if let Ok(mut list) = captured_clone.lock() {
-                        list.push((watch_id.clone(), change_kind.clone()));
+                        list.push((
+                            watch_id.clone(),
+                            change_kind.clone(),
+                            owner_plugin_id.clone(),
+                        ));
                     }
                 }
             }))

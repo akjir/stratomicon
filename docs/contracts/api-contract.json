@@ -3532,6 +3532,7 @@
       },
       "errorCodes": [
         "file_not_found",
+        "host_permission_approval_required",
         "invalid_thumbnail_bucket",
         "io_error",
         "plugin_disabled",
@@ -3723,6 +3724,7 @@
       },
       "errorCodes": [
         "file_not_found",
+        "host_permission_approval_required",
         "io_error",
         "plugin_disabled",
         "plugin_not_found",
@@ -4290,6 +4292,7 @@
       },
       "errorCodes": [
         "file_not_found",
+        "host_permission_approval_required",
         "invalid_thumbnail_bucket",
         "io_error",
         "plugin_disabled",
@@ -4796,6 +4799,52 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "system_fs_device_busy",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsEjectDevice",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_eject_device",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, deviceId: string }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_eject_device",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
         "system_fs_operation_failed",
         "system_fs_unavailable",
         "system_fs_unsupported"
@@ -4860,6 +4909,94 @@
         },
         "tauri": {
           "command": "plugin_system_fs_get_capabilities",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsGetDiskSpace",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_get_disk_space",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string }",
+      "responseType": "SystemDiskSpaceDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_get_disk_space",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsListDevices",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_list_devices",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "Vec<SystemDeviceEntryDto>",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_list_devices",
           "enabled": true
         }
       }
@@ -5073,6 +5210,52 @@
         },
         "tauri": {
           "command": "plugin_system_fs_list_trash",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_device_busy",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsMountDevice",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_mount_device",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, deviceId: string }",
+      "responseType": "SystemDeviceEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_mount_device",
           "enabled": true
         }
       }
@@ -5492,6 +5675,95 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "system_fs_device_busy",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsUnmountDevice",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_unmount_device",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, deviceId: string }",
+      "responseType": "null",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_unmount_device",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsUnwatchDevices",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_unwatch_devices",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, watchId: string }",
+      "responseType": "boolean",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_unwatch_devices",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
         "system_fs_unavailable"
       ],
       "frontend": {
@@ -5532,11 +5804,57 @@
         "plugin_disabled",
         "plugin_not_found",
         "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsWatchDevices",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_watch_devices",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string }",
+      "responseType": "string",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_watch_devices",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
         "state_unavailable",
         "system_fs_invalid_path",
         "system_fs_not_found",
         "system_fs_operation_failed",
-        "system_fs_unavailable"
+        "system_fs_unavailable",
+        "vault_not_open"
       ],
       "frontend": {
         "method": "pluginSystemFsWatchDirectory",
@@ -8856,6 +9174,12 @@
     {
       "code": "system_fs_conflict",
       "description": "System filesystem target path already exists or conflicts.",
+      "httpStatus": null,
+      "source": "app"
+    },
+    {
+      "code": "system_fs_device_busy",
+      "description": "Removable storage device is currently in use and cannot be unmounted or ejected.",
       "httpStatus": null,
       "source": "app"
     },

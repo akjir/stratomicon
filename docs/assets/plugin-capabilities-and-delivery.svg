@@ -95,7 +95,7 @@
     <text x="14" y="20" class="title-sm">C. Permissions, Config, Sync &amp; WASM</text>
     <line x1="14" y1="28" x2="346" y2="28" class="divider" />
     <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/config/sync/wasm</text>
-    <text x="14" y="61" class="mono-amber">host-pinned: system_fs:read|write|trash os:launch</text>
+    <text x="14" y="61" class="mono-amber">host-pinned: system_fs:* system_devices:* os:launch</text>
     <text x="14" y="76" class="mono">config_section | thumbnail_provider</text>
     <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
   </g>
@@ -337,15 +337,15 @@
     <text x="12" y="60" class="label-md">Always (Feature-Detection):</text>
     <text x="12" y="75" class="mono-amber">getCapabilities() (false on HTTP/Android)</text>
     <text x="12" y="94" class="label-md">system_fs:read (declared + approved):</text>
-    <text x="12" y="109" class="mono-amber">listPlaces / listDirectory / statPath</text>
-    <text x="12" y="124" class="mono-amber">searchDirectory / listRecents / cancelJob</text>
-    <text x="12" y="139" class="mono-amber">watchDirectory / unwatchDirectory</text>
-    <text x="12" y="158" class="label-md">system_fs:write &amp; system_fs:trash:</text>
-    <text x="12" y="173" class="mono-amber">createDir/File, rename, move, copy,</text>
-    <text x="12" y="188" class="mono-amber">compress, setExecutable, deletePerm</text>
-    <text x="12" y="203" class="mono-amber">trashEntries / list / restore / emptyTrash</text>
-    <text x="12" y="222" class="label-md">os:launch (+ focus + userActivation):</text>
-    <text x="12" y="237" class="mono-amber">listOpenWithApps / openWithApp / Terminal</text>
+    <text x="12" y="109" class="mono-amber">listPlaces / getDiskSpace / listDir / stat</text>
+    <text x="12" y="124" class="mono-amber">searchDir / listRecents / watchDir / cancel</text>
+    <text x="12" y="142" class="label-md">system_fs:write &amp; system_fs:trash:</text>
+    <text x="12" y="157" class="mono-amber">create, rename, move, copy, zip, chmod, rm</text>
+    <text x="12" y="172" class="mono-amber">trashEntries / list / restore / emptyTrash</text>
+    <text x="12" y="190" class="label-md">system_devices:read|manage &amp; os:launch:</text>
+    <text x="12" y="205" class="mono-amber">listDevices / watchDevices / unwatchDevices</text>
+    <text x="12" y="220" class="mono-amber">mount / unmount / ejectDevice (active)</text>
+    <text x="12" y="236" class="mono-amber">listOpenWithApps / openWithApp / Terminal</text>
   </g>
 
   <!-- Domain 8: Events, Lifecycle & WASM -->
@@ -365,8 +365,8 @@
     <text x="12" y="154" class="mono">core:vault:* / core:index:* / core:resync</text>
     <text x="12" y="169" class="mono">file:read -&gt; core:entity|folder|file:*</text>
     <text x="12" y="184" class="mono">config:read -&gt; core:config:changed</text>
-    <text x="12" y="199" class="mono">system_fs:read -&gt; core:fs:changed</text>
-    <text x="12" y="218" class="label-md">Sandboxed Compute (wasm:execute):</text>
+    <text x="12" y="198" class="mono">system_fs/devices -&gt; core:fs|devices:changed</text>
+    <text x="12" y="216" class="label-md">Sandboxed Compute (wasm:execute):</text>
     <text x="12" y="233" class="mono-amber">transport.invokePluginCommand(cmd, args)</text>
     <text x="12" y="244" class="label-muted">External: in-place "Retry plugin" card</text>
   </g>

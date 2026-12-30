@@ -77,6 +77,44 @@ pub struct SystemAppInfoDto {
     pub name: String,
 }
 
+/// Serializable desktop storage or removable device descriptor returned by `listDevices`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDeviceEntryDto {
+    /// Available space in bytes for the unprivileged current user when mounted.
+    pub available_bytes: Option<u64>,
+    /// Transport bus classification (`"usb"`, `"nvme"`, `"sata"`, `"sd"`, `"network"`, `"virtual"`, or `"unknown"`).
+    pub bus_type: String,
+    /// True when the host supports safely ejecting or powering off this removable drive.
+    pub can_eject: bool,
+    /// True when the host supports mounting this unmounted volume.
+    pub can_mount: bool,
+    /// True when the host supports unmounting this currently mounted non-system volume.
+    pub can_unmount: bool,
+    /// Stable host-generated device identifier passed to `mountDevice`/`unmountDevice`/`ejectDevice`.
+    pub device_id: String,
+    /// Total free space in bytes on the filesystem when mounted.
+    pub free_bytes: Option<u64>,
+    /// Filesystem type string (for example `"ext4"`, `"vfat"`, `"exfat"`, `"ntfs"`).
+    pub fs_type: Option<String>,
+    /// True when the volume is currently mounted at `mount_path`.
+    pub is_mounted: bool,
+    /// True when the mounted volume or block device is read-only.
+    pub is_read_only: bool,
+    /// True when the host classifies this device or media as removable.
+    pub is_removable: bool,
+    /// Human-readable display label suitable for UI presentation.
+    pub label: String,
+    /// Optional hardware vendor and model string when reported by the OS.
+    pub model: Option<String>,
+    /// Canonical mount point directory path when mounted.
+    pub mount_path: Option<String>,
+    /// Total volume capacity in bytes when known.
+    pub total_bytes: Option<u64>,
+    /// Raw filesystem volume label when present.
+    pub volume_label: Option<String>,
+}
+
 /// Serializable directory listing snapshot returned by `listDirectory`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,6 +127,24 @@ pub struct SystemDirListingDto {
     pub path: String,
     /// True when directory entries exceeded `MAX_DIR_ENTRIES` and were truncated.
     pub truncated: bool,
+}
+
+/// Serializable disk capacity and filesystem summary returned by `getDiskSpace`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDiskSpaceDto {
+    /// Available bytes usable by the unprivileged current user.
+    pub available_bytes: u64,
+    /// Total free bytes on the filesystem (including privileged reserved blocks).
+    pub free_bytes: u64,
+    /// Filesystem type identifier when resolvable (for example `"ext4"`, `"ntfs"`).
+    pub fs_type: Option<String>,
+    /// True when the backing mount is read-only.
+    pub is_read_only: bool,
+    /// Validated path queried for disk space.
+    pub path: String,
+    /// Total filesystem capacity in bytes.
+    pub total_bytes: u64,
 }
 
 /// Serializable per-item result returned by batch transfer operations (`moveEntries`, `copyEntries`).
@@ -113,18 +169,30 @@ pub struct SystemFsCapabilitiesDto {
     pub can_chmod: bool,
     /// True when archive compression (`compressEntries`) is supported and permitted.
     pub can_compress: bool,
+    /// True when querying disk space (`getDiskSpace`) is supported and permitted (`system_fs:read`).
+    pub can_disk_space: bool,
+    /// True when ejecting removable drives (`ejectDevice`) is supported and permitted (`system_devices:manage`).
+    pub can_eject: bool,
+    /// True when mounting unmounted volumes (`mountDevice`) is supported and permitted (`system_devices:manage`).
+    pub can_mount_device: bool,
     /// True when launching a desktop terminal (`openTerminal`) is supported and permitted.
     pub can_open_terminal: bool,
     /// True when querying and launching OS apps (`listOpenWithApps`/`openWithApp`) is permitted.
     pub can_open_with: bool,
     /// True when reading host directories and metadata (`system_fs:read`) is supported and permitted.
     pub can_read: bool,
+    /// True when enumerating storage and removable devices (`listDevices`) is permitted (`system_devices:read`).
+    pub can_read_devices: bool,
     /// True when OS recent files (`listRecents`) are supported and permitted.
     pub can_recents: bool,
     /// True when OS Trash operations (`system_fs:trash`) are supported and permitted.
     pub can_trash: bool,
+    /// True when unmounting mounted volumes (`unmountDevice`) is supported and permitted (`system_devices:manage`).
+    pub can_unmount: bool,
     /// True when live directory watching (`watchDirectory`) is supported and permitted.
     pub can_watch: bool,
+    /// True when watching storage device hotplug changes (`watchDevices`) is permitted (`system_devices:read`).
+    pub can_watch_devices: bool,
     /// True when host filesystem writes (`system_fs:write`) are supported and permitted.
     pub can_write: bool,
     /// Native OS path separator (`"/"` on Linux, `"\\"` on Windows).
@@ -245,16 +313,38 @@ pub struct SystemFsTransferOptionsDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemPlaceEntryDto {
+    /// Available bytes usable by the unprivileged current user when resolvable.
+    pub available_bytes: Option<u64>,
+    /// Transport bus classification (`"usb"`, `"nvme"`, `"sata"`, `"sd"`, `"network"`, `"virtual"`, `"unknown"`), when known.
+    pub bus_type: Option<String>,
+    /// True when this place maps to a removable device that can be ejected.
+    pub can_eject: bool,
+    /// True when this place maps to a mounted non-system volume that can be unmounted.
+    pub can_unmount: bool,
+    /// Stable host-generated device identifier matching `listDevices()` when backed by a known device.
+    pub device_id: Option<String>,
+    /// Total free bytes on the backing filesystem when resolvable.
+    pub free_bytes: Option<u64>,
+    /// Filesystem type string (for example `"ext4"`, `"vfat"`, `"exfat"`, `"ntfs"`) when resolvable.
+    pub fs_type: Option<String>,
     /// Shell icon token (`"home"`, `"folder"`, `"documents"`, `"download"`, `"music"`, `"image"`, `"video"`, `"hard-drive"`).
     pub icon: String,
     /// Stable identifier for UI keying and deduplication.
     pub id: String,
+    /// True when the backing mount is read-only.
+    pub is_read_only: bool,
+    /// True when the backing device or media is removable.
+    pub is_removable: bool,
     /// Semantic place kind (`"home"`, `"user_dir"`, `"drive"`, or `"mount"`).
     pub kind: String,
     /// Sentence-case display label.
     pub label: String,
     /// Absolute OS directory path.
     pub path: String,
+    /// Total capacity in bytes of the backing filesystem when resolvable.
+    pub total_bytes: Option<u64>,
+    /// Raw filesystem volume label when available.
+    pub volume_label: Option<String>,
 }
 
 /// Serializable OS Trash / Recycle Bin entry returned by `listTrash`.

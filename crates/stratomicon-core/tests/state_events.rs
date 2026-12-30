@@ -666,7 +666,12 @@ fn with_mutation_source_restores_active_source_after_unwinding_panic() {
         .expect("subscribe panicking callback");
     let seq_before = core.current_event_seq();
     let subscriber_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        core.emit_system_fs_changed("w1".to_owned(), "a.nom".to_owned(), "modified".to_owned());
+        core.emit_system_fs_changed(
+            "w1".to_owned(),
+            "a.nom".to_owned(),
+            "modified".to_owned(),
+            Some("files-host".to_owned()),
+        );
     }));
     assert!(subscriber_panic.is_err(), "expected subscriber panic");
     assert!(core.unsubscribe_events(sub_id));

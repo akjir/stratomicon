@@ -533,14 +533,18 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("systemFs.createFile", { name, parentPath }),
         deletePermanently: (paths, options = null) =>
             sendRpcRequest("systemFs.deletePermanently", { options, paths }),
+        ejectDevice: (deviceId) => sendRpcRequest("systemFs.ejectDevice", { deviceId }),
         emptyTrash: () => sendRpcRequest("systemFs.emptyTrash", {}),
         getCapabilities: () => sendRpcRequest("systemFs.getCapabilities", {}),
+        getDiskSpace: (path) => sendRpcRequest("systemFs.getDiskSpace", { path }),
+        listDevices: () => sendRpcRequest("systemFs.listDevices", {}),
         listDirectory: (path, options = null) =>
             sendRpcRequest("systemFs.listDirectory", { options, path }),
         listOpenWithApps: (path) => sendRpcRequest("systemFs.listOpenWithApps", { path }),
         listPlaces: () => sendRpcRequest("systemFs.listPlaces", {}),
         listRecents: (options = null) => sendRpcRequest("systemFs.listRecents", { options }),
         listTrash: () => sendRpcRequest("systemFs.listTrash", {}),
+        mountDevice: (deviceId) => sendRpcRequest("systemFs.mountDevice", { deviceId }),
         moveEntries: (sourcePaths, targetDir, options = null) =>
             sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir }),
         openTerminal: (directoryPath) =>
@@ -555,7 +559,10 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("systemFs.setExecutable", { executable: Boolean(executable), path }),
         statPath: (path) => sendRpcRequest("systemFs.statPath", { path }),
         trashEntries: (paths) => sendRpcRequest("systemFs.trashEntries", { paths }),
+        unmountDevice: (deviceId) => sendRpcRequest("systemFs.unmountDevice", { deviceId }),
+        unwatchDevices: (watchId) => sendRpcRequest("systemFs.unwatchDevices", { watchId }),
         unwatchDirectory: (watchId) => sendRpcRequest("systemFs.unwatchDirectory", { watchId }),
+        watchDevices: () => sendRpcRequest("systemFs.watchDevices", {}),
         watchDirectory: (path) => sendRpcRequest("systemFs.watchDirectory", { path }),
     };
     const hostEnabledSystemFsMethods = Array.isArray(initPayload.systemFsMethods)
