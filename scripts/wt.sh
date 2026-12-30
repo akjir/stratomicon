@@ -19,7 +19,8 @@ print_usage() {
 Usage: scripts/wt.sh <command> [options]
 
 Commands:
-  create <slug> [--base <ref>]          Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
+  create <slug> [--base <ref>] [--prefix <WT|WTC>]
+                                        Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
   list [--base <ref>] [--porcelain]     List active wt/* worktrees with ahead/behind and dirty status.
   status <slug> [--base <ref>]          Show metadata, commits, and diff stat for wt/<slug>.
   preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
@@ -30,8 +31,8 @@ Commands:
   gc [--dry-run] [--min-age-hours <H>] [--keep <N>] [--quiet]
                                         Prune stale version-bumped Cargo workspace artifacts while preserving third-party caches.
   install-hooks [--force]               Install local pre-push hook blocking wt/* pushes and running full verify before push.
-  title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]
-                                        Sync Antigravity conversation title (WT: / WT: MERGE: / WT: MERGE: RUN: / base).
+  title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--fallback <text>]
+                                        Sync Antigravity conversation title (WT(C): / WT(C): MERGE: / WT(C): MERGE: RUN: / base).
 
 Environment:
   STRATOMICON_WT_DIR                    Override sibling worktree root (default: <parent>/<repo>-wt).
@@ -111,11 +112,23 @@ read_branch_conversation_ids() {
     done < <(git -C "$PRIMARY_ROOT" config --get-all "branch.${branch}.antigravityConversationId" 2>/dev/null || true)
 }
 
+validate_title_prefix() {
+    case "$1" in
+        WT|WTC)
+            printf '%s\n' "$1"
+            ;;
+        *)
+            die "Unknown title prefix '$1'. Expected WT or WTC."
+            ;;
+    esac
+}
+
 sync_conversation_title() {
     local mode="$1"
     local fallback="$2"
     local quiet="$3"
-    shift 3
+    local prefix="$4"
+    shift 4
     case "${STRATOMICON_WT_DISABLE_TITLE:-}" in
         1|true|TRUE|yes|YES|on|ON)
             return 0
@@ -128,6 +141,9 @@ sync_conversation_title() {
     local script_path
     script_path="$(to_native_path "$WT_TITLE_SCRIPT")"
     local args=("$script_path" "$mode")
+    if [[ -n "$prefix" ]]; then
+        args+=(--prefix "$prefix")
+    fi
     if [[ -n "$fallback" ]]; then
         args+=(--fallback "$fallback")
     fi
@@ -325,17 +341,23 @@ require_base_commit() {
 
 cmd_create() {
     if (($# < 1)); then
-        die "Missing <slug>. Usage: scripts/wt.sh create <slug> [--base <ref>]"
+        die "Missing <slug>. Usage: scripts/wt.sh create <slug> [--base <ref>] [--prefix <WT|WTC>]"
     fi
     local raw_slug="$1"
     shift
     local base_ref="$DEFAULT_BASE_REF"
+    local prefix=""
     while (($# > 0)); do
         case "$1" in
             --base)
                 shift
                 (($# > 0)) || die "Missing value for --base."
                 base_ref="$1"
+                ;;
+            --prefix)
+                shift
+                (($# > 0)) || die "Missing value for --prefix."
+                prefix="$(validate_title_prefix "$1")"
                 ;;
             *)
                 die "Unknown option for create: $1"
@@ -383,7 +405,7 @@ cmd_create() {
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
     record_branch_conversation_id "$branch"
     ensure_managed_pre_push_hook "true"
-    sync_conversation_title "active" "$(humanize_slug "$slug")" "true"
+    sync_conversation_title "active" "$(humanize_slug "$slug")" "true" "$prefix"
 
     cat <<EOF
 slug=${slug}
@@ -790,7 +812,7 @@ cmd_cleanup() {
 
     git -C "$PRIMARY_ROOT" worktree prune
     git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
-    sync_conversation_title "clear" "" "true" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
     run_auto_cargo_gc_after_cleanup
     echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
 }
@@ -1030,13 +1052,13 @@ cmd_discard() {
     if [[ "$has_branch" == "true" ]]; then
         git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
     fi
-    sync_conversation_title "clear" "" "true" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
     echo "Discarded local worktree and branch '$branch'."
 }
 
 cmd_title() {
     if (($# < 1)); then
-        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--slug <slug>] [--fallback <text>]"
+        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--fallback <text>]"
     fi
     local mode="$1"
     shift
@@ -1050,8 +1072,14 @@ cmd_title() {
 
     local raw_slug=""
     local fallback=""
+    local prefix=""
     while (($# > 0)); do
         case "$1" in
+            --prefix)
+                shift
+                (($# > 0)) || die "Missing value for --prefix."
+                prefix="$(validate_title_prefix "$1")"
+                ;;
             --slug)
                 shift
                 (($# > 0)) || die "Missing value for --slug."
@@ -1089,7 +1117,7 @@ cmd_title() {
         fi
     fi
 
-    sync_conversation_title "$mode" "$fallback" "false" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "$mode" "$fallback" "false" "$prefix" ${recorded_ids[@]+"${recorded_ids[@]}"}
 }
 
 main() {

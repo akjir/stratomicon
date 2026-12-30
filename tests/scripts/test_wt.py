@@ -713,6 +713,160 @@ class WorktreeScriptTests(unittest.TestCase):
         self.assertEqual(self.run_wt("create", "offline-wt", env=dead_env).returncode, 0)
         self.assertEqual(self.run_wt("discard", "offline-wt", env=dead_env).returncode, 0)
 
+    def test_title_command_wtc_prefix_transitions_escalation_and_validation(self) -> None:
+        """title --prefix WTC handles full lifecycle, escalation, UTF-8, fallback stripping, and validation."""
+        server = MockConversationServer(
+            {
+                "conv-campaign": "Kampagne A",
+                "conv-escalate": "WT: Escalated task",
+                "conv-empty": "",
+                "conv-utf8": "Umlaut-Änderung für Prüfung",
+                "conv-unprefixed-word": "WTC migration plan",
+                "conv-mixed": "WTC : MERGE : RUN : WT: Aufgabe C",
+                "conv-prefix-only": "WTC: MERGE: RUN:   ",
+            }
+        )
+        self.addCleanup(server.close)
+
+        # Explicit --prefix WTC sets WTC: and subsequent implicit transitions preserve WTC:.
+        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
+
+        updates_before = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+        self.run_wt("title", "active", env=server.env_for("conv-campaign"))
+        updates_after = sum(
+            1 for path, _ in server.requests if path.endswith("/UpdateConversation")
+        )
+        self.assertEqual(updates_before, updates_after)
+
+        self.run_wt("title", "ready", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Kampagne A")
+        self.run_wt("title", "merging", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
+        self.run_wt("title", "active", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: Kampagne A")
+
+        self.run_wt("title", "merging", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Kampagne A")
+        self.run_wt("title", "clear", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "Kampagne A")
+
+        # Escalation from WT: to WTC: and explicit switch back to WT:.
+        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-escalate"))
+        self.assertEqual(server.titles["conv-escalate"], "WTC: Escalated task")
+        self.run_wt("title", "active", "--prefix", "WT", env=server.env_for("conv-escalate"))
+        self.assertEqual(server.titles["conv-escalate"], "WT: Escalated task")
+
+        # Empty title uses --fallback while stripping any accidental WTC: MERGE: prefix.
+        self.run_wt(
+            "title",
+            "active",
+            "--prefix",
+            "WTC",
+            "--fallback",
+            "WTC: MERGE: Neue Kampagne",
+            env=server.env_for("conv-empty"),
+        )
+        self.assertEqual(server.titles["conv-empty"], "WTC: Neue Kampagne")
+
+        # UTF-8 titles round-trip losslessly with WTC:.
+        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "WTC: Umlaut-Änderung für Prüfung")
+        self.run_wt("title", "ready", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "WTC: MERGE: Umlaut-Änderung für Prüfung")
+        self.run_wt("title", "clear", "--prefix", "WTC", env=server.env_for("conv-utf8"))
+        self.assertEqual(server.titles["conv-utf8"], "Umlaut-Änderung für Prüfung")
+
+        # Titles merely starting with word "WTC" without colon are untouched on clear.
+        self.run_wt("title", "clear", env=server.env_for("conv-unprefixed-word"))
+        self.assertEqual(server.titles["conv-unprefixed-word"], "WTC migration plan")
+
+        # Mixed irregular prefixes strip cleanly and prefix-only titles are never blanked.
+        self.run_wt("title", "clear", env=server.env_for("conv-mixed"))
+        self.assertEqual(server.titles["conv-mixed"], "Aufgabe C")
+        self.run_wt("title", "clear", env=server.env_for("conv-prefix-only"))
+        self.assertEqual(server.titles["conv-prefix-only"], "WTC: MERGE: RUN:   ")
+
+        # Invalid --prefix values fail closed on both title and create.
+        for bad_prefix in ("FOO", "wtc", "WTC:", "WTCC"):
+            bad_title = self.run_wt("title", "active", "--prefix", bad_prefix, check=False)
+            self.assertNotEqual(bad_title.returncode, 0, f"Expected title rejection for {bad_prefix!r}")
+            bad_create = self.run_wt("create", "bad-prefix-wt", "--prefix", bad_prefix, check=False)
+            self.assertNotEqual(bad_create.returncode, 0, f"Expected create rejection for {bad_prefix!r}")
+
+    def test_campaign_wtc_lifecycle_preservation_and_cross_conversation_merge(self) -> None:
+        """WTC: survives create/ready/merging/rollback across same and separate merge conversations."""
+        server = MockConversationServer(
+            {
+                "conv-campaign": "Big Campaign",
+                "conv-merge": "Merge runner",
+                "conv-wt-task": "WT: Standalone task",
+            }
+        )
+        self.addCleanup(server.close)
+
+        # Setting WTC: before create keeps WTC: even when create omits --prefix.
+        self.run_wt("title", "active", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+        created = parse_kv(
+            self.run_wt("create", "pkg-1", env=server.env_for("conv-campaign")).stdout
+        )
+        wt_path = pathlib.Path(created["worktree"])
+        self.assertEqual(server.titles["conv-campaign"], "WTC: Big Campaign")
+
+        (wt_path / "pkg1.txt").write_text("pkg1\n", encoding="utf-8", newline="\n")
+        run_cmd(["git", "add", "-A"], cwd=wt_path)
+        run_cmd(["git", "commit", "-m", "Implement pkg 1"], cwd=wt_path)
+
+        # Ready preserves WTC:.
+        self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
+
+        # Separate /wt-merge conversation gets WT: MERGE: RUN: while originating /wt-campaign stays WTC: MERGE: RUN:.
+        self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: RUN: Merge runner")
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: RUN: Big Campaign")
+
+        # Rollback + ready restores each conversation with its own root prefix.
+        self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
+        self.run_wt("rollback-main", env=server.env_for("conv-merge"))
+        self.run_wt("title", "ready", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-merge"], "WT: MERGE: Merge runner")
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
+
+        # Final merge + cleanup restores both conversations to plain base titles.
+        self.run_wt("title", "merging", "--slug", "pkg-1", env=server.env_for("conv-merge"))
+        self.run_wt("merge-squash", "pkg-1", env=server.env_for("conv-merge"))
+        run_cmd(["git", "commit", "-m", "Land pkg 1"], cwd=self.repo_dir)
+        self.run_wt("cleanup", "pkg-1", env=server.env_for("conv-merge"))
+        self.assertEqual(server.titles["conv-campaign"], "Big Campaign")
+        self.assertEqual(server.titles["conv-merge"], "Merge runner")
+
+        # create --prefix WTC sets WTC: directly from an unprefixed title, and discard clears it.
+        self.run_wt("create", "pkg-2", "--prefix", "WTC", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "WTC: Big Campaign")
+        self.run_wt("discard", "pkg-2", env=server.env_for("conv-campaign"))
+        self.assertEqual(server.titles["conv-campaign"], "Big Campaign")
+
+        # Caller passing --prefix WTC never overwrites an extra WT: conversation's root prefix.
+        self.run_wt("create", "wt-owned", env=server.env_for("conv-wt-task"))
+        self.assertEqual(server.titles["conv-wt-task"], "WT: Standalone task")
+        self.run_wt(
+            "title",
+            "ready",
+            "--prefix",
+            "WTC",
+            "--slug",
+            "wt-owned",
+            env=server.env_for("conv-campaign"),
+        )
+        self.assertEqual(server.titles["conv-campaign"], "WTC: MERGE: Big Campaign")
+        self.assertEqual(server.titles["conv-wt-task"], "WT: MERGE: Standalone task")
+        self.run_wt("discard", "wt-owned", env=server.env_for("conv-wt-task"))
+        self.assertEqual(server.titles["conv-wt-task"], "Standalone task")
+
     def test_install_hooks_blocks_wt_push_and_gc_prunes_stale_target_entries(self) -> None:
         """install-hooks installs pre-push rejecting wt/* pushes, and gc prunes stale Cargo dirs."""
         installed = self.run_wt("install-hooks")

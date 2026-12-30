@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Stefan Stark
 
-"""Best-effort Antigravity conversation title sync for /wt-task and /wt-merge."""
+"""Best-effort Antigravity conversation title sync for /wt-task, /wt-campaign, and /wt-merge."""
 
 from __future__ import annotations
 
@@ -16,13 +16,15 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 
-WT_PREFIX_RE = re.compile(r"^\s*WT\s*:\s*(?:MERGE\s*:\s*(?:RUN\s*:\s*)?)?")
+WT_PREFIX_RE = re.compile(r"^\s*(WTC?)\s*:\s*(?:MERGE\s*:\s*(?:RUN\s*:\s*)?)?")
 VALID_ADDRESS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
-MODE_PREFIXES = {
-    "active": "WT: ",
-    "ready": "WT: MERGE: ",
-    "merging": "WT: MERGE: RUN: ",
+VALID_PREFIXES = ("WT", "WTC")
+DEFAULT_PREFIX = "WT"
+MODE_SUFFIXES = {
+    "active": "",
+    "ready": "MERGE: ",
+    "merging": "MERGE: RUN: ",
 }
 
 
@@ -31,17 +33,31 @@ def normalize_whitespace(raw_text: str) -> str:
     return " ".join(raw_text.split())
 
 
-def strip_wt_prefixes(title: str) -> tuple[str, bool]:
-    """Strips repeated leading WT:, WT: MERGE:, and WT: MERGE: RUN: prefixes from a title."""
+def strip_wt_prefixes(title: str) -> tuple[str, str | None]:
+    """Strips repeated leading WT(C):, WT(C): MERGE:, and WT(C): MERGE: RUN: prefixes."""
     current = title
-    had_prefix = False
+    detected_prefix: str | None = None
     while True:
         match = WT_PREFIX_RE.match(current)
         if not match:
             break
-        had_prefix = True
+        if detected_prefix is None:
+            detected_prefix = match.group(1)
         current = current[match.end() :]
-    return normalize_whitespace(current), had_prefix
+    return normalize_whitespace(current), detected_prefix
+
+
+def resolve_root_prefix(
+    explicit_prefix: str | None,
+    detected_prefix: str | None,
+    require_existing_prefix: bool,
+) -> str:
+    """Resolves the root prefix (WT or WTC) while preserving cross-conversation isolation."""
+    if require_existing_prefix:
+        return detected_prefix or DEFAULT_PREFIX
+    if explicit_prefix is not None:
+        return explicit_prefix
+    return detected_prefix or DEFAULT_PREFIX
 
 
 def compute_target_title(
@@ -49,26 +65,31 @@ def compute_target_title(
     current_title: str,
     fallback: str,
     require_existing_prefix: bool = False,
+    prefix: str | None = None,
 ) -> str | None:
     """Computes the desired title for mode, or None when no update is needed."""
+    if prefix is not None and prefix not in VALID_PREFIXES:
+        raise ValueError(f"Unsupported title prefix: {prefix}")
+
     normalized_current = normalize_whitespace(current_title)
-    base_title, had_prefix = strip_wt_prefixes(normalized_current)
+    base_title, detected_prefix = strip_wt_prefixes(normalized_current)
     fallback_base, _ = strip_wt_prefixes(fallback)
 
     if mode == "clear":
-        if not had_prefix or not base_title:
+        if detected_prefix is None or not base_title:
             return None
         return base_title if base_title != normalized_current else None
 
-    if require_existing_prefix and not had_prefix:
+    if require_existing_prefix and detected_prefix is None:
         return None
 
     effective_base = base_title or fallback_base
     if not effective_base:
         return None
 
-    prefix = MODE_PREFIXES[mode]
-    desired = f"{prefix}{effective_base}"
+    root_prefix = resolve_root_prefix(prefix, detected_prefix, require_existing_prefix)
+    suffix = MODE_SUFFIXES[mode]
+    desired = f"{root_prefix}: {suffix}{effective_base}"
     return desired if desired != normalized_current else None
 
 
@@ -119,6 +140,7 @@ def sync_single_conversation(
     fallback: str,
     require_existing_prefix: bool,
     timeout_seconds: float,
+    prefix: str | None = None,
 ) -> tuple[str, str]:
     """Reads and updates one conversation title if a state transition is needed."""
     conversation = post_conversation_rpc(
@@ -135,6 +157,7 @@ def sync_single_conversation(
         current_title=current_title,
         fallback=fallback,
         require_existing_prefix=require_existing_prefix,
+        prefix=prefix,
     )
     if desired_title is None:
         return "unchanged", current_title
@@ -155,9 +178,10 @@ def sync_single_conversation(
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Sync Antigravity conversation title for /wt-task and /wt-merge."
+        description="Sync Antigravity conversation title for /wt-task, /wt-campaign, and /wt-merge."
     )
     parser.add_argument("mode", choices=("active", "ready", "merging", "clear"))
+    parser.add_argument("--prefix", choices=VALID_PREFIXES, default=None)
     parser.add_argument("--fallback", default="")
     parser.add_argument("--extra-conversation-id", action="append", default=[])
     parser.add_argument("--timeout", type=float, default=3.0)
@@ -206,6 +230,7 @@ def main(argv: list[str]) -> int:
                 fallback=args.fallback if not require_prefix else "",
                 require_existing_prefix=require_prefix,
                 timeout_seconds=args.timeout,
+                prefix=args.prefix,
             )
             if not args.quiet:
                 print(f"conversation_id={conversation_id}")
