@@ -21,12 +21,15 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 /**
  * @typedef {{
  *   container: HTMLElement,
- *   disposers: Array<() => void>,
  *   explicitSiblingPaths: Array<string> | null,
  *   fileName: string,
- *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   isTileHidden: boolean,
  *   relativePath: string | null,
+ *   scope: {
+ *     add: (disposer: (() => void) | null | undefined) => () => void,
+ *     dispose: () => void,
+ *     signal: AbortSignal | null,
+ *   },
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
  *   systemNavigationGeneration: number,
@@ -256,6 +259,7 @@ export function createImageViewerWorkspaceController(options) {
             container: host,
             documentObject,
             file: initialFile,
+            files: context.files ?? null,
             globalObject,
             isInteractionBlocked: () =>
                 Boolean(shell.isModalOpen?.() || shell.isContextMenuOpen?.()),
@@ -272,6 +276,7 @@ export function createImageViewerWorkspaceController(options) {
             onNavigateSystemSibling: (offset) => navigateSystemSibling(pane, offset),
             preferences: getPreferences(),
             siblings: initialSiblings,
+            signal: pane.scope.signal,
             transport,
         });
     };
@@ -353,6 +358,7 @@ export function createImageViewerWorkspaceController(options) {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
         }
+        clearEventRefreshTimer();
         if (refreshOptions?.bustCache) {
             pendingForceReload = true;
         }
@@ -401,24 +407,11 @@ export function createImageViewerWorkspaceController(options) {
         }, EVENT_REFRESH_DEBOUNCE_MS);
     };
 
-    const clearPaneHiddenTrimTimer = (pane) => {
-        if (pane.hiddenTileTrimTimerId !== null) {
-            clearTimeout(pane.hiddenTileTrimTimerId);
-            pane.hiddenTileTrimTimerId = null;
-        }
-    };
-
     const cleanupPane = (pane) => {
         pane.systemNavigationGeneration += 1;
-        clearPaneHiddenTrimTimer(pane);
         disposeViewport(pane);
         revokePaneSystemFile(pane);
-        for (const dispose of pane.disposers) {
-            if (typeof dispose === "function") {
-                dispose();
-            }
-        }
-        pane.disposers.length = 0;
+        pane.scope.dispose();
     };
 
     const mount = (windowContext) => {
@@ -476,12 +469,11 @@ export function createImageViewerWorkspaceController(options) {
         /** @type {ViewerWindowRuntime} */
         const pane = {
             container,
-            disposers: [],
             explicitSiblingPaths,
             fileName: seededFileName,
-            hiddenTileTrimTimerId: null,
             isTileHidden: false,
             relativePath: seededPath,
+            scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
             systemNavigationGeneration: 0,
@@ -492,31 +484,30 @@ export function createImageViewerWorkspaceController(options) {
         openWindows.set(windowId, pane);
 
         if (typeof windowShell.onCaptureCloseState === "function") {
-            pane.disposers.push(
-                windowShell.onCaptureCloseState(() => serializePaneState(pane))
-            );
+            pane.scope.add(windowShell.onCaptureCloseState(() => serializePaneState(pane)));
         }
 
-        const onTileVisibility = (event) => {
-            const visible = Boolean(
-                /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
-            );
-            pane.isTileHidden = !visible;
-            clearPaneHiddenTrimTimer(pane);
-            if (!visible) {
-                pane.hiddenTileTrimTimerId = setTimeout(() => {
-                    pane.hiddenTileTrimTimerId = null;
+        pane.scope.add(
+            attachTileVisibilityObserver(context.ui, container, {
+                onRestore: () => {
+                    if (!disposed && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.restoreIfTrimmed();
+                    }
+                },
+                onTrim: () => {
                     if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
                         pane.viewportController?.trimMemory();
                     }
-                }, hiddenTileTrimDelayMs);
-            } else {
-                pane.viewportController?.restoreIfTrimmed();
-            }
-        };
-        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
-        pane.disposers.push(() =>
-            container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
+                },
+                onVisibilityChange: (visible, wasTrimmedByObserver) => {
+                    pane.isTileHidden = !visible;
+                    if (visible && !wasTrimmedByObserver && !disposed && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.restoreIfTrimmed();
+                    }
+                },
+                signal: pane.scope.signal,
+                trimDelayMs: hiddenTileTrimDelayMs,
+            })
         );
 
         syncWindowView(pane);
@@ -768,6 +759,64 @@ export function createImageViewerWorkspaceController(options) {
 }
 
 /**
+ * Observes `stratomicon:tile-visibility` using `ui.dom.observeTileVisibility` when available,
+ * falling back to a minimal local timer listener for bare unit-test mocks.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {HTMLElement} container Tile window container.
+ * @param {{
+ *   onRestore: () => void,
+ *   onTrim: () => void,
+ *   onVisibilityChange: (visible: boolean, wasTrimmedByObserver: boolean) => void,
+ *   signal?: AbortSignal | null,
+ *   trimDelayMs: number,
+ * }} options Observer callbacks and trim delay.
+ * @returns {() => void}
+ */
+function attachTileVisibilityObserver(ui, container, options) {
+    if (typeof ui?.dom?.observeTileVisibility === "function") {
+        /** @type {UiTileVisibilityHandle | null} */
+        let handle = null;
+        handle = ui.dom.observeTileVisibility(container, {
+            onRestore: options.onRestore,
+            onTrim: options.onTrim,
+            onVisibilityChange: (visible) => {
+                options.onVisibilityChange(visible, Boolean(handle?.isTrimmed()));
+            },
+            signal: options.signal ?? null,
+            trimDelayMs: options.trimDelayMs,
+        });
+        return () => handle?.dispose();
+    }
+
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let trimTimerId = null;
+    const clearTrimTimer = () => {
+        if (trimTimerId !== null) {
+            clearTimeout(trimTimerId);
+            trimTimerId = null;
+        }
+    };
+    const handleTileVisibility = (event) => {
+        const visible = Boolean(
+            /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
+        );
+        clearTrimTimer();
+        options.onVisibilityChange(visible, false);
+        if (!visible) {
+            trimTimerId = setTimeout(() => {
+                trimTimerId = null;
+                options.onTrim();
+            }, options.trimDelayMs);
+        }
+    };
+    container.addEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    return () => {
+        clearTrimTimer();
+        container.removeEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    };
+}
+
+/**
  * Builds a minimal `VaultFileEntry` placeholder before the full vault file list arrives.
  * @param {string} relativePath Vault-relative image path.
  * @returns {VaultFileEntry}
@@ -780,6 +829,34 @@ function buildFallbackEntry(relativePath) {
         isNom: false,
         relativePath,
         sizeBytes: 0,
+    };
+}
+
+/**
+ * Creates a pane-scoped disposer registry backed by `ui.dom.createDisposableScope` when available.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {AbortSignal | null} parentSignal Optional parent abort signal.
+ */
+function createPaneScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal);
+    }
+    /** @type {Array<() => void>} */
+    const disposers = [];
+    return {
+        add(disposer) {
+            if (typeof disposer === "function") {
+                disposers.push(disposer);
+            }
+            return () => {};
+        },
+        dispose() {
+            for (const runDisposer of [...disposers].reverse()) {
+                runDisposer();
+            }
+            disposers.length = 0;
+        },
+        signal: parentSignal,
     };
 }
 

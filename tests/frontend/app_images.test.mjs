@@ -18,6 +18,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createPluginConfigWatcher } from "../../frontend/shared/plugin_config_watch.js";
+import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
+import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_SETTINGS_SECTION_ID,
@@ -1753,4 +1757,206 @@ test("app-images revokes rejected/aborted system grants, busts cache on sync/ind
 
     viewport.dispose();
     assert.equal(disconnected, true, "dispose must disconnect stage ResizeObserver");
+});
+
+test("app-images dogfoods observeTileVisibility, createDisposableScope, config.watch, shell.watchVault, and files.createMediaUrlPool", async (t) => {
+    const harness = createFakeImagesShellHarness([
+        makeImageEntry("assets/dogfood.png", 4096, 1000),
+    ]);
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    harness.context.globalObject.URL = {
+        createObjectURL(blob) {
+            const url = `blob:dogfood-img-${createdBlobs.length + 1}`;
+            createdBlobs.push({ blob, url });
+            return url;
+        },
+        revokeObjectURL(url) {
+            revokedBlobs.push(url);
+        },
+    };
+
+    let scopeCreateCalls = 0;
+    let visibilityObserveCalls = 0;
+    let configWatchCalls = 0;
+    let vaultWatchCalls = 0;
+    let mediaPoolCreateCalls = 0;
+
+    harness.context.ui = Object.freeze({
+        ...STRATOMICON_UI,
+        dom: Object.freeze({
+            ...STRATOMICON_UI.dom,
+            createDisposableScope(parentSignal) {
+                scopeCreateCalls += 1;
+                return STRATOMICON_UI.dom.createDisposableScope(parentSignal);
+            },
+            observeTileVisibility(target, options) {
+                visibilityObserveCalls += 1;
+                return STRATOMICON_UI.dom.observeTileVisibility(target, options);
+            },
+        }),
+    });
+    harness.context.config.watch = (scopeOrCallback, callbackOrOptions, maybeOptions) => {
+        configWatchCalls += 1;
+        return createPluginConfigWatcher({
+            callbackOrOptions,
+            getConfig: () => harness.context.config.get(),
+            getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
+            lifecycleSignal: harness.context.signal,
+            makeError: (_code, message) => new Error(message),
+            maybeOptions,
+            onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
+            plugin: { id: "app-images", origin: "core", permissions: ["config:read"] },
+            scopeOrCallback,
+        });
+    };
+    harness.context.shell.watchVault = (optionsOrCallback, maybeCallback) => {
+        vaultWatchCalls += 1;
+        return createPluginVaultWatcher({
+            getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
+            lifecycleSignal: harness.context.signal,
+            maybeCallback,
+            onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
+            optionsOrCallback,
+        });
+    };
+    harness.context.files = {
+        createMediaUrlPool(poolOptions) {
+            mediaPoolCreateCalls += 1;
+            return createPluginMediaUrlPool({
+                globalObject: harness.context.globalObject,
+                lifecycleSignal: harness.context.signal,
+                poolOptions,
+                readVaultFileBase64: (path) => harness.context.transport.readVaultFileBase64(path),
+                resolveVaultFileUrl: (path) => harness.context.transport.resolveVaultFileUrl(path),
+            });
+        },
+    };
+
+    const activation = await activateAppImages(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.equal(configWatchCalls, 1, "activate must subscribe via context.config.watch");
+    assert.equal(vaultWatchCalls, 1, "activate must subscribe via context.shell.watchVault");
+    assert.ok(scopeCreateCalls >= 1, "activate must allocate a disposable scope via context.ui.dom");
+
+    // Settings mount also uses context.ui.dom.createDisposableScope and syncs reactively via config.watch.
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountPane = harness.getRegisteredWindowType().mount({
+        container: paneContainer,
+        launchParams: { relativePath: "assets/dogfood.png" },
+        restoredState: null,
+        windowId: "win-img-dogfood",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    assert.equal(visibilityObserveCalls, 1, "viewer pane must register observeTileVisibility");
+    assert.equal(mediaPoolCreateCalls, 1, "viewer loader must create a managed media URL pool");
+
+    // External config change propagates via context.config.watch to both viewport and Settings UI.
+    harness.configStore.default_backdrop = "dark";
+    harness.emitShellEvent("core:config:changed", {
+        event: {
+            keys: ["default_backdrop"],
+            scope: { kind: "plugin", name: "app-images" },
+            type: "config_changed",
+        },
+        seq: 1,
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        paneContainer.querySelector(".image-viewer-stage")?.dataset?.backdrop,
+        "dark",
+        "config.watch must propagate backdrop preference to open viewer"
+    );
+    assert.equal(
+        settingsContainer.querySelector("#settings-images-default-backdrop")?.value,
+        "dark",
+        "config.watch must sync open Settings -> Images control"
+    );
+
+    // watchVault handles move + sync cache bust while filtering out non-image changes.
+    harness.vaultFiles[0] = makeImageEntry("assets/dogfood-moved.png", 4096, 2000);
+    harness.emitShellEvent("core:file:moved", {
+        event: {
+            newRelativePath: "assets/dogfood-moved.png",
+            oldRelativePath: "assets/dogfood.png",
+            type: "vault_file_moved",
+        },
+        seq: 2,
+        vaultEpoch: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(winShell.meta.title, "dogfood-moved.png");
+
+    const img = paneContainer.querySelector("img.image-viewer-img");
+    assert.ok(img !== null);
+    const srcBeforeSync = img.src;
+    harness.emitShellEvent("core:sync:completed", {
+        event: { type: "sync_completed" },
+        seq: 3,
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.ok(
+        img.src.includes("?v=") && img.src !== srcBeforeSync,
+        "watchVault full batch must cache-bust active viewer image"
+    );
+
+    // Direct URL failure delegates Blob fallback and trimPluginMemory revocation to createMediaUrlPool.
+    img.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(img.src, "blob:dogfood-img-1");
+    trimPluginMemory();
+    assert.deepEqual(revokedBlobs, ["blob:dogfood-img-1"]);
+    assert.equal(img.getAttribute("src"), null);
+
+    // observeTileVisibility trims hidden tile after custom grace delay and restores on visible.
+    const workspace = createImageViewerWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({
+            defaultBackdrop: "theme",
+            defaultFitMode: "fit",
+            pixelatedRendering: false,
+        }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+    const hiddenContainer = harness.doc.createElement("div");
+    const unmountHidden = workspace.mount({
+        container: hiddenContainer,
+        launchParams: { relativePath: "assets/dogfood-moved.png" },
+        restoredState: null,
+        windowId: "win-img-dogfood-vis",
+        windowShell: harness.createWindowShell().api,
+    });
+    t.after(() => unmountHidden());
+    await flushMicrotasks();
+
+    const hiddenImg = hiddenContainer.querySelector("img.image-viewer-img");
+    assert.ok(hiddenImg !== null);
+    hiddenContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(hiddenImg.getAttribute("src"), null, "observeTileVisibility must trim hidden tile");
+
+    hiddenContainer.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        hiddenImg.src,
+        "stratomicon-plugin://localhost/vault/assets/dogfood-moved.png",
+        "observeTileVisibility must restore visible tile"
+    );
 });

@@ -29,6 +29,7 @@ const FIT_MODE_OPTIONS = Object.freeze([
  *   documentObject: Document,
  *   getPreferences: () => import("./image_model.js").ImagePreferences,
  *   onUpdatePreference: (key: string, value: string | boolean, message: string) => Promise<void>,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
@@ -51,8 +52,7 @@ export function createImagesSettingsController(options) {
     };
 
     const mount = (container) => {
-        /** @type {Array<() => void>} */
-        const disposers = [];
+        const scope = createSettingsScope(options.ui);
         const documentObject = options.documentObject;
         const root = documentObject.createElement("div");
         root.className = "app-images-settings-root";
@@ -85,22 +85,27 @@ export function createImagesSettingsController(options) {
             pixelatedCheckbox: pixelatedRow.checkbox,
         };
         activeElements = mountedElements;
+        scope.add(() => {
+            if (activeElements === mountedElements) {
+                activeElements = null;
+            }
+        });
 
-        registerListener(disposers, mountedElements.fitSelect, "change", () => {
+        scope.on(mountedElements.fitSelect, "change", () => {
             void options.onUpdatePreference(
                 "default_fit_mode",
                 mountedElements.fitSelect.value,
                 "Updated default image zoom mode."
             );
         });
-        registerListener(disposers, mountedElements.backdropSelect, "change", () => {
+        scope.on(mountedElements.backdropSelect, "change", () => {
             void options.onUpdatePreference(
                 "default_backdrop",
                 mountedElements.backdropSelect.value,
                 "Updated default image backdrop."
             );
         });
-        registerListener(disposers, mountedElements.pixelatedCheckbox, "change", () => {
+        scope.on(mountedElements.pixelatedCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "pixelated_rendering",
                 Boolean(mountedElements.pixelatedCheckbox.checked),
@@ -109,15 +114,7 @@ export function createImagesSettingsController(options) {
         });
 
         syncTarget(mountedElements);
-        return () => {
-            if (activeElements === mountedElements) {
-                activeElements = null;
-            }
-            for (const dispose of disposers) {
-                dispose();
-            }
-            disposers.length = 0;
-        };
+        return scope.dispose;
     };
 
     return { mount, sync };
@@ -197,13 +194,33 @@ function buildSettingsRowShell(documentObject, title, description) {
 }
 
 /**
- * Attaches a DOM event listener and records its disposer.
- * @param {Array<() => void>} disposers Disposer list.
- * @param {EventTarget} target Event target.
- * @param {string} eventType Event name.
- * @param {(event: Event) => void} listener Event callback.
+ * Creates a disposable mount scope backed by `ui.dom.createDisposableScope` when provided,
+ * falling back to a minimal local scope for standalone unit-test harnesses.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
  */
-function registerListener(disposers, target, eventType, listener) {
-    target.addEventListener(eventType, listener);
-    disposers.push(() => target.removeEventListener(eventType, listener));
+function createSettingsScope(ui) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope();
+    }
+    /** @type {Array<() => void>} */
+    const disposers = [];
+    const add = (disposer) => {
+        if (typeof disposer === "function") {
+            disposers.push(disposer);
+        }
+        return () => {};
+    };
+    return {
+        add,
+        dispose() {
+            for (const runDisposer of [...disposers].reverse()) {
+                runDisposer();
+            }
+            disposers.length = 0;
+        },
+        on(target, eventType, listener) {
+            target?.addEventListener?.(eventType, listener);
+            return add(() => target?.removeEventListener?.(eventType, listener));
+        },
+    };
 }

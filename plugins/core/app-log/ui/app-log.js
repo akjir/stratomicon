@@ -66,6 +66,7 @@ export async function activate(context) {
         globalObject,
         isRevealSupported: () => runtime.isRevealSupported(),
         onClearLogs: () => runtime.handleClearLogs(),
+        onHiddenTileTrim: () => runtime.handleViewerHiddenTrim(),
         onInsertMarker: (label) => runtime.handleInsertMarker(label),
         onMounted: () => runtime.handleViewerMounted(),
         onRebuildIndex: () => runtime.handleRebuildIndex(),
@@ -86,8 +87,10 @@ export async function activate(context) {
                 level,
                 "Updated diagnostic log capture level in config.nom."
             ),
-        onVisibilityChanged: (visible) => runtime.handleViewerVisibilityChanged(visible),
+        onVisibilityChanged: (visible, visibilityOptions) =>
+            runtime.handleViewerVisibilityChanged(visible, visibilityOptions),
         shell,
+        ui: context.ui ?? null,
     });
 
     const slotRegistration = registerAppLogSlots({

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountApp } from "../../frontend/app.js";
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import * as appLogPlugin from "../../plugins/core/app-log/ui/app-log.js";
 import {
     matchesLogLine,
@@ -2716,4 +2717,118 @@ test("app-log handles escaped quotes in search queries, defers export Blob URL r
     } finally {
         handle.dispose();
     }
+});
+
+test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile trim and context.config.watch for logging updates", async (t) => {
+    let getLogsCalls = 0;
+    const watchScopes = [];
+    const watchCallbacks = new Map();
+    let watchDisposals = 0;
+
+    const harness = createDirectPluginTestHarness({
+        configGet: async (scope) =>
+            scope?.kind === "plugin"
+                ? { confirm_clear: false, timestamp_mode: "utc", wrap_lines: false }
+                : { enabled: true, include_plugins: true, level: "info" },
+        pluginGetLogs: async () => {
+            getLogsCalls += 1;
+            return {
+                activeFileName: "stratomicon.log",
+                activeFilePath: null,
+                bufferBytes: 512,
+                crashCount: 0,
+                enabled: true,
+                errorCount: 0,
+                headerSummary: "Logs ready",
+                includePlugins: true,
+                latestSeq: 1,
+                lines: [
+                    {
+                        event: "core.ready",
+                        fields: {},
+                        isHeader: false,
+                        level: "info",
+                        message: "ready",
+                        seq: 1,
+                        sourceLabel: "CORE",
+                        text: "2026-12-30T10:00:00.000Z [INFO] [CORE] core.ready ready",
+                        timestampUtc: "2026-12-30T10:00:00.000Z",
+                    },
+                ],
+                pluginSources: [],
+                revision: getLogsCalls,
+                totalEntries: 1,
+                warningCount: 0,
+            };
+        },
+    });
+    harness.context.ui = STRATOMICON_UI;
+    harness.context.config.watch = (scope, callback) => {
+        const key = `${scope.kind}:${scope.name}`;
+        watchScopes.push(key);
+        watchCallbacks.set(key, callback);
+        return () => {
+            watchDisposals += 1;
+        };
+    };
+
+    const handle = await appLogPlugin.activate(harness.context);
+    t.after(() => {
+        t.mock.timers.reset();
+        handle.dispose();
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(watchScopes, ["module:logging", "plugin:app-log"]);
+    const container = harness.doc.createElement("div");
+    harness.doc.body.appendChild(container);
+    const mockShell = createMockWindowShell(harness.doc);
+    const unmountViewer = harness.getWindowTypeSpec().mount({
+        container,
+        signal: harness.abortController.signal,
+        windowId: "win-log-vis-watch",
+        windowShell: mockShell.windowShell,
+        workspaceId: 1,
+    });
+    t.after(() => unmountViewer());
+    await flushMicrotasks();
+    assert.equal(container.querySelectorAll(".log-line-row").length, 1);
+
+    // observeTileVisibility manages the 15s grace timer natively (no fallback globalObject 15s timer).
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    harness.activeTimeouts.clear();
+    container.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        [...harness.activeTimeouts.values()].some((entry) => entry.delayMs === 15_000),
+        false,
+        "managed observeTileVisibility must not schedule duplicate manual 15s timer"
+    );
+    t.mock.timers.tick(14_999);
+    assert.equal(container.querySelectorAll(".log-line-row").length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(
+        container.querySelector("#log-viewer-console").childNodes.length,
+        0,
+        "observeTileVisibility 15s trim must clear hidden console DOM"
+    );
+    t.mock.timers.reset();
+
+    const beforeRestore = getLogsCalls;
+    container.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(getLogsCalls, beforeRestore + 1, "re-showing trimmed log tile must restore snapshot");
+
+    // config.watch update for module:logging applies capture level cleanly after coalesced refresh.
+    harness.activeTimeouts.clear();
+    watchCallbacks.get("module:logging")({ enabled: true, include_plugins: true, level: "warn" });
+    for (const [id, entry] of [...harness.activeTimeouts.entries()]) {
+        harness.activeTimeouts.delete(id);
+        entry.callback();
+    }
+    await flushMicrotasks();
+    assert.equal(container.querySelector("#log-viewer-capture-level-select")?.value, "warn");
+
+    unmountViewer();
+    handle.dispose();
+    assert.equal(watchDisposals, 2, "dispose must unsubscribe both config.watch handles");
 });

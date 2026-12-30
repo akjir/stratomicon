@@ -209,12 +209,29 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          export const CARD_TAG_NAME = \"{tag_name}\";\n\
          \n\
          const ALLOWED_TONES = [\"neutral\", \"info\", \"warn\"];\n\
+         const FORBIDDEN_KEYS = new Set([\"__proto__\", \"constructor\", \"prototype\"]);\n\
          \n\
          /**\n\
           * Registers the custom block Web Component idempotently.\n\
+          * Uses `ui.dom.defineNomElement` when supplied, with a standalone fallback for bare unit tests.\n\
           * @param {{any}} [globalObject] Target window or sandbox global.\n\
+          * @param {{any}} [ui] Optional `STRATOMICON_UI` kit exposing `ui.dom.defineNomElement`.\n\
           */\n\
-         export function registerNomComponents(globalObject = globalThis) {{\n\
+         export function registerNomComponents(globalObject = globalThis, ui = null) {{\n\
+         \x20   if (typeof ui?.dom?.defineNomElement === \"function\") {{\n\
+         \x20       ui.dom.defineNomElement(\n\
+         \x20           CARD_TAG_NAME,\n\
+         \x20           {{\n\
+         \x20               chrome: \"framed\",\n\
+         \x20               mount(host, ctx, scope) {{\n\
+         \x20                   return mountCardBlock(host, ctx, scope);\n\
+         \x20               }},\n\
+         \x20           }},\n\
+         \x20           globalObject\n\
+         \x20       );\n\
+         \x20       return;\n\
+         \x20   }}\n\
+         \n\
          \x20   const registry = globalObject?.customElements;\n\
          \x20   const BaseElement = globalObject?.HTMLElement ?? globalThis?.HTMLElement;\n\
          \x20   if (!registry || typeof registry.define !== \"function\" || typeof BaseElement !== \"function\") {{\n\
@@ -227,12 +244,14 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   class PluginCardBlock extends BaseElement {{\n\
          \x20       constructor() {{\n\
          \x20           super();\n\
+         \x20           this.activeCleanup = null;\n\
          \x20           this.pluginContext = null;\n\
          \x20       }}\n\
          \n\
          \x20       disconnectedCallback() {{\n\
+         \x20           this.cleanupRender();\n\
          \x20           this.pluginContext = null;\n\
-         \x20           this.replaceChildren();\n\
+         \x20           this.replaceChildren?.();\n\
          \x20       }}\n\
          \n\
          \x20       setPluginContext(pluginContext) {{\n\
@@ -248,64 +267,165 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20           this.render();\n\
          \x20       }}\n\
          \n\
+         \x20       cleanupRender() {{\n\
+         \x20           if (typeof this.activeCleanup === \"function\") {{\n\
+         \x20               const cleanup = this.activeCleanup;\n\
+         \x20               this.activeCleanup = null;\n\
+         \x20               cleanup();\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \n\
          \x20       render() {{\n\
+         \x20           this.cleanupRender();\n\
          \x20           const ctx = this.pluginContext;\n\
-         \x20           const nom = ctx?.nom;\n\
-         \x20           if (!ctx || !nom) {{\n\
+         \x20           if (!ctx?.nom) {{\n\
          \x20               return;\n\
          \x20           }}\n\
-         \x20           const doc = ctx.documentObject ?? this.ownerDocument ?? globalThis.document;\n\
-         \x20           const block = nom.block;\n\
-         \x20           const title = readField(block, \"title\", \"Untitled card\");\n\
-         \x20           const summary = readField(block, \"summary\", \"\");\n\
-         \x20           const tone = normalizeTone(readField(block, \"tone\", \"neutral\"));\n\
-         \n\
-         \x20           if (nom.isInlineEditing && !nom.readOnly) {{\n\
-         \x20               nom.onRegisterCardChrome?.(\"default\");\n\
-         \x20               const editor = doc.createElement(\"div\");\n\
-         \x20               editor.className = \"{id}-card-editor\";\n\
-         \x20               const input = doc.createElement(\"input\");\n\
-         \x20               input.type = \"text\";\n\
-         \x20               input.className = \"{id}-card-input\";\n\
-         \x20               input.value = title;\n\
-         \x20               input.addEventListener(\"input\", () => {{\n\
-         \x20                   setField(block, \"title\", input.value.trim(), \"quoted\");\n\
-         \x20                   nom.onInputBlock?.(block);\n\
-         \x20               }});\n\
-         \x20               editor.appendChild(input);\n\
-         \x20               this.replaceChildren(editor);\n\
-         \x20               return;\n\
-         \x20           }}\n\
-         \n\
-         \x20           nom.onRegisterCardChrome?.(\"framed\");\n\
-         \x20           const root = doc.createElement(\"div\");\n\
-         \x20           root.className = \"{id}-card-view\";\n\
-         \x20           const heading = doc.createElement(\"div\");\n\
-         \x20           heading.className = \"{id}-card-title\";\n\
-         \x20           heading.textContent = title;\n\
-         \x20           const badge = ctx.ui?.components?.createBadge?.(doc, {{ label: tone, tone }});\n\
-         \x20           const header = doc.createElement(\"div\");\n\
-         \x20           header.className = \"{id}-card-header\";\n\
-         \x20           header.appendChild(heading);\n\
-         \x20           if (badge) {{\n\
-         \x20               header.appendChild(badge);\n\
-         \x20           }}\n\
-         \x20           root.appendChild(header);\n\
-         \x20           if (summary.length > 0) {{\n\
-         \x20               const body = doc.createElement(\"p\");\n\
-         \x20               body.className = \"{id}-card-summary\";\n\
-         \x20               body.textContent = summary;\n\
-         \x20               root.appendChild(body);\n\
-         \x20           }}\n\
-         \x20           this.replaceChildren(root);\n\
+         \x20           const scope = ctx.ui?.dom?.createDisposableScope?.(ctx.signal ?? null) ?? null;\n\
+         \x20           const unmount = mountCardBlock(this, ctx, scope);\n\
+         \x20           this.activeCleanup = () => {{\n\
+         \x20               if (typeof unmount === \"function\") {{\n\
+         \x20                   unmount();\n\
+         \x20               }}\n\
+         \x20               scope?.dispose();\n\
+         \x20           }};\n\
          \x20       }}\n\
          \x20   }}\n\
          \n\
          \x20   registry.define(CARD_TAG_NAME, PluginCardBlock);\n\
          }}\n\
          \n\
+         function mountCardBlock(host, ctx, scope) {{\n\
+         \x20   const nom = ctx?.nom;\n\
+         \x20   if (!ctx || !nom) {{\n\
+         \x20       return undefined;\n\
+         \x20   }}\n\
+         \x20   const doc = ctx.documentObject ?? host.ownerDocument ?? globalThis.document;\n\
+         \x20   let currentBlock = nom.block;\n\
+         \x20   const title = readField(currentBlock, \"title\", \"Untitled card\");\n\
+         \x20   const summary = readField(currentBlock, \"summary\", \"\");\n\
+         \x20   const tone = normalizeTone(readField(currentBlock, \"tone\", \"neutral\"));\n\
+         \n\
+         \x20   if (nom.isInlineEditing && !nom.readOnly) {{\n\
+         \x20       nom.onRegisterCardChrome?.(\"default\");\n\
+         \x20       const editor = doc.createElement(\"div\");\n\
+         \x20       editor.className = \"{id}-card-editor\";\n\
+         \x20       const input = doc.createElement(\"input\");\n\
+         \x20       input.type = \"text\";\n\
+         \x20       input.className = \"{id}-card-input\";\n\
+         \x20       input.value = title;\n\
+         \x20       const handleInput = () => {{\n\
+         \x20           currentBlock = patchCardFields(ctx, currentBlock, {{ title: input.value.trim() }});\n\
+         \x20           nom.onInputBlock?.(currentBlock);\n\
+         \x20       }};\n\
+         \x20       let removeListener = () => {{}};\n\
+         \x20       if (typeof scope?.on === \"function\") {{\n\
+         \x20           scope.on(input, \"input\", handleInput);\n\
+         \x20       }} else {{\n\
+         \x20           input.addEventListener(\"input\", handleInput);\n\
+         \x20           removeListener = () => input.removeEventListener?.(\"input\", handleInput);\n\
+         \x20       }}\n\
+         \x20       editor.appendChild(input);\n\
+         \x20       host.replaceChildren(editor);\n\
+         \x20       return removeListener;\n\
+         \x20   }}\n\
+         \n\
+         \x20   nom.onRegisterCardChrome?.(\"framed\");\n\
+         \x20   const root = doc.createElement(\"div\");\n\
+         \x20   root.className = \"{id}-card-view\";\n\
+         \x20   const heading = doc.createElement(\"div\");\n\
+         \x20   heading.className = \"{id}-card-title\";\n\
+         \x20   heading.textContent = title;\n\
+         \x20   const badge = ctx.ui?.components?.createBadge?.(doc, {{ label: tone, tone }});\n\
+         \x20   const header = doc.createElement(\"div\");\n\
+         \x20   header.className = \"{id}-card-header\";\n\
+         \x20   header.appendChild(heading);\n\
+         \x20   if (badge) {{\n\
+         \x20       header.appendChild(badge);\n\
+         \x20   }}\n\
+         \x20   root.appendChild(header);\n\
+         \x20   if (summary.length > 0) {{\n\
+         \x20       const body = doc.createElement(\"p\");\n\
+         \x20       body.className = \"{id}-card-summary\";\n\
+         \x20       body.textContent = summary;\n\
+         \x20       root.appendChild(body);\n\
+         \x20   }}\n\
+         \x20   host.replaceChildren(root);\n\
+         \x20   return undefined;\n\
+         }}\n\
+         \n\
+         function buildFieldMember(name, value) {{\n\
+         \x20   const token =\n\
+         \x20       typeof value === \"boolean\" || typeof value === \"number\"\n\
+         \x20           ? {{ kind: \"bare\", value: String(value) }}\n\
+         \x20           : {{ kind: \"quoted\", value: String(value) }};\n\
+         \x20   return {{ arguments: [token], kind: \"field\", name }};\n\
+         }}\n\
+         \n\
          function normalizeTone(value) {{\n\
          \x20   return ALLOWED_TONES.includes(value) ? value : \"neutral\";\n\
+         }}\n\
+         \n\
+         function patchBlockFieldsFallback(block, fieldUpdates) {{\n\
+         \x20   const updates = fieldUpdates && typeof fieldUpdates === \"object\" ? fieldUpdates : {{}};\n\
+         \x20   const handled = new Set();\n\
+         \x20   const existingChildren = Array.isArray(block?.children) ? block.children : [];\n\
+         \x20   const nextChildren = [];\n\
+         \x20   let firstSubBlockIndex = -1;\n\
+         \n\
+         \x20   for (const member of existingChildren) {{\n\
+         \x20       if (!member || typeof member !== \"object\") {{\n\
+         \x20           continue;\n\
+         \x20       }}\n\
+         \x20       if (member.kind !== \"field\") {{\n\
+         \x20           if (firstSubBlockIndex < 0) {{\n\
+         \x20               firstSubBlockIndex = nextChildren.length;\n\
+         \x20           }}\n\
+         \x20           nextChildren.push(member);\n\
+         \x20           continue;\n\
+         \x20       }}\n\
+         \x20       const fieldName = member.name;\n\
+         \x20       if (!Object.hasOwn(updates, fieldName) || FORBIDDEN_KEYS.has(fieldName)) {{\n\
+         \x20           nextChildren.push(member);\n\
+         \x20           continue;\n\
+         \x20       }}\n\
+         \x20       if (handled.has(fieldName)) {{\n\
+         \x20           continue;\n\
+         \x20       }}\n\
+         \x20       handled.add(fieldName);\n\
+         \x20       const value = updates[fieldName];\n\
+         \x20       if (value !== null && value !== undefined) {{\n\
+         \x20           nextChildren.push(buildFieldMember(fieldName, value));\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \n\
+         \x20   const appended = [];\n\
+         \x20   for (const key of Object.keys(updates)) {{\n\
+         \x20       if (FORBIDDEN_KEYS.has(key) || handled.has(key)) {{\n\
+         \x20           continue;\n\
+         \x20       }}\n\
+         \x20       handled.add(key);\n\
+         \x20       const value = updates[key];\n\
+         \x20       if (value !== null && value !== undefined) {{\n\
+         \x20           appended.push(buildFieldMember(key, value));\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   if (appended.length > 0) {{\n\
+         \x20       if (firstSubBlockIndex >= 0) {{\n\
+         \x20           nextChildren.splice(firstSubBlockIndex, 0, ...appended);\n\
+         \x20       }} else {{\n\
+         \x20           nextChildren.push(...appended);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \n\
+         \x20   return {{ ...block, children: nextChildren }};\n\
+         }}\n\
+         \n\
+         function patchCardFields(ctx, block, fieldUpdates) {{\n\
+         \x20   if (typeof ctx?.ui?.dom?.patchNomBlockFields === \"function\") {{\n\
+         \x20       return ctx.ui.dom.patchNomBlockFields(block, fieldUpdates);\n\
+         \x20   }}\n\
+         \x20   return patchBlockFieldsFallback(block, fieldUpdates);\n\
          }}\n\
          \n\
          function readField(block, name, fallback) {{\n\
@@ -315,19 +435,6 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20       }}\n\
          \x20   }}\n\
          \x20   return fallback;\n\
-         }}\n\
-         \n\
-         function setField(block, name, value, kind) {{\n\
-         \x20   if (!Array.isArray(block?.children)) {{\n\
-         \x20       return;\n\
-         \x20   }}\n\
-         \x20   const existing = block.children.find((item) => item.kind === \"field\" && item.name === name);\n\
-         \x20   const token = {{ kind, value }};\n\
-         \x20   if (existing) {{\n\
-         \x20       existing.arguments = [token];\n\
-         \x20   }} else {{\n\
-         \x20       block.children.push({{ arguments: [token], kind: \"field\", name }});\n\
-         \x20   }}\n\
          }}\n"
     );
 
@@ -379,7 +486,7 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          import {{ CARD_TAG_NAME, registerNomComponents }} from \"../ui/block.js\";\n\
          \n\
-         test(\"registerNomComponents defines {tag_name}\", () => {{\n\
+         test(\"registerNomComponents defines {tag_name} standalone when ui is omitted\", () => {{\n\
          \x20   const defined = new Map();\n\
          \x20   const fakeGlobal = {{\n\
          \x20       HTMLElement: class {{}},\n\
@@ -390,6 +497,30 @@ fn build_block_handler_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   }};\n\
          \x20   registerNomComponents(fakeGlobal);\n\
          \x20   assert.equal(defined.has(CARD_TAG_NAME), true);\n\
+         }});\n\
+         \n\
+         test(\"registerNomComponents delegates to ui.dom.defineNomElement when provided\", () => {{\n\
+         \x20   const calls = [];\n\
+         \x20   const fakeGlobal = {{}};\n\
+         \x20   const mockUi = {{\n\
+         \x20       dom: {{\n\
+         \x20           defineNomElement(tagName, spec, targetGlobal) {{\n\
+         \x20               calls.push({{\n\
+         \x20                   chrome: spec?.chrome,\n\
+         \x20                   hasMount: typeof spec?.mount === \"function\",\n\
+         \x20                   sameGlobal: targetGlobal === fakeGlobal,\n\
+         \x20                   tagName,\n\
+         \x20               }});\n\
+         \x20               return true;\n\
+         \x20           }},\n\
+         \x20       }},\n\
+         \x20   }};\n\
+         \x20   registerNomComponents(fakeGlobal, mockUi);\n\
+         \x20   assert.equal(calls.length, 1);\n\
+         \x20   assert.equal(calls[0].tagName, CARD_TAG_NAME);\n\
+         \x20   assert.equal(calls[0].chrome, \"framed\");\n\
+         \x20   assert.equal(calls[0].hasMount, true);\n\
+         \x20   assert.equal(calls[0].sameGlobal, true);\n\
          }});\n"
     );
 
@@ -740,13 +871,53 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   if (signal?.aborted) {{\n\
          \x20       return {{ dispose() {{}} }};\n\
          \x20   }}\n\
+         \x20   const pluginScope = ui?.dom?.createDisposableScope?.(signal) ?? null;\n\
          \x20   const disposers = [];\n\
+         \x20   const trackDisposer = (disposer) => {{\n\
+         \x20       if (typeof disposer !== \"function\") {{\n\
+         \x20           return;\n\
+         \x20       }}\n\
+         \x20       if (pluginScope) {{\n\
+         \x20           pluginScope.add(disposer);\n\
+         \x20       }} else {{\n\
+         \x20           disposers.push(disposer);\n\
+         \x20       }}\n\
+         \x20   }};\n\
+         \n\
+         \x20   let activeDensity = \"comfortable\";\n\
+         \x20   const densityListeners = new Set();\n\
+         \x20   trackDisposer(() => densityListeners.clear());\n\
+         \n\
+         \x20   const stopConfigWatch = context.config?.watch?.(\n\
+         \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
+         \x20       (sectionValues) => {{\n\
+         \x20           activeDensity = normalizeDensity(sectionValues?.density);\n\
+         \x20           for (const listener of densityListeners) {{\n\
+         \x20               listener(activeDensity);\n\
+         \x20           }}\n\
+         \x20       }},\n\
+         \x20       {{ immediate: true }}\n\
+         \x20   );\n\
+         \x20   trackDisposer(stopConfigWatch);\n\
          \n\
          \x20   if (typeof shell?.mountWindowSlot === \"function\") {{\n\
-         \x20       disposers.push(\n\
+         \x20       trackDisposer(\n\
          \x20           shell.mountWindowSlot(\"main\", (windowContext) => {{\n\
          \x20               const {{ container, signal: winSignal, windowShell }} = windowContext;\n\
-         \x20               const localState = {{ filterText: \"\" }};\n\
+         \x20               const windowScope = ui?.dom?.createDisposableScope?.(winSignal ?? signal) ?? null;\n\
+         \x20               const windowDisposers = [];\n\
+         \x20               const trackWindowDisposer = (disposer) => {{\n\
+         \x20                   if (typeof disposer !== \"function\") {{\n\
+         \x20                       return;\n\
+         \x20                   }}\n\
+         \x20                   if (windowScope) {{\n\
+         \x20                       windowScope.add(disposer);\n\
+         \x20                   }} else {{\n\
+         \x20                       windowDisposers.push(disposer);\n\
+         \x20                   }}\n\
+         \x20               }};\n\
+         \n\
+         \x20               const localState = {{ filterText: \"\", trimmed: false, visible: true }};\n\
          \x20               windowShell?.setTitle?.(\"{name}\");\n\
          \n\
          \x20               const stateHandle = windowShell?.registerStateProvider?.({{\n\
@@ -765,51 +936,92 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                       localState.filterText = \"\";\n\
          \x20                   }},\n\
          \x20               }});\n\
+         \x20               if (stateHandle?.dispose) {{\n\
+         \x20                   trackWindowDisposer(() => stateHandle.dispose());\n\
+         \x20               }}\n\
          \n\
          \x20               const statusBadge = ui?.components?.createBadge?.(doc, {{\n\
-         \x20                   label: \"Ready\",\n\
+         \x20                   label: \"Density: \" + activeDensity,\n\
          \x20                   tone: \"neutral\",\n\
          \x20               }});\n\
          \x20               const note = doc.createElement(\"p\");\n\
          \x20               note.className = \"{id}-note\";\n\
-         \x20               note.textContent = \"{name} multi-window workspace is active.\";\n\
          \x20               const children = statusBadge ? [statusBadge, note] : [note];\n\
          \x20               const surface = ui?.components?.createSurface?.(doc, {{\n\
          \x20                   children,\n\
          \x20                   className: \"{id}-surface\",\n\
          \x20                   plane: \"workspace\",\n\
          \x20               }}) ?? note;\n\
+         \n\
+         \x20               const syncWorkspaceStatus = () => {{\n\
+         \x20                   surface.setAttribute?.(\"data-density\", activeDensity);\n\
+         \x20                   if (statusBadge) {{\n\
+         \x20                       statusBadge.textContent = localState.trimmed\n\
+         \x20                           ? \"Paused\"\n\
+         \x20                           : \"Density: \" + activeDensity;\n\
+         \x20                   }}\n\
+         \x20                   note.textContent = localState.trimmed\n\
+         \x20                       ? \"{name} workspace paused while hidden.\"\n\
+         \x20                       : \"{name} multi-window workspace is active (\" + activeDensity + \" density).\";\n\
+         \x20               }};\n\
+         \n\
+         \x20               syncWorkspaceStatus();\n\
+         \x20               densityListeners.add(syncWorkspaceStatus);\n\
          \x20               container.replaceChildren(surface);\n\
          \n\
-         \x20               let disposeDrawer = () => {{}};\n\
+         \x20               const visibility = ui?.dom?.observeTileVisibility?.(container, {{\n\
+         \x20                   onRestore() {{\n\
+         \x20                       localState.trimmed = false;\n\
+         \x20                       syncWorkspaceStatus();\n\
+         \x20                   }},\n\
+         \x20                   onTrim() {{\n\
+         \x20                       localState.trimmed = true;\n\
+         \x20                       syncWorkspaceStatus();\n\
+         \x20                   }},\n\
+         \x20                   onVisibilityChange(visible) {{\n\
+         \x20                       localState.visible = visible;\n\
+         \x20                       syncWorkspaceStatus();\n\
+         \x20                   }},\n\
+         \x20                   signal: winSignal,\n\
+         \x20               }});\n\
+         \x20               if (visibility?.dispose) {{\n\
+         \x20                   trackWindowDisposer(() => visibility.dispose());\n\
+         \x20               }}\n\
+         \n\
          \x20               if (typeof windowShell?.registerDrawerView === \"function\") {{\n\
-         \x20                   disposeDrawer = windowShell.registerDrawerView(\"left\", {{\n\
-         \x20                       icon: \"search\",\n\
-         \x20                       id: \"filters\",\n\
-         \x20                       order: 10,\n\
-         \x20                       title: \"Filters\",\n\
-         \x20                       mount(drawerContainer) {{\n\
-         \x20                           const input = ui?.components?.createInput?.(doc, {{\n\
-         \x20                               onInput: (event) => {{\n\
-         \x20                                   localState.filterText = event.target.value;\n\
-         \x20                                   stateHandle?.markDirty?.();\n\
-         \x20                               }},\n\
-         \x20                               placeholder: \"Filter items...\",\n\
-         \x20                               signal: winSignal,\n\
-         \x20                               type: \"search\",\n\
-         \x20                               value: localState.filterText,\n\
-         \x20                           }});\n\
-         \x20                           if (input) {{\n\
-         \x20                               drawerContainer.replaceChildren(input);\n\
-         \x20                           }}\n\
-         \x20                           return () => drawerContainer.replaceChildren();\n\
-         \x20                       }},\n\
-         \x20                   }});\n\
+         \x20                   trackWindowDisposer(\n\
+         \x20                       windowShell.registerDrawerView(\"left\", {{\n\
+         \x20                           icon: \"search\",\n\
+         \x20                           id: \"filters\",\n\
+         \x20                           order: 10,\n\
+         \x20                           title: \"Filters\",\n\
+         \x20                           mount(drawerContainer) {{\n\
+         \x20                               const input = ui?.components?.createInput?.(doc, {{\n\
+         \x20                                   onInput: (event) => {{\n\
+         \x20                                       localState.filterText = event.target.value;\n\
+         \x20                                       stateHandle?.markDirty?.();\n\
+         \x20                                   }},\n\
+         \x20                                   placeholder: \"Filter items...\",\n\
+         \x20                                   signal: windowScope?.signal ?? winSignal,\n\
+         \x20                                   type: \"search\",\n\
+         \x20                                   value: localState.filterText,\n\
+         \x20                               }});\n\
+         \x20                               if (input) {{\n\
+         \x20                                   drawerContainer.replaceChildren(input);\n\
+         \x20                               }}\n\
+         \x20                               return () => drawerContainer.replaceChildren();\n\
+         \x20                           }},\n\
+         \x20                       }})\n\
+         \x20                   );\n\
          \x20               }}\n\
          \n\
          \x20               return () => {{\n\
-         \x20                   disposeDrawer();\n\
-         \x20                   stateHandle?.dispose?.();\n\
+         \x20                   densityListeners.delete(syncWorkspaceStatus);\n\
+         \x20                   windowScope?.dispose();\n\
+         \x20                   for (const disposeFn of windowDisposers) {{\n\
+         \x20                       disposeFn();\n\
+         \x20                   }}\n\
+         \x20                   windowDisposers.length = 0;\n\
          \x20                   container.replaceChildren();\n\
          \x20               }};\n\
          \x20           }})\n\
@@ -818,12 +1030,17 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          \x20   return {{\n\
          \x20       dispose() {{\n\
+         \x20           pluginScope?.dispose();\n\
          \x20           for (const disposeFn of disposers) {{\n\
          \x20               disposeFn();\n\
          \x20           }}\n\
          \x20           disposers.length = 0;\n\
          \x20       }},\n\
          \x20   }};\n\
+         }}\n\
+         \n\
+         function normalizeDensity(value) {{\n\
+         \x20   return value === \"compact\" ? \"compact\" : \"comfortable\";\n\
          }}\n"
     );
 
@@ -841,25 +1058,100 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
           * @returns {{Promise<{{ dispose: () => void }}>}}\n\
           */\n\
          export async function activate(context) {{\n\
-         \x20   const {{ documentObject, shell, signal }} = context;\n\
+         \x20   const {{ config, documentObject, shell, signal, ui }} = context;\n\
          \x20   const doc = documentObject ?? globalThis.document;\n\
          \x20   if (signal?.aborted) {{\n\
          \x20       return {{ dispose() {{}} }};\n\
          \x20   }}\n\
+         \x20   const pluginScope = ui?.dom?.createDisposableScope?.(signal) ?? null;\n\
          \x20   const disposers = [];\n\
+         \x20   const trackDisposer = (disposer) => {{\n\
+         \x20       if (typeof disposer !== \"function\") {{\n\
+         \x20           return;\n\
+         \x20       }}\n\
+         \x20       if (pluginScope) {{\n\
+         \x20           pluginScope.add(disposer);\n\
+         \x20       }} else {{\n\
+         \x20           disposers.push(disposer);\n\
+         \x20       }}\n\
+         \x20   }};\n\
          \n\
          \x20   if (typeof shell?.registerSettingsSection === \"function\") {{\n\
-         \x20       disposers.push(\n\
+         \x20       trackDisposer(\n\
          \x20           shell.registerSettingsSection({{\n\
          \x20               id: \"settings\",\n\
          \x20               order: 50,\n\
          \x20               title: \"{name}\",\n\
          \x20               mount(container) {{\n\
-         \x20                   const info = doc.createElement(\"p\");\n\
-         \x20                   info.className = \"{id}-note\";\n\
-         \x20                   info.textContent = \"Preferences persist in {id}::config inside config.nom.\";\n\
-         \x20                   container.replaceChildren(info);\n\
-         \x20                   return () => container.replaceChildren();\n\
+         \x20                   const mountScope = ui?.dom?.createDisposableScope?.(signal) ?? null;\n\
+         \x20                   let unmounted = false;\n\
+         \x20                   let activeForm = null;\n\
+         \n\
+         \x20                   const isAlive = () =>\n\
+         \x20                       !unmounted && !signal?.aborted && (mountScope ? mountScope.isAlive() : true);\n\
+         \n\
+         \x20                   const renderNote = (message) => {{\n\
+         \x20                       const info = doc.createElement(\"p\");\n\
+         \x20                       info.className = \"{id}-note\";\n\
+         \x20                       info.textContent = message;\n\
+         \x20                       container.replaceChildren(info);\n\
+         \x20                   }};\n\
+         \n\
+         \x20                   if (typeof ui?.components?.createConfigForm !== \"function\") {{\n\
+         \x20                       renderNote(\"Preferences persist in {id}::config inside config.nom.\");\n\
+         \x20                       return () => {{\n\
+         \x20                           unmounted = true;\n\
+         \x20                           mountScope?.dispose();\n\
+         \x20                           container.replaceChildren();\n\
+         \x20                       }};\n\
+         \x20                   }}\n\
+         \n\
+         \x20                   renderNote(\"Loading settings schema...\");\n\
+         \x20                   void (async () => {{\n\
+         \x20                       let activeSchema = null;\n\
+         \x20                       try {{\n\
+         \x20                           activeSchema = (await context.transport?.getActiveSchema?.()) ?? null;\n\
+         \x20                       }} catch {{\n\
+         \x20                           if (isAlive()) {{\n\
+         \x20                               renderNote(\"Could not load settings schema.\");\n\
+         \x20                           }}\n\
+         \x20                           return;\n\
+         \x20                       }}\n\
+         \x20                       if (!isAlive()) {{\n\
+         \x20                           return;\n\
+         \x20                       }}\n\
+         \x20                       const form = ui.components.createConfigForm(doc, {{\n\
+         \x20                           activeSchema,\n\
+         \x20                           bindConfig: config\n\
+         \x20                               ? {{\n\
+         \x20                                     config,\n\
+         \x20                                     scope: {{ kind: \"plugin\", name: \"{id}\" }},\n\
+         \x20                                 }}\n\
+         \x20                               : undefined,\n\
+         \x20                           directive: \"{id}::config\",\n\
+         \x20                           emptyState: \"Preferences persist in {id}::config inside config.nom.\",\n\
+         \x20                           showResetButton: true,\n\
+         \x20                           signal: mountScope?.signal ?? signal,\n\
+         \x20                       }});\n\
+         \x20                       if (!isAlive()) {{\n\
+         \x20                           form?.dispose?.();\n\
+         \x20                           return;\n\
+         \x20                       }}\n\
+         \x20                       if (!form?.root) {{\n\
+         \x20                           renderNote(\"Preferences persist in {id}::config inside config.nom.\");\n\
+         \x20                           return;\n\
+         \x20                       }}\n\
+         \x20                       activeForm = form;\n\
+         \x20                       container.replaceChildren(form.root);\n\
+         \x20                   }})();\n\
+         \n\
+         \x20                   return () => {{\n\
+         \x20                       unmounted = true;\n\
+         \x20                       activeForm?.dispose?.();\n\
+         \x20                       activeForm = null;\n\
+         \x20                       mountScope?.dispose();\n\
+         \x20                       container.replaceChildren();\n\
+         \x20                   }};\n\
          \x20               }},\n\
          \x20           }})\n\
          \x20       );\n\
@@ -867,6 +1159,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          \x20   return {{\n\
          \x20       dispose() {{\n\
+         \x20           pluginScope?.dispose();\n\
          \x20           for (const disposeFn of disposers) {{\n\
          \x20               disposeFn();\n\
          \x20           }}\n\
@@ -876,7 +1169,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          }}\n"
     );
 
-    let test_js = starter_window_test_js(id, "../ui/window.js");
+    let test_js = starter_window_test_js(id, "../ui/window.js", true);
 
     vec![
         ("plugin.nom".to_owned(), manifest),
@@ -937,6 +1230,9 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   config_section {blk_cfg} {ts} {{\n\
          \x20       section config\n\
          \x20       tier_policy device_only\n\
+         \x20       auto_form true\n\
+         \x20       settings_title \"{name}\"\n\
+         \x20       settings_order 50\n\
          \x20       description \"Device-local preferences for {name}.\"\n\
          \x20   }}\n\
          }}\n",
@@ -966,13 +1262,53 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   if (signal?.aborted) {{\n\
          \x20       return {{ dispose() {{}} }};\n\
          \x20   }}\n\
+         \x20   const pluginScope = ui?.dom?.createDisposableScope?.(signal) ?? null;\n\
          \x20   const disposers = [];\n\
+         \x20   const trackDisposer = (disposer) => {{\n\
+         \x20       if (typeof disposer !== \"function\") {{\n\
+         \x20           return;\n\
+         \x20       }}\n\
+         \x20       if (pluginScope) {{\n\
+         \x20           pluginScope.add(disposer);\n\
+         \x20       }} else {{\n\
+         \x20           disposers.push(disposer);\n\
+         \x20       }}\n\
+         \x20   }};\n\
+         \n\
+         \x20   let activeDensity = \"comfortable\";\n\
+         \x20   const densityListeners = new Set();\n\
+         \x20   trackDisposer(() => densityListeners.clear());\n\
+         \n\
+         \x20   const stopConfigWatch = context.config?.watch?.(\n\
+         \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
+         \x20       (sectionValues) => {{\n\
+         \x20           activeDensity = normalizeDensity(sectionValues?.density);\n\
+         \x20           for (const listener of densityListeners) {{\n\
+         \x20               listener(activeDensity);\n\
+         \x20           }}\n\
+         \x20       }},\n\
+         \x20       {{ immediate: true }}\n\
+         \x20   );\n\
+         \x20   trackDisposer(stopConfigWatch);\n\
          \n\
          \x20   if (typeof shell?.mountWindowSlot === \"function\") {{\n\
-         \x20       disposers.push(\n\
+         \x20       trackDisposer(\n\
          \x20           shell.mountWindowSlot(\"main\", (windowContext) => {{\n\
-         \x20               const {{ container, windowShell }} = windowContext;\n\
-         \x20               const localState = {{ compact: false }};\n\
+         \x20               const {{ container, signal: winSignal, windowShell }} = windowContext;\n\
+         \x20               const windowScope = ui?.dom?.createDisposableScope?.(winSignal ?? signal) ?? null;\n\
+         \x20               const windowDisposers = [];\n\
+         \x20               const trackWindowDisposer = (disposer) => {{\n\
+         \x20                   if (typeof disposer !== \"function\") {{\n\
+         \x20                       return;\n\
+         \x20                   }}\n\
+         \x20                   if (windowScope) {{\n\
+         \x20                       windowScope.add(disposer);\n\
+         \x20                   }} else {{\n\
+         \x20                       windowDisposers.push(disposer);\n\
+         \x20                   }}\n\
+         \x20               }};\n\
+         \n\
+         \x20               const localState = {{ compact: false, trimmed: false, visible: true }};\n\
          \x20               windowShell?.setTitle?.(\"{name}\");\n\
          \n\
          \x20               const stateHandle = windowShell?.registerStateProvider?.({{\n\
@@ -991,19 +1327,65 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                       localState.compact = false;\n\
          \x20                   }},\n\
          \x20               }});\n\
+         \x20               if (stateHandle?.dispose) {{\n\
+         \x20                   trackWindowDisposer(() => stateHandle.dispose());\n\
+         \x20               }}\n\
          \n\
+         \x20               const statusBadge = ui?.components?.createBadge?.(doc, {{\n\
+         \x20                   label: \"Density: \" + activeDensity,\n\
+         \x20                   tone: \"neutral\",\n\
+         \x20               }});\n\
          \x20               const heading = doc.createElement(\"p\");\n\
          \x20               heading.className = \"{id}-note\";\n\
-         \x20               heading.textContent = \"{name} single-window tool is active.\";\n\
+         \x20               const children = statusBadge ? [statusBadge, heading] : [heading];\n\
          \x20               const surface = ui?.components?.createSurface?.(doc, {{\n\
-         \x20                   children: [heading],\n\
+         \x20                   children,\n\
          \x20                   className: \"{id}-surface\",\n\
          \x20                   plane: \"workspace\",\n\
          \x20               }}) ?? heading;\n\
+         \n\
+         \x20               const syncToolStatus = () => {{\n\
+         \x20                   surface.setAttribute?.(\"data-density\", activeDensity);\n\
+         \x20                   if (statusBadge) {{\n\
+         \x20                       statusBadge.textContent = localState.trimmed\n\
+         \x20                           ? \"Paused\"\n\
+         \x20                           : \"Density: \" + activeDensity;\n\
+         \x20                   }}\n\
+         \x20                   heading.textContent = localState.trimmed\n\
+         \x20                       ? \"{name} single-window tool paused while hidden.\"\n\
+         \x20                       : \"{name} single-window tool is active (\" + activeDensity + \" density).\";\n\
+         \x20               }};\n\
+         \n\
+         \x20               syncToolStatus();\n\
+         \x20               densityListeners.add(syncToolStatus);\n\
          \x20               container.replaceChildren(surface);\n\
          \n\
+         \x20               const visibility = ui?.dom?.observeTileVisibility?.(container, {{\n\
+         \x20                   onRestore() {{\n\
+         \x20                       localState.trimmed = false;\n\
+         \x20                       syncToolStatus();\n\
+         \x20                   }},\n\
+         \x20                   onTrim() {{\n\
+         \x20                       localState.trimmed = true;\n\
+         \x20                       syncToolStatus();\n\
+         \x20                   }},\n\
+         \x20                   onVisibilityChange(visible) {{\n\
+         \x20                       localState.visible = visible;\n\
+         \x20                       syncToolStatus();\n\
+         \x20                   }},\n\
+         \x20                   signal: winSignal,\n\
+         \x20               }});\n\
+         \x20               if (visibility?.dispose) {{\n\
+         \x20                   trackWindowDisposer(() => visibility.dispose());\n\
+         \x20               }}\n\
+         \n\
          \x20               return () => {{\n\
-         \x20                   stateHandle?.dispose?.();\n\
+         \x20                   densityListeners.delete(syncToolStatus);\n\
+         \x20                   windowScope?.dispose();\n\
+         \x20                   for (const disposeFn of windowDisposers) {{\n\
+         \x20                       disposeFn();\n\
+         \x20                   }}\n\
+         \x20                   windowDisposers.length = 0;\n\
          \x20                   container.replaceChildren();\n\
          \x20               }};\n\
          \x20           }})\n\
@@ -1012,16 +1394,21 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          \x20   return {{\n\
          \x20       dispose() {{\n\
+         \x20           pluginScope?.dispose();\n\
          \x20           for (const disposeFn of disposers) {{\n\
          \x20               disposeFn();\n\
          \x20           }}\n\
          \x20           disposers.length = 0;\n\
          \x20       }},\n\
          \x20   }};\n\
+         }}\n\
+         \n\
+         function normalizeDensity(value) {{\n\
+         \x20   return value === \"compact\" ? \"compact\" : \"comfortable\";\n\
          }}\n"
     );
 
-    let test_js = starter_window_test_js(id, "../ui/plugin.js");
+    let test_js = starter_window_test_js(id, "../ui/plugin.js", false);
 
     vec![
         ("plugin.nom".to_owned(), manifest),
@@ -1107,6 +1494,14 @@ fn starter_ci_workflow(has_js_tests: bool) -> String {
          \x20 push:\n\
          \x20 pull_request:\n\
          \n\
+         # Reusable Stratomicon CI alternative (pin `<X.Y.Z>` to a release tag without leading `v`):\n\
+         #   jobs:\n\
+         #     verify:\n\
+         #       uses: akjir/stratomicon/.github/workflows/plugin-verify.yml@<X.Y.Z>\n\
+         #       with:\n\
+         #         plugin_dir: \".\"\n\
+         #         stratomicon_ref: \"<X.Y.Z>\"\n\
+         \n\
          jobs:\n\
          \x20 verify:\n\
          \x20   runs-on: ubuntu-latest\n\
@@ -1167,11 +1562,12 @@ fn starter_jsconfig() -> String {
      \x20       \"module\": \"ES2022\",\n\
      \x20       \"moduleResolution\": \"bundler\",\n\
      \x20       \"noEmit\": true,\n\
+     \x20       \"noImplicitAny\": false,\n\
+     \x20       \"strict\": false,\n\
      \x20       \"target\": \"ES2022\"\n\
      \x20   },\n\
      \x20   \"include\": [\n\
-     \x20       \"ui/**/*.js\",\n\
-     \x20       \"tests/**/*.mjs\"\n\
+     \x20       \"ui/**/*.js\"\n\
      \x20   ]\n\
      }\n"
     .to_owned()
@@ -1193,6 +1589,11 @@ fn starter_window_css(plugin_id: &str) -> String {
          \x20   color: var(--text);\n\
          }}\n\
          \n\
+         .{plugin_id}-surface[data-density=\"compact\"] {{\n\
+         \x20   gap: 6px;\n\
+         \x20   padding: 8px;\n\
+         }}\n\
+         \n\
          .{plugin_id}-note {{\n\
          \x20   margin: 0;\n\
          \x20   color: var(--text-muted);\n\
@@ -1201,7 +1602,40 @@ fn starter_window_css(plugin_id: &str) -> String {
 }
 
 /// Builds a starter Node `node:test` file verifying `activate` mounts and disposes cleanly.
-fn starter_window_test_js(plugin_id: &str, module_rel: &str) -> String {
+fn starter_window_test_js(
+    plugin_id: &str,
+    module_rel: &str,
+    include_settings_test: bool,
+) -> String {
+    let settings_import = if include_settings_test {
+        "import { activate as activateSettings } from \"../ui/settings.js\";\n"
+    } else {
+        ""
+    };
+    let settings_test = if include_settings_test {
+        format!(
+            "\n\
+             test(\"{plugin_id} settings activate registers and disposes section\", async () => {{\n\
+             \x20   const registeredIds = [];\n\
+             \x20   let disposedCount = 0;\n\
+             \x20   const handle = await activateSettings({{\n\
+             \x20       shell: {{\n\
+             \x20           registerSettingsSection(spec) {{\n\
+             \x20               registeredIds.push(spec.id);\n\
+             \x20               return () => {{\n\
+             \x20                   disposedCount += 1;\n\
+             \x20               }};\n\
+             \x20           }},\n\
+             \x20       }},\n\
+             \x20   }});\n\
+             \x20   assert.deepEqual(registeredIds, [\"settings\"]);\n\
+             \x20   handle.dispose();\n\
+             \x20   assert.equal(disposedCount, 1);\n\
+             }});\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "// SPDX-License-Identifier: GPL-3.0-or-later\n\
          // Copyright (C) 2026 Stratomicon Plugin Author\n\
@@ -1210,11 +1644,19 @@ fn starter_window_test_js(plugin_id: &str, module_rel: &str) -> String {
          import test from \"node:test\";\n\
          \n\
          import {{ activate }} from \"{module_rel}\";\n\
-         \n\
+         {settings_import}\n\
          test(\"{plugin_id} activate mounts and disposes window slot\", async () => {{\n\
          \x20   const mountedSlots = [];\n\
          \x20   let disposedCount = 0;\n\
+         \x20   let unwatchedCount = 0;\n\
          \x20   const handle = await activate({{\n\
+         \x20       config: {{\n\
+         \x20           watch(_scope, _callback) {{\n\
+         \x20               return () => {{\n\
+         \x20                   unwatchedCount += 1;\n\
+         \x20               }};\n\
+         \x20           }},\n\
+         \x20       }},\n\
          \x20       shell: {{\n\
          \x20           mountWindowSlot(slotId) {{\n\
          \x20               mountedSlots.push(slotId);\n\
@@ -1227,7 +1669,16 @@ fn starter_window_test_js(plugin_id: &str, module_rel: &str) -> String {
          \x20   assert.deepEqual(mountedSlots, [\"main\"]);\n\
          \x20   handle.dispose();\n\
          \x20   assert.equal(disposedCount, 1);\n\
-         }});\n"
+         \x20   assert.equal(unwatchedCount, 1);\n\
+         }});\n\
+         {settings_test}\n\
+         // Optional full-sandbox integration test using the Stratomicon Plugin Dev SDK:\n\
+         // import {{ createPluginTestHost }} from \"<sdk-dir>/test-host/index.mjs\";\n\
+         // test(\"{plugin_id} mounts inside the Tile Shell sandbox\", async (t) => {{\n\
+         //     const host = await createPluginTestHost({{ pluginDir: \".\", testContext: t }});\n\
+         //     const win = await host.mountWindow(\"main\");\n\
+         //     assert.equal(typeof win.windowId, \"string\");\n\
+         // }});\n"
     )
 }
 

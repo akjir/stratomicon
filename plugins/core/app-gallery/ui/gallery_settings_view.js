@@ -27,6 +27,7 @@ const GRID_SIZE_OPTIONS = Object.freeze([
  *   onInvalidInput?: (message: string) => void,
  *   onOpenGallery: () => void,
  *   onUpdatePreference: (key: string, value: string, message: string) => Promise<void>,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
@@ -50,8 +51,7 @@ export function createGallerySettingsController(options) {
     };
 
     const mount = (container) => {
-        /** @type {Array<() => void>} */
-        const disposers = [];
+        const scope = createSettingsScope(options.ui);
         const documentObject = options.documentObject;
         const root = documentObject.createElement("div");
         root.className = "app-gallery-settings-root";
@@ -80,15 +80,20 @@ export function createGallerySettingsController(options) {
             openButton: actionRow.openButton,
         };
         activeElements = mountedElements;
+        scope.add(() => {
+            if (activeElements === mountedElements) {
+                activeElements = null;
+            }
+        });
 
-        registerListener(disposers, mountedElements.gridSizeSelect, "change", () => {
+        scope.on(mountedElements.gridSizeSelect, "change", () => {
             void options.onUpdatePreference(
                 "gallery_grid_size",
                 mountedElements.gridSizeSelect.value,
                 "Updated gallery grid size."
             );
         });
-        registerListener(disposers, mountedElements.importFolderInput, "change", () => {
+        scope.on(mountedElements.importFolderInput, "change", () => {
             const normalized = normalizeImportFolder(mountedElements.importFolderInput.value, null);
             if (normalized === null) {
                 const current = normalizeGalleryPreferences(options.getPreferences()).importFolder;
@@ -105,20 +110,12 @@ export function createGallerySettingsController(options) {
                 "Updated default image import folder."
             );
         });
-        registerListener(disposers, mountedElements.openButton, "click", () => {
+        scope.on(mountedElements.openButton, "click", () => {
             options.onOpenGallery();
         });
 
         syncTarget(mountedElements);
-        return () => {
-            if (activeElements === mountedElements) {
-                activeElements = null;
-            }
-            for (const dispose of disposers) {
-                dispose();
-            }
-            disposers.length = 0;
-        };
+        return scope.dispose;
     };
 
     return { mount, sync };
@@ -211,13 +208,33 @@ function buildTextRow(documentObject, descriptor) {
 }
 
 /**
- * Attaches a DOM event listener and records its disposer.
- * @param {Array<() => void>} disposers Disposer list.
- * @param {EventTarget} target Event target.
- * @param {string} eventType Event name.
- * @param {(event: Event) => void} listener Event callback.
+ * Creates a disposable mount scope backed by `ui.dom.createDisposableScope` when provided,
+ * falling back to a minimal local scope for standalone unit-test harnesses.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
  */
-function registerListener(disposers, target, eventType, listener) {
-    target.addEventListener(eventType, listener);
-    disposers.push(() => target.removeEventListener(eventType, listener));
+function createSettingsScope(ui) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope();
+    }
+    /** @type {Array<() => void>} */
+    const disposers = [];
+    const add = (disposer) => {
+        if (typeof disposer === "function") {
+            disposers.push(disposer);
+        }
+        return () => {};
+    };
+    return {
+        add,
+        dispose() {
+            for (const runDisposer of [...disposers].reverse()) {
+                runDisposer();
+            }
+            disposers.length = 0;
+        },
+        on(target, eventType, listener) {
+            target?.addEventListener?.(eventType, listener);
+            return add(() => target?.removeEventListener?.(eventType, listener));
+        },
+    };
 }

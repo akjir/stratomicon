@@ -70,6 +70,7 @@ const BACKDROP_LABELS = Object.freeze({
  *     sizeBytes?: number,
  *     sourceKind?: "vault" | "system",
  *   },
+ *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
  *   isInteractionBlocked?: (() => boolean) | null,
  *   loaderScope?: "lazy" | "workspace",
@@ -79,6 +80,7 @@ const BACKDROP_LABELS = Object.freeze({
  *   onOpenInWindow?: ((relativePath: string) => void) | null,
  *   preferences?: Partial<import("./image_model.js").ImagePreferences> | null,
  *   siblings?: Array<VaultFileEntry>,
+ *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Viewport configuration.
  */
@@ -132,6 +134,7 @@ export function createImageViewportController(options) {
 
     const loader = createManagedImageLoader({
         canRestore: options.canRestore ?? null,
+        files: options.files ?? null,
         globalObject,
         imageElement: dom.image,
         onError: (message) => {
@@ -150,6 +153,7 @@ export function createImageViewportController(options) {
             });
         },
         scope: options.loaderScope ?? "lazy",
+        signal: options.signal ?? null,
         transport: options.transport,
     });
 

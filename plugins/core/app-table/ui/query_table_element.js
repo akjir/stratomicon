@@ -57,6 +57,8 @@ class QueryTableBlockController {
     #cachedPlugins = null;
     /** @type {number | null} */
     #cachedPluginsEpoch = null;
+    /** @type {(() => void) | null} */
+    #cancelRefreshTimer = null;
     /** @type {NomPluginContext | null} */
     #context = null;
     /** @type {string | null} */
@@ -73,8 +75,6 @@ class QueryTableBlockController {
     #editorHandle = null;
     /** @type {unknown} */
     #error = null;
-    /** @type {Array<() => void>} */
-    #eventDisposers = [];
     /** @type {boolean} */
     #expandedFreshBlock = false;
     /** @type {number | null} */
@@ -97,6 +97,8 @@ class QueryTableBlockController {
     #latestTitle = "Query table";
     /** @type {Array<string>} */
     #latestWarnings = [];
+    /** @type {ReturnType<typeof createQueryElementScope> | null} */
+    #lifecycleScope = null;
     /** @type {boolean} */
     #loading = false;
     /** @type {NomBlock | null} */
@@ -105,14 +107,12 @@ class QueryTableBlockController {
     #pluginsCacheVersion = 0;
     /** @type {string} */
     #quickFilter = "";
-    /** @type {ReturnType<typeof setTimeout> | null} */
-    #refreshTimer = null;
     /** @type {number} */
     #requestGeneration = 0;
     /** @type {{ bodyHost: HTMLElement, countPill: HTMLElement, filterInput: HTMLInputElement, footerHost: HTMLElement, noticeHost: HTMLElement, root: HTMLElement, titleEl: HTMLElement } | null} */
     #restingRefs = null;
-    /** @type {(() => void) | null} */
-    #signalAbortCleanup = null;
+    /** @type {ReturnType<typeof createQueryElementScope> | null} */
+    #restingScope = null;
 
     /**
      * @param {HTMLElement} host Custom element host node.
@@ -127,13 +127,14 @@ class QueryTableBlockController {
     dispose() {
         this.#disposed = true;
         ACTIVE_QUERY_TABLE_CONTROLLERS.delete(this);
-        this.#cancelRefreshTimer();
-        this.#disposeEvents();
+        this.#clearRefreshTimer();
+        this.#disposeRestingScope();
         this.#disposeEditor();
         this.#invalidatePluginCache();
-        if (this.#signalAbortCleanup !== null) {
-            this.#signalAbortCleanup();
-            this.#signalAbortCleanup = null;
+        if (this.#lifecycleScope !== null) {
+            const scope = this.#lifecycleScope;
+            this.#lifecycleScope = null;
+            scope.dispose();
         }
         this.#context = null;
         this.#dirtyWhileEditing = false;
@@ -147,11 +148,13 @@ class QueryTableBlockController {
      * @param {NomPluginContext} context Frozen plugin + `.nom` context.
      */
     setPluginContext(context) {
-        if (this.#signalAbortCleanup !== null) {
-            this.#signalAbortCleanup();
-            this.#signalAbortCleanup = null;
+        this.#clearRefreshTimer();
+        this.#disposeRestingScope();
+        if (this.#lifecycleScope !== null) {
+            const previousScope = this.#lifecycleScope;
+            this.#lifecycleScope = null;
+            previousScope.dispose();
         }
-        this.#disposeEvents();
         if (!context || context.signal?.aborted) {
             this.dispose();
             return;
@@ -160,13 +163,18 @@ class QueryTableBlockController {
         this.#context = context;
         ACTIVE_QUERY_TABLE_CONTROLLERS.add(this);
 
-        const signal = context.signal ?? null;
-        if (signal && typeof signal.addEventListener === "function") {
-            const onAbort = () => this.dispose();
-            signal.addEventListener("abort", onAbort, { once: true });
-            this.#signalAbortCleanup = () => signal.removeEventListener("abort", onAbort);
-        }
-        this.#subscribeReactiveEvents(context);
+        const scope = createQueryElementScope(
+            context.ui,
+            context.signal ?? null,
+            context.nom?.globalObject ?? globalThis
+        );
+        this.#lifecycleScope = scope;
+        scope.add(() => {
+            if (this.#lifecycleScope === scope) {
+                this.dispose();
+            }
+        });
+        this.#subscribeReactiveEvents(context, scope);
         this.#renderFromContext(context.nom ?? null);
     }
 
@@ -185,15 +193,11 @@ class QueryTableBlockController {
         this.#renderFromContext(this.#context.nom);
     }
 
-    #cancelRefreshTimer() {
-        if (this.#refreshTimer !== null) {
-            const globalObject = this.#context?.nom?.globalObject ?? globalThis;
-            if (typeof globalObject.clearTimeout === "function") {
-                globalObject.clearTimeout(this.#refreshTimer);
-            } else {
-                globalThis.clearTimeout(this.#refreshTimer);
-            }
-            this.#refreshTimer = null;
+    #clearRefreshTimer() {
+        if (this.#cancelRefreshTimer !== null) {
+            const cancel = this.#cancelRefreshTimer;
+            this.#cancelRefreshTimer = null;
+            cancel();
         }
     }
 
@@ -208,15 +212,12 @@ class QueryTableBlockController {
         this.#mountedEditBlock = null;
     }
 
-    #disposeEvents() {
-        for (const unsubscribe of this.#eventDisposers) {
-            try {
-                unsubscribe();
-            } catch {
-                // Isolate individual event unsubscriber errors during teardown.
-            }
+    #disposeRestingScope() {
+        if (this.#restingScope !== null) {
+            const scope = this.#restingScope;
+            this.#restingScope = null;
+            scope.dispose();
         }
-        this.#eventDisposers = [];
     }
 
     async #executeQuery() {
@@ -433,6 +434,7 @@ class QueryTableBlockController {
     #renderFromContext(nom) {
         if (!nom || !nom.block) {
             this.#disposeEditor();
+            this.#disposeRestingScope();
             this.#restingRefs = null;
             this.#host.replaceChildren();
             return;
@@ -442,10 +444,11 @@ class QueryTableBlockController {
         this.#latestBlock = block;
 
         if (nom.isEditing && !nom.readOnly) {
-            if (this.#refreshTimer !== null) {
+            if (this.#cancelRefreshTimer !== null) {
                 this.#dirtyWhileEditing = true;
-                this.#cancelRefreshTimer();
+                this.#clearRefreshTimer();
             }
+            this.#disposeRestingScope();
             this.#restingRefs = null;
             nom.onRegisterCardChrome?.("default");
             nom.onRegisterCommitMode?.("ctrl-enter");
@@ -720,6 +723,14 @@ class QueryTableBlockController {
             return this.#restingRefs;
         }
 
+        this.#disposeRestingScope();
+        const restingScope = createQueryElementScope(
+            this.#context?.ui,
+            this.#lifecycleScope?.signal ?? null,
+            this.#context?.nom?.globalObject ?? globalThis
+        );
+        this.#restingScope = restingScope;
+
         const root = documentObject.createElement("div");
         root.className = "query-table-resting";
         root.setAttribute("data-query-table", "true");
@@ -750,9 +761,9 @@ class QueryTableBlockController {
         filterInput.placeholder = "Filter...";
         filterInput.setAttribute("aria-label", `Filter ${title}`);
         filterInput.value = this.#quickFilter;
-        filterInput.addEventListener("click", (event) => event.stopPropagation());
-        filterInput.addEventListener("mousedown", (event) => event.stopPropagation());
-        filterInput.addEventListener("input", () => {
+        restingScope.on(filterInput, "click", (event) => event.stopPropagation());
+        restingScope.on(filterInput, "mousedown", (event) => event.stopPropagation());
+        restingScope.on(filterInput, "input", () => {
             this.#quickFilter = filterInput.value;
             this.#renderRestingSurface();
         });
@@ -838,17 +849,12 @@ class QueryTableBlockController {
     }
 
     #scheduleReactiveRefresh() {
-        if (this.#disposed || this.#context?.nom?.isEditing) {
+        if (this.#disposed || this.#context?.nom?.isEditing || this.#lifecycleScope === null) {
             return;
         }
-        this.#cancelRefreshTimer();
-        const globalObject = this.#context?.nom?.globalObject ?? globalThis;
-        const setTimer =
-            typeof globalObject.setTimeout === "function"
-                ? globalObject.setTimeout.bind(globalObject)
-                : globalThis.setTimeout.bind(globalThis);
-        this.#refreshTimer = setTimer(() => {
-            this.#refreshTimer = null;
+        this.#clearRefreshTimer();
+        this.#cancelRefreshTimer = this.#lifecycleScope.timeout(() => {
+            this.#cancelRefreshTimer = null;
             if (!this.#disposed && !this.#context?.nom?.isEditing) {
                 void this.#executeQuery();
             }
@@ -882,25 +888,24 @@ class QueryTableBlockController {
 
     /**
      * @param {NomPluginContext | null | undefined} context
+     * @param {ReturnType<typeof createQueryElementScope>} scope
      */
-    #subscribeReactiveEvents(context) {
+    #subscribeReactiveEvents(context, scope) {
         if (typeof context?.onEvent !== "function") {
             return;
         }
         for (const topic of REACTIVE_TOPICS) {
-            const unsubscribe = context.onEvent(topic, (payload) => {
-                this.#handleReactiveEvent(topic, payload);
-            });
-            if (typeof unsubscribe === "function") {
-                this.#eventDisposers.push(unsubscribe);
-            }
+            scope.add(
+                context.onEvent(topic, (payload) => {
+                    this.#handleReactiveEvent(topic, payload);
+                })
+            );
         }
-        const unsubscribePlugins = context.onEvent("plugins:changed", () => {
-            this.#invalidatePluginCache();
-        });
-        if (typeof unsubscribePlugins === "function") {
-            this.#eventDisposers.push(unsubscribePlugins);
-        }
+        scope.add(
+            context.onEvent("plugins:changed", () => {
+                this.#invalidatePluginCache();
+            })
+        );
     }
 }
 
@@ -954,6 +959,101 @@ export function registerQueryTableBlockElement(globalObject = globalThis) {
     }
 
     registry.define(QUERY_TABLE_TAG_NAME, StratomiconQueryTableBlock);
+}
+
+/**
+ * Creates a disposable scope delegating to `ui.dom.createDisposableScope` when available,
+ * with a lightweight fallback for bare unit-test harnesses.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {AbortSignal | null | undefined} parentSignal Optional parent abort signal.
+ * @param {StratomiconGlobalObject & Record<string, any>} globalObject Fallback timer host.
+ */
+function createQueryElementScope(ui, parentSignal, globalObject) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal ?? null);
+    }
+    const controller = new AbortController();
+    /** @type {Set<() => void>} */
+    const cleanups = new Set();
+    /** @type {Set<ReturnType<typeof setTimeout>>} */
+    const activeTimers = new Set();
+    let disposed = Boolean(parentSignal?.aborted);
+    const setTimer =
+        typeof globalObject?.setTimeout === "function"
+            ? globalObject.setTimeout.bind(globalObject)
+            : globalThis.setTimeout.bind(globalThis);
+    const clearTimerHost =
+        typeof globalObject?.clearTimeout === "function"
+            ? globalObject.clearTimeout.bind(globalObject)
+            : globalThis.clearTimeout.bind(globalThis);
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        for (const timerId of [...activeTimers]) {
+            clearTimerHost(timerId);
+        }
+        activeTimers.clear();
+        controller.abort();
+        for (const cleanup of [...cleanups].reverse()) {
+            try {
+                cleanup();
+            } catch {
+                // Isolate individual cleanup errors during teardown.
+            }
+        }
+        cleanups.clear();
+    };
+    if (disposed) {
+        controller.abort();
+    } else if (typeof parentSignal?.addEventListener === "function") {
+        parentSignal.addEventListener("abort", dispose, { once: true });
+        cleanups.add(() => parentSignal.removeEventListener("abort", dispose));
+    }
+    return {
+        add(cleanup) {
+            if (typeof cleanup !== "function") {
+                return () => {};
+            }
+            if (disposed) {
+                cleanup();
+                return () => {};
+            }
+            cleanups.add(cleanup);
+            return () => {
+                if (cleanups.delete(cleanup)) {
+                    cleanup();
+                }
+            };
+        },
+        dispose,
+        on(target, eventType, listener) {
+            if (disposed || typeof target?.addEventListener !== "function") {
+                return () => {};
+            }
+            target.addEventListener(eventType, listener);
+            return this.add(() => target.removeEventListener?.(eventType, listener));
+        },
+        signal: controller.signal,
+        timeout(callback, delayMs) {
+            if (disposed || typeof callback !== "function") {
+                return () => {};
+            }
+            const timerId = setTimer(() => {
+                activeTimers.delete(timerId);
+                if (!disposed) {
+                    callback();
+                }
+            }, delayMs);
+            activeTimers.add(timerId);
+            return () => {
+                if (activeTimers.delete(timerId)) {
+                    clearTimerHost(timerId);
+                }
+            };
+        },
+    };
 }
 
 /**

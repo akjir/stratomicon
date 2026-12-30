@@ -35,16 +35,20 @@ const ACTIVE_MANAGED_LOADERS = new Set();
 const VISIBILITY_LISTENERS_BY_DOCUMENT = new Map();
 
 /**
- * Creates a leak-safe PDF source controller managing iframe URL resolution, Blob URL revocation,
- * `about:blank` teardown, `trimPluginMemory`, and automatic `visibilitychange` recovery.
+ * Creates a leak-safe PDF source controller managing iframe URL resolution, managed
+ * `context.files.createMediaUrlPool` Blob fallback, `about:blank` teardown, `trimPluginMemory`,
+ * and automatic `visibilitychange` recovery (with a standalone fallback for bare unit-test mocks).
  * @param {{
  *   canRestore?: (() => boolean) | null,
  *   documentObject?: Document | null,
+ *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
+ *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onSourceReady?: (sourceUrl: string | null) => void,
  *   onTrimmed?: () => void,
  *   scope?: PdfLoaderScope,
+ *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Controller dependencies.
  */
@@ -53,9 +57,16 @@ export function createManagedPdfLoader(options) {
     const globalObject = options.globalObject ?? globalThis;
     const ownerDocument = options.documentObject ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
+    const ownedMediaPool =
+        !options.mediaUrlPool && typeof options.files?.createMediaUrlPool === "function"
+            ? options.files.createMediaUrlPool({ signal: options.signal ?? null })
+            : null;
+    const mediaPool = options.mediaUrlPool ?? ownedMediaPool;
 
     /** @type {string | null} */
     let activeBlobUrl = null;
+    /** @type {Readonly<PluginMediaUrlHandle> | null} */
+    let activeMediaHandle = null;
     /** @type {ManagedPdfSource | null} */
     let currentSource = null;
     let disposed = false;
@@ -83,6 +94,19 @@ export function createManagedPdfLoader(options) {
         globalObject?.URL ?? globalThis.URL
     );
 
+    const releaseActiveMediaHandle = () => {
+        if (activeMediaHandle === null) {
+            return;
+        }
+        const handleToRelease = activeMediaHandle;
+        activeMediaHandle = null;
+        try {
+            handleToRelease.release();
+        } catch {
+            // Isolate handle release errors during teardown.
+        }
+    };
+
     const revokeActiveBlobUrl = () => {
         if (activeBlobUrl === null) {
             return;
@@ -102,6 +126,46 @@ export function createManagedPdfLoader(options) {
         source?.kind === "system"
             ? "Could not load this system PDF."
             : "Could not load this PDF from the vault.";
+
+    const acquireFromMediaPool = async (source, loadGeneration) => {
+        if (mediaPool === null) {
+            return;
+        }
+        try {
+            const pdfSafeSource = buildPdfSafeMediaPoolSource(source);
+            const handle = await mediaPool.acquireBlobFallback(pdfSafeSource, {
+                mimeType: PDF_MIME_TYPE,
+            });
+            if (disposed || trimmed || loadGeneration !== generation) {
+                handle?.release();
+                return;
+            }
+            if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
+                options.onSourceReady?.(null);
+                return;
+            }
+            if (handle.mimeType !== PDF_MIME_TYPE) {
+                handle.release();
+                options.onError?.(loadErrorMessage(source));
+                options.onSourceReady?.(null);
+                return;
+            }
+            releaseActiveMediaHandle();
+            revokeActiveBlobUrl();
+            activeMediaHandle = handle;
+            options.onSourceReady?.(handle.url);
+        } catch (error) {
+            if (disposed || trimmed || loadGeneration !== generation) {
+                return;
+            }
+            const detail =
+                error instanceof Error && error.message.trim().length > 0
+                    ? error.message.trim()
+                    : loadErrorMessage(source);
+            options.onError?.(detail);
+            options.onSourceReady?.(null);
+        }
+    };
 
     const loadFromBase64Fallback = async (source, loadGeneration) => {
         try {
@@ -176,6 +240,7 @@ export function createManagedPdfLoader(options) {
         lastCacheBustToken = loadOptions.cacheBustToken ?? null;
         trimmed = false;
         detachVisibility();
+        releaseActiveMediaHandle();
         revokeActiveBlobUrl();
 
         if (currentSource === null) {
@@ -196,16 +261,25 @@ export function createManagedPdfLoader(options) {
             return;
         }
 
+        if (mediaPool !== null) {
+            void acquireFromMediaPool(currentSource, loadGeneration);
+            return;
+        }
+
         void loadFromBase64Fallback(currentSource, loadGeneration);
     };
 
     const trimMemory = () => {
         if (disposed || currentSource === null) {
+            releaseActiveMediaHandle();
+            ownedMediaPool?.trimMemory();
             revokeActiveBlobUrl();
             return;
         }
         generation += 1;
         trimmed = true;
+        releaseActiveMediaHandle();
+        ownedMediaPool?.trimMemory();
         revokeActiveBlobUrl();
         options.onTrimmed?.();
         attachVisibility();
@@ -220,6 +294,8 @@ export function createManagedPdfLoader(options) {
         lastCacheBustToken = null;
         trimmed = false;
         detachVisibility();
+        releaseActiveMediaHandle();
+        ownedMediaPool?.trimMemory();
         revokeActiveBlobUrl();
         options.onTrimmed?.();
     };
@@ -245,6 +321,8 @@ export function createManagedPdfLoader(options) {
         trimmed = false;
         ACTIVE_MANAGED_LOADERS.delete(registryEntry);
         detachVisibility();
+        releaseActiveMediaHandle();
+        ownedMediaPool?.dispose();
         revokeActiveBlobUrl();
         options.onTrimmed?.();
     };
@@ -255,7 +333,7 @@ export function createManagedPdfLoader(options) {
 
     return {
         dispose,
-        getActiveBlobUrl: () => activeBlobUrl,
+        getActiveBlobUrl: () => (activeMediaHandle?.isBlob ? activeMediaHandle.url : activeBlobUrl),
         isTrimmed: () => trimmed,
         load,
         restoreIfTrimmed,
@@ -340,6 +418,42 @@ function appendCacheBustQuery(baseUrl, cacheBustToken = null) {
     }
     const separator = baseUrl.includes("?") ? "&" : "?";
     return `${baseUrl}${separator}v=${encodeURIComponent(String(cacheBustToken))}`;
+}
+
+/**
+ * Sanitizes a vault or system PDF source before passing it to `PluginMediaUrlPool` so system
+ * `readBase64()` responses can never inject a non-`application/pdf` active MIME type into an iframe.
+ * @param {ManagedPdfSource} source Normalized PDF source.
+ * @returns {PluginMediaUrlSource}
+ */
+function buildPdfSafeMediaPoolSource(source) {
+    if (source.kind === "system") {
+        return {
+            displayPath: source.displayPath,
+            fileName: source.fileName,
+            fileUrl: source.fileUrl,
+            kind: "system",
+            mimeType: PDF_MIME_TYPE,
+            readBase64:
+                typeof source.readBase64 === "function"
+                    ? async () => {
+                          const payload = await source.readBase64();
+                          if (!payload || typeof payload.bytesBase64 !== "string") {
+                              return null;
+                          }
+                          return {
+                              bytesBase64: payload.bytesBase64,
+                              mimeType: PDF_MIME_TYPE,
+                          };
+                      }
+                    : null,
+        };
+    }
+    return {
+        kind: "vault",
+        mimeType: PDF_MIME_TYPE,
+        relativePath: source.relativePath,
+    };
 }
 
 /**

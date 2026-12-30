@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
+import { mountNomPluginElement, resolveBlockHandler } from "../../frontend/plugin-host/nom_views.js";
 import { createScopedPluginFilesApi, isReservedShellEventTopic } from "../../frontend/plugin-host/sandbox.js";
 import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
@@ -684,4 +685,188 @@ test("Pass 5 hardening: media URL scheme/MIME safety, vault watch overflow cap, 
     assert.equal(container.querySelector('[data-config-control="label"]')?.value, "second");
     unmount();
     autoMgr.unloadAll();
+});
+
+test("registerNomComponents receives ui (with ui.dom.defineNomElement) in nom_views, sandbox nom_block, and sandbox file_handler", async (t) => {
+    const doc = createMockDocument();
+    const coreGlobal = {
+        HTMLElement: doc.createElement("div").constructor,
+        customElements: doc.customElements,
+    };
+
+    // 1. Core nom_views.js passes STRATOMICON_UI as 2nd argument to registerNomComponents(globalObject, ui).
+    let coreReceivedUiDefine = false;
+    const corePlugin = /** @type {any} */ ({
+        active: true,
+        blockHandlers: [
+            {
+                appliesTo: ["*"],
+                directive: "demo-core::card",
+                priority: 100,
+                tagName: "demo-core-card",
+            },
+        ],
+        enabled: true,
+        id: "demo-core",
+        name: "Demo Core",
+        origin: "core",
+        permissions: ["file:read"],
+        status: "active",
+        ui: { entry: "ui/card.js", styles: null, tagName: null },
+    });
+    const coreMatch = resolveBlockHandler([corePlugin], "document", "demo-core::card");
+    assert.ok(coreMatch !== null);
+    const coreContainer = doc.createElement("div");
+    doc.body.appendChild(coreContainer);
+    const coreHandle = await mountNomPluginElement(
+        coreContainer,
+        coreMatch,
+        /** @type {any} */ ({
+            block: { children: [], directive: "demo-core::card", id: "blk-core-1" },
+            readOnly: true,
+        }),
+        {
+            globalObject: /** @type {any} */ (coreGlobal),
+            importModule: async () => ({
+                registerNomComponents(scope, ui) {
+                    coreReceivedUiDefine = typeof ui?.dom?.defineNomElement === "function";
+                    ui.dom.defineNomElement(
+                        "demo-core-card",
+                        {
+                            mount(host, ctx) {
+                                const span = host.ownerDocument.createElement("span");
+                                span.textContent = `core:${ctx.nom?.block?.id ?? ""}`;
+                                host.replaceChildren(span);
+                            },
+                        },
+                        scope
+                    );
+                },
+            }),
+            transport: /** @type {any} */ ({
+                kind: "test",
+                resolvePluginAssetUrl: (pluginId, assetPath) => `mock://${pluginId}/${assetPath}`,
+            }),
+        }
+    );
+    assert.ok(coreHandle !== null);
+    t.after(() => coreHandle.dispose());
+    assert.equal(coreReceivedUiDefine, true, "nom_views.js must pass ui with dom.defineNomElement");
+    assert.equal(coreContainer.textContent, "core:blk-core-1");
+
+    // 2. Sandbox iframe nom_block and file_handler pass sandboxContext.ui as 2nd argument to registerNomComponents.
+    let sandboxNomBlockHasDefine = false;
+    let sandboxFileHandlerHasDefine = false;
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-file-reg": {
+                registerNomComponents(scope, ui) {
+                    sandboxFileHandlerHasDefine = typeof ui?.dom?.defineNomElement === "function";
+                    ui.dom.defineNomElement(
+                        "ext-file-preview",
+                        {
+                            mount(host, ctx) {
+                                const div = host.ownerDocument.createElement("div");
+                                div.textContent = `file:${ctx.file?.relativePath ?? ""}`;
+                                host.replaceChildren(div);
+                            },
+                        },
+                        scope
+                    );
+                },
+            },
+            "ext-nom-reg": {
+                registerNomComponents(scope, ui) {
+                    sandboxNomBlockHasDefine = typeof ui?.dom?.defineNomElement === "function";
+                    ui.dom.defineNomElement(
+                        "ext-nom-card",
+                        {
+                            mount(host, ctx) {
+                                const div = host.ownerDocument.createElement("div");
+                                div.textContent = `block:${ctx.nom?.block?.id ?? ""}`;
+                                host.replaceChildren(div);
+                            },
+                        },
+                        scope
+                    );
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const nomContainer = doc.createElement("div");
+    doc.body.appendChild(nomContainer);
+    const nomIframeHandle = mountSandboxedPluginIframe(nomContainer, {
+        documentObject: doc,
+        entrySource: "export function registerNomComponents() {}",
+        globalObject: harness.globalObject,
+        handler: {
+            appliesTo: ["*"],
+            directive: "ext-nom-reg::card",
+            priority: 100,
+            tagName: "ext-nom-card",
+        },
+        nomContext: /** @type {any} */ ({
+            block: { children: [], directive: "ext-nom-reg::card", id: "blk-ext-9" },
+            readOnly: true,
+        }),
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: {
+            id: "ext-nom-reg",
+            name: "Ext Nom Reg",
+            origin: "external",
+            permissions: ["file:read"],
+            version: "0.1.0",
+        },
+        surface: "nom_block",
+        tagName: "ext-nom-card",
+    });
+    t.after(() => nomIframeHandle.dispose({ immediate: true }));
+    await nomIframeHandle.ready;
+    await settleSandboxMessages();
+
+    assert.equal(
+        sandboxNomBlockHasDefine,
+        true,
+        "sandbox nom_block must pass ui with dom.defineNomElement to registerNomComponents"
+    );
+    assert.equal(harness.frames[0].frameDocument.getElementById("plugin-root")?.textContent, "block:blk-ext-9");
+
+    const fileContainer = doc.createElement("div");
+    doc.body.appendChild(fileContainer);
+    const fileIframeHandle = mountSandboxedPluginIframe(fileContainer, {
+        documentObject: doc,
+        entrySource: "export function registerNomComponents() {}",
+        fileContext: /** @type {any} */ ({
+            file: { relativePath: "assets/sample.bin" },
+            handler: { extensions: [".bin"], tagName: "ext-file-preview" },
+            hasWasm: false,
+            wasmEnabled: false,
+        }),
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        plugin: {
+            id: "ext-file-reg",
+            name: "Ext File Reg",
+            origin: "external",
+            permissions: ["file:read"],
+            version: "0.1.0",
+        },
+        surface: "file_handler",
+        tagName: "ext-file-preview",
+    });
+    t.after(() => fileIframeHandle.dispose({ immediate: true }));
+    await fileIframeHandle.ready;
+    await settleSandboxMessages();
+
+    assert.equal(
+        sandboxFileHandlerHasDefine,
+        true,
+        "sandbox file_handler must invoke registerNomComponents(windowObject, ui) before mountCustomElement"
+    );
+    assert.equal(
+        harness.frames[1].frameDocument.getElementById("plugin-root")?.textContent,
+        "file:assets/sample.bin"
+    );
 });

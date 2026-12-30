@@ -47,13 +47,19 @@ export async function activate(context) {
     const documentObject = context.documentObject ?? globalThis.document;
     const globalObject = context.globalObject ?? globalThis;
     const shell = context.shell;
+    const scope =
+        typeof context.ui?.dom?.createDisposableScope === "function"
+            ? context.ui.dom.createDisposableScope(context.signal ?? null)
+            : createFallbackDisposableScope(context.signal ?? null);
+    const track = (...cleanups) => {
+        for (const cleanup of cleanups) {
+            scope.add(cleanup);
+        }
+    };
 
-    let disposed = false;
     let preferencesGeneration = 0;
     /** @type {import("./graph_model.js").GraphPreferences} */
     let preferences = { ...DEFAULT_GRAPH_PREFERENCES };
-    /** @type {Array<() => void>} */
-    const disposers = [];
 
     const workspaceController = createGraphWorkspaceController({
         context,
@@ -61,24 +67,28 @@ export async function activate(context) {
         getPreferences: () => preferences,
         globalObject,
         onStateChanged: () => {
-            if (!disposed) {
+            if (scope.isAlive()) {
                 context.state?.markDirty();
             }
         },
     });
     activeWorkspaceControllers.add(workspaceController);
+    scope.add(() => {
+        activeWorkspaceControllers.delete(workspaceController);
+        workspaceController.dispose();
+    });
 
     const settingsController = createGraphSettingsController({
         documentObject,
         getPreferences: () => preferences,
         onOpenGraph: () => {
-            if (!disposed) {
+            if (scope.isAlive()) {
                 shell.closeSettings();
                 shell.spawnWindow(APP_GRAPH_WINDOW_TYPE_ID);
             }
         },
         onUpdatePreference: async (key, value, successMessage) => {
-            if (disposed || typeof context.config?.setOption !== "function") {
+            if (!scope.isAlive() || typeof context.config?.setOption !== "function") {
                 return;
             }
             preferencesGeneration += 1;
@@ -88,7 +98,7 @@ export async function activate(context) {
                     kind: "plugin",
                     name: APP_GRAPH_PLUGIN_ID,
                 });
-                if (disposed || requestGeneration !== preferencesGeneration) {
+                if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
                     return;
                 }
                 if (updatedSection && typeof updatedSection === "object") {
@@ -103,7 +113,7 @@ export async function activate(context) {
                 settingsController.sync();
                 shell.notify(successMessage, "success");
             } catch (error) {
-                if (!disposed) {
+                if (scope.isAlive()) {
                     const reason =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
@@ -117,16 +127,27 @@ export async function activate(context) {
                 }
             }
         },
+        ui: context.ui ?? null,
     });
 
+    const applyLoadedPreferences = (rawSection) => {
+        if (!scope.isAlive() || !rawSection || typeof rawSection !== "object") {
+            return;
+        }
+        preferencesGeneration += 1;
+        preferences = normalizeGraphPreferences(rawSection);
+        workspaceController.applyPreferences(preferences);
+        settingsController.sync();
+    };
+
     const refreshPreferences = async () => {
-        if (disposed || typeof context.config?.get !== "function") {
+        if (!scope.isAlive() || typeof context.config?.get !== "function") {
             return;
         }
         preferencesGeneration += 1;
         const requestGeneration = preferencesGeneration;
         const loaded = await readGraphPreferences(context.config);
-        if (disposed || requestGeneration !== preferencesGeneration || loaded === null) {
+        if (!scope.isAlive() || requestGeneration !== preferencesGeneration || loaded === null) {
             return;
         }
         preferences = loaded;
@@ -135,7 +156,7 @@ export async function activate(context) {
     };
 
     if (typeof shell.registerSettingsSection === "function") {
-        disposers.push(
+        track(
             shell.registerSettingsSection({
                 id: APP_GRAPH_SETTINGS_SECTION_ID,
                 mount: (container) => settingsController.mount(container),
@@ -148,14 +169,14 @@ export async function activate(context) {
         );
     }
 
-    disposers.push(
+    track(
         shell.mountWindowSlot(APP_GRAPH_WINDOW_TYPE_ID, (windowContext) =>
             workspaceController.mount(windowContext)
         )
     );
 
     if (typeof shell.registerCommand === "function") {
-        disposers.push(
+        track(
             shell.registerCommand({
                 category: "Navigation",
                 description: "Open a new Graph window showing the global vault graph.",
@@ -187,7 +208,7 @@ export async function activate(context) {
     }
 
     if (typeof shell.registerAction === "function") {
-        disposers.push(
+        track(
             shell.registerAction({
                 category: "Navigation",
                 contexts: ["nom-entity"],
@@ -388,7 +409,7 @@ export async function activate(context) {
     }
 
     if (typeof context.state?.registerProvider === "function") {
-        disposers.push(
+        track(
             context.state.registerProvider({
                 capture: () => workspaceController.captureState(),
                 resetToDefault: () => workspaceController.resetState(),
@@ -398,8 +419,25 @@ export async function activate(context) {
         );
     }
 
+    if (typeof context.config?.watch === "function") {
+        track(
+            context.config.watch(
+                { kind: "plugin", name: APP_GRAPH_PLUGIN_ID },
+                (sectionValues) => applyLoadedPreferences(sectionValues)
+            )
+        );
+    } else if (typeof shell.on === "function") {
+        track(
+            shell.on("core:config:changed", (envelope) => {
+                if (isRelevantConfigChangeEvent(envelope)) {
+                    void refreshPreferences();
+                }
+            })
+        );
+    }
+
     if (typeof shell.on === "function") {
-        disposers.push(
+        track(
             shell.on("core:entity:created", () => workspaceController.scheduleRefreshAll()),
             shell.on("core:entity:updated", () => workspaceController.scheduleRefreshAll()),
             shell.on("core:entity:deleted", () => workspaceController.scheduleRefreshAll()),
@@ -415,37 +453,12 @@ export async function activate(context) {
             shell.on("shell:active-entity-changed", (entityInfo) =>
                 workspaceController.handleActiveEntityChanged(entityInfo)
             ),
-            shell.on("theme:changed", () => workspaceController.handleThemeChanged()),
-            shell.on("core:config:changed", (envelope) => {
-                if (isRelevantConfigChangeEvent(envelope)) {
-                    void refreshPreferences();
-                }
-            })
+            shell.on("theme:changed", () => workspaceController.handleThemeChanged())
         );
     }
 
-    const dispose = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
-        activeWorkspaceControllers.delete(workspaceController);
-        workspaceController.dispose();
-        for (const runDisposer of disposers) {
-            if (typeof runDisposer === "function") {
-                runDisposer();
-            }
-        }
-        disposers.length = 0;
-    };
-
-    if (context.signal && typeof context.signal.addEventListener === "function") {
-        context.signal.addEventListener("abort", dispose, { once: true });
-        disposers.push(() => context.signal.removeEventListener("abort", dispose));
-    }
-
     await refreshPreferences();
-    return { dispose, trimMemory: trimPluginMemory };
+    return { dispose: () => scope.dispose(), trimMemory: trimPluginMemory };
 }
 
 /**
@@ -464,6 +477,49 @@ export function trimPluginMemory() {
     for (const controller of activeWorkspaceControllers) {
         controller.trimMemory();
     }
+}
+
+/**
+ * Minimal fallback disposable scope when a bare unit test harness omits `context.ui.dom`.
+ * @param {AbortSignal | null | undefined} parentSignal Optional parent lifecycle signal.
+ */
+function createFallbackDisposableScope(parentSignal) {
+    /** @type {Set<() => void>} */
+    const cleanups = new Set();
+    let disposed = Boolean(parentSignal?.aborted);
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        for (const cleanup of [...cleanups].reverse()) {
+            cleanup();
+        }
+        cleanups.clear();
+    };
+    if (!disposed && typeof parentSignal?.addEventListener === "function") {
+        parentSignal.addEventListener("abort", dispose, { once: true });
+        cleanups.add(() => parentSignal.removeEventListener("abort", dispose));
+    }
+    return {
+        add(cleanup) {
+            if (typeof cleanup !== "function") {
+                return () => {};
+            }
+            if (disposed) {
+                cleanup();
+                return () => {};
+            }
+            cleanups.add(cleanup);
+            return () => {
+                if (cleanups.delete(cleanup)) {
+                    cleanup();
+                }
+            };
+        },
+        dispose,
+        isAlive: () => !disposed,
+    };
 }
 
 /**

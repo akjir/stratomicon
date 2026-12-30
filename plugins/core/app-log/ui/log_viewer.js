@@ -46,6 +46,7 @@ import {
 } from "./log_virtual_console.js";
 
 const BLOB_REVOKE_DELAY_MS = 1000;
+const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 const SEARCH_DEBOUNCE_LINE_THRESHOLD = 200;
 const SEARCH_DEBOUNCE_MS = 100;
 
@@ -125,6 +126,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   globalObject: StratomiconGlobalObject,
  *   isRevealSupported?: () => boolean,
  *   onClearLogs: () => Promise<void> | void,
+ *   onHiddenTileTrim?: () => void,
  *   onInsertMarker?: (label?: string | null) => Promise<boolean> | void,
  *   onMounted: () => void,
  *   onRebuildIndex?: () => Promise<void> | void,
@@ -136,8 +138,12 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   onStateChanged?: () => void,
  *   onUnmounted: () => void,
  *   onUpdateCaptureLevel?: (level: string) => Promise<void> | void,
- *   onVisibilityChanged?: (visible: boolean) => void,
+ *   onVisibilityChanged?: (
+ *     visible: boolean,
+ *     visibilityOptions?: { managedTrim?: boolean }
+ *   ) => void,
  *   shell: Readonly<ShellPluginApi>,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Controller dependencies.
  */
 export function createLogViewerController(options) {
@@ -779,7 +785,7 @@ export function createLogViewerController(options) {
     };
 
     const mount = (windowContext) => {
-        const { container, windowShell } = windowContext;
+        const { container, signal, windowShell } = windowContext;
         /** @type {Array<() => void>} */
         const disposers = [];
         const surface = buildLogViewerSurfaceDom(options.documentObject, options.shell);
@@ -987,23 +993,39 @@ export function createLogViewerController(options) {
             });
         });
 
-        registerDomListener(disposers, container, "stratomicon:tile-visibility", (event) => {
-            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
-                ?.visible;
-            if (typeof visible !== "boolean") {
-                return;
-            }
+        const applyTileVisibility = (visible, managedTrim) => {
             const nextHidden = !visible;
             if (nextHidden === viewerState.isTileHidden) {
                 return;
             }
             viewerState.isTileHidden = nextHidden;
-            options.onVisibilityChanged?.(visible);
+            options.onVisibilityChanged?.(visible, { managedTrim });
             if (visible && viewerState.dirtyWhileHidden) {
                 viewerState.dirtyWhileHidden = false;
                 render();
             }
-        });
+        };
+
+        if (typeof options.ui?.dom?.observeTileVisibility === "function") {
+            const visibilityHandle = options.ui.dom.observeTileVisibility(container, {
+                onTrim: () => {
+                    options.onHiddenTileTrim?.();
+                },
+                onVisibilityChange: (visible) => applyTileVisibility(visible, true),
+                signal: signal ?? null,
+                trimDelayMs: HIDDEN_TILE_TRIM_DELAY_MS,
+            });
+            disposers.push(() => visibilityHandle.dispose());
+        } else {
+            registerDomListener(disposers, container, "stratomicon:tile-visibility", (event) => {
+                const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
+                    ?.visible;
+                if (typeof visible !== "boolean") {
+                    return;
+                }
+                applyTileVisibility(visible, false);
+            });
+        }
 
         if (typeof options.globalObject?.ResizeObserver === "function") {
             const resizeObserver = new options.globalObject.ResizeObserver(() => {

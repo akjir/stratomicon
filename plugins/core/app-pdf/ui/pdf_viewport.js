@@ -315,6 +315,7 @@ export function createPdfViewportController(options) {
     const loader = createManagedPdfLoader({
         canRestore: options.canRestore ?? null,
         documentObject,
+        files: options.files ?? null,
         globalObject,
         onError: (message) => {
             setStatusError(message);
@@ -348,6 +349,7 @@ export function createPdfViewportController(options) {
             dom.stage.replaceChildren();
         },
         scope: options.loaderScope ?? "lazy",
+        signal: options.signal ?? null,
         transport: options.transport,
     });
 

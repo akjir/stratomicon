@@ -14,6 +14,7 @@
  * @typedef {{
  *   dispose: () => void,
  *   restoreIfTrimmed: () => void,
+ *   thumbnailPool: Readonly<PluginThumbnailPool> | null,
  *   trimMemory: () => void,
  * }} ManagedGalleryEntry
  */
@@ -32,7 +33,9 @@ export function clearGalleryThumbnailCache() {
 }
 
 /**
- * Creates a leak-safe gallery card thumbnail loader backed by the central `context.thumbnails` API.
+ * Creates a leak-safe gallery card thumbnail loader backed by `context.thumbnails.createPool`
+ * (or a shared `thumbnailPool` from `gallery_view.js`), preserving a direct `thumbnails.request`
+ * fallback when bare unit-test mocks omit `createPool`.
  * @param {{
  *   canRestore?: (() => boolean) | null,
  *   globalObject?: StratomiconGlobalObject,
@@ -42,6 +45,7 @@ export function clearGalleryThumbnailCache() {
  *   onUnsupported?: (info: { animated: boolean, mimeType: string }) => void,
  *   preserveAnimation?: boolean,
  *   size?: ThumbnailSizeBucket,
+ *   thumbnailPool?: Readonly<PluginThumbnailPool> | null,
  *   thumbnails?: Readonly<PluginThumbnailsApi> | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Loader configuration.
@@ -53,7 +57,14 @@ export function createManagedGalleryLoader(options) {
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const size = options.size ?? "md";
     const preserveAnimation = Boolean(options.preserveAnimation);
+    const ownedPool =
+        !options.thumbnailPool && typeof options.thumbnails?.createPool === "function"
+            ? options.thumbnails.createPool({ maxConcurrent: 4, maxEntries: 32 })
+            : null;
+    const thumbnailPool = options.thumbnailPool ?? ownedPool;
 
+    /** @type {ThumbnailImageBinding | null} */
+    let activeBinding = null;
     /** @type {(() => void) | null} */
     let activeRelease = null;
     /** @type {AbortController | null} */
@@ -64,6 +75,19 @@ export function createManagedGalleryLoader(options) {
     /** @type {string | number | null} */
     let lastCacheBustToken = null;
     let trimmed = false;
+
+    const disposeActiveBinding = () => {
+        if (activeBinding === null) {
+            return;
+        }
+        const bindingToDispose = activeBinding;
+        activeBinding = null;
+        try {
+            bindingToDispose.dispose();
+        } catch {
+            // Isolate pool binding teardown errors.
+        }
+    };
 
     const releaseActiveUrl = () => {
         if (activeRelease !== null) {
@@ -89,8 +113,7 @@ export function createManagedGalleryLoader(options) {
         imageElement.removeAttribute("src");
     };
 
-    const reportError = (error) => {
-        clearImageSrc();
+    const extractErrorDetails = (error) => {
         const code =
             typeof (/** @type {{ code?: unknown }} */ (error)?.code) === "string"
                 ? /** @type {{ code: string }} */ (error).code
@@ -100,6 +123,12 @@ export function createManagedGalleryLoader(options) {
             /** @type {{ message: string }} */ (error).message.length > 0
                 ? /** @type {{ message: string }} */ (error).message
                 : "Could not generate thumbnail.";
+        return { code, message };
+    };
+
+    const reportError = (error) => {
+        clearImageSrc();
+        const { code, message } = extractErrorDetails(error);
         imageElement.setAttribute("data-thumbnail-state", "error");
         imageElement.setAttribute("data-thumbnail-error-code", code);
         options.onError?.(message, code);
@@ -114,11 +143,52 @@ export function createManagedGalleryLoader(options) {
         lastCacheBustToken = loadOptions?.cacheBustToken ?? null;
         trimmed = false;
         const loadGeneration = ++generation;
+        disposeActiveBinding();
         abortInFlight();
         releaseActiveUrl();
 
         if (normalizedPath.length === 0) {
             clearImageSrc();
+            return;
+        }
+
+        if (thumbnailPool !== null) {
+            activeBinding = thumbnailPool.bindImage(
+                imageElement,
+                {
+                    cacheBustToken: lastCacheBustToken,
+                    preserveAnimation,
+                    size,
+                    target: { kind: "vault", relativePath: normalizedPath },
+                },
+                {
+                    lazy: false,
+                    onError: (error) => {
+                        if (disposed || trimmed || loadGeneration !== generation) {
+                            return;
+                        }
+                        const { code, message } = extractErrorDetails(error);
+                        options.onError?.(message, code);
+                    },
+                    onLoaded: (meta) => {
+                        if (disposed || trimmed || loadGeneration !== generation) {
+                            return;
+                        }
+                        options.onLoaded?.({
+                            animated: Boolean(meta.animated),
+                            naturalHeight: meta.sourceHeight ?? meta.height ?? 0,
+                            naturalWidth: meta.sourceWidth ?? meta.width ?? 0,
+                        });
+                    },
+                    onUnsupported: (info) => {
+                        if (disposed || trimmed || loadGeneration !== generation) {
+                            return;
+                        }
+                        options.onUnsupported?.(info);
+                    },
+                    priority: "high",
+                }
+            );
             return;
         }
 
@@ -210,6 +280,8 @@ export function createManagedGalleryLoader(options) {
         }
         trimmed = true;
         generation += 1;
+        disposeActiveBinding();
+        ownedPool?.trimMemory();
         abortInFlight();
         clearImageSrc();
     };
@@ -222,6 +294,7 @@ export function createManagedGalleryLoader(options) {
         currentRelativePath = "";
         lastCacheBustToken = null;
         generation += 1;
+        disposeActiveBinding();
         abortInFlight();
         clearImageSrc();
     };
@@ -243,6 +316,8 @@ export function createManagedGalleryLoader(options) {
         disposed = true;
         generation += 1;
         currentRelativePath = "";
+        disposeActiveBinding();
+        ownedPool?.dispose();
         abortInFlight();
         clearImageSrc();
         ACTIVE_GALLERY_LOADERS.delete(entry);
@@ -253,6 +328,7 @@ export function createManagedGalleryLoader(options) {
     const entry = {
         dispose,
         restoreIfTrimmed,
+        thumbnailPool,
         trimMemory,
     };
 
@@ -282,8 +358,16 @@ export function disposeAllGalleryLoaders() {
  * Reclaims active thumbnail references and decoded `<img>` buffers across mounted gallery cards.
  */
 export function trimAllGalleryMemory() {
+    /** @type {Set<Readonly<PluginThumbnailPool>>} */
+    const poolsToTrim = new Set();
     for (const entry of [...ACTIVE_GALLERY_LOADERS]) {
+        if (entry.thumbnailPool !== null) {
+            poolsToTrim.add(entry.thumbnailPool);
+        }
         entry.trimMemory();
+    }
+    for (const pool of poolsToTrim) {
+        pool.trimMemory();
     }
 }
 

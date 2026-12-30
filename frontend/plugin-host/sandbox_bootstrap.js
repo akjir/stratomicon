@@ -1494,7 +1494,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         const tagName = String(initPayload.tagName ?? "");
 
         if (runtime.activeSurface === "nom_entity" || runtime.activeSurface === "nom_block") {
-            loadedModule?.registerNomComponents?.(windowObject);
+            loadedModule?.registerNomComponents?.(windowObject, contextBundle.sandboxContext.ui);
             if (tagName.length > 0 && rootElement) {
                 const baseContext = contextBundle.buildNomBaseContext();
                 const contextBuilder = contextBundle.buildNomContextProxy;
@@ -1513,6 +1513,9 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 attachAutoHeightReporter(rootElement);
             }
         } else if (runtime.activeSurface === "file_handler") {
+            if (typeof loadedModule?.registerNomComponents === "function") {
+                loadedModule.registerNomComponents(windowObject, contextBundle.sandboxContext.ui);
+            }
             runtime.mountedTagName = tagName;
             runtime.mountedElement = domBootstrap.mountCustomElement(
                 rootElement,

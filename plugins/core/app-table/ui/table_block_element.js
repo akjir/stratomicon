@@ -39,10 +39,12 @@ class TableBlockController {
     #expandedFreshBlock = false;
     /** @type {NomBlock | null} */
     #latestBlock = null;
+    /** @type {ReturnType<typeof createElementScope> | null} */
+    #lifecycleScope = null;
     /** @type {NomBlock | null} */
     #mountedEditBlock = null;
-    /** @type {(() => void) | null} */
-    #signalAbortCleanup = null;
+    /** @type {ReturnType<typeof createElementScope> | null} */
+    #restingScope = null;
 
     /**
      * @param {HTMLElement} host Custom element host node.
@@ -57,9 +59,11 @@ class TableBlockController {
     dispose() {
         ACTIVE_TABLE_CONTROLLERS.delete(this);
         this.#disposeEditor();
-        if (this.#signalAbortCleanup !== null) {
-            this.#signalAbortCleanup();
-            this.#signalAbortCleanup = null;
+        this.#disposeRestingScope();
+        if (this.#lifecycleScope !== null) {
+            const scope = this.#lifecycleScope;
+            this.#lifecycleScope = null;
+            scope.dispose();
         }
         this.#context = null;
         this.#latestBlock = null;
@@ -70,9 +74,10 @@ class TableBlockController {
      * @param {NomPluginContext} context Frozen plugin + `.nom` context.
      */
     setPluginContext(context) {
-        if (this.#signalAbortCleanup !== null) {
-            this.#signalAbortCleanup();
-            this.#signalAbortCleanup = null;
+        if (this.#lifecycleScope !== null) {
+            const previousScope = this.#lifecycleScope;
+            this.#lifecycleScope = null;
+            previousScope.dispose();
         }
         if (!context || context.signal?.aborted) {
             this.dispose();
@@ -80,12 +85,13 @@ class TableBlockController {
         }
         this.#context = context;
         ACTIVE_TABLE_CONTROLLERS.add(this);
-        const signal = context.signal ?? null;
-        if (signal && typeof signal.addEventListener === "function") {
-            const onAbort = () => this.dispose();
-            signal.addEventListener("abort", onAbort, { once: true });
-            this.#signalAbortCleanup = () => signal.removeEventListener("abort", onAbort);
-        }
+        const scope = createElementScope(context.ui, context.signal ?? null);
+        this.#lifecycleScope = scope;
+        scope.add(() => {
+            if (this.#lifecycleScope === scope) {
+                this.dispose();
+            }
+        });
         this.#renderFromContext(context.nom ?? null);
     }
 
@@ -114,12 +120,21 @@ class TableBlockController {
         this.#mountedEditBlock = null;
     }
 
+    #disposeRestingScope() {
+        if (this.#restingScope !== null) {
+            const scope = this.#restingScope;
+            this.#restingScope = null;
+            scope.dispose();
+        }
+    }
+
     /**
      * @param {Readonly<NomHandlerViewContext> | null} nom
      */
     #renderFromContext(nom) {
         if (!nom || !nom.block) {
             this.#disposeEditor();
+            this.#disposeRestingScope();
             this.#host.replaceChildren();
             return;
         }
@@ -128,6 +143,7 @@ class TableBlockController {
         this.#latestBlock = block;
 
         if (nom.isEditing && !nom.readOnly) {
+            this.#disposeRestingScope();
             nom.onRegisterCardChrome?.("default");
             nom.onRegisterCommitMode?.("ctrl-enter");
 
@@ -182,6 +198,12 @@ class TableBlockController {
      * @param {NomBlock} block
      */
     #renderRestingCard(documentObject, nom, block) {
+        this.#disposeRestingScope();
+        const restingScope = createElementScope(
+            this.#context?.ui,
+            this.#lifecycleScope?.signal ?? null
+        );
+        this.#restingScope = restingScope;
         const model = parseTableBlock(block);
         const colCount = getColumnCount(model);
         const container = documentObject.createElement("div");
@@ -213,7 +235,7 @@ class TableBlockController {
         const copyLabel = documentObject.createElement("span");
         copyLabel.textContent = "Copy";
         copyButton.appendChild(copyLabel);
-        copyButton.addEventListener("click", (event) => {
+        restingScope.on(copyButton, "click", (event) => {
             event.stopPropagation();
             const markdown = serializeMarkdownTable(model);
             void nom.onCopyText?.(markdown, "Markdown table");
@@ -254,7 +276,7 @@ class TableBlockController {
                     th.textContent = "\u00A0";
                 }
                 if (!nom.readOnly) {
-                    th.addEventListener("click", (event) => startCellEdit(event, "header", 0, col));
+                    restingScope.on(th, "click", (event) => startCellEdit(event, "header", 0, col));
                 }
                 tr.appendChild(th);
             }
@@ -278,7 +300,9 @@ class TableBlockController {
                     td.textContent = "\u00A0";
                 }
                 if (!nom.readOnly) {
-                    td.addEventListener("click", (event) => startCellEdit(event, "body", rowIndex, col));
+                    restingScope.on(td, "click", (event) =>
+                        startCellEdit(event, "body", rowIndex, col)
+                    );
                 }
                 tr.appendChild(td);
             }
@@ -341,6 +365,65 @@ export function registerTableBlockElement(globalObject = globalThis) {
     }
 
     registry.define(TABLE_BLOCK_TAG_NAME, StratomiconTableBlock);
+}
+
+/**
+ * Creates a disposable listener scope delegating to `ui.dom.createDisposableScope` when available,
+ * with a lightweight fallback for bare unit-test harnesses.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional UI kit namespace.
+ * @param {AbortSignal | null | undefined} parentSignal Optional parent abort signal.
+ */
+function createElementScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal ?? null);
+    }
+    const controller = new AbortController();
+    /** @type {Set<() => void>} */
+    const cleanups = new Set();
+    let disposed = Boolean(parentSignal?.aborted);
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        controller.abort();
+        for (const cleanup of [...cleanups].reverse()) {
+            cleanup();
+        }
+        cleanups.clear();
+    };
+    if (disposed) {
+        controller.abort();
+    } else if (typeof parentSignal?.addEventListener === "function") {
+        parentSignal.addEventListener("abort", dispose, { once: true });
+        cleanups.add(() => parentSignal.removeEventListener("abort", dispose));
+    }
+    return {
+        add(cleanup) {
+            if (typeof cleanup !== "function") {
+                return () => {};
+            }
+            if (disposed) {
+                cleanup();
+                return () => {};
+            }
+            cleanups.add(cleanup);
+            return () => {
+                if (cleanups.delete(cleanup)) {
+                    cleanup();
+                }
+            };
+        },
+        dispose,
+        on(target, eventType, listener) {
+            if (disposed || typeof target?.addEventListener !== "function") {
+                return () => {};
+            }
+            target.addEventListener(eventType, listener);
+            return this.add(() => target.removeEventListener?.(eventType, listener));
+        },
+        signal: controller.signal,
+    };
 }
 
 /**

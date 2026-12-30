@@ -52,15 +52,19 @@ const SORT_LABELS = Object.freeze([
  *   activeFormat: string | null,
  *   container: HTMLElement,
  *   detailsDrawerContainer: HTMLElement | null,
- *   disposers: Array<() => void>,
  *   fileInput: HTMLInputElement,
  *   foldersDrawerContainer: HTMLElement | null,
  *   gridElement: HTMLElement | null,
  *   gridSize: "small" | "medium" | "large",
  *   gridSizeSelectElement: HTMLSelectElement | null,
- *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   intersectingLoaders: Set<ReturnType<typeof createManagedGalleryLoader>>,
  *   isTileHidden: boolean,
+ *   scope: {
+ *     add: (disposer: (() => void) | null | undefined) => () => void,
+ *     dispose: () => void,
+ *     on: (target: EventTarget | null | undefined, eventType: string, listener: (event: any) => void) => () => void,
+ *     signal: AbortSignal | null,
+ *   },
  *   scrollElement: HTMLElement | null,
  *   searchDebounceTimerId: ReturnType<typeof setTimeout> | null,
  *   searchQuery: string,
@@ -68,6 +72,7 @@ const SORT_LABELS = Object.freeze([
  *   sortMode: "name_asc" | "name_desc" | "modified_desc" | "size_desc",
  *   thumbnailLoaders: Array<ReturnType<typeof createManagedGalleryLoader>>,
  *   thumbnailObserver: IntersectionObserver | null,
+ *   thumbnailPool: Readonly<PluginThumbnailPool> | null,
  *   userOverrodeGridSize: boolean,
  *   windowId: string,
  *   windowShell: WindowShellApi,
@@ -130,13 +135,6 @@ export function createGalleryWorkspaceController(options) {
         }
     };
 
-    const clearPaneHiddenTrimTimer = (pane) => {
-        if (pane.hiddenTileTrimTimerId !== null) {
-            clearTimeout(pane.hiddenTileTrimTimerId);
-            pane.hiddenTileTrimTimerId = null;
-        }
-    };
-
     const clearPaneSearchTimer = (pane) => {
         if (pane.searchDebounceTimerId !== null) {
             clearTimeout(pane.searchDebounceTimerId);
@@ -183,11 +181,15 @@ export function createGalleryWorkspaceController(options) {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
         }
+        clearEventRefreshTimer();
         if (refreshOptions?.bustCache) {
             cacheBustSequence += 1;
             globalCacheBustToken = cacheBustSequence;
             dimensionsByPath.clear();
             clearGalleryThumbnailCache();
+            for (const pane of openWindows.values()) {
+                pane.thumbnailPool?.trimMemory();
+            }
         }
         loadGeneration += 1;
         const currentGeneration = loadGeneration;
@@ -558,6 +560,7 @@ export function createGalleryWorkspaceController(options) {
                             }
                         },
                         size: thumbnailSize,
+                        thumbnailPool: pane.thumbnailPool,
                         thumbnails: context.thumbnails ?? null,
                         transport,
                     });
@@ -685,20 +688,16 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const cleanupPane = (pane) => {
-        clearPaneHiddenTrimTimer(pane);
         clearPaneSearchTimer(pane);
         disposeThumbnailResources(pane);
+        pane.thumbnailPool?.dispose();
+        pane.thumbnailPool = null;
         pane.container.classList?.remove("app-gallery-drop-active");
-        for (const dispose of pane.disposers) {
-            if (typeof dispose === "function") {
-                dispose();
-            }
-        }
-        pane.disposers.length = 0;
+        pane.scope.dispose();
     };
 
     const mount = (windowContext) => {
-        const { container, restoredState, windowId, windowShell } = windowContext;
+        const { container, restoredState, signal, windowId, windowShell } = windowContext;
         const preferences = getPreferences();
         const saved =
             (restoredState && typeof restoredState === "object" ? restoredState : null) ??
@@ -718,7 +717,6 @@ export function createGalleryWorkspaceController(options) {
             activeFormat: typeof saved?.activeFormat === "string" ? saved.activeFormat : null,
             container,
             detailsDrawerContainer: null,
-            disposers: [],
             fileInput,
             foldersDrawerContainer: null,
             gridElement: null,
@@ -726,9 +724,9 @@ export function createGalleryWorkspaceController(options) {
                 ? /** @type {GalleryWindowRuntime["gridSize"]} */ (saved.gridSize)
                 : preferences.galleryGridSize,
             gridSizeSelectElement: null,
-            hiddenTileTrimTimerId: null,
             intersectingLoaders: new Set(),
             isTileHidden: false,
+            scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             scrollElement: null,
             searchDebounceTimerId: null,
             searchQuery: typeof saved?.searchQuery === "string" ? saved.searchQuery : "",
@@ -741,6 +739,10 @@ export function createGalleryWorkspaceController(options) {
                 : "name_asc",
             thumbnailLoaders: [],
             thumbnailObserver: null,
+            thumbnailPool:
+                typeof context.thumbnails?.createPool === "function"
+                    ? context.thumbnails.createPool({ maxConcurrent: 4, maxEntries: 192 })
+                    : null,
             userOverrodeGridSize: GALLERY_GRID_SIZES.includes(/** @type {any} */ (saved?.gridSize)),
             windowId,
             windowShell,
@@ -748,7 +750,7 @@ export function createGalleryWorkspaceController(options) {
         openWindows.set(windowId, pane);
 
         if (typeof windowShell.registerDrawerView === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.registerDrawerView("left", {
                     default: true,
                     icon: "folder",
@@ -764,7 +766,7 @@ export function createGalleryWorkspaceController(options) {
                     title: "Folders & filters",
                 })
             );
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.registerDrawerView("right", {
                     default: true,
                     icon: "info",
@@ -783,19 +785,17 @@ export function createGalleryWorkspaceController(options) {
         }
 
         if (typeof windowShell.onCaptureCloseState === "function") {
-            pane.disposers.push(
-                windowShell.onCaptureCloseState(() => serializePaneState(pane))
-            );
+            pane.scope.add(windowShell.onCaptureCloseState(() => serializePaneState(pane)));
         }
         if (typeof windowShell.onExternalFileDrop === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.onExternalFileDrop((dropEvent) => {
                     void handleExternalOsDrop(actionDeps, pane, dropEvent);
                 })
             );
         }
         if (typeof windowShell.registerClipboardTarget === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.registerClipboardTarget({
                     accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
                     onCopy: () => {
@@ -858,7 +858,7 @@ export function createGalleryWorkspaceController(options) {
             );
         }
         if (typeof shell.on === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 shell.on("clipboard:changed", () => {
                     if (!disposed && openWindows.has(pane.windowId)) {
                         syncDetailsDrawer(pane);
@@ -918,47 +918,46 @@ export function createGalleryWorkspaceController(options) {
                 void importBrowserImageFiles(actionDeps, pane, picked);
             }
         };
-        fileInput.addEventListener("change", onFileInputChange);
-        pane.disposers.push(() => {
-            fileInput.removeEventListener("change", onFileInputChange);
+        pane.scope.on(fileInput, "change", onFileInputChange);
+        pane.scope.add(() => {
             fileInput.value = "";
         });
 
-        const onTileVisibility = (event) => {
-            const visible = Boolean(/** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible);
-            pane.isTileHidden = !visible;
-            clearPaneHiddenTrimTimer(pane);
-            if (!visible) {
-                pane.hiddenTileTrimTimerId = setTimeout(() => {
-                    pane.hiddenTileTrimTimerId = null;
+        const restoreVisibleThumbnails = () => {
+            if (disposed || !openWindows.has(pane.windowId)) {
+                return;
+            }
+            const restoreTargets =
+                pane.thumbnailObserver !== null ? pane.intersectingLoaders : pane.thumbnailLoaders;
+            for (const loader of restoreTargets) {
+                loader.restoreIfTrimmed();
+            }
+        };
+
+        pane.scope.on(container, "paste", onPaste);
+        pane.scope.on(container, "dragover", onDragOver);
+        pane.scope.on(container, "dragleave", onDragLeave);
+        pane.scope.on(container, "drop", onDrop);
+        pane.scope.add(
+            attachTileVisibilityObserver(context.ui, container, {
+                onRestore: restoreVisibleThumbnails,
+                onTrim: () => {
                     if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
                         for (const loader of pane.thumbnailLoaders) {
                             loader.trimMemory();
                         }
+                        pane.thumbnailPool?.trimMemory();
                     }
-                }, hiddenTileTrimDelayMs);
-            } else {
-                const restoreTargets =
-                    pane.thumbnailObserver !== null
-                        ? pane.intersectingLoaders
-                        : pane.thumbnailLoaders;
-                for (const loader of restoreTargets) {
-                    loader.restoreIfTrimmed();
-                }
-            }
-        };
-
-        container.addEventListener("paste", onPaste);
-        container.addEventListener("dragover", onDragOver);
-        container.addEventListener("dragleave", onDragLeave);
-        container.addEventListener("drop", onDrop);
-        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
-        pane.disposers.push(
-            () => container.removeEventListener("paste", onPaste),
-            () => container.removeEventListener("dragover", onDragOver),
-            () => container.removeEventListener("dragleave", onDragLeave),
-            () => container.removeEventListener("drop", onDrop),
-            () => container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
+                },
+                onVisibilityChange: (visible, wasTrimmedByObserver) => {
+                    pane.isTileHidden = !visible;
+                    if (visible && !wasTrimmedByObserver) {
+                        restoreVisibleThumbnails();
+                    }
+                },
+                signal: pane.scope.signal,
+                trimDelayMs: hiddenTileTrimDelayMs,
+            })
         );
 
         syncWindowView(pane);
@@ -1036,6 +1035,7 @@ export function createGalleryWorkspaceController(options) {
             dimensionsByPath.clear();
             for (const pane of openWindows.values()) {
                 clearPaneSearchTimer(pane);
+                pane.thumbnailPool?.trimMemory();
                 pane.activeFolder = null;
                 pane.activeFormat = null;
                 pane.searchQuery = "";
@@ -1197,6 +1197,64 @@ export function createGalleryWorkspaceController(options) {
 }
 
 /**
+ * Observes `stratomicon:tile-visibility` using `ui.dom.observeTileVisibility` when available,
+ * falling back to a minimal local timer listener for bare unit-test mocks.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {HTMLElement} container Tile window container.
+ * @param {{
+ *   onRestore: () => void,
+ *   onTrim: () => void,
+ *   onVisibilityChange: (visible: boolean, wasTrimmedByObserver: boolean) => void,
+ *   signal?: AbortSignal | null,
+ *   trimDelayMs: number,
+ * }} options Observer callbacks and trim delay.
+ * @returns {() => void}
+ */
+function attachTileVisibilityObserver(ui, container, options) {
+    if (typeof ui?.dom?.observeTileVisibility === "function") {
+        /** @type {UiTileVisibilityHandle | null} */
+        let handle = null;
+        handle = ui.dom.observeTileVisibility(container, {
+            onRestore: options.onRestore,
+            onTrim: options.onTrim,
+            onVisibilityChange: (visible) => {
+                options.onVisibilityChange(visible, Boolean(handle?.isTrimmed()));
+            },
+            signal: options.signal ?? null,
+            trimDelayMs: options.trimDelayMs,
+        });
+        return () => handle?.dispose();
+    }
+
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let trimTimerId = null;
+    const clearTrimTimer = () => {
+        if (trimTimerId !== null) {
+            clearTimeout(trimTimerId);
+            trimTimerId = null;
+        }
+    };
+    const handleTileVisibility = (event) => {
+        const visible = Boolean(
+            /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
+        );
+        clearTrimTimer();
+        options.onVisibilityChange(visible, false);
+        if (!visible) {
+            trimTimerId = setTimeout(() => {
+                trimTimerId = null;
+                options.onTrim();
+            }, options.trimDelayMs);
+        }
+    };
+    container.addEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    return () => {
+        clearTrimTimer();
+        container.removeEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    };
+}
+
+/**
  * Builds one lightweight gallery card DOM node and its `<img>` element; the managed thumbnail
  * loader is instantiated lazily on first intersection to avoid O(N) eager loader overhead.
  * @param {{
@@ -1245,6 +1303,39 @@ function buildGalleryCardElement(options) {
     card.append(thumbBox, footer);
 
     return { card, image };
+}
+
+/**
+ * Creates a pane-scoped disposer registry backed by `ui.dom.createDisposableScope` when available.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {AbortSignal | null} parentSignal Optional parent abort signal.
+ */
+function createPaneScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal);
+    }
+    /** @type {Array<() => void>} */
+    const disposers = [];
+    const add = (disposer) => {
+        if (typeof disposer === "function") {
+            disposers.push(disposer);
+        }
+        return () => {};
+    };
+    return {
+        add,
+        dispose() {
+            for (const runDisposer of [...disposers].reverse()) {
+                runDisposer();
+            }
+            disposers.length = 0;
+        },
+        on(target, eventType, listener) {
+            target?.addEventListener?.(eventType, listener);
+            return add(() => target?.removeEventListener?.(eventType, listener));
+        },
+        signal: parentSignal,
+    };
 }
 
 /**

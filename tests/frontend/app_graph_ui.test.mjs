@@ -1409,42 +1409,33 @@ test("app-graph hides tooltip on wheel zoom, preserves custom group builder inpu
         "Wheel zoom at empty canvas coordinates must clear stale hover class"
     );
 
-    // 5. Hiding tile schedules 15s grace memory trim releasing canvas backing store, and restores cleanly.
+    // 5. Hiding tile schedules 15s grace memory trim via observeTileVisibility, cancels on early show, and restores cleanly.
     assert.equal(canvas.width, 640);
     assert.equal(canvas.height, 360);
-    scheduledTimers.clear();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => t.mock.timers.reset());
+
     mounted.container.dispatchEvent({
         detail: { visible: false },
         type: "stratomicon:tile-visibility",
     });
-    const trimTimerEntry = [...scheduledTimers.entries()].find(
-        ([, entry]) => entry.delayMs === 15000
-    );
-    assert.ok(trimTimerEntry, "Hiding tile must schedule a 15s hidden-tile memory trim timer");
+    t.mock.timers.tick(14_999);
+    assert.equal(canvas.width, 640, "Tile must not trim canvas backing store before 15s grace expires");
 
     // Re-showing before 15s cancels the trim timer without blanking the canvas.
     mounted.container.dispatchEvent({
         detail: { visible: true },
         type: "stratomicon:tile-visibility",
     });
-    assert.equal(
-        scheduledTimers.has(trimTimerEntry[0]),
-        false,
-        "Re-showing tile before 15s must cancel pending trim timer"
-    );
-    assert.equal(canvas.width, 640);
+    t.mock.timers.tick(5_000);
+    assert.equal(canvas.width, 640, "Re-showing tile before 15s must cancel pending trim timer");
 
     // Hiding again and letting the 15s timer fire trims canvas backing store to 0x0.
     mounted.container.dispatchEvent({
         detail: { visible: false },
         type: "stratomicon:tile-visibility",
     });
-    const secondTrimEntry = [...scheduledTimers.entries()].find(
-        ([, entry]) => entry.delayMs === 15000
-    );
-    assert.ok(secondTrimEntry);
-    scheduledTimers.delete(secondTrimEntry[0]);
-    secondTrimEntry[1].callback();
+    t.mock.timers.tick(15_000);
     assert.equal(canvas.width, 0, "15s hidden-tile trim must release canvas backing width");
     assert.equal(canvas.height, 0, "15s hidden-tile trim must release canvas backing height");
 
@@ -1453,6 +1444,7 @@ test("app-graph hides tooltip on wheel zoom, preserves custom group builder inpu
         detail: { visible: true },
         type: "stratomicon:tile-visibility",
     });
+    t.mock.timers.reset();
     assert.equal(canvas.width, 640, "Restoring trimmed tile must reallocate canvas width");
     assert.equal(canvas.height, 360, "Restoring trimmed tile must reallocate canvas height");
 });
@@ -2333,4 +2325,43 @@ test("app-graph clears activePath on null/vault-close/reset, defers hidden vault
         false,
         "resetState must clear activePath"
     );
+});
+
+test("app-graph adopts context.config.watch and cleans up watcher and settings listeners on dispose", async (t) => {
+    const harness = createFakeGraphHarness();
+    let watchedScope = null;
+    let watchCallback = null;
+    let watchDisposed = false;
+    harness.context.config.watch = (scope, callback) => {
+        watchedScope = scope;
+        watchCallback = callback;
+        return () => {
+            watchDisposed = true;
+        };
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.deepEqual(watchedScope, { kind: "plugin", name: "app-graph" });
+    assert.equal(typeof watchCallback, "function");
+
+    const settingsHost = harness.documentObject.createElement("div");
+    const unmountSettings = harness.getRegisteredSettingsSection().mount(settingsHost);
+    const hopsSelect = findAllDescendants(
+        settingsHost,
+        (element) => element.id === "settings-graph-default-hops"
+    )[0];
+    assert.ok(hopsSelect !== undefined);
+    assert.equal(hopsSelect.value, "1");
+
+    watchCallback({ default_local_hops: 3, default_mode: "local" });
+    assert.equal(hopsSelect.value, "3", "config.watch delivery must update Settings -> Graph controls");
+
+    unmountSettings();
+    pluginHandle.dispose();
+    assert.equal(watchDisposed, true, "dispose must unsubscribe context.config.watch handle");
 });

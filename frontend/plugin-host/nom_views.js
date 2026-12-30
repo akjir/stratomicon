@@ -463,8 +463,8 @@ function compareEntityCandidates(left, right) {
 }
 
 /**
- * Invokes an optional `registerNomComponents(globalObject)` hook when the custom element tag is not
- * yet defined in the target `globalObject.customElements` registry.
+ * Invokes an optional `registerNomComponents(globalObject, ui)` hook when the custom element tag is
+ * not yet defined in the target `globalObject.customElements` registry.
  * @param {unknown} loadedModule Dynamically imported plugin UI module.
  * @param {StratomiconGlobalObject} globalObject Target window or test global scope.
  * @param {string} tagName Target custom HTML element tag name.
@@ -479,7 +479,7 @@ function ensureCustomElementsRegistered(loadedModule, globalObject, tagName) {
             ? /** @type {Record<string, unknown>} */ (loadedModule)
             : null;
     if (typeof moduleRecord?.registerNomComponents === "function") {
-        moduleRecord.registerNomComponents(globalObject);
+        moduleRecord.registerNomComponents(globalObject, STRATOMICON_UI);
     }
 }
 

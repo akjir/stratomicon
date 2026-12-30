@@ -20,9 +20,9 @@ use serde_json::json;
 use stratomicon_plugin::WasmFileInput;
 use stratomicon_plugin::{
     compute_directory_package_sha256, pack_plugin_directory, pack_plugin_directory_with_options,
-    NompArchive, PackOptions, PluginError, PluginPackageFormat, PluginRegistry, PluginStatus,
-    PluginTrustPolicy, PluginVersion, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,
-    MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
+    parse_plugin_manifest, NompArchive, PackOptions, PluginError, PluginPackageFormat,
+    PluginRegistry, PluginStatus, PluginTrustPolicy, PluginVersion, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_FILE_BYTES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -351,7 +351,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
 
     let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
-    fs::write(temp.join("app-pdf-0.18.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
+    fs::write(temp.join("app-pdf-0.19.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -362,7 +362,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "app-pdf");
-    assert_eq!(list[0].version, "0.18.0");
+    assert_eq!(list[0].version, "0.19.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);
@@ -3790,8 +3790,11 @@ fn pack_plugin_directory_is_deterministic_and_matches_directory_sha256_for_examp
         .join("plugins")
         .join("examples");
 
-    for (plugin_id, expected_version) in [("mock-external", "0.4.0"), ("task-tracker", "0.3.0")] {
+    for plugin_id in ["mock-external", "task-tracker"] {
         let source_dir = examples_root.join(plugin_id);
+        let raw_manifest =
+            fs::read_to_string(source_dir.join("plugin.nom")).expect("read example manifest");
+        let manifest = parse_plugin_manifest(&raw_manifest).expect("parse example manifest");
         let first_output = temp.join(format!("{plugin_id}-run1.nomp"));
         let second_output = temp.join(format!("{plugin_id}-run2.nomp"));
 
@@ -3801,7 +3804,7 @@ fn pack_plugin_directory_is_deterministic_and_matches_directory_sha256_for_examp
             pack_plugin_directory(&source_dir, &second_output).expect("second pack must succeed");
 
         assert_eq!(first_report.plugin_id, plugin_id);
-        assert_eq!(first_report.plugin_version, expected_version);
+        assert_eq!(first_report.plugin_version, manifest.version);
         assert_eq!(first_report.package_sha256, second_report.package_sha256);
         assert_eq!(first_report.file_count, second_report.file_count);
         assert_eq!(

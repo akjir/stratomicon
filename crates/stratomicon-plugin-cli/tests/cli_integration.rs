@@ -143,6 +143,131 @@ fn init_all_four_templates_immediately_pass_check_and_pack() {
 }
 
 #[test]
+fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
+    let root = unique_temp_dir("init-modernized-contracts").expect("create temp dir");
+
+    // 1. window-multi: disposable scope, tile visibility, config.watch, createConfigForm, SDK & CI hints
+    let multi_dir = root.join("demo-multi");
+    let multi_init = run_cli([
+        "strat-plugin",
+        "init",
+        "demo-multi",
+        "--template",
+        "window-multi",
+        "--dir",
+        multi_dir.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        multi_init.exit_code, 0,
+        "init window-multi failed: {}",
+        multi_init.stderr
+    );
+    let multi_window_js =
+        fs::read_to_string(multi_dir.join("ui").join("window.js")).expect("read window.js");
+    assert!(multi_window_js.contains("createDisposableScope"));
+    assert!(multi_window_js.contains("observeTileVisibility"));
+    assert!(multi_window_js.contains("context.config?.watch?.("));
+
+    let multi_settings_js =
+        fs::read_to_string(multi_dir.join("ui").join("settings.js")).expect("read settings.js");
+    assert!(multi_settings_js.contains("createConfigForm"));
+    assert!(multi_settings_js.contains("getActiveSchema"));
+    assert!(multi_settings_js.contains("demo-multi::config"));
+    assert!(multi_settings_js.contains("showResetButton: true"));
+
+    let multi_test_js = fs::read_to_string(multi_dir.join("tests").join("plugin.test.mjs"))
+        .expect("read window-multi test");
+    assert!(multi_test_js.contains("createPluginTestHost"));
+
+    let multi_ci_yml = fs::read_to_string(
+        multi_dir
+            .join(".github")
+            .join("workflows")
+            .join("plugin-ci.yml"),
+    )
+    .expect("read plugin-ci.yml");
+    assert!(multi_ci_yml.contains("plugin-verify.yml"));
+    assert!(multi_ci_yml.contains("node --test --test-force-exit --test-timeout=30000 tests"));
+    assert!(multi_ci_yml.contains("strat-plugin check ."));
+    assert!(multi_ci_yml.contains("strat-plugin pack ."));
+
+    // 2. window-single: auto_form manifest metadata + reactive density & lifecycle helpers
+    let single_dir = root.join("demo-single");
+    let single_init = run_cli([
+        "strat-plugin",
+        "init",
+        "demo-single",
+        "--template",
+        "window-single",
+        "--dir",
+        single_dir.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        single_init.exit_code, 0,
+        "init window-single failed: {}",
+        single_init.stderr
+    );
+    let single_manifest =
+        fs::read_to_string(single_dir.join("plugin.nom")).expect("read window-single plugin.nom");
+    assert!(single_manifest.contains("auto_form true"));
+    assert!(single_manifest.contains("settings_title \"Demo single\""));
+    assert!(single_manifest.contains("settings_order 50"));
+
+    let single_inspect = run_cli([
+        "strat-plugin",
+        "inspect",
+        single_dir.to_str().expect("utf8"),
+        "--json",
+    ]);
+    assert_eq!(
+        single_inspect.exit_code, 0,
+        "inspect window-single failed: {}",
+        single_inspect.stderr
+    );
+    let single_json = parse_json_stdout(&single_inspect.stdout).expect("valid single inspect json");
+    let single_section = &single_json["manifest"]["configSections"][0];
+    assert!(single_section["autoForm"].as_bool().unwrap_or(false));
+    assert_eq!(single_section["settingsTitle"], "Demo single");
+    assert_eq!(single_section["settingsOrder"], 50);
+
+    let single_plugin_js =
+        fs::read_to_string(single_dir.join("ui").join("plugin.js")).expect("read plugin.js");
+    assert!(single_plugin_js.contains("createDisposableScope"));
+    assert!(single_plugin_js.contains("observeTileVisibility"));
+    assert!(single_plugin_js.contains("context.config?.watch?.("));
+
+    // 3. block-handler: defineNomElement delegation + patchNomBlockFields + dual unit tests
+    let block_dir = root.join("demo-block");
+    let block_init = run_cli([
+        "strat-plugin",
+        "init",
+        "demo-block",
+        "--template",
+        "block-handler",
+        "--dir",
+        block_dir.to_str().expect("utf8"),
+    ]);
+    assert_eq!(
+        block_init.exit_code, 0,
+        "init block-handler failed: {}",
+        block_init.stderr
+    );
+    let block_js =
+        fs::read_to_string(block_dir.join("ui").join("block.js")).expect("read block.js");
+    assert!(block_js.contains("registerNomComponents(globalObject = globalThis, ui = null)"));
+    assert!(block_js.contains("defineNomElement"));
+    assert!(block_js.contains("patchNomBlockFields"));
+
+    let block_test_js = fs::read_to_string(block_dir.join("tests").join("plugin.test.mjs"))
+        .expect("read block-handler test");
+    assert!(block_test_js.contains("registerNomComponents(fakeGlobal)"));
+    assert!(block_test_js.contains("registerNomComponents(fakeGlobal, mockUi)"));
+    assert!(block_test_js.contains("defineNomElement"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn check_catches_invalid_rulesets_core_namespace_css_js_sinks_missing_slot_entry_and_cycles() {
     let root = unique_temp_dir("check-defects").expect("create temp dir");
 

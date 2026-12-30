@@ -24,9 +24,7 @@ export async function activate(context) {
     const documentObject = context.documentObject ?? globalThis.document;
     const shell = context.shell;
     const pluginId = typeof context.plugin?.id === "string" ? context.plugin.id : PLUGIN_ID;
-    const lifecycleController = new AbortController();
-    /** @type {Array<() => void>} */
-    const disposers = [];
+    const scope = createScope(context.ui, context.signal ?? null);
 
     const state = {
         isRecordingPing: false,
@@ -34,6 +32,10 @@ export async function activate(context) {
         sectionRefs: null,
         windowRefs: new Set(),
     };
+    scope.add(() => {
+        state.sectionRefs = null;
+        state.windowRefs.clear();
+    });
 
     const renderAllCounters = () => {
         const text = `Recorded test pings: ${state.pingCount}`;
@@ -63,7 +65,7 @@ export async function activate(context) {
                 { kind: "plugin", name: pluginId },
                 OPTION_PING_COUNT
             );
-            if (lifecycleController.signal.aborted) {
+            if (!scope.isAlive()) {
                 return;
             }
             state.pingCount = normalizePingCount(storedValue);
@@ -74,7 +76,7 @@ export async function activate(context) {
     };
 
     const handleRecordTestPing = async () => {
-        if (lifecycleController.signal.aborted || state.isRecordingPing) {
+        if (!scope.isAlive() || state.isRecordingPing) {
             return;
         }
         state.isRecordingPing = true;
@@ -86,7 +88,7 @@ export async function activate(context) {
                     OPTION_PING_COUNT,
                     nextCount
                 );
-                if (lifecycleController.signal.aborted) {
+                if (!scope.isAlive()) {
                     return;
                 }
                 const savedCount = updatedSection?.[OPTION_PING_COUNT];
@@ -105,7 +107,7 @@ export async function activate(context) {
                     )
                     .catch(() => {});
             }
-            if (lifecycleController.signal.aborted) {
+            if (!scope.isAlive()) {
                 return;
             }
             renderAllCounters();
@@ -113,7 +115,7 @@ export async function activate(context) {
                 shell.notify("Recorded mock external plugin test ping.", "info");
             }
         } catch (error) {
-            if (!lifecycleController.signal.aborted && typeof shell?.notify === "function") {
+            if (scope.isAlive() && typeof shell?.notify === "function") {
                 shell.notify(formatErrorMessage(error), "error");
             }
         } finally {
@@ -123,7 +125,7 @@ export async function activate(context) {
     };
 
     const mountSettingsSection = (container) => {
-        const sectionController = new AbortController();
+        const sectionScope = createScope(context.ui, scope.signal);
         const refs = buildCardDom(documentObject, {
             description:
                 'Stores its test counter strictly in plugin "mock-external" config scope and emits PLUGIN:mock-external diagnostic events.',
@@ -134,28 +136,25 @@ export async function activate(context) {
         state.sectionRefs = refs;
         renderAllCounters();
 
-        attachAbortableListener(
-            refs.pingButton,
-            "click",
-            () => {
-                void handleRecordTestPing();
-            },
-            sectionController.signal
-        );
-
-        return () => {
-            sectionController.abort();
-            state.sectionRefs = null;
+        sectionScope.on(refs.pingButton, "click", () => {
+            void handleRecordTestPing();
+        });
+        sectionScope.add(() => {
+            if (state.sectionRefs === refs) {
+                state.sectionRefs = null;
+            }
             container.replaceChildren();
-        };
+        });
+
+        return () => sectionScope.dispose();
     };
 
     const mountSandboxWindow = (windowContext) => {
-        const { container, windowId, windowShell, workspaceId } = windowContext;
-        const winController = new AbortController();
+        const { container, signal, windowId, windowShell, workspaceId } = windowContext;
+        const winScope = createScope(context.ui, signal ?? scope.signal);
         const refs = buildCardDom(documentObject, {
             description:
-                "Isolated external plugin running inside <iframe sandbox=\"allow-scripts\"> over authenticated plugin-bridge/1 RPC.",
+                'Isolated external plugin running inside <iframe sandbox="allow-scripts"> over authenticated plugin-bridge/1 RPC.',
             heading: `Mock sandbox (${windowId ?? "window"})`,
         });
         const badgeRow = documentObject.createElement("div");
@@ -167,15 +166,10 @@ export async function activate(context) {
         badgeButton.textContent = "Toggle header badge";
 
         let badgeActive = false;
-        attachAbortableListener(
-            badgeButton,
-            "click",
-            () => {
-                badgeActive = !badgeActive;
-                windowShell?.setHeaderBadge?.(badgeActive ? "Sandboxed" : null, "info");
-            },
-            winController.signal
-        );
+        winScope.on(badgeButton, "click", () => {
+            badgeActive = !badgeActive;
+            windowShell?.setHeaderBadge?.(badgeActive ? "Sandboxed" : null, "info");
+        });
         badgeRow.appendChild(badgeButton);
         refs.root.appendChild(badgeRow);
 
@@ -187,62 +181,84 @@ export async function activate(context) {
         state.windowRefs.add(refs);
         renderAllCounters();
 
-        attachAbortableListener(
-            refs.pingButton,
-            "click",
-            () => {
-                void handleRecordTestPing();
-            },
-            winController.signal
-        );
+        winScope.on(refs.pingButton, "click", () => {
+            void handleRecordTestPing();
+        });
 
-        let disposeDrawer = () => {};
-        if (typeof windowShell?.registerDrawerView === "function") {
-            disposeDrawer = windowShell.registerDrawerView("left", {
-                icon: "plug",
-                id: "sandbox-info",
-                mount: (drawerContainer) => {
-                    const info = documentObject.createElement("div");
-                    info.className = "mock-external-drawer-info";
-
-                    const heading = documentObject.createElement("strong");
-                    heading.textContent = "Sandbox boundary";
-
-                    const lines = [
-                        `Plugin: ${pluginId}`,
-                        `Window: ${windowId ?? "unknown"}`,
-                        `Workspace: ${workspaceId ?? 1}`,
-                        "Origin: opaque null",
-                        "Transport: plugin-bridge/1",
-                    ];
-                    const list = documentObject.createElement("ul");
-                    list.className = "mock-external-drawer-list";
-                    for (const line of lines) {
-                        const item = documentObject.createElement("li");
-                        item.textContent = line;
-                        list.appendChild(item);
-                    }
-                    info.append(heading, list);
-                    drawerContainer.replaceChildren(info);
-                    return () => drawerContainer.replaceChildren();
+        if (typeof context.ui?.dom?.observeTileVisibility === "function") {
+            const visibility = context.ui.dom.observeTileVisibility(container, {
+                onRestore: () => {
+                    wrap.setAttribute("data-tile-trimmed", "false");
                 },
-                title: "Sandbox info",
+                onTrim: () => {
+                    wrap.setAttribute("data-tile-trimmed", "true");
+                },
+                onVisibilityChange: (visible) => {
+                    wrap.setAttribute("data-tile-visible", visible ? "true" : "false");
+                },
+                signal: winScope.signal,
             });
+            winScope.add(() => visibility.dispose());
         }
 
-        return () => {
-            winController.abort();
-            disposeDrawer();
+        if (typeof windowShell?.registerDrawerView === "function") {
+            winScope.add(
+                windowShell.registerDrawerView("left", {
+                    icon: "plug",
+                    id: "sandbox-info",
+                    mount: (drawerContainer) => {
+                        const info = documentObject.createElement("div");
+                        info.className = "mock-external-drawer-info";
+
+                        const heading = documentObject.createElement("strong");
+                        heading.textContent = "Sandbox boundary";
+
+                        const lines = [
+                            `Plugin: ${pluginId}`,
+                            `Window: ${windowId ?? "unknown"}`,
+                            `Workspace: ${workspaceId ?? 1}`,
+                            "Origin: opaque null",
+                            "Transport: plugin-bridge/1",
+                        ];
+                        const list = documentObject.createElement("ul");
+                        list.className = "mock-external-drawer-list";
+                        for (const line of lines) {
+                            const item = documentObject.createElement("li");
+                            item.textContent = line;
+                            list.appendChild(item);
+                        }
+                        info.append(heading, list);
+                        drawerContainer.replaceChildren(info);
+                        return () => drawerContainer.replaceChildren();
+                    },
+                    title: "Sandbox info",
+                })
+            );
+        }
+
+        winScope.add(() => {
             state.windowRefs.delete(refs);
             container.replaceChildren();
-        };
+        });
+
+        return () => winScope.dispose();
     };
 
-    if (typeof shell?.on === "function") {
-        disposers.push(
+    if (typeof context.config?.watch === "function") {
+        scope.add(
+            context.config.watch((sectionValues) => {
+                if (!scope.isAlive()) {
+                    return;
+                }
+                state.pingCount = normalizePingCount(sectionValues?.[OPTION_PING_COUNT]);
+                renderAllCounters();
+            })
+        );
+    } else if (typeof shell?.on === "function") {
+        scope.add(
             shell.on("core:config:changed", (envelope) => {
-                const scope = envelope?.event?.scope ?? envelope?.scope ?? null;
-                if (scope?.kind === "plugin" && scope?.name === pluginId) {
+                const changedScope = envelope?.event?.scope ?? envelope?.scope ?? null;
+                if (changedScope?.kind === "plugin" && changedScope?.name === pluginId) {
                     void loadPersistedPingCount();
                 }
             })
@@ -250,11 +266,11 @@ export async function activate(context) {
     }
 
     if (typeof shell?.mountWindowSlot === "function") {
-        disposers.push(shell.mountWindowSlot(WINDOW_SLOT_ID, mountSandboxWindow));
+        scope.add(shell.mountWindowSlot(WINDOW_SLOT_ID, mountSandboxWindow));
     }
 
     if (typeof shell?.registerSettingsSection === "function") {
-        disposers.push(
+        scope.add(
             shell.registerSettingsSection({
                 id: SETTINGS_SECTION_ID,
                 mount: mountSettingsSection,
@@ -268,41 +284,15 @@ export async function activate(context) {
     }
 
     await loadPersistedPingCount();
-    if (!lifecycleController.signal.aborted && typeof context.log?.info === "function") {
+    if (scope.isAlive() && typeof context.log?.info === "function") {
         await context.log
             .info("mock_external.activated", { plugin_id: pluginId }, "Mock external plugin activated.")
             .catch(() => {});
     }
 
     return {
-        dispose() {
-            lifecycleController.abort();
-            state.sectionRefs = null;
-            state.windowRefs.clear();
-            for (const disposeRegistration of disposers) {
-                if (typeof disposeRegistration === "function") {
-                    disposeRegistration();
-                }
-            }
-            disposers.length = 0;
-        },
+        dispose: () => scope.dispose(),
     };
-}
-
-function attachAbortableListener(target, eventName, handler, signal) {
-    if (!target || typeof target.addEventListener !== "function" || signal.aborted) {
-        return;
-    }
-    target.addEventListener(eventName, handler);
-    signal.addEventListener(
-        "abort",
-        () => {
-            if (typeof target.removeEventListener === "function") {
-                target.removeEventListener(eventName, handler);
-            }
-        },
-        { once: true }
-    );
 }
 
 function buildCardDom(documentObject, spec) {
@@ -336,6 +326,60 @@ function buildCardDom(documentObject, spec) {
     root.append(statusHeading, description, footer);
 
     return { counterText, pingButton, root };
+}
+
+function createScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal ?? null);
+    }
+    const controller = new AbortController();
+    /** @type {Set<() => void>} */
+    const cleanups = new Set();
+    let disposed = Boolean(parentSignal?.aborted);
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        controller.abort();
+        for (const cleanup of [...cleanups].reverse()) {
+            cleanup();
+        }
+        cleanups.clear();
+    };
+    if (disposed) {
+        controller.abort();
+    } else if (typeof parentSignal?.addEventListener === "function") {
+        parentSignal.addEventListener("abort", dispose, { once: true });
+        cleanups.add(() => parentSignal.removeEventListener("abort", dispose));
+    }
+    return {
+        add(cleanup) {
+            if (typeof cleanup !== "function") {
+                return () => {};
+            }
+            if (disposed) {
+                cleanup();
+                return () => {};
+            }
+            cleanups.add(cleanup);
+            return () => {
+                if (cleanups.delete(cleanup)) {
+                    cleanup();
+                }
+            };
+        },
+        dispose,
+        isAlive: () => !disposed && !controller.signal.aborted,
+        on(target, eventName, handler) {
+            if (disposed || typeof target?.addEventListener !== "function") {
+                return () => {};
+            }
+            target.addEventListener(eventName, handler);
+            return this.add(() => target.removeEventListener?.(eventName, handler));
+        },
+        signal: controller.signal,
+    };
 }
 
 function formatErrorMessage(error) {

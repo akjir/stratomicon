@@ -174,6 +174,7 @@ export function createAppLogRuntime(options) {
             handleUpdateLoggingOption(runtime, key, value, message),
         handleUpdateViewerPreference: (key, value, message) =>
             handleUpdateViewerPreference(runtime, key, value, message),
+        handleViewerHiddenTrim: () => handleViewerHiddenTrim(runtime),
         handleViewerMounted: () => {
             if (!isRuntimeDisposed(runtime)) {
                 clearHiddenTileTrimTimer(runtime);
@@ -200,7 +201,8 @@ export function createAppLogRuntime(options) {
             clearLogRefreshTimer(runtime);
             stopPolling(runtime);
         },
-        handleViewerVisibilityChanged: (visible) => handleViewerVisibilityChanged(runtime, visible),
+        handleViewerVisibilityChanged: (visible, visibilityOptions) =>
+            handleViewerVisibilityChanged(runtime, visible, visibilityOptions),
         isDisposed: () => isRuntimeDisposed(runtime),
         isLoggingEnabled: () => runtime.state.loggingEnabled,
         isRevealSupported: () => isRevealSupported(runtime),
@@ -282,6 +284,41 @@ function applyLoggingEnabledState(runtime, nextEnabled, options = {}) {
     } else if (runtime.state.alertPillMounted && runtime.state.snapshot === null) {
         void hydrateAlertCounts(runtime);
     }
+}
+
+function applyViewerPreferencesSection(runtime, rawSection) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    const nextPreferences = normalizeViewerPreferences(
+        /** @type {Record<string, unknown> | null | undefined} */ (rawSection)
+    );
+    const changed =
+        nextPreferences.confirmClear !== runtime.state.viewerPreferences.confirmClear ||
+        nextPreferences.timestampMode !== runtime.state.viewerPreferences.timestampMode ||
+        nextPreferences.wrapLines !== runtime.state.viewerPreferences.wrapLines;
+    runtime.state.viewerPreferences = nextPreferences;
+    runtime.state.preferencesLoaded = true;
+    if (changed) {
+        runtime.settingsController?.sync();
+        if (runtime.viewerController?.isMounted()) {
+            runtime.viewerController.render();
+        }
+    }
+}
+
+function applyWatchedLoggingSection(runtime, loggingSection) {
+    if (isRuntimeDisposed(runtime)) {
+        return;
+    }
+    applyLoggingConfigSection(runtime, loggingSection, { refreshViewer: false });
+    if (!runtime.state.loggingEnabled) {
+        runtime.settingsController?.sync();
+        return;
+    }
+    void loadRetainedFiles(runtime);
+    scheduleLogRefresh(runtime);
+    runtime.settingsController?.sync();
 }
 
 function handleAlertsMounted(runtime) {
@@ -711,7 +748,13 @@ async function handleVaultOpened(runtime) {
     }
 }
 
-function handleViewerVisibilityChanged(runtime, visible) {
+function handleViewerHiddenTrim(runtime) {
+    if (!isRuntimeDisposed(runtime) && runtime.state.viewerHidden) {
+        trimHiddenViewerMemory(runtime);
+    }
+}
+
+function handleViewerVisibilityChanged(runtime, visible, visibilityOptions = {}) {
     if (isRuntimeDisposed(runtime)) {
         return;
     }
@@ -720,15 +763,15 @@ function handleViewerVisibilityChanged(runtime, visible) {
     if (!visible) {
         clearLogRefreshTimer(runtime);
         stopPolling(runtime);
-        runtime.state.hiddenTileTrimTimerId = resolveTimerHost(
-            runtime.globalObject,
-            "setTimeout"
-        ).setTimeout(() => {
-            runtime.state.hiddenTileTrimTimerId = null;
-            if (!isRuntimeDisposed(runtime) && runtime.state.viewerHidden) {
-                trimHiddenViewerMemory(runtime);
-            }
-        }, HIDDEN_TILE_TRIM_DELAY_MS);
+        if (!visibilityOptions?.managedTrim) {
+            runtime.state.hiddenTileTrimTimerId = resolveTimerHost(
+                runtime.globalObject,
+                "setTimeout"
+            ).setTimeout(() => {
+                runtime.state.hiddenTileTrimTimerId = null;
+                handleViewerHiddenTrim(runtime);
+            }, HIDDEN_TILE_TRIM_DELAY_MS);
+        }
         return;
     }
     if (!runtime.state.loggingEnabled) {
@@ -871,20 +914,7 @@ async function readViewerPreferencesSection(runtime) {
         ) {
             return;
         }
-        const nextPreferences = normalizeViewerPreferences(
-            /** @type {Record<string, unknown> | null | undefined} */ (rawSection)
-        );
-        const changed =
-            nextPreferences.confirmClear !== runtime.state.viewerPreferences.confirmClear ||
-            nextPreferences.timestampMode !== runtime.state.viewerPreferences.timestampMode ||
-            nextPreferences.wrapLines !== runtime.state.viewerPreferences.wrapLines;
-        runtime.state.viewerPreferences = nextPreferences;
-        if (changed) {
-            runtime.settingsController?.sync();
-            if (runtime.viewerController?.isMounted()) {
-                runtime.viewerController.render();
-            }
-        }
+        applyViewerPreferencesSection(runtime, rawSection);
     } catch {
         // Keep safe defaults when plugin preferences section does not exist yet.
     }
@@ -1014,6 +1044,20 @@ function registerCoreEventListeners(runtime) {
         }
     };
 
+    const hasConfigWatch = typeof runtime.context.config?.watch === "function";
+    if (hasConfigWatch) {
+        runtime.disposers.push(
+            runtime.context.config.watch(
+                { kind: "module", name: "logging" },
+                (loggingSection) => applyWatchedLoggingSection(runtime, loggingSection)
+            ),
+            runtime.context.config.watch(
+                { kind: "plugin", name: runtime.pluginId },
+                (rawSection) => applyViewerPreferencesSection(runtime, rawSection)
+            )
+        );
+    }
+
     runtime.disposers.push(
         runtime.shell.on("core:logs:updated", (envelope) => {
             if (isRuntimeDisposed(runtime)) {
@@ -1065,35 +1109,39 @@ function registerCoreEventListeners(runtime) {
             }
             resetSnapshotAndSelection(true);
         }),
-        runtime.shell.on("core:config:changed", (envelope) => {
-            if (isRuntimeDisposed(runtime)) {
-                return;
-            }
-            const scopeName = envelope?.event?.scope?.name ?? null;
-            const keys = Array.isArray(envelope?.event?.keys) ? envelope.event.keys : [];
-            if (scopeName === runtime.pluginId) {
-                void readViewerPreferencesSection(runtime);
-                return;
-            }
-            if (scopeName === null || scopeName === "logging" || keys.length === 0) {
-                void refreshSettingsStatus(runtime, { coalesceRefresh: true });
-                if (scopeName === null || keys.length === 0) {
-                    void readViewerPreferencesSection(runtime);
-                }
-            }
-        }),
         runtime.shell.on("core:plugins:changed", () => handlePluginsChanged(runtime)),
         runtime.shell.on("core:vault:closed", () => resetSnapshotAndSelection(false)),
         runtime.shell.on("core:resync", () => {
             if (!isRuntimeDisposed(runtime)) {
                 void syncKnownPlugins(runtime).then(() =>
-                    isRuntimeDisposed(runtime)
+                    isRuntimeDisposed(runtime) || hasConfigWatch
                         ? undefined
                         : refreshSettingsStatus(runtime, { coalesceRefresh: true })
                 );
             }
         })
     );
+    if (!hasConfigWatch) {
+        runtime.disposers.push(
+            runtime.shell.on("core:config:changed", (envelope) => {
+                if (isRuntimeDisposed(runtime)) {
+                    return;
+                }
+                const scopeName = envelope?.event?.scope?.name ?? null;
+                const keys = Array.isArray(envelope?.event?.keys) ? envelope.event.keys : [];
+                if (scopeName === runtime.pluginId) {
+                    void readViewerPreferencesSection(runtime);
+                    return;
+                }
+                if (scopeName === null || scopeName === "logging" || keys.length === 0) {
+                    void refreshSettingsStatus(runtime, { coalesceRefresh: true });
+                    if (scopeName === null || keys.length === 0) {
+                        void readViewerPreferencesSection(runtime);
+                    }
+                }
+            })
+        );
+    }
 }
 
 function registerShellEventListeners(runtime) {

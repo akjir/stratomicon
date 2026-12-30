@@ -67,6 +67,7 @@ const HOP_OPTIONS = Object.freeze(
  *   getPreferences: () => import("./graph_model.js").GraphPreferences,
  *   onOpenGraph: () => void,
  *   onUpdatePreference: (key: string, value: boolean | number | string, message: string) => Promise<void>,
+ *   ui?: Readonly<StratomiconUiApi> | null,
  * }} options Controller dependencies.
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
@@ -120,8 +121,10 @@ export function createGraphSettingsController(options) {
     };
 
     const mount = (container) => {
-        /** @type {Array<() => void>} */
-        const disposers = [];
+        const scope =
+            typeof options.ui?.dom?.createDisposableScope === "function"
+                ? options.ui.dom.createDisposableScope()
+                : createFallbackSettingsScope();
         const documentObject = options.documentObject;
         const root = documentObject.createElement("div");
         root.className = "app-graph-settings-root";
@@ -268,35 +271,35 @@ export function createGraphSettingsController(options) {
         };
         activeElements = mountedElements;
 
-        registerListener(disposers, mountedElements.modeSelect, "change", () => {
+        scope.on(mountedElements.modeSelect, "change", () => {
             void options.onUpdatePreference(
                 "default_mode",
                 mountedElements.modeSelect.value,
                 "Updated default graph mode."
             );
         });
-        registerListener(disposers, mountedElements.layoutSelect, "change", () => {
+        scope.on(mountedElements.layoutSelect, "change", () => {
             void options.onUpdatePreference(
                 "default_layout_mode",
                 mountedElements.layoutSelect.value,
                 "Updated default graph layout mode."
             );
         });
-        registerListener(disposers, mountedElements.hopsSelect, "change", () => {
+        scope.on(mountedElements.hopsSelect, "change", () => {
             void options.onUpdatePreference(
                 "default_local_hops",
                 Number(mountedElements.hopsSelect.value),
                 "Updated default local hop depth."
             );
         });
-        registerListener(disposers, mountedElements.colorBySelect, "change", () => {
+        scope.on(mountedElements.colorBySelect, "change", () => {
             void options.onUpdatePreference(
                 "color_by",
                 mountedElements.colorBySelect.value,
                 "Updated default graph color grouping."
             );
         });
-        bindIntegerInputPreference(disposers, mountedElements.maxNodesInput, {
+        bindIntegerInputPreference(scope, mountedElements.maxNodesInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).maxNodes,
             key: "max_nodes",
             max: MAX_MAX_NODES,
@@ -304,7 +307,7 @@ export function createGraphSettingsController(options) {
             min: MIN_MAX_NODES,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.repulsionInput, {
+        bindIntegerInputPreference(scope, mountedElements.repulsionInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).repulsionPct,
             key: "repulsion_pct",
             max: MAX_REPULSION_PCT,
@@ -312,7 +315,7 @@ export function createGraphSettingsController(options) {
             min: MIN_REPULSION_PCT,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.linkDistanceInput, {
+        bindIntegerInputPreference(scope, mountedElements.linkDistanceInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).linkDistance,
             key: "link_distance",
             max: MAX_LINK_DISTANCE,
@@ -320,7 +323,7 @@ export function createGraphSettingsController(options) {
             min: MIN_LINK_DISTANCE,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.centerGravityInput, {
+        bindIntegerInputPreference(scope, mountedElements.centerGravityInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).centerGravityPct,
             key: "center_gravity_pct",
             max: MAX_CENTER_GRAVITY_PCT,
@@ -328,7 +331,7 @@ export function createGraphSettingsController(options) {
             min: MIN_CENTER_GRAVITY_PCT,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.nodeScaleInput, {
+        bindIntegerInputPreference(scope, mountedElements.nodeScaleInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).nodeScalePct,
             key: "node_scale_pct",
             max: MAX_NODE_SCALE_PCT,
@@ -336,7 +339,7 @@ export function createGraphSettingsController(options) {
             min: MIN_NODE_SCALE_PCT,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.labelZoomInput, {
+        bindIntegerInputPreference(scope, mountedElements.labelZoomInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).labelZoomPct,
             key: "label_zoom_pct",
             max: MAX_LABEL_ZOOM_PCT,
@@ -344,7 +347,7 @@ export function createGraphSettingsController(options) {
             min: MIN_LABEL_ZOOM_PCT,
             onUpdatePreference: options.onUpdatePreference,
         });
-        bindIntegerInputPreference(disposers, mountedElements.edgeOpacityInput, {
+        bindIntegerInputPreference(scope, mountedElements.edgeOpacityInput, {
             fallback: () => normalizeGraphPreferences(options.getPreferences()).edgeOpacityPct,
             key: "edge_opacity_pct",
             max: MAX_EDGE_OPACITY_PCT,
@@ -352,35 +355,35 @@ export function createGraphSettingsController(options) {
             min: MIN_EDGE_OPACITY_PCT,
             onUpdatePreference: options.onUpdatePreference,
         });
-        registerListener(disposers, mountedElements.showOrphansCheckbox, "change", () => {
+        scope.on(mountedElements.showOrphansCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "show_orphans",
                 mountedElements.showOrphansCheckbox.checked,
                 "Updated default orphan visibility."
             );
         });
-        registerListener(disposers, mountedElements.showStubsCheckbox, "change", () => {
+        scope.on(mountedElements.showStubsCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "show_stubs",
                 mountedElements.showStubsCheckbox.checked,
                 "Updated default stub visibility."
             );
         });
-        registerListener(disposers, mountedElements.showArrowsCheckbox, "change", () => {
+        scope.on(mountedElements.showArrowsCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "show_arrows",
                 mountedElements.showArrowsCheckbox.checked,
                 "Updated default directional arrows setting."
             );
         });
-        registerListener(disposers, mountedElements.showLabelsCheckbox, "change", () => {
+        scope.on(mountedElements.showLabelsCheckbox, "change", () => {
             void options.onUpdatePreference(
                 "show_labels",
                 mountedElements.showLabelsCheckbox.checked,
                 "Updated default node labels setting."
             );
         });
-        registerListener(disposers, mountedElements.openButton, "click", () => {
+        scope.on(mountedElements.openButton, "click", () => {
             options.onOpenGraph();
         });
 
@@ -389,18 +392,15 @@ export function createGraphSettingsController(options) {
             if (activeElements === mountedElements) {
                 activeElements = null;
             }
-            for (const runDisposer of disposers) {
-                runDisposer();
-            }
-            disposers.length = 0;
+            scope.dispose();
         };
     };
 
     return { mount, sync };
 }
 
-function bindIntegerInputPreference(disposers, inputElement, spec) {
-    registerListener(disposers, inputElement, "change", () => {
+function bindIntegerInputPreference(scope, inputElement, spec) {
+    scope.on(inputElement, "change", () => {
         const clamped = clampGraphInt(
             inputElement.value,
             spec.min,
@@ -410,20 +410,6 @@ function bindIntegerInputPreference(disposers, inputElement, spec) {
         inputElement.value = String(clamped);
         void spec.onUpdatePreference(spec.key, clamped, spec.message);
     });
-}
-
-function buildNumberRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
-    const input = documentObject.createElement("input");
-    input.type = "number";
-    input.id = descriptor.id;
-    input.className = "text-input app-graph-settings-number";
-    input.min = String(descriptor.min);
-    input.max = String(descriptor.max);
-    input.step = String(descriptor.step);
-    input.setAttribute("aria-label", descriptor.title);
-    row.appendChild(input);
-    return { input, row };
 }
 
 /**
@@ -459,6 +445,20 @@ function buildFooterRow(documentObject) {
     openButton.textContent = "Open Graph";
     row.appendChild(openButton);
     return { openButton, row };
+}
+
+function buildNumberRow(documentObject, descriptor) {
+    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
+    const input = documentObject.createElement("input");
+    input.type = "number";
+    input.id = descriptor.id;
+    input.className = "text-input app-graph-settings-number";
+    input.min = String(descriptor.min);
+    input.max = String(descriptor.max);
+    input.step = String(descriptor.step);
+    input.setAttribute("aria-label", descriptor.title);
+    row.appendChild(input);
+    return { input, row };
 }
 
 /**
@@ -511,13 +511,21 @@ function buildSettingsRowShell(documentObject, title, description) {
 }
 
 /**
- * Attaches a DOM event listener and records its disposer.
- * @param {Array<() => void>} disposers Disposer array.
- * @param {EventTarget} target Event target.
- * @param {string} eventType Event name.
- * @param {(event: Event) => void} listener Event callback.
+ * Minimal fallback listener scope when a bare test caller omits `ui.dom.createDisposableScope`.
  */
-function registerListener(disposers, target, eventType, listener) {
-    target.addEventListener(eventType, listener);
-    disposers.push(() => target.removeEventListener(eventType, listener));
+function createFallbackSettingsScope() {
+    /** @type {Array<() => void>} */
+    const cleanups = [];
+    return {
+        dispose() {
+            for (const cleanup of [...cleanups].reverse()) {
+                cleanup();
+            }
+            cleanups.length = 0;
+        },
+        on(target, eventType, listener) {
+            target.addEventListener(eventType, listener);
+            cleanups.push(() => target.removeEventListener(eventType, listener));
+        },
+    };
 }

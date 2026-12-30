@@ -18,6 +18,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createPluginConfigWatcher } from "../../frontend/shared/plugin_config_watch.js";
+import { createManagedThumbnailPool } from "../../frontend/shared/plugin_thumbnail_pool.js";
+import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_GALLERY_SETTINGS_SECTION_ID,
     APP_GALLERY_WINDOW_TYPE_ID,
@@ -1340,5 +1344,189 @@ test("pasteIntoGallery isolates per-entry move/copy errors, notifies error, and 
     assert.ok(
         notifications.some((n) => n.tone === "error" && n.message.includes("File is locked")),
         "failed move entry must notify error"
+    );
+});
+
+test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.watch, shell.watchVault, and thumbnails.createPool", async (t) => {
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/pool-a.png", 2048, 1000),
+        makeImageEntry("assets/pool-b.webp", 4096, 2000),
+    ]);
+
+    let scopeCreateCalls = 0;
+    let visibilityObserveCalls = 0;
+    let configWatchCalls = 0;
+    let vaultWatchCalls = 0;
+    let poolCreateCalls = 0;
+    let listCalls = 0;
+    const requestedPaths = [];
+    const releasedUrls = [];
+
+    const origListVaultFiles = harness.context.transport.listVaultFiles;
+    harness.context.transport.listVaultFiles = async () => {
+        listCalls += 1;
+        return origListVaultFiles();
+    };
+
+    harness.context.ui = Object.freeze({
+        ...STRATOMICON_UI,
+        dom: Object.freeze({
+            ...STRATOMICON_UI.dom,
+            createDisposableScope(parentSignal) {
+                scopeCreateCalls += 1;
+                return STRATOMICON_UI.dom.createDisposableScope(parentSignal);
+            },
+            observeTileVisibility(target, options) {
+                visibilityObserveCalls += 1;
+                return STRATOMICON_UI.dom.observeTileVisibility(target, options);
+            },
+        }),
+    });
+    harness.context.config.watch = (scopeOrCallback, callbackOrOptions, maybeOptions) => {
+        configWatchCalls += 1;
+        return createPluginConfigWatcher({
+            callbackOrOptions,
+            getConfig: () => harness.context.config.get(),
+            getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
+            lifecycleSignal: harness.context.signal,
+            makeError: (_code, message) => new Error(message),
+            maybeOptions,
+            onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
+            plugin: { id: "app-gallery", origin: "core", permissions: ["config:read"] },
+            scopeOrCallback,
+        });
+    };
+    harness.context.shell.watchVault = (optionsOrCallback, maybeCallback) => {
+        vaultWatchCalls += 1;
+        return createPluginVaultWatcher({
+            getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
+            lifecycleSignal: harness.context.signal,
+            maybeCallback,
+            onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
+            optionsOrCallback,
+        });
+    };
+    harness.context.thumbnails = {
+        async request(requestOptions) {
+            const path = requestOptions.target?.relativePath ?? "";
+            requestedPaths.push(path);
+            const url = `stratomicon-plugin://localhost/thumb/vault/${requestOptions.size}/${path}`;
+            return {
+                animated: false,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: '"pool-etag"',
+                height: 256,
+                providerId: "os:test:pool",
+                release() {
+                    releasedUrls.push(url);
+                },
+                sourceHeight: 480,
+                sourceWidth: 640,
+                status: "ready",
+                url,
+                width: 256,
+            };
+        },
+        createPool(poolOptions) {
+            poolCreateCalls += 1;
+            return createManagedThumbnailPool({
+                globalObject: harness.context.globalObject,
+                isContextDisposed: () => harness.context.signal.aborted,
+                makeError: (code, message) => Object.assign(new Error(message), { code }),
+                poolOptions,
+                registerBinding() {},
+                registerPool() {},
+                requestThumbnail: (requestOptions) =>
+                    harness.context.thumbnails.request(requestOptions),
+                unregisterBinding() {},
+                unregisterPool() {},
+            });
+        },
+    };
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.equal(configWatchCalls, 1, "activate must subscribe via context.config.watch");
+    assert.equal(vaultWatchCalls, 1, "activate must subscribe via context.shell.watchVault");
+    assert.ok(scopeCreateCalls >= 1, "activate must create a disposable scope via context.ui.dom");
+
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    const controller = createGalleryWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({ galleryGridSize: "medium", importFolder: "assets/images" }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => controller.dispose());
+
+    const paneContainer = harness.doc.createElement("div");
+    const unmountPane = controller.mount({
+        container: paneContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-dogfood",
+        windowShell: harness.createWindowShell().api,
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    assert.equal(visibilityObserveCalls, 1, "gallery pane must register observeTileVisibility");
+    assert.equal(poolCreateCalls, 1, "gallery pane must allocate one shared thumbnails pool");
+    assert.equal(requestedPaths.length, 2, "pooled cards must fetch each thumbnail once");
+
+    // External config change propagates via context.config.watch to Settings -> Gallery.
+    harness.configStore.gallery_grid_size = "large";
+    harness.emitShellEvent("core:config:changed", {
+        event: {
+            keys: ["gallery_grid_size"],
+            scope: { kind: "plugin", name: "app-gallery" },
+            type: "config_changed",
+        },
+        seq: 1,
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    assert.equal(
+        settingsContainer.querySelector("#settings-gallery-grid-size")?.value,
+        "large",
+        "config.watch must sync open Settings -> Gallery control"
+    );
+
+    // watchVault filters out unrelated .nom edits and reacts to image changes.
+    const listBeforeNom = listCalls;
+    harness.emitShellEvent("core:file:changed", {
+        event: { relativePath: "notes/readme.nom", type: "vault_file_changed" },
+        seq: 2,
+        vaultEpoch: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(listCalls, listBeforeNom, "watchVault must filter out non-image .nom events");
+
+    // Hidden-tile trim via observeTileVisibility trims card bindings AND releases pooled URLs.
+    const firstImg = paneContainer.querySelector("img.app-gallery-card-img");
+    assert.ok(firstImg !== null);
+    assert.equal(firstImg.src, "stratomicon-plugin://localhost/thumb/vault/md/assets/pool-a.png");
+
+    paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(firstImg.getAttribute("src"), null, "observeTileVisibility must trim hidden tile");
+    assert.equal(releasedUrls.length, 2, "hidden-tile trim must release pooled thumbnail URLs");
+
+    paneContainer.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    await flushMicrotasks();
+    assert.equal(
+        firstImg.src,
+        "stratomicon-plugin://localhost/thumb/vault/md/assets/pool-a.png",
+        "observeTileVisibility must restore visible gallery cards"
     );
 });

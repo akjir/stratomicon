@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_TABLE_BLOCK_DIRECTIVE,
     APP_TABLE_QUERY_BLOCK_DIRECTIVE,
@@ -1293,5 +1294,79 @@ test("StratomiconQueryTableBlock caches listPlugins per vaultEpoch, refreshes di
         element.querySelector(".query-table-entity-link")?.textContent,
         "Page 1 Item",
         "page 1 retry must render page 1 results"
+    );
+});
+
+test("app-table Web Components adopt context.ui.dom.createDisposableScope for reactive subscriptions and timer cleanup", async (t) => {
+    const documentObject = createMockDocument();
+    const globalObject = createMockGlobalObject();
+    registerNomComponents(globalObject);
+    t.after(() => disposePluginRuntime());
+
+    const TableCtor = globalObject.customElements.get(TABLE_BLOCK_TAG_NAME);
+    const QueryCtor = globalObject.customElements.get(QUERY_TABLE_TAG_NAME);
+    const tableEl = new TableCtor();
+    const queryEl = new QueryCtor();
+    tableEl.ownerDocument = documentObject;
+    queryEl.ownerDocument = documentObject;
+
+    // 1. Table block uses STRATOMICON_UI.dom.createDisposableScope and cleans up on signal abort.
+    const tableBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: {
+                children: [
+                    { arguments: [{ kind: "quoted", value: "Col" }], kind: "field", name: "header" },
+                    { arguments: [{ kind: "quoted", value: "Val" }], kind: "field", name: "row" },
+                ],
+                directive: APP_TABLE_BLOCK_DIRECTIVE,
+                id: "tbl-scope-1",
+                modified: "2026-12-30T00:00:00Z",
+            },
+        },
+    });
+    tableEl.setPluginContext(Object.freeze({ ...tableBundle.context, ui: STRATOMICON_UI }));
+    const td = tableEl.querySelector("td.table-block-td");
+    assert.ok(td !== null);
+    tableBundle.abortController.abort();
+    td.click();
+    assert.equal(
+        tableBundle.startedEdits.length,
+        0,
+        "aborted table block resting scope must detach cell click listeners"
+    );
+
+    // 2. Query table block uses STRATOMICON_UI.dom.createDisposableScope for onEvent subscriptions.
+    /** @type {Map<string, Set<Function>>} */
+    const listeners = new Map();
+    const queryBundle = makeTableBlockContext(documentObject, globalObject, {
+        nom: {
+            block: {
+                children: [
+                    { arguments: [{ kind: "bare", value: "entities" }], kind: "field", name: "target" },
+                ],
+                directive: APP_TABLE_QUERY_BLOCK_DIRECTIVE,
+                id: "qtbl-scope-1",
+                modified: "2026-12-30T00:00:00Z",
+            },
+        },
+        onEvent(topic, fn) {
+            if (!listeners.has(topic)) {
+                listeners.set(topic, new Set());
+            }
+            listeners.get(topic).add(fn);
+            return () => listeners.get(topic)?.delete(fn);
+        },
+        transport: {
+            queryVault: async () => ({ hasMore: false, items: [], nextCursor: null, offset: 0, totalCount: 0 }),
+        },
+    });
+    queryEl.setPluginContext(Object.freeze({ ...queryBundle.context, ui: STRATOMICON_UI }));
+    await flushMicrotasks();
+    assert.equal(listeners.get("core:entity:updated")?.size, 1);
+    queryBundle.abortController.abort();
+    assert.equal(
+        listeners.get("core:entity:updated")?.size ?? 0,
+        0,
+        "aborted query table lifecycle scope must unsubscribe reactive CoreEvents"
     );
 });

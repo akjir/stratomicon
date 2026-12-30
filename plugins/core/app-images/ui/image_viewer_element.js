@@ -177,6 +177,7 @@ function mountViewerIntoHost(host, pluginContext) {
         container: host,
         documentObject: host.ownerDocument,
         file: activeFile,
+        files: pluginContext?.files ?? null,
         globalObject,
         isInteractionBlocked: () =>
             Boolean(activeShellHandle?.isModalOpen?.() || activeShellHandle?.isContextMenuOpen?.()),
@@ -207,6 +208,7 @@ function mountViewerIntoHost(host, pluginContext) {
                       });
                   }
                 : null,
+        signal,
         transport: pluginContext?.transport ?? null,
     });
     state.controller = controller;

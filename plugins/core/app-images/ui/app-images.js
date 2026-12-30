@@ -74,16 +74,21 @@ export async function activate(context) {
     const shell = context.shell;
     registerNomComponents(globalObject);
 
-    let disposed = false;
+    const scope = createPluginScope(context.ui, context.signal ?? null);
     let preferencesGeneration = 0;
     /** @type {import("./image_model.js").ImagePreferences} */
     let preferences = { ...DEFAULT_IMAGE_PREFERENCES };
-    /** @type {Array<() => void>} */
-    const disposers = [];
 
     activeActivationCount += 1;
     setViewerActiveShellHandle(shell);
     setBlockActiveShellHandle(shell);
+    scope.add(() => {
+        activeActivationCount = Math.max(0, activeActivationCount - 1);
+        if (activeActivationCount === 0) {
+            setViewerActiveShellHandle(null);
+            setBlockActiveShellHandle(null);
+        }
+    });
 
     const workspaceController = createImageViewerWorkspaceController({
         context,
@@ -91,17 +96,18 @@ export async function activate(context) {
         getPreferences: () => preferences,
         globalObject,
         onStateChanged: () => {
-            if (!disposed) {
+            if (scope.isAlive()) {
                 context.state?.markDirty();
             }
         },
     });
+    scope.add(() => workspaceController.dispose());
 
     const settingsController = createImagesSettingsController({
         documentObject,
         getPreferences: () => preferences,
         onUpdatePreference: async (key, value, successMessage) => {
-            if (disposed || typeof context.config?.setOption !== "function") {
+            if (!scope.isAlive() || typeof context.config?.setOption !== "function") {
                 return;
             }
             preferencesGeneration += 1;
@@ -111,7 +117,7 @@ export async function activate(context) {
                     kind: "plugin",
                     name: APP_IMAGES_PLUGIN_ID,
                 });
-                if (disposed || requestGeneration !== preferencesGeneration) {
+                if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
                     return;
                 }
                 if (updatedSection && typeof updatedSection === "object") {
@@ -128,7 +134,7 @@ export async function activate(context) {
                 settingsController.sync();
                 shell.notify(successMessage, "success");
             } catch (error) {
-                if (!disposed) {
+                if (scope.isAlive()) {
                     const reason =
                         typeof error?.message === "string" && error.message.length > 0
                             ? error.message
@@ -142,16 +148,24 @@ export async function activate(context) {
                 }
             }
         },
+        ui: context.ui ?? null,
     });
 
+    const applyPreferencesSection = (rawSection) => {
+        preferencesGeneration += 1;
+        preferences = normalizeImagePreferences(rawSection);
+        workspaceController.applyPreferences(preferences);
+        settingsController.sync();
+    };
+
     const refreshPreferences = async () => {
-        if (disposed || typeof context.config?.get !== "function") {
+        if (!scope.isAlive() || typeof context.config?.get !== "function") {
             return;
         }
         preferencesGeneration += 1;
         const requestGeneration = preferencesGeneration;
         const loaded = await readPluginPreferences(context.config);
-        if (disposed || requestGeneration !== preferencesGeneration || loaded === null) {
+        if (!scope.isAlive() || requestGeneration !== preferencesGeneration || loaded === null) {
             return;
         }
         preferences = loaded;
@@ -160,7 +174,7 @@ export async function activate(context) {
     };
 
     if (typeof shell.registerSettingsSection === "function") {
-        disposers.push(
+        scope.add(
             shell.registerSettingsSection({
                 id: APP_IMAGES_SETTINGS_SECTION_ID,
                 mount: (container) => settingsController.mount(container),
@@ -173,7 +187,7 @@ export async function activate(context) {
         );
     }
 
-    disposers.push(
+    scope.add(
         shell.mountWindowSlot(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
             mount: (windowContext) => workspaceController.mount(windowContext),
             onOpenSystemFile: (payload) => workspaceController.openSystemFile(payload),
@@ -183,7 +197,7 @@ export async function activate(context) {
     );
 
     if (typeof context.state?.registerProvider === "function") {
-        disposers.push(
+        scope.add(
             context.state.registerProvider({
                 capture: () => workspaceController.captureState(),
                 resetToDefault: () => workspaceController.resetState(),
@@ -194,7 +208,7 @@ export async function activate(context) {
     }
 
     if (typeof shell.clipboard?.registerAction === "function") {
-        disposers.push(
+        scope.add(
             shell.clipboard.registerAction({
                 accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
                 icon: "image",
@@ -202,7 +216,7 @@ export async function activate(context) {
                 label: "Insert image block",
                 priority: 220,
                 run: async (payload, surfaceContext) => {
-                    if (disposed || typeof surfaceContext?.insertBlocks !== "function") {
+                    if (!scope.isAlive() || typeof surfaceContext?.insertBlocks !== "function") {
                         return { accepted: false, consumeCut: false, effect: "none" };
                     }
                     /** @type {Array<string>} */
@@ -254,7 +268,7 @@ export async function activate(context) {
                             }
                         }
                     }
-                    if (disposed || targetRelativePaths.length === 0) {
+                    if (!scope.isAlive() || targetRelativePaths.length === 0) {
                         return { accepted: false, consumeCut: false, effect: "none" };
                     }
                     const blocks = targetRelativePaths.map((relativePath) => {
@@ -283,29 +297,71 @@ export async function activate(context) {
         );
     }
 
-    if (typeof shell.on === "function") {
-        disposers.push(
+    if (typeof shell.watchVault === "function") {
+        scope.add(
+            shell.watchVault(
+                {
+                    debounceMs: 0,
+                    extensions: [...IMAGE_EXTENSIONS],
+                    signal: scope.signal,
+                },
+                (batch) => {
+                    if (scope.isAlive()) {
+                        handleVaultWatchBatch(workspaceController, batch);
+                    }
+                }
+            )
+        );
+    } else if (typeof shell.on === "function") {
+        scope.add(
             shell.on("core:file:changed", (event) =>
                 workspaceController.handleVaultFileEvent(event)
-            ),
-            shell.on("core:file:moved", (event) => workspaceController.handleVaultFileEvent(event)),
+            )
+        );
+        scope.add(
+            shell.on("core:file:moved", (event) => workspaceController.handleVaultFileEvent(event))
+        );
+        scope.add(
             shell.on("core:folder:renamed", (event) =>
                 workspaceController.handleVaultFileEvent(event)
-            ),
+            )
+        );
+        scope.add(
             shell.on("core:folder:deleted", (event) =>
                 workspaceController.handleVaultFileEvent(event)
-            ),
+            )
+        );
+        scope.add(
             shell.on("core:index:rebuilt", () =>
                 void workspaceController.refreshVaultImages({ bustCache: true })
-            ),
+            )
+        );
+        scope.add(
             shell.on("core:sync:completed", () =>
                 void workspaceController.refreshVaultImages({ bustCache: true })
-            ),
+            )
+        );
+        scope.add(
             shell.on("core:resync", () =>
                 void workspaceController.refreshVaultImages({ bustCache: true })
-            ),
-            shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages()),
-            shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()),
+            )
+        );
+        scope.add(
+            shell.on("core:vault:opened", () => void workspaceController.refreshVaultImages())
+        );
+        scope.add(shell.on("core:vault:closed", () => workspaceController.handleVaultClosed()));
+    }
+
+    if (typeof context.config?.watch === "function") {
+        scope.add(
+            context.config.watch(APP_IMAGES_PLUGIN_ID, (section) => {
+                if (scope.isAlive()) {
+                    applyPreferencesSection(/** @type {Record<string, unknown>} */ (section));
+                }
+            })
+        );
+    } else if (typeof shell.on === "function") {
+        scope.add(
             shell.on("core:config:changed", (envelope) => {
                 if (isRelevantConfigChangeEvent(envelope)) {
                     void refreshPreferences();
@@ -314,32 +370,8 @@ export async function activate(context) {
         );
     }
 
-    const dispose = () => {
-        if (disposed) {
-            return;
-        }
-        disposed = true;
-        activeActivationCount = Math.max(0, activeActivationCount - 1);
-        if (activeActivationCount === 0) {
-            setViewerActiveShellHandle(null);
-            setBlockActiveShellHandle(null);
-        }
-        workspaceController.dispose();
-        for (const runDisposer of disposers) {
-            if (typeof runDisposer === "function") {
-                runDisposer();
-            }
-        }
-        disposers.length = 0;
-    };
-
-    if (context.signal && typeof context.signal.addEventListener === "function") {
-        context.signal.addEventListener("abort", dispose, { once: true });
-        disposers.push(() => context.signal.removeEventListener("abort", dispose));
-    }
-
     await refreshPreferences();
-    return { dispose, trimMemory: trimPluginMemory };
+    return { dispose: scope.dispose, trimMemory: trimPluginMemory };
 }
 
 /**
@@ -370,6 +402,102 @@ export function registerNomComponents(globalObject = globalThis) {
  */
 export function trimPluginMemory() {
     trimAllImageMemory();
+}
+
+/**
+ * Creates a disposable plugin lifecycle scope using `ui.dom.createDisposableScope` when present,
+ * falling back to a minimal abort-bound scope for bare unit-test mocks.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {AbortSignal | null} parentSignal Optional parent lifecycle signal.
+ */
+function createPluginScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal);
+    }
+    const controller = new AbortController();
+    /** @type {Set<() => void>} */
+    const disposers = new Set();
+    let disposed = Boolean(parentSignal?.aborted);
+    /** @type {(() => void) | null} */
+    let parentCleanup = null;
+    const dispose = () => {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        parentCleanup?.();
+        parentCleanup = null;
+        controller.abort();
+        for (const runDisposer of [...disposers].reverse()) {
+            runDisposer();
+        }
+        disposers.clear();
+    };
+    if (disposed) {
+        controller.abort();
+    } else if (parentSignal && typeof parentSignal.addEventListener === "function") {
+        parentSignal.addEventListener("abort", dispose, { once: true });
+        parentCleanup = () => parentSignal.removeEventListener("abort", dispose);
+    }
+    return {
+        add(disposer) {
+            if (typeof disposer !== "function") {
+                return () => {};
+            }
+            if (disposed) {
+                disposer();
+                return () => {};
+            }
+            disposers.add(disposer);
+            return () => {
+                if (disposers.delete(disposer)) {
+                    disposer();
+                }
+            };
+        },
+        dispose,
+        isAlive: () => !disposed && !controller.signal.aborted,
+        signal: controller.signal,
+    };
+}
+
+/**
+ * Routes one coalesced `shell.watchVault` lifecycle batch into the image viewer workspace controller.
+ * @param {ReturnType<typeof createImageViewerWorkspaceController>} workspaceController Active workspace controller.
+ * @param {Readonly<PluginVaultWatchBatch>} batch Coalesced vault lifecycle batch.
+ */
+function handleVaultWatchBatch(workspaceController, batch) {
+    if (batch.kind === "vault_opened") {
+        void workspaceController.refreshVaultImages();
+        return;
+    }
+    if (batch.kind === "vault_closed") {
+        workspaceController.handleVaultClosed();
+        return;
+    }
+    if (batch.kind === "full") {
+        for (const envelope of batch.events) {
+            const eventType = envelope?.event?.type ?? null;
+            if (
+                eventType === "vault_file_moved" ||
+                eventType === "folder_renamed" ||
+                eventType === "folder_deleted"
+            ) {
+                workspaceController.handleVaultFileEvent(envelope);
+            }
+        }
+        void workspaceController.refreshVaultImages({ bustCache: batch.bustCache });
+        return;
+    }
+    if (batch.events.length > 0) {
+        for (const envelope of batch.events) {
+            workspaceController.handleVaultFileEvent(envelope);
+        }
+        return;
+    }
+    for (const relativePath of batch.changedPaths) {
+        workspaceController.handleVaultFileEvent({ relativePath, type: "vault_file_changed" });
+    }
 }
 
 /**

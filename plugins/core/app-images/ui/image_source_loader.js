@@ -46,16 +46,19 @@ export function clearImagePreviewCache() {
 
 /**
  * Creates a leak-safe full-resolution image loader bound to one `<img>` element and transport scope.
- * Resolves direct `stratomicon-plugin://` or `/api/files/raw/` URLs first, falling back to
- * `readVaultFileBase64` (`bytesBase64`) Blob URLs with monotonic generation cancellation and
- * automatic `trimPluginMemory()` / `visibilitychange` recovery.
+ * Resolves direct `stratomicon-plugin://` or `/api/files/raw/` URLs first, delegating managed
+ * Base64 `Blob` URL fallback, `trimPluginMemory()`, and teardown to `context.files.createMediaUrlPool`
+ * when available (preserving a standalone fallback for bare unit-test harnesses).
  * @param {{
  *   canRestore?: (() => boolean) | null,
+ *   files?: Readonly<PluginFilesApi> | null,
  *   globalObject?: StratomiconGlobalObject,
  *   imageElement: HTMLImageElement,
+ *   mediaUrlPool?: Readonly<PluginMediaUrlPool> | null,
  *   onError?: (message: string) => void,
  *   onLoaded?: (metrics: { naturalHeight: number, naturalWidth: number }) => void,
  *   scope?: ImageLoaderScope,
+ *   signal?: AbortSignal | null,
  *   transport?: Readonly<ScopedPluginTransport> | StratomiconTransport | null,
  * }} options Controller dependencies.
  */
@@ -65,9 +68,16 @@ export function createManagedImageLoader(options) {
     const imageElement = options.imageElement;
     const ownerDocument = imageElement.ownerDocument ?? globalObject?.document ?? null;
     const scope = options.scope === "workspace" ? "workspace" : "lazy";
+    const ownedMediaPool =
+        !options.mediaUrlPool && typeof options.files?.createMediaUrlPool === "function"
+            ? options.files.createMediaUrlPool({ signal: options.signal ?? null })
+            : null;
+    const mediaPool = options.mediaUrlPool ?? ownedMediaPool;
 
     /** @type {string | null} */
     let activeBlobUrl = null;
+    /** @type {Readonly<PluginMediaUrlHandle> | null} */
+    let activeMediaHandle = null;
     /** @type {ManagedImageSource | null} */
     let currentSource = null;
     let disposed = false;
@@ -82,6 +92,19 @@ export function createManagedImageLoader(options) {
     const urlBridge = /** @type {{ createObjectURL?: (blob: Blob) => string, revokeObjectURL?: (url: string) => void } | null | undefined} */ (
         globalObject?.URL
     );
+
+    const releaseActiveMediaHandle = () => {
+        if (activeMediaHandle === null) {
+            return;
+        }
+        const handleToRelease = activeMediaHandle;
+        activeMediaHandle = null;
+        try {
+            handleToRelease.release();
+        } catch {
+            // Isolate handle release errors during teardown.
+        }
+    };
 
     const revokeActiveBlobUrl = () => {
         if (activeBlobUrl === null) {
@@ -117,6 +140,34 @@ export function createManagedImageLoader(options) {
         source?.kind === "system"
             ? "Could not load this system image."
             : "Could not load this image from the vault.";
+
+    const acquireFromMediaPool = async (source, loadGeneration, forceBlobFallback) => {
+        if (mediaPool === null) {
+            return;
+        }
+        const fallbackMimeType = resolveBinaryMimeType(null, source);
+        const handle = forceBlobFallback
+            ? await mediaPool.acquireBlobFallback(source, { mimeType: fallbackMimeType })
+            : await mediaPool.acquire(source, {
+                  cacheBustToken: lastCacheBustToken,
+                  mimeType: fallbackMimeType,
+              });
+        if (disposed || trimmed || loadGeneration !== generation) {
+            handle?.release();
+            return;
+        }
+        if (handle === null || typeof handle.url !== "string" || handle.url.length === 0) {
+            options.onError?.(loadErrorMessage(source));
+            return;
+        }
+        if (handle.isBlob) {
+            fallbackAttempted = true;
+        }
+        releaseActiveMediaHandle();
+        revokeActiveBlobUrl();
+        activeMediaHandle = handle;
+        setImageSrc(handle.url);
+    };
 
     const loadFromBase64Fallback = async (source, loadGeneration) => {
         const binaryFile = await readBinaryFilePayload(options.transport, source);
@@ -172,7 +223,11 @@ export function createManagedImageLoader(options) {
         const loadGeneration = generation;
         if (!fallbackAttempted && source !== null) {
             fallbackAttempted = true;
-            void loadFromBase64Fallback(source, loadGeneration).catch(() => {
+            const fallbackPromise =
+                mediaPool !== null
+                    ? acquireFromMediaPool(source, loadGeneration, true)
+                    : loadFromBase64Fallback(source, loadGeneration);
+            void fallbackPromise.catch(() => {
                 if (!disposed && !trimmed && loadGeneration === generation) {
                     options.onError?.(loadErrorMessage(source));
                 }
@@ -195,6 +250,7 @@ export function createManagedImageLoader(options) {
         trimmed = false;
         fallbackAttempted = false;
         const loadGeneration = ++generation;
+        releaseActiveMediaHandle();
         revokeActiveBlobUrl();
 
         if (normalizedSource === null) {
@@ -212,6 +268,15 @@ export function createManagedImageLoader(options) {
             return;
         }
 
+        if (mediaPool !== null) {
+            void acquireFromMediaPool(normalizedSource, loadGeneration, false).catch(() => {
+                if (!disposed && !trimmed && loadGeneration === generation) {
+                    options.onError?.(loadErrorMessage(normalizedSource));
+                }
+            });
+            return;
+        }
+
         fallbackAttempted = true;
         void loadFromBase64Fallback(normalizedSource, loadGeneration).catch(() => {
             if (!disposed && !trimmed && loadGeneration === generation) {
@@ -226,6 +291,8 @@ export function createManagedImageLoader(options) {
         }
         trimmed = true;
         generation += 1;
+        releaseActiveMediaHandle();
+        ownedMediaPool?.trimMemory();
         revokeActiveBlobUrl();
         clearImageSrc();
     };
@@ -247,6 +314,8 @@ export function createManagedImageLoader(options) {
         disposed = true;
         generation += 1;
         currentSource = null;
+        releaseActiveMediaHandle();
+        ownedMediaPool?.dispose();
         revokeActiveBlobUrl();
         clearImageSrc();
         imageElement.removeEventListener("load", handleLoad);

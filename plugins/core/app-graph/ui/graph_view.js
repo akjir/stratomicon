@@ -1414,29 +1414,53 @@ export function createGraphWorkspaceController(options) {
             );
         }
 
-        registerDomListener(paneDisposers, container, "stratomicon:tile-visibility", (event) => {
-            const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
-                ?.visible;
-            if (typeof visible !== "boolean") {
-                return;
-            }
-            pane.isTileHidden = !visible;
-            if (pane.hiddenTileTrimTimerId !== null) {
-                cancelTimeout(pane.hiddenTileTrimTimerId);
-                pane.hiddenTileTrimTimerId = null;
-            }
-            pane.canvasController.setVisible(visible);
-            if (!visible) {
-                pane.hiddenTileTrimTimerId = scheduleTimeout(() => {
-                    pane.hiddenTileTrimTimerId = null;
+        if (typeof context.ui?.dom?.observeTileVisibility === "function") {
+            const visibilityHandle = context.ui.dom.observeTileVisibility(container, {
+                onTrim: () => {
                     if (!disposed && pane.isTileHidden && openWindows.get(pane.windowId) === pane) {
                         pane.canvasController.trimMemory({ releaseBackingStore: true });
                     }
-                }, HIDDEN_TILE_TRIM_DELAY_MS);
-            } else {
-                dataLoader.flushDirtyHiddenPane(pane);
-            }
-        });
+                },
+                onVisibilityChange: (visible) => {
+                    pane.isTileHidden = !visible;
+                    pane.canvasController.setVisible(visible);
+                    if (visible) {
+                        dataLoader.flushDirtyHiddenPane(pane);
+                    }
+                },
+                signal: signal ?? null,
+                trimDelayMs: HIDDEN_TILE_TRIM_DELAY_MS,
+            });
+            paneDisposers.push(() => visibilityHandle.dispose());
+        } else {
+            registerDomListener(paneDisposers, container, "stratomicon:tile-visibility", (event) => {
+                const visible = /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail
+                    ?.visible;
+                if (typeof visible !== "boolean") {
+                    return;
+                }
+                pane.isTileHidden = !visible;
+                if (pane.hiddenTileTrimTimerId !== null) {
+                    cancelTimeout(pane.hiddenTileTrimTimerId);
+                    pane.hiddenTileTrimTimerId = null;
+                }
+                pane.canvasController.setVisible(visible);
+                if (!visible) {
+                    pane.hiddenTileTrimTimerId = scheduleTimeout(() => {
+                        pane.hiddenTileTrimTimerId = null;
+                        if (
+                            !disposed &&
+                            pane.isTileHidden &&
+                            openWindows.get(pane.windowId) === pane
+                        ) {
+                            pane.canvasController.trimMemory({ releaseBackingStore: true });
+                        }
+                    }, HIDDEN_TILE_TRIM_DELAY_MS);
+                } else {
+                    dataLoader.flushDirtyHiddenPane(pane);
+                }
+            });
+        }
 
         if (signal && typeof signal.addEventListener === "function") {
             signal.addEventListener("abort", disposePane, { once: true });

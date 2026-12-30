@@ -26,14 +26,17 @@ const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
 /**
  * @typedef {{
  *   container: HTMLElement,
- *   disposers: Array<() => void>,
  *   explicitSiblingPaths: Array<string> | null,
  *   fileName: string,
- *   hiddenTileTrimTimerId: ReturnType<typeof setTimeout> | null,
  *   inspectorController: ReturnType<typeof createPdfInspectorController> | null,
  *   isTileHidden: boolean,
  *   lastInspectionState: import("./pdf_viewport.js").PdfViewportInspectionState | null,
  *   relativePath: string | null,
+ *   scope: {
+ *     add: (disposer: (() => void) | null | undefined) => () => void,
+ *     dispose: () => void,
+ *     signal: AbortSignal | null,
+ *   },
  *   signal: AbortSignal | null,
  *   sizeBytes: number,
  *   systemFile: Readonly<ShellSystemFileDescriptor> | null,
@@ -95,13 +98,6 @@ export function createPdfViewerWorkspaceController(options) {
         if (pane.viewportController !== null) {
             pane.viewportController.dispose();
             pane.viewportController = null;
-        }
-    };
-
-    const clearPaneHiddenTrimTimer = (pane) => {
-        if (pane.hiddenTileTrimTimerId !== null) {
-            clearTimeout(pane.hiddenTileTrimTimerId);
-            pane.hiddenTileTrimTimerId = null;
         }
     };
 
@@ -517,6 +513,7 @@ export function createPdfViewerWorkspaceController(options) {
         if (disposed || typeof transport?.listVaultFiles !== "function") {
             return;
         }
+        clearEventRefreshTimer();
         if (refreshOptions?.bustCache) {
             pendingForceReload = true;
         }
@@ -571,19 +568,13 @@ export function createPdfViewerWorkspaceController(options) {
     };
 
     const cleanupPane = (pane) => {
-        clearPaneHiddenTrimTimer(pane);
         disposeViewport(pane);
         revokePaneSystemFile(pane);
         pane.inspectorController?.dispose();
         pane.inspectorController = null;
         pane.toolkitController?.dispose();
         pane.toolkitController = null;
-        for (const dispose of pane.disposers) {
-            if (typeof dispose === "function") {
-                dispose();
-            }
-        }
-        pane.disposers.length = 0;
+        pane.scope.dispose();
     };
 
     const mount = (windowContext) => {
@@ -649,14 +640,13 @@ export function createPdfViewerWorkspaceController(options) {
         /** @type {PdfViewerWindowRuntime} */
         const pane = {
             container,
-            disposers: [],
             explicitSiblingPaths,
             fileName: seededFileName,
-            hiddenTileTrimTimerId: null,
             inspectorController: null,
             isTileHidden: false,
             lastInspectionState: null,
             relativePath: seededPath,
+            scope: createPaneScope(context.ui, signal ?? context.signal ?? null),
             signal: signal ?? null,
             sizeBytes: seededSizeBytes,
             systemFile: seededSystemFile,
@@ -668,7 +658,7 @@ export function createPdfViewerWorkspaceController(options) {
         openWindows.set(windowId, pane);
 
         if (typeof windowShell.registerDrawerView === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.registerDrawerView("right", {
                     default: true,
                     icon: "outline",
@@ -691,7 +681,9 @@ export function createPdfViewerWorkspaceController(options) {
                     },
                     order: 10,
                     title: "Inspector",
-                }),
+                })
+            );
+            pane.scope.add(
                 windowShell.registerDrawerView("right", {
                     icon: "edit",
                     id: "tools",
@@ -741,7 +733,7 @@ export function createPdfViewerWorkspaceController(options) {
         }
 
         if (typeof windowShell.registerClipboardTarget === "function") {
-            pane.disposers.push(
+            pane.scope.add(
                 windowShell.registerClipboardTarget({
                     onCopy: () => {
                         if (pane.systemFile !== null || pane.relativePath === null) {
@@ -781,31 +773,30 @@ export function createPdfViewerWorkspaceController(options) {
         }
 
         if (typeof windowShell.onCaptureCloseState === "function") {
-            pane.disposers.push(
-                windowShell.onCaptureCloseState(() => serializePaneState(pane))
-            );
+            pane.scope.add(windowShell.onCaptureCloseState(() => serializePaneState(pane)));
         }
 
-        const onTileVisibility = (event) => {
-            const visible = Boolean(
-                /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
-            );
-            pane.isTileHidden = !visible;
-            clearPaneHiddenTrimTimer(pane);
-            if (!visible) {
-                pane.hiddenTileTrimTimerId = setTimeout(() => {
-                    pane.hiddenTileTrimTimerId = null;
+        pane.scope.add(
+            attachTileVisibilityObserver(context.ui, container, {
+                onRestore: () => {
+                    if (!disposed && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.restoreIfTrimmed();
+                    }
+                },
+                onTrim: () => {
                     if (!disposed && pane.isTileHidden && openWindows.has(pane.windowId)) {
                         pane.viewportController?.trimMemory();
                     }
-                }, hiddenTileTrimDelayMs);
-            } else {
-                pane.viewportController?.restoreIfTrimmed();
-            }
-        };
-        container.addEventListener("stratomicon:tile-visibility", onTileVisibility);
-        pane.disposers.push(() =>
-            container.removeEventListener("stratomicon:tile-visibility", onTileVisibility)
+                },
+                onVisibilityChange: (visible, wasTrimmedByObserver) => {
+                    pane.isTileHidden = !visible;
+                    if (visible && !wasTrimmedByObserver && !disposed && openWindows.has(pane.windowId)) {
+                        pane.viewportController?.restoreIfTrimmed();
+                    }
+                },
+                signal: pane.scope.signal,
+                trimDelayMs: hiddenTileTrimDelayMs,
+            })
         );
 
         syncWindowView(pane);
@@ -1085,6 +1076,64 @@ export function createPdfViewerWorkspaceController(options) {
 }
 
 /**
+ * Observes `stratomicon:tile-visibility` using `ui.dom.observeTileVisibility` when available,
+ * falling back to a minimal local timer listener for bare unit-test mocks.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {HTMLElement} container Tile window container.
+ * @param {{
+ *   onRestore: () => void,
+ *   onTrim: () => void,
+ *   onVisibilityChange: (visible: boolean, wasTrimmedByObserver: boolean) => void,
+ *   signal?: AbortSignal | null,
+ *   trimDelayMs: number,
+ * }} options Observer callbacks and trim delay.
+ * @returns {() => void}
+ */
+function attachTileVisibilityObserver(ui, container, options) {
+    if (typeof ui?.dom?.observeTileVisibility === "function") {
+        /** @type {UiTileVisibilityHandle | null} */
+        let handle = null;
+        handle = ui.dom.observeTileVisibility(container, {
+            onRestore: options.onRestore,
+            onTrim: options.onTrim,
+            onVisibilityChange: (visible) => {
+                options.onVisibilityChange(visible, Boolean(handle?.isTrimmed()));
+            },
+            signal: options.signal ?? null,
+            trimDelayMs: options.trimDelayMs,
+        });
+        return () => handle?.dispose();
+    }
+
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let trimTimerId = null;
+    const clearTrimTimer = () => {
+        if (trimTimerId !== null) {
+            clearTimeout(trimTimerId);
+            trimTimerId = null;
+        }
+    };
+    const handleTileVisibility = (event) => {
+        const visible = Boolean(
+            /** @type {CustomEvent<{ visible?: boolean }>} */ (event)?.detail?.visible
+        );
+        clearTrimTimer();
+        options.onVisibilityChange(visible, false);
+        if (!visible) {
+            trimTimerId = setTimeout(() => {
+                trimTimerId = null;
+                options.onTrim();
+            }, options.trimDelayMs);
+        }
+    };
+    container.addEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    return () => {
+        clearTrimTimer();
+        container.removeEventListener("stratomicon:tile-visibility", handleTileVisibility);
+    };
+}
+
+/**
  * Builds a minimal placeholder `VaultFileEntry` before the vault file list resolves.
  * @param {string} relativePath Vault-relative PDF path.
  * @returns {VaultFileEntry}
@@ -1097,6 +1146,34 @@ function buildFallbackEntry(relativePath) {
         isNom: false,
         relativePath,
         sizeBytes: 0,
+    };
+}
+
+/**
+ * Creates a pane-scoped disposer registry backed by `ui.dom.createDisposableScope` when available.
+ * @param {Readonly<StratomiconUiApi> | null | undefined} ui Optional host UI kit.
+ * @param {AbortSignal | null} parentSignal Optional parent abort signal.
+ */
+function createPaneScope(ui, parentSignal) {
+    if (typeof ui?.dom?.createDisposableScope === "function") {
+        return ui.dom.createDisposableScope(parentSignal);
+    }
+    /** @type {Array<() => void>} */
+    const disposers = [];
+    return {
+        add(disposer) {
+            if (typeof disposer === "function") {
+                disposers.push(disposer);
+            }
+            return () => {};
+        },
+        dispose() {
+            for (const runDisposer of [...disposers].reverse()) {
+                runDisposer();
+            }
+            disposers.length = 0;
+        },
+        signal: parentSignal,
     };
 }
 

@@ -4,6 +4,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
+import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
+import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_PDF_PLUGIN_ID,
     APP_PDF_VIEWER_WINDOW_TYPE_ID,
@@ -1516,4 +1519,284 @@ test("app-pdf hardcodes PDF MIME on Blob fallback, revokes rejected/aborted syst
     );
     assert.equal(cssText.includes("#ffffff"), false, "app-pdf.css must not hardcode #ffffff");
     assert.ok(cssText.includes("background: var(--surface);"));
+});
+
+test("app-pdf dogfoods observeTileVisibility, createDisposableScope, shell.watchVault, and files.createMediaUrlPool with strict PDF MIME", async (t) => {
+    const doc = createMockDocument();
+    doc.visibilityState = "visible";
+    const createdBlobs = [];
+    const revokedBlobs = [];
+    const globalStub = /** @type {any} */ ({
+        Blob: globalThis.Blob,
+        HTMLElement: globalThis.HTMLElement,
+        URL: {
+            createObjectURL(blob) {
+                const url = `blob:dogfood-pdf-${createdBlobs.length + 1}`;
+                createdBlobs.push({ blob, url });
+                return url;
+            },
+            revokeObjectURL(url) {
+                revokedBlobs.push(url);
+            },
+        },
+        atob: globalThis.atob,
+        btoa: globalThis.btoa,
+        document: doc,
+        navigator: { pdfViewerEnabled: true },
+    });
+
+    const vaultFiles = [
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "manual.pdf",
+            isNom: false,
+            relativePath: "docs/manual.pdf",
+            sizeBytes: 2048,
+        },
+    ];
+    const listeners = new Map();
+    let registeredWindowType = null;
+    let scopeCreateCalls = 0;
+    let visibilityObserveCalls = 0;
+    let vaultWatchCalls = 0;
+    let mediaPoolCreateCalls = 0;
+
+    const emitShellEvent = (topic, envelope) => {
+        for (const handler of listeners.get(topic) ?? []) {
+            handler(envelope);
+        }
+    };
+    const onShellEvent = (topic, handler) => {
+        if (!listeners.has(topic)) {
+            listeners.set(topic, new Set());
+        }
+        listeners.get(topic).add(handler);
+        return () => listeners.get(topic)?.delete(handler);
+    };
+
+    const transport = {
+        async invokePluginCommand() {
+            return createSampleInspection();
+        },
+        async listPlugins() {
+            return [{ active: true, id: APP_PDF_PLUGIN_ID, wasmEnabled: true }];
+        },
+        async listVaultFiles() {
+            return vaultFiles.map((entry) => ({ ...entry }));
+        },
+        async readVaultFileBase64() {
+            return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "application/pdf" };
+        },
+        resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+    };
+
+    const abortController = new AbortController();
+    const pluginContext = /** @type {any} */ ({
+        documentObject: doc,
+        files: {
+            async createBinaryVaultFile() {},
+            createMediaUrlPool(poolOptions) {
+                mediaPoolCreateCalls += 1;
+                return createPluginMediaUrlPool({
+                    globalObject: globalStub,
+                    lifecycleSignal: abortController.signal,
+                    poolOptions,
+                    readVaultFileBase64: (path) => transport.readVaultFileBase64(path),
+                    resolveVaultFileUrl: (path) => transport.resolveVaultFileUrl(path),
+                });
+            },
+        },
+        globalObject: globalStub,
+        log: { warn() {} },
+        shell: {
+            getPlatformCapabilities: () => ({
+                externalOpenSupported: true,
+                revealInExplorerSupported: true,
+            }),
+            getVaultEpoch: () => 1,
+            mountWindowSlot(slotId, mountOrOptions) {
+                registeredWindowType =
+                    typeof mountOrOptions === "function"
+                        ? { id: slotId, mount: mountOrOptions }
+                        : { id: slotId, ...mountOrOptions };
+                return () => {};
+            },
+            notify() {},
+            on: onShellEvent,
+            openVaultFile: () => Promise.resolve(true),
+            watchVault(optionsOrCallback, maybeCallback) {
+                vaultWatchCalls += 1;
+                return createPluginVaultWatcher({
+                    getVaultEpoch: () => 1,
+                    lifecycleSignal: abortController.signal,
+                    maybeCallback,
+                    onShellEvent,
+                    optionsOrCallback,
+                });
+            },
+        },
+        signal: abortController.signal,
+        state: {
+            markDirty() {},
+            registerProvider: () => () => {},
+        },
+        transport,
+        ui: Object.freeze({
+            ...STRATOMICON_UI,
+            dom: Object.freeze({
+                ...STRATOMICON_UI.dom,
+                createDisposableScope(parentSignal) {
+                    scopeCreateCalls += 1;
+                    return STRATOMICON_UI.dom.createDisposableScope(parentSignal);
+                },
+                observeTileVisibility(target, options) {
+                    visibilityObserveCalls += 1;
+                    return STRATOMICON_UI.dom.observeTileVisibility(target, options);
+                },
+            }),
+        }),
+    });
+
+    const activation = await activate(pluginContext);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    assert.equal(vaultWatchCalls, 1, "activate must subscribe via context.shell.watchVault");
+    assert.ok(scopeCreateCalls >= 1, "activate must allocate a disposable scope via context.ui.dom");
+
+    const paneContainer = doc.createElement("div");
+    let headerTitle = "";
+    const unmountPane = registeredWindowType.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "docs/manual.pdf" },
+        signal: new AbortController().signal,
+        windowId: "win-pdf-dogfood",
+        windowShell: {
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget: () => () => {},
+            registerDrawerView: () => () => {},
+            setDrawerOpen() {},
+            setHeaderBadge() {},
+            setSubtitle() {},
+            setTitle(title) {
+                headerTitle = title;
+            },
+        },
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    assert.equal(visibilityObserveCalls, 1, "PDF pane must register observeTileVisibility");
+    assert.equal(mediaPoolCreateCalls, 1, "PDF loader must allocate a managed media URL pool");
+
+    // watchVault rewrites moved PDF paths and cache-busts on sync_completed.
+    vaultFiles[0] = { ...vaultFiles[0], fileName: "manual-v2.pdf", relativePath: "docs/manual-v2.pdf" };
+    emitShellEvent("core:file:moved", {
+        event: {
+            newRelativePath: "docs/manual-v2.pdf",
+            oldRelativePath: "docs/manual.pdf",
+            type: "vault_file_moved",
+        },
+        seq: 1,
+        vaultEpoch: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(headerTitle, "manual-v2.pdf");
+
+    const srcBeforeSync = paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src");
+    emitShellEvent("core:sync:completed", {
+        event: { type: "sync_completed" },
+        seq: 2,
+        vaultEpoch: 1,
+    });
+    await flushMicrotasks();
+    const srcAfterSync = paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src");
+    assert.ok(
+        typeof srcAfterSync === "string" &&
+            srcAfterSync.includes("?v=") &&
+            srcAfterSync !== srcBeforeSync,
+        "watchVault full batch must cache-bust active PDF frame"
+    );
+
+    // Media URL pool Blob fallback strictly enforces application/pdf even with spoofed SVG/HTML MIME.
+    registeredWindowType.onOpenSystemFile({
+        newWindow: false,
+        systemFile: Object.freeze({
+            displayPath: "/tmp/spoof.pdf",
+            fileName: "spoof.pdf",
+            fileUrl: null,
+            grantToken: "S".repeat(44),
+            mimeType: "image/svg+xml",
+            async readBase64() {
+                return { bytesBase64: SAMPLE_PDF_BASE64, mimeType: "text/html" };
+            },
+            async revoke() {
+                return true;
+            },
+            sizeBytes: 128,
+        }),
+        windowId: "win-pdf-dogfood",
+    });
+    await flushMicrotasks();
+    assert.equal(createdBlobs.length, 1);
+    assert.equal(
+        createdBlobs[0].blob.type,
+        "application/pdf",
+        "pooled PDF Blob fallback must strictly enforce application/pdf MIME"
+    );
+    assert.equal(
+        paneContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "blob:dogfood-pdf-1"
+    );
+
+    trimPluginMemory();
+    assert.deepEqual(revokedBlobs, ["blob:dogfood-pdf-1"]);
+
+    // observeTileVisibility blanks hidden tile after grace delay and restores on visible.
+    const workspace = createPdfViewerWorkspaceController({
+        context: pluginContext,
+        documentObject: doc,
+        globalObject: globalStub,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => workspace.dispose());
+    const hiddenContainer = doc.createElement("div");
+    const unmountHidden = workspace.mount({
+        container: hiddenContainer,
+        launchParams: { relativePath: "docs/manual-v2.pdf" },
+        restoredState: null,
+        signal: new AbortController().signal,
+        windowId: "win-pdf-dogfood-vis",
+        windowShell: /** @type {any} */ ({
+            activateDrawerView() {},
+            onCaptureCloseState: () => () => {},
+            registerClipboardTarget: () => () => {},
+            registerDrawerView: () => () => {},
+            setDrawerOpen() {},
+            setHeaderBadge() {},
+            setSubtitle() {},
+            setTitle() {},
+        }),
+    });
+    t.after(() => unmountHidden());
+    await flushMicrotasks();
+
+    const hiddenFrame = hiddenContainer.querySelector("iframe.app-pdf-frame");
+    assert.ok(hiddenFrame !== null);
+    hiddenContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(hiddenFrame.getAttribute("src"), "about:blank");
+    assert.equal(hiddenContainer.querySelector("iframe.app-pdf-frame") === null, true);
+
+    hiddenContainer.dispatchEvent({ detail: { visible: true }, type: "stratomicon:tile-visibility" });
+    assert.equal(
+        hiddenContainer.querySelector("iframe.app-pdf-frame")?.getAttribute("src"),
+        "stratomicon-plugin://localhost/vault/docs/manual-v2.pdf",
+        "observeTileVisibility must restore visible PDF frame"
+    );
 });
