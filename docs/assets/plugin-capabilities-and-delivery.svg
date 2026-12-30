@@ -95,7 +95,7 @@
     <text x="14" y="20" class="title-sm">C. Permissions, Config, Sync &amp; WASM</text>
     <line x1="14" y1="28" x2="346" y2="28" class="divider" />
     <text x="14" y="45" class="mono">requires &lt;id...&gt; | perms: file/config/sync/wasm</text>
-    <text x="14" y="61" class="mono-amber">host-pinned: system_fs:* system_devices:* os:launch</text>
+    <text x="14" y="61" class="mono-amber">host-pinned: secrets:* clipboard:* system_fs:* os</text>
     <text x="14" y="76" class="mono">config_section | thumbnail_provider</text>
     <text x="14" y="91" class="mono-amber">wasm { path, mode: optional|required, commands }</text>
   </g>
@@ -306,24 +306,23 @@
   <!-- Domain 6: Config, State & Diagnostics -->
   <g transform="translate(326, 829)">
     <rect x="0" y="0" width="266" height="248" rx="8" class="card" />
-    <text x="12" y="21" class="title-sm">6. Config, State &amp; Logs</text>
+    <text x="12" y="21" class="title-sm">6. Config, Secrets &amp; Logs</text>
     <rect x="174" y="7" width="80" height="18" rx="9" class="pill-blue" />
     <text x="214" y="19" text-anchor="middle" class="badge-txt-blue">Identity-Pin</text>
-    <text x="12" y="36" class="mono">context.config / state / log</text>
+    <text x="12" y="36" class="mono">context.config / secrets / state / log</text>
     <line x1="12" y1="44" x2="254" y2="44" class="divider" />
     <text x="12" y="60" class="label-md">config (config:read / config:write):</text>
-    <text x="12" y="75" class="mono">get / setOption / removeOption</text>
-    <text x="12" y="90" class="label-muted">External: writes own scope; reads own,</text>
-    <text x="12" y="104" class="label-muted">global, editor. Secret keys rejected.</text>
-    <text x="12" y="123" class="label-md">state (per-vault workspace_state.json):</text>
-    <text x="12" y="138" class="mono">registerProvider / markDirty / isEnabled</text>
-    <text x="12" y="153" class="mono">load() / save(data, opts) / clear()</text>
-    <text x="12" y="168" class="label-muted">Disposable UI state, vaultEpoch guarded</text>
-    <text x="12" y="187" class="label-md">log (no perm required, 128/s cap):</text>
-    <text x="12" y="202" class="mono">debug / info / warn / error / event</text>
-    <text x="12" y="217" class="mono">batch(&lt;= 32 entries) / withContext(obj)</text>
-    <text x="12" y="232" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted by core,</text>
-    <text x="12" y="244" class="label-muted">7-day / 5-file retention policy</text>
+    <text x="12" y="75" class="mono">get / setOption / removeOption / watch</text>
+    <text x="12" y="90" class="label-muted">Own scope + safe modules. No secrets.</text>
+    <text x="12" y="109" class="label-md">secrets (secrets:read|write, Tauri IPC):</text>
+    <text x="12" y="124" class="mono-amber">set / get / has / delete / getStorageStatus</text>
+    <text x="12" y="139" class="label-muted">OS keyring v1:plugin:&lt;id&gt; + RAM fallback</text>
+    <text x="12" y="158" class="label-md">state (per-vault workspace_state.json):</text>
+    <text x="12" y="173" class="mono">registerProvider / load / save / clear</text>
+    <text x="12" y="192" class="label-md">log (no perm required, 128/s cap):</text>
+    <text x="12" y="207" class="mono">debug / info / warn / error / batch / ctx</text>
+    <text x="12" y="222" class="label-muted">Stamped PLUGIN:&lt;id&gt;, redacted by core,</text>
+    <text x="12" y="237" class="label-muted">7-day / 5-file retention policy</text>
   </g>
 
   <!-- Domain 7: Desktop Host OS (systemFs) -->

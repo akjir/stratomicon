@@ -23,6 +23,7 @@ import {
     normalizePlatformCapabilities,
     normalizeWindowState,
 } from "./norm_platform.js";
+import { normalizeCredentialStorageStatus } from "./norm_sync.js";
 import { normalizeVaultFileEntry } from "./norm_vault_files.js";
 import {
     assertValidClipboardFilePaths,
@@ -124,6 +125,30 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
             });
             return normalizePickedPath(payload);
         },
+        async pluginDeleteSecret(pluginId, key, scope = "vault") {
+            const payload = await invoke("plugin_delete_secret", {
+                key,
+                pluginId,
+                scope,
+            });
+            return Boolean(payload);
+        },
+        async pluginGetSecret(pluginId, key, scope = "vault") {
+            const payload = await invoke("plugin_get_secret", {
+                key,
+                pluginId,
+                scope,
+            });
+            return typeof payload === "string" ? payload : null;
+        },
+        async pluginHasSecret(pluginId, key, scope = "vault") {
+            const payload = await invoke("plugin_has_secret", {
+                key,
+                pluginId,
+                scope,
+            });
+            return Boolean(payload);
+        },
         async pluginImportVaultFile(pluginId, sourcePath, targetRelativePath) {
             const payload = await invoke("plugin_import_vault_file", {
                 pluginId,
@@ -131,6 +156,22 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
                 targetRelativePath,
             });
             return normalizeVaultFileEntry(payload, "tauri");
+        },
+        async pluginSecretStorageStatus(pluginId, scope = "vault") {
+            const payload = await invoke("plugin_secret_storage_status", {
+                pluginId,
+                scope,
+            });
+            return normalizeCredentialStorageStatus(payload);
+        },
+        async pluginSetSecret(pluginId, key, value, scope = "vault") {
+            const payload = await invoke("plugin_set_secret", {
+                key,
+                pluginId,
+                scope,
+                value,
+            });
+            return normalizeCredentialStorageStatus(payload);
         },
         async readClipboardFingerprint() {
             const payload = await invoke("read_clipboard_fingerprint");

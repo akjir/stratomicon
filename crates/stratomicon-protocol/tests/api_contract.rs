@@ -123,6 +123,10 @@ mod tests {
             CoreError::NullByteInVaultPath,
             CoreError::PathExcluded,
             CoreError::Plugin(PluginError::PluginNotFound),
+            CoreError::PluginSecretInvalidInput {
+                detail: "bad key".to_owned(),
+            },
+            CoreError::PluginSecretLimitExceeded { max_limit: 64 },
             CoreError::PreviewUnavailable,
             CoreError::RawTextFileTooLarge {
                 length: 2,

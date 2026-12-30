@@ -59,6 +59,7 @@ EXTERNAL_SDK_ROOT_TYPES = (
     "PluginFilesApi",
     "PluginLogApi",
     "PluginPreviewApi",
+    "PluginSecretsApi",
     "PluginStateApi",
     "PluginThumbnailApi",
     "PluginThumbnailPool",

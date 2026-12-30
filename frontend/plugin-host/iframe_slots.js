@@ -15,6 +15,7 @@ import { resolvePluginEventPermissions } from "./iframe_rpc_methods.js";
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSecretsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
@@ -89,6 +90,11 @@ export function activateSandboxedExternalPluginWithMount(
           )
         : null;
     const getLivePluginDescriptor = () => state.pluginDescriptors.get(plugin.id) ?? plugin;
+    const scopedSecrets = createScopedPluginSecretsApi(
+        state.transport,
+        plugin,
+        getLivePluginDescriptor
+    );
     const scopedSystemFs = createScopedPluginSystemFsApi(
         state.transport,
         plugin,
@@ -349,6 +355,7 @@ export function activateSandboxedExternalPluginWithMount(
             scopedConfig,
             scopedFiles,
             scopedLog,
+            scopedSecrets,
             scopedState,
             scopedSystemFs,
             scopedTransport,

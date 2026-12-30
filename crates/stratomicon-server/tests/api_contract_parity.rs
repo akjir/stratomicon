@@ -378,4 +378,58 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn plugin_secret_commands_are_strictly_excluded_from_http_and_mcp() {
+        let contract = load_api_contract().expect("load api-contract.json");
+        let secret_command_ids = [
+            "plugin_delete_secret",
+            "plugin_get_secret",
+            "plugin_has_secret",
+            "plugin_secret_storage_status",
+            "plugin_set_secret",
+        ];
+
+        for command_id in secret_command_ids {
+            let command = contract
+                .find_command(command_id)
+                .expect("plugin secret command must exist in api-contract.json");
+            assert!(
+                command.transports.tauri.enabled,
+                "`{command_id}` must remain enabled over Tauri IPC"
+            );
+            assert!(
+                !command.transports.http.enabled,
+                "`{command_id}` must NEVER be exposed over HTTP"
+            );
+            assert!(
+                !command.transports.mcp.enabled,
+                "`{command_id}` must NEVER be exposed over MCP"
+            );
+        }
+
+        let registered_routes = collect_registered_http_routes_from_source();
+        for (method, path) in &registered_routes {
+            assert!(
+                !path.contains("secret"),
+                "unexpected HTTP route exposing secret endpoint: {method} {path}"
+            );
+        }
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        let list_response = expect_mcp_payload(
+            handle_mcp_value(&state, mcp_request(77, "tools/list", JsonMap::new())),
+            "tools/list",
+        );
+        let tools = list_response["result"]["tools"]
+            .as_array()
+            .expect("tools/list must return tools array");
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap_or_default();
+            assert!(
+                !name.contains("secret"),
+                "unexpected MCP tool exposing secret storage: {name}"
+            );
+        }
+    }
 }

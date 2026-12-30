@@ -16,6 +16,7 @@ import { createPluginConfigWatcher } from "../shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../shared/plugin_media_urls.js";
 import { TransportError } from "../transport/errors.js";
 import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
+import { createScopedPluginSecretsApi } from "./sandbox_secrets.js";
 import { createScopedPluginSystemFsApi } from "./sandbox_system_fs.js";
 
 /** @type {ReadonlyArray<readonly [string, (rawTransport: Record<string, any>, ...args: Array<any>) => Promise<any>]>} */
@@ -1012,4 +1013,8 @@ function isPluginAuthorizedForConfigScope(plugin, scope) {
     return false;
 }
 
-export { createScopedPluginSystemFsApi, dispatchScopedPluginCall };
+export {
+    createScopedPluginSecretsApi,
+    createScopedPluginSystemFsApi,
+    dispatchScopedPluginCall,
+};

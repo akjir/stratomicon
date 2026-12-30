@@ -126,6 +126,18 @@
       "description": "Write, clear, or copy text to the unified Shell and OS clipboard."
     },
     {
+      "name": "secrets:read",
+      "hostPrivileged": true,
+      "coreOnly": false,
+      "description": "Read or check existence of secrets owned exclusively by this plugin in OS keyring or session fallback storage."
+    },
+    {
+      "name": "secrets:write",
+      "hostPrivileged": true,
+      "coreOnly": false,
+      "description": "Store or delete secrets owned exclusively by this plugin in OS keyring or session fallback storage."
+    },
+    {
       "name": "system_fs:read",
       "hostPrivileged": true,
       "coreOnly": false,
@@ -193,6 +205,7 @@
       "plugin",
       "pluginId",
       "previews",
+      "secrets",
       "shell",
       "signal",
       "state",
@@ -236,6 +249,13 @@
       ],
       "previews": [
         "inspect"
+      ],
+      "secrets": [
+        "delete",
+        "get",
+        "getStorageStatus",
+        "has",
+        "set"
       ],
       "shell": [
         "clipboard",
@@ -524,6 +544,11 @@
     "nom.startEdit",
     "plugin.loadModuleGraph",
     "previews.inspect",
+    "secrets.delete",
+    "secrets.get",
+    "secrets.getStorageStatus",
+    "secrets.has",
+    "secrets.set",
     "shell.clipboard.clear",
     "shell.clipboard.consumeCut",
     "shell.clipboard.executeAction",

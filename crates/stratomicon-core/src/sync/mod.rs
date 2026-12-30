@@ -7,7 +7,6 @@
 //! traits ([`SyncRemote`]), and multi-device local simulator harness ([`SyncSimulator`]).
 
 pub(crate) mod conflict;
-pub(crate) mod credential_status;
 pub(crate) mod credentials;
 mod device;
 mod engine;

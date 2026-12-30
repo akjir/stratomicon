@@ -414,6 +414,11 @@ interface StratomiconTransport {
         relativePath: string,
         recursive?: boolean
     ) => Promise<DeletedFolder>;
+    pluginDeleteSecret?: (
+        pluginId: string,
+        key: string,
+        scope?: PluginSecretScope | null
+    ) => Promise<boolean>;
     pluginDeleteVaultFile?: (
         pluginId: string,
         relativePath: string,
@@ -427,6 +432,11 @@ interface StratomiconTransport {
     pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
+    pluginGetSecret?: (
+        pluginId: string,
+        key: string,
+        scope?: PluginSecretScope | null
+    ) => Promise<string | null>;
     pluginGetSyncRulesFor: (pluginId: string, relativePath: string) => Promise<ResolvedSyncRules>;
     pluginGetSystemThumbnail?: (
         pluginId: string,
@@ -440,6 +450,11 @@ interface StratomiconTransport {
         size?: ThumbnailSizeBucket
     ) => Promise<ThumbnailResolution>;
     pluginGetWorkspaceState?: (pluginId: string) => Promise<WorkspaceStateEntry | null>;
+    pluginHasSecret?: (
+        pluginId: string,
+        key: string,
+        scope?: PluginSecretScope | null
+    ) => Promise<boolean>;
     pluginImportVaultFile?: (
         pluginId: string,
         sourcePath: string,
@@ -512,12 +527,22 @@ interface StratomiconTransport {
         expectedVaultEpoch?: number | null,
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
+    pluginSecretStorageStatus?: (
+        pluginId: string,
+        scope?: PluginSecretScope | null
+    ) => Promise<CredentialStorageStatus>;
     pluginSetConfigOption: (
         pluginId: string,
         key: string,
         value: ConfigValue,
         scope?: ConfigScope | null
     ) => Promise<unknown>;
+    pluginSetSecret?: (
+        pluginId: string,
+        key: string,
+        value: string,
+        scope?: PluginSecretScope | null
+    ) => Promise<CredentialStorageStatus>;
     pluginSystemFsCancelJob?: (pluginId: string, jobId: string) => Promise<boolean>;
     pluginSystemFsCompressEntries?: (
         pluginId: string,

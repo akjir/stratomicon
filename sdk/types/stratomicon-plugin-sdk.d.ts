@@ -1373,6 +1373,38 @@ interface PluginPreviewsApi {
     inspect: (request: { target: ThumbnailTarget } | ThumbnailTarget) => Promise<FilePreview>;
 }
 
+/** Isolation scope for a plugin-owned secret (`"vault"` default or `"device"`). */
+type PluginSecretScope = "device" | "vault";
+
+/** Optional scope selector accepted by `context.secrets` methods. */
+interface PluginSecretOptions {
+    scope?: PluginSecretScope;
+}
+
+/** Capability-scoped, per-plugin isolated secret storage API exposed at `context.secrets`. */
+interface PluginSecretsApi {
+    delete: (
+        key: string,
+        options?: PluginSecretOptions | PluginSecretScope | null
+    ) => Promise<boolean>;
+    get: (
+        key: string,
+        options?: PluginSecretOptions | PluginSecretScope | null
+    ) => Promise<string | null>;
+    getStorageStatus: (
+        options?: PluginSecretOptions | PluginSecretScope | null
+    ) => Promise<CredentialStorageStatus>;
+    has: (
+        key: string,
+        options?: PluginSecretOptions | PluginSecretScope | null
+    ) => Promise<boolean>;
+    set: (
+        key: string,
+        value: string,
+        options?: PluginSecretOptions | PluginSecretScope | null
+    ) => Promise<CredentialStorageStatus>;
+}
+
 /** Effective resolved sync rules returned for a vault file path. */
 interface ResolvedSyncRules {
     pluginId: string | null;
@@ -1501,7 +1533,7 @@ type WebDavSyncMode = "interval" | "manual";
 /** Non-secret discriminator for the active credential storage backend. */
 type CredentialStorageBackend = "environment" | "os_keyring" | "session_memory";
 
-/** Non-secret status metadata describing where WebDAV credentials are stored and whether fallback is active. */
+/** Non-secret status metadata describing where credentials or plugin secrets are stored and whether fallback is active. */
 interface CredentialStorageStatus {
     backend: CredentialStorageBackend;
     fallbackActive: boolean;
@@ -4397,6 +4429,7 @@ interface ShellPluginContext {
     plugin: Readonly<PluginDescriptor>;
     pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
+    secrets?: Readonly<PluginSecretsApi>;
     shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;

@@ -11,20 +11,21 @@ mod keyring_provider;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
+use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::RwLock;
 
-use stratomicon_library::{constant_time_eq_bytes, encode_base64, is_forbidden_control_or_bidi};
+use stratomicon_library::{encode_base64, is_forbidden_control_or_bidi};
 
 use crate::sync::error::SyncError;
 use crate::sync::webdav_config::MAX_WEBDAV_USERNAME_BYTES;
 
 pub use self::keyring_provider::{
-    webdav_account_key, OsKeyringCredentialProvider, OS_KEYRING_RETRY_COOLDOWN_SECS,
-    WEBDAV_SECRET_NAMESPACE,
+    webdav_account_key, OsKeyringCredentialProvider, WEBDAV_SECRET_NAMESPACE,
 };
-pub use crate::sync::credential_status::{
-    CredentialStorageBackend, CredentialStorageStatus, MAX_CREDENTIAL_FALLBACK_REASON_BYTES,
+pub use crate::secret_store::{
+    CredentialStorageBackend, CredentialStorageStatus, HostSecretStore, HostSecretStoreError,
+    SecretString, MAX_CREDENTIAL_FALLBACK_REASON_BYTES, MAX_HOST_SECRET_RECORD_BYTES,
+    MAX_WEBDAV_SECRET_BYTES, OS_KEYRING_RETRY_COOLDOWN_SECS,
 };
 
 /// Environment variable providing an optional `WebDAV` HTTP Bearer token for headless operation.
@@ -35,12 +36,6 @@ pub const ENV_WEBDAV_PASSWORD: &str = "STRATOMICON_WEBDAV_PASSWORD";
 
 /// Environment variable providing an optional fallback `WebDAV` username for headless operation.
 pub const ENV_WEBDAV_USERNAME: &str = "STRATOMICON_WEBDAV_USERNAME";
-
-/// Maximum UTF-8 byte length of a serialized secret record stored in a [`HostSecretStore`] (`8 KiB`).
-pub const MAX_HOST_SECRET_RECORD_BYTES: usize = 8_192;
-
-/// Maximum permitted UTF-8 byte length for a `WebDAV` password or bearer token (`4 KiB`).
-pub const MAX_WEBDAV_SECRET_BYTES: usize = 4_096;
 
 /// Maximum permitted UTF-8 byte length for an encoded RFC 9110 `Authorization` header value,
 /// sized to hold `Basic <base64(max_username:max_secret)>` and `Bearer <max_secret>`.
@@ -206,83 +201,6 @@ impl SyncCredentialProvider for DefaultSyncCredentialProvider {
     }
 }
 
-/// Structured non-secret failure returned by a [`HostSecretStore`] backend.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HostSecretStoreError {
-    /// Key or secret payload violated OS backend limits (for example Windows `2,560`-byte cap).
-    InvalidInput {
-        /// Sanitized single-line diagnostic without secret contents.
-        detail: String,
-    },
-    /// Requested secret entry was not present in the OS keyring.
-    NotFound,
-    /// OS keyring daemon or keystore is locked, absent, disabled, or failed at runtime.
-    Unavailable {
-        /// Sanitized single-line diagnostic without secret contents.
-        detail: String,
-    },
-}
-
-impl Display for HostSecretStoreError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        match self {
-            Self::InvalidInput { detail } => {
-                write!(formatter, "OS keyring rejected credential input: {detail}")
-            }
-            Self::NotFound => formatter.write_str("Credential entry was not found in OS keyring."),
-            Self::Unavailable { detail } => {
-                write!(formatter, "OS keyring is unavailable: {detail}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for HostSecretStoreError {}
-
-/// Reusable platform secret-storage contract isolating OS keyring integration (Windows Credential
-/// Manager, Linux Freedesktop Secret Service, Android `KeyStore`) from core domain logic.
-///
-/// Entries are strictly addressed by `(namespace, account_key)` outside any vault directory.
-pub trait HostSecretStore: Send + Sync {
-    /// Static platform backend identifier (for example `"os:windows:credential_manager"`).
-    fn backend_name(&self) -> &'static str;
-
-    /// Removes the secret stored under `(namespace, account_key)`, returning `Ok(true)` if an entry
-    /// existed or `Ok(false)` when absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostSecretStoreError`] when the OS keyring is unavailable or rejects the key.
-    fn delete_secret(
-        &self,
-        namespace: &str,
-        account_key: &str,
-    ) -> Result<bool, HostSecretStoreError>;
-
-    /// Reads the secret stored under `(namespace, account_key)`, returning `Ok(None)` when absent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostSecretStoreError`] when the OS keyring is unavailable or the payload is invalid.
-    fn get_secret(
-        &self,
-        namespace: &str,
-        account_key: &str,
-    ) -> Result<Option<SecretString>, HostSecretStoreError>;
-
-    /// Stores `secret` under `(namespace, account_key)`, replacing any existing entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HostSecretStoreError`] when the OS keyring is unavailable or rejects payload bounds.
-    fn set_secret(
-        &self,
-        namespace: &str,
-        account_key: &str,
-        secret: &SecretString,
-    ) -> Result<(), HostSecretStoreError>;
-}
-
 /// Process-local in-memory credential store keeping secrets strictly in RAM (never persisted to disk).
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
@@ -371,90 +289,6 @@ impl SyncCredentialProvider for InMemoryCredentialStore {
 
     fn wipe_in_memory_cache(&self) {
         self.clear_all();
-    }
-}
-
-/// Heap-owned secret string whose [`Debug`] output is always redacted and whose bytes are zeroed on drop.
-#[derive(Clone)]
-pub struct SecretString {
-    bytes: Vec<u8>,
-}
-
-impl SecretString {
-    /// Creates a new [`SecretString`] from `raw`, returning `None` when empty, exceeding
-    /// [`MAX_WEBDAV_SECRET_BYTES`], or containing forbidden NUL/CR/LF bytes.
-    #[must_use]
-    pub fn new(raw: impl Into<String>) -> Option<Self> {
-        Self::new_with_limit(raw, MAX_WEBDAV_SECRET_BYTES)
-    }
-
-    /// Creates a [`SecretString`] bounded by `max_bytes` (`1..=MAX_HOST_SECRET_RECORD_BYTES`),
-    /// rejecting empty payloads and forbidden NUL/CR/LF bytes.
-    #[must_use]
-    pub fn new_bounded(raw: impl Into<String>, max_bytes: usize) -> Option<Self> {
-        if max_bytes == 0 || max_bytes > MAX_HOST_SECRET_RECORD_BYTES {
-            return None;
-        }
-        Self::new_with_limit(raw, max_bytes)
-    }
-
-    /// Creates a [`SecretString`] sized for serialized [`HostSecretStore`] records (`<= 8 KiB`).
-    #[must_use]
-    pub fn from_host_record(raw: impl Into<String>) -> Option<Self> {
-        Self::new_with_limit(raw, MAX_HOST_SECRET_RECORD_BYTES)
-    }
-
-    /// Borrows the secret UTF-8 contents strictly at the transport or keyring boundary.
-    #[must_use]
-    pub fn expose_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes).unwrap_or_default()
-    }
-
-    /// Returns `true` when this secret holds zero bytes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// Returns the UTF-8 byte length of this secret.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Creates a [`SecretString`] bounded by an explicit `max_bytes` ceiling.
-    #[must_use]
-    fn new_with_limit(raw: impl Into<String>, max_bytes: usize) -> Option<Self> {
-        let value = raw.into();
-        let mut bytes = value.into_bytes();
-        if bytes.is_empty()
-            || bytes.len() > max_bytes
-            || bytes.iter().any(|&byte| matches!(byte, 0 | b'\r' | b'\n'))
-        {
-            bytes.fill(0);
-            return None;
-        }
-        Some(Self { bytes })
-    }
-}
-
-impl Debug for SecretString {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> FmtResult {
-        formatter.write_str("[REDACTED]")
-    }
-}
-
-impl Drop for SecretString {
-    fn drop(&mut self) {
-        self.bytes.fill(0);
-    }
-}
-
-impl Eq for SecretString {}
-
-impl PartialEq for SecretString {
-    fn eq(&self, other: &Self) -> bool {
-        constant_time_eq_bytes(&self.bytes, &other.bytes)
     }
 }
 
@@ -557,7 +391,7 @@ impl WebDavAuth {
                 let mut combined = String::with_capacity(
                     username
                         .len()
-                        .saturating_add(password.bytes.len())
+                        .saturating_add(password.len())
                         .saturating_add(1),
                 );
                 combined.push_str(username);

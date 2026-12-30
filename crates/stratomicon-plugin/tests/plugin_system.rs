@@ -3844,3 +3844,149 @@ plugin 7sLoTrOu02 2026-12-30T00:00:00Z {
         Some("ui/root.css")
     );
 }
+
+#[test]
+fn secrets_permissions_parse_as_host_privileged_and_enforce_isolated_approvals() {
+    let external_manifest = parse_plugin_manifest(concat!(
+        "NOM 1.0.0\n\n",
+        "plugin 6sEcPeRm01 2026-12-30T00:00:00Z {\n",
+        "    plugin_spec 0.5.0\n",
+        "    id secret-ext\n",
+        "    name \"Secret External\"\n",
+        "    version 0.1.0\n",
+        "    origin external\n",
+        "    permissions secrets:read secrets:write\n",
+        "}\n",
+    ))
+    .expect("parse external secrets manifest");
+
+    assert!(external_manifest
+        .permissions
+        .contains(&PluginPermission::SecretsRead));
+    assert!(external_manifest
+        .permissions
+        .contains(&PluginPermission::SecretsWrite));
+    assert!(PluginPermission::SecretsRead.is_host_privileged());
+    assert!(PluginPermission::SecretsWrite.is_host_privileged());
+    assert_eq!(PluginPermission::SecretsRead.as_str(), "secrets:read");
+    assert_eq!(PluginPermission::SecretsWrite.as_str(), "secrets:write");
+
+    let core_manifest = parse_plugin_manifest(concat!(
+        "NOM 1.0.0\n\n",
+        "plugin 6sEcCoRe01 2026-12-30T00:00:00Z {\n",
+        "    plugin_spec 0.5.0\n",
+        "    id core-secret-tool\n",
+        "    name \"Core Secret Tool\"\n",
+        "    version 0.1.0\n",
+        "    origin core\n",
+        "    permissions secrets:read secrets:write\n",
+        "}\n",
+    ))
+    .expect("parse core secrets manifest");
+
+    let mut policy = PluginTrustPolicy::default();
+    policy.set_allow_external_plugins(true);
+    let mut registry = PluginRegistry::new(policy);
+
+    registry
+        .register_plugin(external_manifest, PluginOrigin::External, None, None)
+        .expect("register external secret plugin");
+    registry
+        .register_plugin(core_manifest, PluginOrigin::Core, None, None)
+        .expect("register core secret plugin");
+
+    // Verified Core plugin permanently holds declared secrets permissions without user approval.
+    assert!(registry
+        .require_host_permission("core-secret-tool", PluginPermission::SecretsRead)
+        .is_ok());
+    assert!(registry
+        .require_host_permission("core-secret-tool", PluginPermission::SecretsWrite)
+        .is_ok());
+    assert!(
+        matches!(
+            registry.set_host_permissions_approval(
+                "core-secret-tool",
+                &[PluginPermission::SecretsRead],
+            ),
+            Err(PluginError::OriginMismatch)
+        ),
+        "Core plugin host permissions must be immutable"
+    );
+
+    // Unapproved external plugin must fail closed for both read and write.
+    assert!(matches!(
+        registry.require_host_permission("secret-ext", PluginPermission::SecretsRead),
+        Err(PluginError::HostPermissionApprovalRequired {
+            permission: "secrets:read",
+        })
+    ));
+    assert!(matches!(
+        registry.require_host_permission("secret-ext", PluginPermission::SecretsWrite),
+        Err(PluginError::HostPermissionApprovalRequired {
+            permission: "secrets:write",
+        })
+    ));
+
+    // Approving secrets:write must NEVER auto-imply secrets:read.
+    let write_only = registry
+        .set_host_permissions_approval("secret-ext", &[PluginPermission::SecretsWrite])
+        .expect("approve secrets:write");
+    assert_eq!(
+        write_only.approved_host_permissions,
+        vec![PluginPermission::SecretsWrite]
+    );
+    assert!(registry
+        .require_host_permission("secret-ext", PluginPermission::SecretsWrite)
+        .is_ok());
+    assert!(
+        matches!(
+            registry.require_host_permission("secret-ext", PluginPermission::SecretsRead),
+            Err(PluginError::HostPermissionApprovalRequired {
+                permission: "secrets:read",
+            })
+        ),
+        "secrets:write approval must never imply secrets:read"
+    );
+
+    // Approving both grants both permissions explicitly.
+    let both = registry
+        .set_host_permissions_approval(
+            "secret-ext",
+            &[
+                PluginPermission::SecretsRead,
+                PluginPermission::SecretsWrite,
+            ],
+        )
+        .expect("approve both secrets permissions");
+    assert_eq!(
+        both.approved_host_permissions,
+        vec![
+            PluginPermission::SecretsRead,
+            PluginPermission::SecretsWrite,
+        ]
+    );
+    assert!(registry
+        .require_host_permission("secret-ext", PluginPermission::SecretsRead)
+        .is_ok());
+    assert!(registry
+        .require_host_permission("secret-ext", PluginPermission::SecretsWrite)
+        .is_ok());
+
+    // Revoking secrets:write leaves only secrets:read approved.
+    let read_only = registry
+        .set_host_permissions_approval("secret-ext", &[PluginPermission::SecretsRead])
+        .expect("revoke secrets:write");
+    assert_eq!(
+        read_only.approved_host_permissions,
+        vec![PluginPermission::SecretsRead]
+    );
+    assert!(registry
+        .require_host_permission("secret-ext", PluginPermission::SecretsRead)
+        .is_ok());
+    assert!(matches!(
+        registry.require_host_permission("secret-ext", PluginPermission::SecretsWrite),
+        Err(PluginError::HostPermissionApprovalRequired {
+            permission: "secrets:write",
+        })
+    ));
+}

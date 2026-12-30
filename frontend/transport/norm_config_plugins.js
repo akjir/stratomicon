@@ -15,7 +15,13 @@ import {
 
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const HOST_PRIVILEGED_PERMISSIONS = new Set([
+    "clipboard:read",
+    "clipboard:write",
     "os:launch",
+    "secrets:read",
+    "secrets:write",
+    "system_devices:manage",
+    "system_devices:read",
     "system_fs:read",
     "system_fs:trash",
     "system_fs:write",

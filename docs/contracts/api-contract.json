@@ -3277,6 +3277,49 @@
       }
     },
     {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_delete_secret"
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "plugin_secret_invalid_input",
+        "plugin_secret_limit_exceeded",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginDeleteSecret",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_delete_secret",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, scope?: PluginSecretScopeDto | null }",
+      "responseType": "bool",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_delete_secret",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -3484,6 +3527,48 @@
       }
     },
     {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_get_secret"
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "plugin_secret_invalid_input",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginGetSecret",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_get_secret",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, scope?: PluginSecretScopeDto | null }",
+      "responseType": "Option<String>",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_secret",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "files",
       "coreBridge": {
         "exposed": true,
@@ -3662,6 +3747,48 @@
         },
         "tauri": {
           "command": "plugin_get_workspace_state",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_has_secret"
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "plugin_secret_invalid_input",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginHasSecret",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_has_secret",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, scope?: PluginSecretScopeDto | null }",
+      "responseType": "bool",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_has_secret",
           "enabled": true
         }
       }
@@ -4471,6 +4598,47 @@
       }
     },
     {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_secret_storage_status"
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginSecretStorageStatus",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_secret_storage_status",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, scope?: PluginSecretScopeDto | null }",
+      "responseType": "CredentialStorageStatusDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_secret_storage_status",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "config",
       "coreBridge": {
         "exposed": true,
@@ -4515,6 +4683,49 @@
         },
         "tauri": {
           "command": "plugin_set_config_option",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_set_secret"
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "plugin_secret_invalid_input",
+        "plugin_secret_limit_exceeded",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginSetSecret",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_set_secret",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, key: string, value: string, scope?: PluginSecretScopeDto | null }",
+      "responseType": "CredentialStorageStatusDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_set_secret",
           "enabled": true
         }
       }
@@ -9265,6 +9476,18 @@
       "description": "Declared plugin ruleset file exceeded the maximum byte limit.",
       "httpStatus": 413,
       "source": "plugin"
+    },
+    {
+      "code": "plugin_secret_invalid_input",
+      "description": "Plugin secret key, value, or scope failed validation.",
+      "httpStatus": 400,
+      "source": "core"
+    },
+    {
+      "code": "plugin_secret_limit_exceeded",
+      "description": "Plugin secret storage exceeded the bounded session fallback capacity.",
+      "httpStatus": 413,
+      "source": "core"
     },
     {
       "code": "plugin_seed_invalid_utf8",

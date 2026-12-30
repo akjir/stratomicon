@@ -40,6 +40,7 @@ Passed frozen (`Object.freeze`) to `activate(context)` in both Core plugins (`fr
 | `systemFs` | `Readonly<SystemFsHostApi>` | Yes | Yes | Desktop OS filesystem/launcher API gated by declared + hash-pinned host permissions (Section 6.6). |
 | `thumbnails` | `Readonly<PluginThumbnailsApi>` | Yes | Yes | Central OS-docked + WASM-extensible visual thumbnail loader (`request`, `bindImage`, `createPool`, `trimMemory`; Section 6.7). |
 | `previews` | `Readonly<PluginPreviewsApi>` | Yes | Yes | Central pure-data Tier B file and folder preview inspector (`inspect`; Section 6.7). |
+| `secrets` | `Readonly<PluginSecretsApi>` | Yes | Yes | Strictly isolated, host-permission-gated per-plugin secret storage (`secrets:read` / `secrets:write`, Tauri IPC only; Section 6.8). |
 | `signal` | `AbortSignal` | Yes | Yes | Per-activation `AbortSignal`, aborted synchronously before `dispose()` on unload or reload. Pass to all plugin-wide listeners and check after every `await`. |
 | `documentObject` | `Document` | Host `document` | Iframe `document` | DOM document factory target; always pass to `context.ui.*` builders. |
 | `globalObject` | `Window` / `globalThis` | Host `window` | Iframe `window` | Window global for timers, `ResizeObserver`, and `getComputedStyle`. |
@@ -425,6 +426,24 @@ function mountFileTileThumbnail(context, cardImageElement, entry, sizeBucket) {
    - Desktop files: `const handled = await context.shell.openSystemFile(entry.path, { mimeType: entry.mimeType });`; if `handled` is `false` (`"none"` or unsupported viewer), offer or invoke `await context.systemFs.openWithApp(entry.path)` (requires `os:launch` + user gesture).
 6. **Memory and teardown hygiene:**
    - Dispose each `ThumbnailImageBinding` when a virtualized row recycles (`binding.dispose()`), call `context.thumbnails.trimMemory()` inside `trimPluginMemory()` and hidden-tile handlers, and rely on `context.signal` / `windowContext.signal` abort guards after every `await`.
+
+### 6.8 Isolated Per-Plugin Secret Storage (`context.secrets`, `STRAT-PLUGIN-027`)
+
+`context.secrets` (`Readonly<PluginSecretsApi>`) lets active plugins store and retrieve their own passwords, API keys, or tokens strictly outside the vault in the native OS keyring (Windows Credential Manager, Linux Freedesktop Secret Service, Android `AndroidKeyStore`) with explicit zero-disk RAM emergency fallback when the OS keyring is locked or unavailable.
+
+| Method | Signature | Required Permission | Behavior and Guarantees |
+| :--- | :--- | :--- | :--- |
+| `set` | `(key: string, value: string, options?: { scope?: "device" \| "vault" } \| "device" \| "vault") => Promise<CredentialStorageStatus>` | `secrets:write` | Validates `key` (`1..=64` ASCII `[a-z0-9][a-z0-9._-]*`, no `..`, `:`, `/`) and `value` (`1..=4096` UTF-8 bytes, no NUL/CR/LF). Persists under `v1:plugin:<own_id>:<scope>:...` and returns `CredentialStorageStatus` indicating whether OS keyring or RAM session fallback (`fallbackActive: true`, `persistent: false`) stored the secret. |
+| `get` | `(key: string, options?) => Promise<string \| null>` | `secrets:read` | Returns the secret stored strictly by this plugin for `(scope, key)`, or `null` when absent. |
+| `has` | `(key: string, options?) => Promise<boolean>` | `secrets:read` | Checks existence for this plugin's `(scope, key)` without returning secret bytes. |
+| `delete` | `(key: string, options?) => Promise<boolean>` | `secrets:write` | Deletes this plugin's `(scope, key)` from OS keyring and RAM cache (tracking deferred delete if the keyring is locked so deleted secrets never resurrect). |
+| `getStorageStatus` | `(options?) => Promise<CredentialStorageStatus>` | `secrets:read` or `secrets:write` | Returns non-secret `{ backend, fallbackActive, fallbackReason, persistent }` metadata so plugin UI can warn users if OS keyring fallback is active. |
+
+**Security Invariants:**
+- **Immutable caller identity:** Host code pins `pluginId` on `createScopedPluginSecretsApi` (`frontend/plugin-host/sandbox_secrets.js`) and inside `plugin-bridge/1` (`secrets.*` RPC ignores any `params.pluginId` sent by an external iframe). No plugin can read, test, overwrite, or delete another plugin's secrets or host WebDAV credentials.
+- **Independent host-privileged approvals:** Both `secrets:read` and `secrets:write` are host-privileged (`RiskLevel::High`). Verified Core plugins permanently hold declared permissions; External plugins require explicit hash-pinned user approval per permission (`secrets:write` NEVER implies `secrets:read`, and package edits revoke approval automatically).
+- **Tauri IPC only:** Excluded from `stratomicon-server` HTTP REST and MCP `2026-07-28` (`transport_unavailable` when running against standalone HTTP transport).
+- **Bounded fallback and log redaction:** Emergency fallback stays strictly in RAM (zero disk files, `64` secrets per plugin / `512` total -> `plugin_secret_limit_exceeded`), registers stored/read values for `LogStore` dynamic redaction, and clears RAM caches on shutdown (`wipe_all_credential_caches`).
 
 ## 7. `.nom` Entity/Block Handlers and File Handlers
 

@@ -371,6 +371,7 @@ const fn core_error_limit_or_runtime_status(error: &CoreError) -> Option<StatusC
         | CoreError::ConfigValueTooLarge { .. }
         | CoreError::ContextMenusTooLarge { .. }
         | CoreError::NomFileTooLarge { .. }
+        | CoreError::PluginSecretLimitExceeded { .. }
         | CoreError::RawTextFileTooLarge { .. }
         | CoreError::ThumbnailTooLarge { .. }
         | CoreError::VaultFileLimitExceeded { .. }
@@ -499,6 +500,7 @@ mod tests {
             | CoreError::ConfigValueTooLarge { .. }
             | CoreError::ContextMenusTooLarge { .. }
             | CoreError::NomFileTooLarge { .. }
+            | CoreError::PluginSecretLimitExceeded { .. }
             | CoreError::RawTextFileTooLarge { .. }
             | CoreError::ThumbnailTooLarge { .. }
             | CoreError::VaultFileLimitExceeded { .. }
@@ -553,6 +555,7 @@ mod tests {
             | CoreError::InvalidLogSubsystem
             | CoreError::InvalidQuery { .. }
             | CoreError::InvalidRawTextPath
+            | CoreError::PluginSecretInvalidInput { .. }
             | CoreError::InvalidRelativeFolderPath
             | CoreError::InvalidRelativeNomPath
             | CoreError::InvalidRelativeVaultPath

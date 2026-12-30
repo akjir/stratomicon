@@ -127,6 +127,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         scopedFiles = null,
         scopedLog,
         scopedPreviews = null,
+        scopedSecrets = null,
         scopedState = null,
         scopedSystemFs = null,
         scopedThumbnailRpc = null,
@@ -269,6 +270,35 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
     table.set("config.get", (params) => scopedConfig.get(params.scope, params.key ?? null));
     table.set("config.removeOption", (params) => scopedConfig.removeOption(params.key, params.scope ?? null));
     table.set("config.setOption", (params) => scopedConfig.setOption(params.key, params.value, params.scope ?? null));
+    // Secrets RPC strictly uses the host-bound `scopedSecrets` (never accepts `params.pluginId`).
+    const requireScopedSecrets = (methodName) => {
+        if (!scopedSecrets || typeof scopedSecrets[methodName] !== "function") {
+            throw bridgeError(
+                "transport_unavailable",
+                `Plugin secret storage (secrets.${methodName}) is unavailable in this environment.`
+            );
+        }
+        return scopedSecrets;
+    };
+    table.set("secrets.delete", (params) =>
+        requireScopedSecrets("delete").delete(params.key, { scope: params.scope ?? "vault" })
+    );
+    table.set("secrets.get", (params) =>
+        requireScopedSecrets("get").get(params.key, { scope: params.scope ?? "vault" })
+    );
+    table.set("secrets.getStorageStatus", (params) =>
+        requireScopedSecrets("getStorageStatus").getStorageStatus({
+            scope: params.scope ?? "vault",
+        })
+    );
+    table.set("secrets.has", (params) =>
+        requireScopedSecrets("has").has(params.key, { scope: params.scope ?? "vault" })
+    );
+    table.set("secrets.set", (params) =>
+        requireScopedSecrets("set").set(params.key, params.value, {
+            scope: params.scope ?? "vault",
+        })
+    );
     table.set("log.batch", (params) => {
         if (!Array.isArray(params.entries)) {
             throw bridgeError("invalid_params", "log.batch requires an array of log entries.");

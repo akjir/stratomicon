@@ -22,6 +22,8 @@ export const HOST_PERMISSION_LABELS = new Map([
     ["clipboard:read", "Read Stratomicon and OS clipboard (clipboard:read)"],
     ["clipboard:write", "Write Stratomicon and OS clipboard (clipboard:write)"],
     ["os:launch", "Launch apps and terminal (os:launch)"],
+    ["secrets:read", "Read plugin's own OS keyring secrets (secrets:read)"],
+    ["secrets:write", "Store and delete plugin's own OS keyring secrets (secrets:write)"],
     ["system_devices:manage", "Mount, unmount, and eject removable devices (system_devices:manage)"],
     ["system_devices:read", "List and watch attached storage devices (system_devices:read)"],
     ["system_fs:read", "Read host filesystem (system_fs:read)"],

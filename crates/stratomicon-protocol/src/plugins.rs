@@ -3,13 +3,42 @@
 
 //! Shared wire DTOs for loaded plugin descriptors and trust policy status.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use stratomicon_core::{
     BlockHandlerSpec, ConfigSectionSpec, DeclarativeViewDiagnostic, DeclarativeViewSpec,
     EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec, PluginDescriptor, PluginPermission,
-    RulesetDeclSpec, SyncRuleSpec, ThumbnailProviderSpec, UiSlotSpec, UiSpec, VaultSeedSpec,
-    ViewDeclSpec,
+    PluginSecretScope, RulesetDeclSpec, SyncRuleSpec, ThumbnailProviderSpec, UiSlotSpec, UiSpec,
+    VaultSeedSpec, ViewDeclSpec,
 };
+
+/// Serializable scope discriminator controlling plugin secret isolation (`"device"` or `"vault"`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginSecretScopeDto {
+    /// Secret scoped strictly to this plugin across the local device.
+    Device,
+    /// Secret scoped strictly to this plugin and the active vault.
+    #[default]
+    Vault,
+}
+
+impl From<PluginSecretScope> for PluginSecretScopeDto {
+    fn from(scope: PluginSecretScope) -> Self {
+        match scope {
+            PluginSecretScope::Device => Self::Device,
+            PluginSecretScope::Vault => Self::Vault,
+        }
+    }
+}
+
+impl From<PluginSecretScopeDto> for PluginSecretScope {
+    fn from(scope: PluginSecretScopeDto) -> Self {
+        match scope {
+            PluginSecretScopeDto::Device => Self::Device,
+            PluginSecretScopeDto::Vault => Self::Vault,
+        }
+    }
+}
 
 /// Serializable plugin metadata DTO returned by `list_plugins` and policy mutations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

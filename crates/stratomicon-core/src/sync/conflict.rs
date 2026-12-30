@@ -12,7 +12,7 @@ use stratomicon_library::{
     sanitize_single_line_label, truncate_utf8, NomUtcTimestamp, PathExclusionSet, Sha256,
 };
 
-use crate::sync::credential_status::CredentialStorageStatus;
+use crate::secret_store::CredentialStorageStatus;
 use crate::sync::webdav_config::{WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS};
 
 /// Maximum UTF-8 byte length retained in each base/local/remote conflict preview excerpt (`1 KiB`).

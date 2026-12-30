@@ -18,6 +18,8 @@ const HOST_PRIVILEGED_PERMISSIONS = new Set([
     "clipboard:write",
     "network:external",
     "os:launch",
+    "secrets:read",
+    "secrets:write",
     "system_devices:manage",
     "system_devices:read",
     "system_fs:read",

@@ -12,13 +12,13 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `196` |
-| Tauri IPC commands (`tauri.enabled`) | `196` |
+| Total public RPC commands | `201` |
+| Tauri IPC commands (`tauri.enabled`) | `201` |
 | HTTP RPC commands (`http.enabled`) | `136` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
-| Registered wire error codes | `208` |
+| Registered wire error codes | `210` |
 
 ## 2. Auxiliary Endpoints
 
@@ -111,15 +111,18 @@
 | `plugin_create_binary_vault_file` | `files` | `write` | `none` | `plugin_create_binary_vault_file` | `POST /api/plugins/files/create-binary` | off | `pluginCreateBinaryVaultFile` | `VaultFileEntryDto` | `plugin_capability_gated` |
 | `plugin_create_raw_text_file` | `files` | `write` | `none` | `plugin_create_raw_text_file` | `POST /api/plugins/files/create-raw-text` | off | `pluginCreateRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_delete_folder` | `folders` | `write` | `none` | `plugin_delete_folder` | `POST /api/plugins/folders/delete` | off | `pluginDeleteFolder` | `DeletedFolderDto` | `plugin_capability_gated` |
+| `plugin_delete_secret` | `plugins` | `write` | `none` | `plugin_delete_secret` | off | off | `pluginDeleteSecret` | `bool` | `plugin_capability_gated` |
 | `plugin_delete_vault_file` | `files` | `write` | `optional` | `plugin_delete_vault_file` | `POST /api/plugins/files/delete` | off | `pluginDeleteVaultFile` | `IndexStatsDto` | `plugin_capability_gated` |
 | `plugin_get_config` | `config` | `read` | `none` | `plugin_get_config` | `POST /api/plugins/config/get` | off | `pluginGetConfig` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_get_lock_telemetry` | `diagnostics` | `read` | `none` | `plugin_get_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry` | off | `pluginGetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs` | `logging` | `read` | `none` | `plugin_get_logs` | `POST /api/plugins/logs/get` | off | `pluginGetLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs_since` | `logging` | `read` | `none` | `plugin_get_logs_since` | `POST /api/plugins/logs/since` | off | `pluginGetLogsSince` | `LogDeltaSnapshotDto` | `plugin_capability_gated` |
+| `plugin_get_secret` | `plugins` | `read` | `none` | `plugin_get_secret` | off | off | `pluginGetSecret` | `Option<String>` | `plugin_capability_gated` |
 | `plugin_get_sync_rules_for` | `files` | `read` | `none` | `plugin_get_sync_rules_for` | `POST /api/plugins/sync-rules` | off | `pluginGetSyncRulesFor` | `ResolvedSyncRules` | `plugin_capability_gated` |
 | `plugin_get_system_thumbnail` | `system_fs` | `read` | `none` | `plugin_get_system_thumbnail` | off | off | `pluginGetSystemThumbnail` | `ThumbnailResolutionDto` | `desktop_host_only` |
 | `plugin_get_vault_thumbnail` | `files` | `read` | `none` | `plugin_get_vault_thumbnail` | `POST /api/plugins/thumbnails/vault` | off | `pluginGetVaultThumbnail` | `ThumbnailResolutionDto` | `plugin_capability_gated` |
 | `plugin_get_workspace_state` | `workspace` | `read` | `none` | `plugin_get_workspace_state` | `POST /api/plugins/workspace-state/get` | off | `pluginGetWorkspaceState` | `Option<WorkspaceStateEntryDto>` | `workspace_session_only` |
+| `plugin_has_secret` | `plugins` | `read` | `none` | `plugin_has_secret` | off | off | `pluginHasSecret` | `bool` | `plugin_capability_gated` |
 | `plugin_import_vault_file` | `files` | `write` | `none` | `plugin_import_vault_file` | off | off | `pluginImportVaultFile` | `VaultFileEntryDto` | `core_plugin_native_import` |
 | `plugin_inspect_system_file_preview` | `system_fs` | `read` | `none` | `plugin_inspect_system_file_preview` | off | off | `pluginInspectSystemFilePreview` | `FilePreviewDto` | `desktop_host_only` |
 | `plugin_inspect_vault_file_preview` | `files` | `read` | `none` | `plugin_inspect_vault_file_preview` | `POST /api/plugins/previews/vault` | off | `pluginInspectVaultFilePreview` | `FilePreviewDto` | `plugin_capability_gated` |
@@ -138,7 +141,9 @@
 | `plugin_reveal_logs_directory` | `logging` | `read` | `none` | `plugin_reveal_logs_directory` | `POST /api/plugins/logs/reveal-dir` | off | `pluginRevealLogsDirectory` | `null` | `plugin_capability_gated` |
 | `plugin_save_raw_text_file` | `files` | `write` | `required` | `plugin_save_raw_text_file` | `POST /api/plugins/files/save-raw-text` | off | `pluginSaveRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
+| `plugin_secret_storage_status` | `plugins` | `read` | `none` | `plugin_secret_storage_status` | off | off | `pluginSecretStorageStatus` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
 | `plugin_set_config_option` | `config` | `write` | `none` | `plugin_set_config_option` | `POST /api/plugins/config/set` | off | `pluginSetConfigOption` | `JsonValue` | `plugin_capability_gated` |
+| `plugin_set_secret` | `plugins` | `write` | `none` | `plugin_set_secret` | off | off | `pluginSetSecret` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
 | `plugin_system_fs_cancel_job` | `system_fs` | `write` | `none` | `plugin_system_fs_cancel_job` | off | off | `pluginSystemFsCancelJob` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_compress_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_compress_entries` | off | off | `pluginSystemFsCompressEntries` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_copy_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_copy_entries` | off | off | `pluginSystemFsCopyEntries` | `Vec<SystemFsBatchOutcomeDto>` | `desktop_host_only` |

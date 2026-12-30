@@ -4,6 +4,7 @@
 //! Plugin lifecycle, trust policy, WASM approval, and command invocation IPC commands.
 
 use serde_json::Value as JsonValue;
+use stratomicon_protocol::PluginSecretScopeDto;
 use tauri::ipc::Response;
 use tauri::State;
 
@@ -40,6 +41,121 @@ pub(crate) async fn list_plugins(state: State<'_, AppState>) -> Result<Response,
         "plugin",
         "Handled list_plugins IPC request.",
         |app_state| app_state.core().list_plugins(),
+    )
+    .await
+}
+
+/// Handles the `plugin_delete_secret` IPC command (Tauri host-only, excluded from HTTP and MCP).
+#[tauri::command]
+pub(crate) async fn plugin_delete_secret(
+    plugin_id: String,
+    key: String,
+    scope: Option<PluginSecretScopeDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved_scope = scope.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_delete_secret IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_delete_secret(&plugin_id, &key, resolved_scope)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_get_secret` IPC command (Tauri host-only, excluded from HTTP and MCP).
+#[tauri::command]
+pub(crate) async fn plugin_get_secret(
+    plugin_id: String,
+    key: String,
+    scope: Option<PluginSecretScopeDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved_scope = scope.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_get_secret IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_get_secret(&plugin_id, &key, resolved_scope)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_has_secret` IPC command (Tauri host-only, excluded from HTTP and MCP).
+#[tauri::command]
+pub(crate) async fn plugin_has_secret(
+    plugin_id: String,
+    key: String,
+    scope: Option<PluginSecretScopeDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved_scope = scope.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_has_secret IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_has_secret(&plugin_id, &key, resolved_scope)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_secret_storage_status` IPC command (Tauri host-only, excluded from HTTP and MCP).
+#[tauri::command]
+pub(crate) async fn plugin_secret_storage_status(
+    plugin_id: String,
+    scope: Option<PluginSecretScopeDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved_scope = scope.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_secret_storage_status IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_secret_storage_status(&plugin_id, resolved_scope)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_set_secret` IPC command (Tauri host-only, excluded from HTTP and MCP).
+#[tauri::command]
+pub(crate) async fn plugin_set_secret(
+    plugin_id: String,
+    key: String,
+    value: String,
+    scope: Option<PluginSecretScopeDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved_scope = scope.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_set_secret IPC request.",
+        move |app_state| {
+            let result =
+                app_state
+                    .core()
+                    .plugin_set_secret(&plugin_id, &key, &value, resolved_scope);
+            // Zero transient IPC String heap buffer immediately before drop (`P-SECRET-HYGIENE`).
+            let mut raw_bytes = value.into_bytes();
+            raw_bytes.fill(0);
+            result
+        },
     )
     .await
 }

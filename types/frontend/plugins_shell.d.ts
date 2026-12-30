@@ -1884,6 +1884,7 @@ interface MountSandboxedPluginIframeOptions {
     scopedFiles?: Readonly<PluginFilesApi> | null;
     scopedLog?: Readonly<PluginLogApi>;
     scopedPreviews?: Readonly<PluginPreviewsApi> | null;
+    scopedSecrets?: Readonly<PluginSecretsApi> | null;
     scopedState?: Readonly<PluginStateApi> | null;
     scopedSystemFs?: Readonly<SystemFsHostApi> | null;
     scopedThumbnailRpc?: ((params: Record<string, any>) => Promise<ThumbnailResolution>) | null;
@@ -2646,6 +2647,7 @@ interface ShellPluginContext {
     plugin: Readonly<PluginDescriptor>;
     pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
+    secrets?: Readonly<PluginSecretsApi>;
     shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;

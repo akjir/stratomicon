@@ -103,6 +103,7 @@ const RATE_WINDOW_MS = 1_000;
  *   scopedFiles?: Readonly<PluginFilesApi> | null,
  *   scopedLog: Readonly<PluginLogApi>,
  *   scopedPreviews?: Readonly<PluginPreviewsApi> | null,
+ *   scopedSecrets?: Readonly<PluginSecretsApi> | null,
  *   scopedState?: Readonly<PluginStateApi> | null,
  *   scopedSystemFs?: Readonly<SystemFsHostApi> | null,
  *   scopedThumbnailRpc?: ((params: Record<string, any>) => Promise<ThumbnailResolution>) | null,

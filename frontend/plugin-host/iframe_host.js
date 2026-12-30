@@ -42,6 +42,7 @@ import {
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSecretsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
@@ -172,6 +173,10 @@ export function mountSandboxedPluginIframe(container, options) {
     const scopedLog = options.scopedLog ?? createPluginLogApi(scopedTransport, pluginId);
     const getPluginDescriptor =
         typeof options.getPluginDescriptor === "function" ? options.getPluginDescriptor : null;
+    const scopedSecrets =
+        options.scopedSecrets !== undefined
+            ? options.scopedSecrets
+            : createScopedPluginSecretsApi(options.transport, plugin, getPluginDescriptor);
     const scopedSystemFs =
         options.scopedSystemFs !== undefined
             ? options.scopedSystemFs
@@ -432,6 +437,7 @@ export function mountSandboxedPluginIframe(container, options) {
             scopedFiles,
             scopedLog,
             scopedPreviews,
+            scopedSecrets,
             scopedState: options.scopedState ?? null,
             scopedSystemFs,
             scopedThumbnailRpc,

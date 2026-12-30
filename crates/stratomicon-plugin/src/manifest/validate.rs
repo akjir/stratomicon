@@ -184,6 +184,8 @@ pub(crate) const fn permission_bit(permission: PluginPermission) -> u32 {
         PluginPermission::LogManage => 1 << 4,
         PluginPermission::LogRead => 1 << 5,
         PluginPermission::OsLaunch => 1 << 6,
+        PluginPermission::SecretsRead => 1 << 17,
+        PluginPermission::SecretsWrite => 1 << 18,
         PluginPermission::SyncManage => 1 << 12,
         PluginPermission::SyncRules => 1 << 7,
         PluginPermission::SystemDevicesManage => 1 << 15,

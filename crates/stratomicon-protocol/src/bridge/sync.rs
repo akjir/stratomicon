@@ -144,10 +144,10 @@ impl CoreBridge {
         })
     }
 
-    /// Wipes any in-memory credential cache held by the active credential provider on exit.
+    /// Wipes all in-memory credential caches (`WebDAV` and plugin secrets) on exit.
     pub fn wipe_credential_cache(&self) {
-        if let Ok(core) = self.lock_core() {
-            core.wipe_credential_cache();
+        if let Ok(mut core) = self.lock_core() {
+            core.wipe_all_credential_caches();
         }
     }
 

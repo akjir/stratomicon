@@ -22,6 +22,7 @@ import {
 import {
     createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSecretsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "../plugin-host/sandbox.js";
@@ -854,6 +855,11 @@ async function loadSingleUiPlugin(
                     log: createPluginLogApi(scopedTransport, plugin.id),
                     plugin: cloneFrozenPluginSnapshot(plugin),
                     previews: createScopedPluginPreviewsApi(state.transport, plugin),
+                    secrets: createScopedPluginSecretsApi(
+                        state.transport,
+                        plugin,
+                        () => state.pluginDescriptors.get(plugin.id) ?? null
+                    ),
                     shell: shellApi,
                     signal: abortController.signal,
                     state: sessionStateController

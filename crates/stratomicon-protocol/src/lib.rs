@@ -83,7 +83,7 @@ pub use crate::nom_ast::{
     DeletedBlockRecordDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomEntityDto,
     NomFieldDto, NomFileDto,
 };
-pub use crate::plugins::PluginDescriptorDto;
+pub use crate::plugins::{PluginDescriptorDto, PluginSecretScopeDto};
 pub use crate::query::{
     BlockFieldProjectionDto, BlockQueryHitDto, EntityQueryHitDto, FieldFilterOpDto,
     ProjectedBlockFieldsDto, QueryComparisonOpDto, QueryFilterDto, QueryPaginationDto,

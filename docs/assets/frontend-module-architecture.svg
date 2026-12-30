@@ -51,7 +51,7 @@
 
   <!-- Title & Legend -->
   <text x="28" y="38" class="title-lg">Stratomicon Frontend Layered Architecture and Enforced Module DAG</text>
-  <text x="28" y="57" class="label-muted">138 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
+  <text x="28" y="57" class="label-muted">139 vanilla ES-module JS files, 8 ordered CSS sheets, 5 ambient .d.ts contracts, and jsconfig.strict.json (zero build step, 0 circular SCCs, check-rules.py).</text>
 
   <g transform="translate(28, 70)">
     <rect x="0" y="0" width="14" height="14" rx="3" class="card-rank0" />
@@ -160,10 +160,10 @@
 
   <!-- 2D: plugin-host/ -->
   <rect x="442" y="442" width="276" height="116" rx="8" class="card-plug" />
-  <text x="454" y="463" class="title-sm">plugin-host/ (24 JS)</text>
+  <text x="454" y="463" class="title-sm">plugin-host/ (25 JS)</text>
   <text x="706" y="463" text-anchor="end" class="mono-amber">shared, ui, transport</text>
   <line x1="454" y1="472" x2="706" y2="472" stroke="#5a4926" />
-  <text x="454" y="490" class="label-muted">• sandbox, dispatch, system_fs, crypto</text>
+  <text x="454" y="490" class="label-muted">• sandbox, dispatch, secrets, system_fs</text>
   <text x="454" y="506" class="label-muted">• iframe_host, rpc/sys_fs/slots, modules</text>
   <text x="454" y="522" class="label-muted">• bootstrap, context, kit_entry, ui_adapter</text>
   <text x="454" y="538" class="label-muted">• bridge_diagnostics, thumbnails, views</text>

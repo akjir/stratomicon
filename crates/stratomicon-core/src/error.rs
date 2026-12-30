@@ -258,6 +258,16 @@ pub enum CoreError {
     PathExcluded,
     /// Plugin subsystem validation, policy, or sandbox execution failed.
     Plugin(PluginError),
+    /// Plugin secret key, scope, or value violated format or size constraints.
+    PluginSecretInvalidInput {
+        /// Sanitized single-line explanation (never contains secret contents).
+        detail: String,
+    },
+    /// Plugin secret in-memory fallback store reached its per-plugin or global capacity limit.
+    PluginSecretLimitExceeded {
+        /// Maximum permitted secret entries in the active scope.
+        max_limit: usize,
+    },
     /// Structured preview could not be produced for the requested target.
     PreviewUnavailable,
     /// Raw text file exceeded the maximum editable byte limit.
@@ -475,9 +485,13 @@ impl Display for CoreError {
             | Self::EventSubscriberLimitExceeded {
                 max_subscribers: limit,
             }
+            | Self::PluginSecretLimitExceeded { max_limit: limit }
             | Self::VaultFileLimitExceeded { max_files: limit }
             | Self::VaultLimitExceeded { max_vaults: limit } => {
                 write!(formatter, "{} (max {limit})", self.public_message())
+            }
+            Self::PluginSecretInvalidInput { detail } => {
+                write!(formatter, "{detail}")
             }
             Self::Plugin(error) => Display::fmt(error, formatter),
             _ => formatter.write_str(self.public_message()),
@@ -700,6 +714,14 @@ const fn entity_and_runtime_error_presentation(error: &CoreError) -> ErrorPresen
         CoreError::Plugin(plugin_error) => {
             ErrorPresentation::new(plugin_error.code(), plugin_error.public_message())
         }
+        CoreError::PluginSecretInvalidInput { .. } => ErrorPresentation::new(
+            "plugin_secret_invalid_input",
+            "Plugin secret key, scope, or value is invalid.",
+        ),
+        CoreError::PluginSecretLimitExceeded { .. } => ErrorPresentation::new(
+            "plugin_secret_limit_exceeded",
+            "Plugin secret fallback storage limit has been reached.",
+        ),
         CoreError::PreviewUnavailable => ErrorPresentation::new(
             "preview_unavailable",
             "Structured preview is unavailable for this target.",
@@ -1053,6 +1075,8 @@ mod tests {
             CoreError::NullByteInVaultPath => "null_byte_in_vault_path",
             CoreError::PathExcluded => "path_excluded",
             CoreError::Plugin(plugin_error) => plugin_error.code(),
+            CoreError::PluginSecretInvalidInput { .. } => "plugin_secret_invalid_input",
+            CoreError::PluginSecretLimitExceeded { .. } => "plugin_secret_limit_exceeded",
             CoreError::PreviewUnavailable => "preview_unavailable",
             CoreError::RawTextFileTooLarge { .. } => "raw_text_file_too_large",
             CoreError::RawTextInvalidContent => "raw_text_invalid_content",
@@ -1193,6 +1217,12 @@ mod tests {
             CoreError::NullByteInVaultPath => "Vault path must not contain null bytes.",
             CoreError::PathExcluded => "Path is excluded by vault configuration.",
             CoreError::Plugin(plugin_error) => plugin_error.public_message(),
+            CoreError::PluginSecretInvalidInput { .. } => {
+                "Plugin secret key, scope, or value is invalid."
+            }
+            CoreError::PluginSecretLimitExceeded { .. } => {
+                "Plugin secret fallback storage limit has been reached."
+            }
             CoreError::PreviewUnavailable => "Structured preview is unavailable for this target.",
             CoreError::RawTextFileTooLarge { .. } => {
                 "Raw text file exceeds the maximum allowed size."

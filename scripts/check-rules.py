@@ -2822,6 +2822,7 @@ def check_plugin_api_contract_parity(
                     "config": "const config = Object.freeze({",
                     "files": "const files = Object.freeze({",
                     "previews": "const previews = Object.freeze({",
+                    "secrets": "const secrets = Object.freeze({",
                     "shell": "const shell = Object.freeze({",
                     "shell.clipboard": "const clipboard = Object.freeze({",
                     "state": "const state = Object.freeze({",

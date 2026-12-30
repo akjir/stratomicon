@@ -19,7 +19,7 @@
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
 | `context.ui` namespaces / symbols | `7` / `60` |
-| `plugin-bridge/1` RPC allowlist | `167` methods |
+| `plugin-bridge/1` RPC allowlist | `172` methods |
 | Host-to-sandbox events | `20` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
@@ -39,6 +39,8 @@
 | `log:manage` | `no` | `yes` | Core-only permission to clear logs, configure retention, and clear bridge diagnostics. |
 | `clipboard:read` | `yes` | `no` | Read unified Shell clipboard items, inspect cut state, and execute Paste as actions. |
 | `clipboard:write` | `yes` | `no` | Write, clear, or copy text to the unified Shell and OS clipboard. |
+| `secrets:read` | `yes` | `no` | Read or check existence of secrets owned exclusively by this plugin in OS keyring or session fallback storage. |
+| `secrets:write` | `yes` | `no` | Store or delete secrets owned exclusively by this plugin in OS keyring or session fallback storage. |
 | `system_fs:read` | `yes` | `no` | Read desktop host filesystem directories, metadata, disk space, watches, and previews. |
 | `system_fs:write` | `yes` | `no` | Create, rename, move, copy, archive, extract, or permanently delete desktop host files. |
 | `system_fs:trash` | `yes` | `no` | Move desktop host files to Trash, list Trash items, restore, or empty Trash. |
@@ -49,7 +51,7 @@
 
 ## 3. External Sandbox `context` Surface
 
-Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
+Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `secrets`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
 
 | Namespace | Methods and Properties |
 | :--- | :--- |
@@ -58,6 +60,7 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 | `context.files` | `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `moveFolder`, `moveVaultFile`, `renameFolder` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
+| `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
 | `context.shell` | `clipboard`, `closeSettings`, `closeWindow`, `copyText`, `createIcon`, `emit`, `focusWindow`, `getFocusedWindowId`, `getOpenWindows`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `getVaultSnapshot`, `isContextMenuOpen`, `isModalOpen`, `mountWindowSlot`, `notify`, `on`, `openContextMenu`, `openEntity`, `openExternalLink`, `openSettings`, `openSystemFile`, `openVaultFile`, `registerAction`, `registerCommand`, `registerRibbonAction`, `registerSettingsSection`, `registerTopBarStatusItem`, `showConfirm`, `showPrompt`, `spawnWindow`, `watchVault` |
 | `context.shell.clipboard` | `clear`, `consumeCut`, `executeAction`, `getCutState`, `getInfo`, `onCutStateChange`, `paste`, `read`, `registerAction`, `resolvePasteMenu`, `syncFromOs`, `write` |
 | `context.state` | `clear`, `isEnabled`, `load`, `markDirty`, `registerProvider`, `runRestore`, `save` |
@@ -92,6 +95,7 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 | `nom.*` | `13` | `nom.cancelInline`, `nom.commitInline`, `nom.dirtyChange`, `nom.inputBlock`, `nom.inputFile`, `nom.mutateBlock`, `nom.mutateFile`, `nom.navigateEntity`, `nom.openExternalLink`, `nom.registerCardChrome`, `nom.registerCommitMode`, `nom.reportHeight`, `nom.startEdit` |
 | `plugin.*` | `1` | `plugin.loadModuleGraph` |
 | `previews.*` | `1` | `previews.inspect` |
+| `secrets.*` | `5` | `secrets.delete`, `secrets.get`, `secrets.getStorageStatus`, `secrets.has`, `secrets.set` |
 | `shell.*` | `37` | `shell.clipboard.clear`, `shell.clipboard.consumeCut`, `shell.clipboard.executeAction`, `shell.clipboard.getCutState`, `shell.clipboard.getInfo`, `shell.clipboard.paste`, `shell.clipboard.read`, `shell.clipboard.registerAction`, `shell.clipboard.resolvePasteMenu`, `shell.clipboard.syncFromOs`, `shell.clipboard.unregisterAction`, `shell.clipboard.write`, `shell.closeSettings`, `shell.closeWindow`, `shell.copyText`, `shell.emit`, `shell.focusWindow`, `shell.getFocusedWindowId`, `shell.getOpenWindows`, `shell.getPlatformCapabilities`, `shell.getTheme`, `shell.getVaultEpoch`, `shell.getVaultSnapshot`, `shell.notify`, `shell.openContextMenu`, `shell.openEntity`, `shell.openExternalLink`, `shell.openSettings`, `shell.openSystemFile`, `shell.openVaultFile`, `shell.registerAction`, `shell.registerCommand`, `shell.showConfirm`, `shell.showPrompt`, `shell.spawnWindow`, `shell.unregisterAction`, `shell.unregisterCommand` |
 | `state.*` | `3` | `state.clear`, `state.load`, `state.save` |
 | `surface.*` | `1` | `surface.reportHeight` |

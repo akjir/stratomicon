@@ -19,11 +19,8 @@ use super::{
     apply_configured_username, is_valid_bearer_token, resolve_env_webdav_auth,
     CredentialStorageStatus, HostSecretStore, HostSecretStoreError, InMemoryCredentialStore,
     SecretString, SyncCredentialProvider, WebDavAuth, MAX_CREDENTIAL_FALLBACK_REASON_BYTES,
-    MAX_HOST_SECRET_RECORD_BYTES,
+    MAX_HOST_SECRET_RECORD_BYTES, OS_KEYRING_RETRY_COOLDOWN_SECS,
 };
-
-/// Cooldown in seconds before re-probing an OS keyring after an availability failure.
-pub const OS_KEYRING_RETRY_COOLDOWN_SECS: u64 = 15;
 
 /// Dedicated [`HostSecretStore`] namespace for vault `WebDAV` synchronization credentials.
 pub const WEBDAV_SECRET_NAMESPACE: &str = "webdav";

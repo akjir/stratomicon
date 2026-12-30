@@ -44,6 +44,7 @@ mod nom;
 mod query_engine;
 mod revision;
 mod runtime;
+mod secret_store;
 mod services;
 mod storage;
 mod sync;
@@ -170,8 +171,11 @@ pub use crate::query_engine::{
 pub use crate::revision::{Revision, CONTENT_REVISION_LEN, CONTENT_REVISION_PREFIX};
 pub use crate::runtime::{CoreVaultPhase, RuntimeHealth, RuntimeMode, CORE_VERSION};
 pub use crate::services::{
-    ConditionalFileRead, CoreReadHandle, CoreReadSession, MemoryTrimReport,
-    PreparedCorePluginCommand, ResolvedVaultFileHandle, MAX_DEV_PLUGIN_DIRS,
+    build_plugin_secret_account_key, validate_plugin_secret_key, ConditionalFileRead,
+    CoreReadHandle, CoreReadSession, MemoryTrimReport, PluginSecretScope,
+    PreparedCorePluginCommand, ResolvedVaultFileHandle, MAX_CACHED_PLUGIN_SECRETS,
+    MAX_DEV_PLUGIN_DIRS, MAX_PLUGIN_SECRET_KEY_BYTES, MAX_PLUGIN_SECRET_VALUE_BYTES,
+    MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS, PLUGIN_SECRET_NAMESPACE,
 };
 pub use crate::storage::files::{
     CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,

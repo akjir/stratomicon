@@ -15,6 +15,7 @@ mod file_handlers;
 mod files;
 mod history;
 mod logging;
+mod plugin_secrets;
 mod plugin_wasm;
 mod plugins;
 mod ruleset;
@@ -41,8 +42,8 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::services::{
-    ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginService,
-    VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
+    ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginSecretService,
+    PluginService, VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 use crate::sync::credentials::{
     DefaultSyncCredentialProvider, HostSecretStore, OsKeyringCredentialProvider,
@@ -67,6 +68,7 @@ pub struct CoreApi {
     events: EventBus,
     host_secret_store: Option<Arc<dyn HostSecretStore>>,
     logging: LogService,
+    plugin_secrets: PluginSecretService,
     plugins: PluginService,
     read_handle: CoreReadHandle,
     sync_credentials: Arc<dyn SyncCredentialProvider>,
@@ -101,6 +103,7 @@ impl CoreApi {
             events: EventBus::new(),
             host_secret_store: None,
             logging: LogService::with_runtime_mode(mode),
+            plugin_secrets: PluginSecretService::new(),
             plugins: PluginService::new(read_handle.clone()),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
@@ -133,6 +136,7 @@ impl CoreApi {
             events: EventBus::new(),
             host_secret_store: None,
             logging: LogService::with_runtime_mode(mode),
+            plugin_secrets: PluginSecretService::new(),
             plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
@@ -162,10 +166,12 @@ impl CoreApi {
         self.clock = clock;
     }
 
-    /// Installs a platform [`HostSecretStore`] (OS keyring) for host credentials and binds
-    /// `WebDAV` synchronization credentials to an [`OsKeyringCredentialProvider`] backed by it.
+    /// Installs a platform [`HostSecretStore`] (OS keyring) for host credentials and binds both
+    /// `WebDAV` synchronization credentials and per-plugin secrets to it.
     pub fn set_host_secret_store(&mut self, store: Arc<dyn HostSecretStore>) {
         self.sync_credentials = Arc::new(OsKeyringCredentialProvider::new(Arc::clone(&store)));
+        self.plugin_secrets
+            .set_host_secret_store(Arc::clone(&store));
         self.host_secret_store = Some(store);
     }
 
@@ -174,9 +180,15 @@ impl CoreApi {
         self.sync_credentials = provider;
     }
 
-    /// Wipes any in-memory credential cache held by the active credential provider (for clean exit).
+    /// Wipes any in-memory credential cache held by `WebDAV` and plugin secret providers on exit.
     pub fn wipe_credential_cache(&self) {
         self.sync_credentials.wipe_in_memory_cache();
+    }
+
+    /// Wipes all in-memory credential caches including mutable plugin secret fallback storage.
+    pub fn wipe_all_credential_caches(&mut self) {
+        self.sync_credentials.wipe_in_memory_cache();
+        self.plugin_secrets.wipe_in_memory_cache();
     }
 
     /// Emits a domain event tagged with the active vault epoch and mutation source.

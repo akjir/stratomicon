@@ -9,13 +9,14 @@ use std::time::Instant;
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
     ConditionalPluginAssetRead, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
-    LogLevel, LogSubsystem, PluginError, PluginPermission, ResolvedPluginAsset,
+    LogLevel, LogSubsystem, PluginError, PluginPermission, PluginSecretScope, ResolvedPluginAsset,
     MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::files::ConditionalBinaryResponse;
-use crate::plugins::PluginDescriptorDto;
+use crate::plugins::{PluginDescriptorDto, PluginSecretScopeDto};
+use crate::sync::CredentialStorageStatusDto;
 
 /// Maximum host permission entries accepted in one [`CoreBridge::set_plugin_host_permissions`] call.
 const MAX_HOST_PERMISSION_REQUESTS: usize = 32;
@@ -285,6 +286,105 @@ impl CoreBridge {
             None,
             range_header,
         )
+    }
+
+    /// Deletes one secret strictly inside `plugin_id`'s isolated namespace (requires active status
+    /// and approved host permission `secrets:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails, the plugin lacks approved `secrets:write`,
+    /// the key is invalid, or `scope == Vault` without an open vault.
+    pub fn plugin_delete_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        scope: PluginSecretScopeDto,
+    ) -> Result<bool, CoreBridgeError> {
+        let core_scope = PluginSecretScope::from(scope);
+        self.mutate_core("plugin_delete_secret", |core| {
+            core.plugin_delete_secret(plugin_id, key, core_scope)
+        })
+    }
+
+    /// Reads one secret strictly inside `plugin_id`'s isolated namespace (requires active status
+    /// and approved host permission `secrets:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails, the plugin lacks approved `secrets:read`,
+    /// the key is invalid, or `scope == Vault` without an open vault.
+    pub fn plugin_get_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        scope: PluginSecretScopeDto,
+    ) -> Result<Option<String>, CoreBridgeError> {
+        let core_scope = PluginSecretScope::from(scope);
+        self.mutate_core("plugin_get_secret", |core| {
+            core.plugin_get_secret(plugin_id, key, core_scope)
+                .map(|optional| optional.map(|secret| secret.expose_str().to_owned()))
+        })
+    }
+
+    /// Checks whether a secret exists strictly inside `plugin_id`'s isolated namespace without
+    /// exposing secret bytes (requires active status and approved host permission `secrets:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails, the plugin lacks approved `secrets:read`,
+    /// the key is invalid, or `scope == Vault` without an open vault.
+    pub fn plugin_has_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        scope: PluginSecretScopeDto,
+    ) -> Result<bool, CoreBridgeError> {
+        let core_scope = PluginSecretScope::from(scope);
+        self.mutate_core("plugin_has_secret", |core| {
+            core.plugin_has_secret(plugin_id, key, core_scope)
+        })
+    }
+
+    /// Returns non-secret credential storage backend status for `plugin_id` (requires active status
+    /// and approved `secrets:read` or `secrets:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails, the plugin lacks approved secret permissions,
+    /// or `scope == Vault` without an open vault.
+    pub fn plugin_secret_storage_status(
+        &self,
+        plugin_id: &str,
+        scope: PluginSecretScopeDto,
+    ) -> Result<CredentialStorageStatusDto, CoreBridgeError> {
+        let core_scope = PluginSecretScope::from(scope);
+        self.read_core("plugin_secret_storage_status", |core| {
+            core.plugin_secret_storage_status(plugin_id, core_scope)
+        })
+        .map(CredentialStorageStatusDto::from)
+    }
+
+    /// Stores one secret strictly inside `plugin_id`'s isolated namespace (requires active status
+    /// and approved host permission `secrets:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking fails, the plugin lacks approved `secrets:write`,
+    /// key/value bounds fail, RAM fallback capacity is exhausted, or `scope == Vault` without an
+    /// open vault.
+    pub fn plugin_set_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        value: &str,
+        scope: PluginSecretScopeDto,
+    ) -> Result<CredentialStorageStatusDto, CoreBridgeError> {
+        let core_scope = PluginSecretScope::from(scope);
+        self.mutate_core("plugin_set_secret", |core| {
+            core.plugin_set_secret(plugin_id, key, value, core_scope)
+        })
+        .map(CredentialStorageStatusDto::from)
     }
 
     /// Returns true when `plugin_id` is registered and currently active.

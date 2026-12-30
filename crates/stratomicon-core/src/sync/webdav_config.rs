@@ -13,7 +13,7 @@ use stratomicon_library::{
 };
 
 use crate::logging::sanitize_log_text;
-use crate::sync::credential_status::CredentialStorageStatus;
+use crate::secret_store::CredentialStorageStatus;
 use crate::sync::remote::{validate_remote_path, RemoteError};
 
 /// Default TCP/TLS connect timeout for `WebDAV` requests (`10` seconds).

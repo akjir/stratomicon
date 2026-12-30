@@ -23,6 +23,7 @@ mod index_consistency;
 mod mutation_pipeline;
 mod occ_revisions;
 mod parallel_reads;
+mod plugin_secrets;
 mod query_engine;
 mod ruleset_conformance;
 mod state_events;

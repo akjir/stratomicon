@@ -475,6 +475,12 @@ pub enum PluginPermission {
     /// Query registered desktop OS applications, launch files with a chosen app, and open a terminal.
     #[serde(rename = "os:launch")]
     OsLaunch,
+    /// Read and check existence of secrets stored exclusively within this plugin's isolated keyring namespace.
+    #[serde(rename = "secrets:read")]
+    SecretsRead,
+    /// Store and delete secrets strictly within this plugin's isolated keyring namespace.
+    #[serde(rename = "secrets:write")]
+    SecretsWrite,
     /// Configure, test, trigger, and resolve vault synchronization and conflicts through `CoreApi` (Core plugins only).
     #[serde(rename = "sync:manage")]
     SyncManage,
@@ -515,6 +521,8 @@ impl PluginPermission {
             Self::LogManage => "log:manage",
             Self::LogRead => "log:read",
             Self::OsLaunch => "os:launch",
+            Self::SecretsRead => "secrets:read",
+            Self::SecretsWrite => "secrets:write",
             Self::SyncManage => "sync:manage",
             Self::SyncRules => "sync:rules",
             Self::SystemDevicesManage => "system_devices:manage",
@@ -539,6 +547,8 @@ impl PluginPermission {
             "log:manage" => Some(Self::LogManage),
             "log:read" => Some(Self::LogRead),
             "os:launch" => Some(Self::OsLaunch),
+            "secrets:read" => Some(Self::SecretsRead),
+            "secrets:write" => Some(Self::SecretsWrite),
             "sync:manage" => Some(Self::SyncManage),
             "sync:rules" => Some(Self::SyncRules),
             "system_devices:manage" => Some(Self::SystemDevicesManage),
@@ -560,6 +570,8 @@ impl PluginPermission {
             Self::ClipboardRead
                 | Self::ClipboardWrite
                 | Self::OsLaunch
+                | Self::SecretsRead
+                | Self::SecretsWrite
                 | Self::SystemDevicesManage
                 | Self::SystemDevicesRead
                 | Self::SystemFsRead

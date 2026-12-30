@@ -1508,6 +1508,35 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("previews.inspect", { target: request?.target ?? request ?? null }),
     });
 
+    const normalizeSecretScopeArg = (options) => {
+        if (options === null || options === undefined) {
+            return "vault";
+        }
+        if (typeof options === "object" && !Array.isArray(options)) {
+            return options.scope ?? "vault";
+        }
+        return options;
+    };
+
+    const secrets = Object.freeze({
+        delete: (key, options = null) =>
+            sendRpcRequest("secrets.delete", { key, scope: normalizeSecretScopeArg(options) }),
+        get: (key, options = null) =>
+            sendRpcRequest("secrets.get", { key, scope: normalizeSecretScopeArg(options) }),
+        getStorageStatus: (options = null) =>
+            sendRpcRequest("secrets.getStorageStatus", {
+                scope: normalizeSecretScopeArg(options),
+            }),
+        has: (key, options = null) =>
+            sendRpcRequest("secrets.has", { key, scope: normalizeSecretScopeArg(options) }),
+        set: (key, value, options = null) =>
+            sendRpcRequest("secrets.set", {
+                key,
+                scope: normalizeSecretScopeArg(options),
+                value,
+            }),
+    });
+
     const thumbnails = Object.freeze({
         bindImage: bindSandboxThumbnailImage,
         createPool: createSandboxThumbnailPool,
@@ -1525,6 +1554,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         plugin: pluginMeta,
         pluginId,
         previews,
+        secrets,
         shell,
         signal: lifecycleSignal,
         state,
