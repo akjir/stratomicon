@@ -355,6 +355,14 @@ export function disposeAllGalleryLoaders() {
 }
 
 /**
+ * Returns the number of currently active mounted gallery thumbnail loaders.
+ * @returns {number}
+ */
+export function getActiveGalleryLoaderCount() {
+    return ACTIVE_GALLERY_LOADERS.size;
+}
+
+/**
  * Reclaims active thumbnail references and decoded `<img>` buffers across mounted gallery cards.
  */
 export function trimAllGalleryMemory() {

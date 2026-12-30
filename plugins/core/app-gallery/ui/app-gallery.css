@@ -736,6 +736,25 @@
     gap: 6px;
 }
 
+.app-gallery-scroll.skit-virtual-grid {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.app-gallery-grid.skit-virtual-grid-items .app-gallery-card {
+    height: 100%;
+}
+
+.app-gallery-grid.skit-virtual-grid-items .app-gallery-card-thumb {
+    flex: 1 1 0;
+    min-height: 0;
+    aspect-ratio: auto;
+    max-height: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
     .app-gallery-root *,
     .app-gallery-card {

@@ -30,7 +30,10 @@ import {
     disposePluginRuntime,
     trimPluginMemory,
 } from "../../plugins/core/app-gallery/ui/app-gallery.js";
-import { createManagedGalleryLoader } from "../../plugins/core/app-gallery/ui/gallery_source_loader.js";
+import {
+    createManagedGalleryLoader,
+    getActiveGalleryLoaderCount,
+} from "../../plugins/core/app-gallery/ui/gallery_source_loader.js";
 import { createGalleryWorkspaceController } from "../../plugins/core/app-gallery/ui/gallery_view.js";
 import { handleExternalOsDrop, pasteIntoGallery } from "../../plugins/core/app-gallery/ui/gallery_actions.js";
 import {
@@ -1219,7 +1222,10 @@ test("gallery_view separates .app-gallery-scroll from .app-gallery-grid, scopes 
         "small"
     );
 
-    // Switch grid size small -> large while select holds focus: preserves scrollTop, focus, and upgrades bucket to "lg".
+    // Switch grid size small -> large in a wide tile (card width > 256px) while select holds focus:
+    // preserves scrollTop, focus, and upgrades bucket to "lg".
+    scrollContainer.clientWidth = 900;
+    scrollContainer.clientHeight = 600;
     scrollContainer.scrollTop = 180;
     const gridSizeSelect = container.querySelector('select[aria-label="Thumbnail size"]');
     assert.ok(gridSizeSelect !== null, "grid size select must exist");
@@ -1336,8 +1342,13 @@ test("gallery_source_loader separates off-screen unload from trimMemory and gate
     await flushMicrotasks();
     assert.equal(requestedPaths.length, 2);
 
-    // Scroll cardB off-screen -> unload() evicts it permanently from visibilitychange restore.
+    // Scroll cardB off-screen -> leave() disposes its loader cleanly so it never leaks or restores.
     activeObserver.callback([{ isIntersecting: false, target: cardB }]);
+    assert.equal(
+        getActiveGalleryLoaderCount(),
+        1,
+        "leaving viewport must dispose the off-screen loader instead of retaining it in ACTIVE_GALLERY_LOADERS"
+    );
     requestedPaths.length = 0;
 
     // App-level trimPluginMemory followed by visibilitychange while tile is visible restores ONLY intersecting cardA.
@@ -2107,3 +2118,307 @@ test("app-gallery guards out-of-order and failing GUI toggle persistence cleanly
     );
     assert.equal(windowContainer.querySelector(".app-gallery-bar")?.hidden, false);
 });
+
+test("app-gallery virtualizes large libraries with createVirtualGrid, bounds active loaders on scroll, preserves toolbar and scrollTop on refresh, and selects DPR-aware buckets", async (t) => {
+    const entries = Array.from({ length: 400 }, (_, index) =>
+        makeImageEntry(`photos/img-${String(index).padStart(3, "0")}.jpg`, 4096 + index, 1000 + index)
+    );
+    const harness = createFakeGalleryShellHarness(entries);
+    harness.context.ui = STRATOMICON_UI;
+    harness.context.globalObject.devicePixelRatio = 1;
+
+    /** @type {Array<{ path: string, size: string }>} */
+    const requestedThumbnails = [];
+    /** @type {Array<Record<string, unknown>>} */
+    const poolConfigs = [];
+    let releasedHandleCount = 0;
+
+    harness.context.thumbnails = {
+        async request(requestOptions) {
+            const path = requestOptions.target?.relativePath ?? "";
+            const size = requestOptions.size ?? "md";
+            requestedThumbnails.push({ path, size });
+            const url = `stratomicon-plugin://localhost/thumb/vault/${size}/${path}`;
+            return {
+                animated: false,
+                cacheHit: false,
+                contentType: "image/png",
+                etag: `"etag-${size}-${path}"`,
+                height: size === "lg" ? 512 : 256,
+                providerId: "os:test:virt",
+                release() {
+                    releasedHandleCount += 1;
+                },
+                sourceHeight: 1200,
+                sourceWidth: 1600,
+                status: "ready",
+                url,
+                width: size === "lg" ? 512 : 256,
+            };
+        },
+        createPool(poolOptions) {
+            poolConfigs.push({ ...(poolOptions ?? {}) });
+            return createManagedThumbnailPool({
+                globalObject: harness.context.globalObject,
+                isContextDisposed: () => harness.context.signal.aborted,
+                makeError: (code, message) => Object.assign(new Error(message), { code }),
+                poolOptions,
+                registerBinding() {},
+                registerPool() {},
+                requestThumbnail: (requestOptions) =>
+                    harness.context.thumbnails.request(requestOptions),
+                unregisterBinding() {},
+                unregisterPool() {},
+            });
+        },
+    };
+
+    const controller = createGalleryWorkspaceController({
+        context: harness.context,
+        documentObject: harness.doc,
+        getPreferences: () => ({
+            galleryGridSize: "medium",
+            importFolder: "assets/images",
+            showCardInfo: true,
+            showToolbar: true,
+        }),
+        globalObject: harness.context.globalObject,
+        hiddenTileTrimDelayMs: 20,
+        onStateChanged() {},
+    });
+    t.after(() => {
+        controller.dispose();
+        disposePluginRuntime();
+    });
+
+    const container = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = controller.mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-virtual",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmount());
+    await flushMicrotasks();
+
+    assert.equal(poolConfigs.length, 1, "gallery must create one shared thumbnail pool");
+    assert.equal(
+        poolConfigs[0].maxEntries <= 96,
+        true,
+        `thumbnailPool maxEntries must stay tightly bounded (<= 96), got ${String(poolConfigs[0].maxEntries)}`
+    );
+
+    const scrollContainer = container.querySelector(".app-gallery-scroll");
+    const barBefore = container.querySelector(".app-gallery-bar");
+    assert.equal(scrollContainer !== null, true, "virtualized scroll viewport must exist");
+    assert.equal(barBefore !== null, true, "persistent toolbar must exist");
+
+    // Simulate a 600x400 viewport and refresh layout.
+    scrollContainer.clientWidth = 600;
+    scrollContainer.clientHeight = 400;
+    scrollContainer.dispatchEvent({ type: "scroll" });
+    await flushMicrotasks();
+
+    const initialCards = container.querySelectorAll(".app-gallery-card");
+    assert.equal(
+        initialCards.length > 0 && initialCards.length <= 36,
+        true,
+        `400-image virtualized gallery must mount only visible + overscan cards (<= 36), got ${initialCards.length}`
+    );
+    assert.equal(
+        getActiveGalleryLoaderCount(),
+        initialCards.length,
+        "active gallery loaders must match mounted visible cards"
+    );
+
+    // Scroll far down across multiple pages: DOM cards and active loaders stay bounded.
+    for (const targetScroll of [900, 2200, 4800]) {
+        scrollContainer.scrollTop = targetScroll;
+        scrollContainer.dispatchEvent({ type: "scroll" });
+        await flushMicrotasks();
+        const mountedCount = container.querySelectorAll(".app-gallery-card").length;
+        assert.equal(
+            mountedCount > 0 && mountedCount <= 36,
+            true,
+            `scrolled virtual gallery at ${targetScroll}px must stay <= 36 cards, got ${mountedCount}`
+        );
+        assert.equal(
+            getActiveGalleryLoaderCount(),
+            mountedCount,
+            `active loaders at ${targetScroll}px must equal mounted cards (${mountedCount}), zero leak`
+        );
+    }
+    assert.equal(
+        container.querySelector('[data-relative-path="photos/img-000.jpg"]') === null,
+        true,
+        "scrolled-off top card must be removed from DOM"
+    );
+
+    // Single-file vault change refreshes items without rebuilding toolbar or resetting scrollTop.
+    const savedScrollTop = scrollContainer.scrollTop;
+    controller.handleVaultFileEvent({
+        relativePath: "photos/img-000.jpg",
+        type: "vault_file_changed",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await flushMicrotasks();
+    assert.equal(
+        container.querySelector(".app-gallery-bar") === barBefore,
+        true,
+        "vault refresh must keep the toolbar DOM node mounted in place"
+    );
+    assert.equal(
+        scrollContainer.scrollTop,
+        savedScrollTop,
+        "vault refresh must preserve scrollTop instead of resetting to 0"
+    );
+
+    // DPR- and width-aware bucket selection: large grid in narrow 420px tile at 1x DPR -> md (256px).
+    scrollContainer.clientWidth = 420;
+    const gridSizeSelect = container.querySelector('select[aria-label="Thumbnail size"]');
+    requestedThumbnails.length = 0;
+    gridSizeSelect.value = "large";
+    gridSizeSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(
+        requestedThumbnails.every((item) => item.size === "md"),
+        true,
+        "large grid on 1x DPR narrow tile (card width <= 256px) must stay on md bucket"
+    );
+
+    // Wide container at 2x HiDPI (card width * 2 > 256px) upgrades large grid to lg (512px).
+    harness.context.globalObject.devicePixelRatio = 2;
+    scrollContainer.clientWidth = 600;
+    requestedThumbnails.length = 0;
+    // Trigger metrics change via grid size toggle medium -> large.
+    gridSizeSelect.value = "medium";
+    gridSizeSelect.dispatchEvent({ type: "change" });
+    gridSizeSelect.value = "large";
+    gridSizeSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(
+        requestedThumbnails.some((item) => item.size === "lg"),
+        true,
+        "large grid with effective physical card width > 256px must request lg bucket"
+    );
+
+    // Resizing back to compact 1x viewport re-syncs responsive layout tier and downgrades to md.
+    harness.context.globalObject.devicePixelRatio = 1;
+    scrollContainer.clientWidth = 380;
+    scrollContainer.clientHeight = 300;
+    scrollContainer.dispatchEvent({ type: "scroll" });
+    await flushMicrotasks();
+    const downgradedImages = Array.from(container.querySelectorAll("img.app-gallery-card-img"));
+    assert.equal(
+        downgradedImages.length > 0 &&
+            downgradedImages.every((img) => img.src.includes("/thumb/vault/md/")),
+        true,
+        "resizing tile into compact 1x viewport must re-sync breakpoint and downgrade bucket to md"
+    );
+
+    // Unmount disposes all mounted loaders cleanly.
+    unmount();
+    assert.equal(getActiveGalleryLoaderCount(), 0, "unmounting gallery must dispose all loaders");
+    assert.equal(releasedHandleCount > 0, true, "pool must release evicted/disposed handles");
+});
+
+test("app-gallery skips background vault/tag fetches while closed and reclaims state on window unmount", async (t) => {
+    const harness = createFakeGalleryShellHarness([
+        makeImageEntry("assets/one.png", 1024, 1000),
+        makeImageEntry("assets/two.png", 2048, 2000),
+    ]);
+    let listFilesCalls = 0;
+    let listTagsCalls = 0;
+    const origListVaultFiles = harness.context.transport.listVaultFiles;
+    harness.context.transport.listVaultFiles = async () => {
+        listFilesCalls += 1;
+        return origListVaultFiles();
+    };
+    harness.context.files.listVaultFileTags = async () => {
+        listTagsCalls += 1;
+        return {
+            files: [
+                { relativePath: "assets/one.png", sidecarPath: null, source: "embedded", tags: ["work"] },
+            ],
+            tagCounts: [{ count: 1, tag: "work" }],
+        };
+    };
+
+    const activation = await activateAppGallery(harness.context);
+    t.after(() => {
+        activation.dispose();
+        disposePluginRuntime();
+    });
+
+    // While no Gallery window is open, vault_opened / file changes / sync must NOT run listVaultFiles or listVaultFileTags.
+    harness.emitShellEvent("core:vault:opened", { event: { type: "vault_opened" }, seq: 1, vaultEpoch: 1 });
+    harness.emitShellEvent("core:file:changed", {
+        event: { relativePath: "assets/one.png", type: "vault_file_changed" },
+        seq: 2,
+        vaultEpoch: 1,
+    });
+    harness.emitShellEvent("core:sync:completed", { event: { type: "sync_completed" }, seq: 3, vaultEpoch: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await flushMicrotasks();
+    assert.equal(listFilesCalls, 0, "closed gallery must not call listVaultFiles on vault events");
+    assert.equal(listTagsCalls, 0, "closed gallery must not call listVaultFileTags on vault events");
+
+    // Opening Gallery window loads vault files and tags once.
+    const container = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmount = harness.getRegisteredWindowType().mount({
+        container,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-idle",
+        windowShell: winShell.api,
+    });
+    await flushMicrotasks();
+    assert.equal(listFilesCalls, 1, "opening gallery must fetch vault files once");
+    assert.equal(listTagsCalls, 1, "opening gallery must fetch file tags once");
+
+    // Closing Gallery window halts subsequent background refreshes.
+    unmount();
+    harness.emitShellEvent("core:file:changed", {
+        event: { relativePath: "assets/two.png", type: "vault_file_changed" },
+        seq: 4,
+        vaultEpoch: 1,
+    });
+    harness.emitShellEvent("core:file-tags:updated", {
+        event: { relativePath: "assets/two.png", source: "embedded", tags: ["travel"], type: "vault_file_tags_updated" },
+        seq: 5,
+        vaultEpoch: 1,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    await flushMicrotasks();
+    assert.equal(listFilesCalls, 1, "closing gallery must stop background listVaultFiles calls");
+    assert.equal(listTagsCalls, 1, "closing gallery must stop background listVaultFileTags calls");
+
+    // Reopening Gallery refreshes cleanly with cache-busting after edits occurred while closed.
+    const requestedUrls = [];
+    const origReq = harness.context.thumbnails.request;
+    harness.context.thumbnails.request = async (reqOptions) => {
+        const res = await origReq(reqOptions);
+        requestedUrls.push(res.url);
+        return res;
+    };
+    const reopenContainer = harness.doc.createElement("div");
+    const unmountReopen = harness.getRegisteredWindowType().mount({
+        container: reopenContainer,
+        launchParams: null,
+        restoredState: null,
+        windowId: "win-gallery-reopen",
+        windowShell: harness.createWindowShell().api,
+    });
+    await flushMicrotasks();
+    assert.equal(listFilesCalls, 2, "reopening gallery must refresh vault files");
+    assert.equal(
+        requestedUrls.some((url) => url.includes("?v=")),
+        true,
+        "edits arriving while gallery was closed must invalidate thumbnail cache tokens on reopen"
+    );
+    unmountReopen();
+});
+
