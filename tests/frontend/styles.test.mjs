@@ -2714,3 +2714,91 @@ test("Wave 2C CSS coherence: backdrop/scrim tokens, danger & solid hover polarit
     assert.equal(radialCanvasRule.includes("aspect-ratio: 1;"), true);
     assert.equal(radialCanvasRule.includes("height: auto;"), true);
 });
+
+test("Shell square icon buttons reset UA button padding and Ribbon compartments keep symmetric spacing", () => {
+    const tileShellStyles = readFileSync(TILE_SHELL_CSS_URL, "utf8");
+    const overlaysStyles = readFileSync(OVERLAYS_CSS_URL, "utf8");
+
+    for (const [selectorName, pattern] of [
+        [".tile-ribbon-btn", /(?:^|\n)\.tile-ribbon-btn\s*\{([^}]*)\}/],
+        [".tile-ws-add-btn", /(?:^|\n)\.tile-ws-add-btn\s*\{([^}]*)\}/],
+        [".tile-os-ctrl-btn", /(?:^|\n)\.tile-os-ctrl-btn\s*\{([^}]*)\}/],
+    ]) {
+        const ruleBody = extractRuleBody(tileShellStyles, pattern, selectorName);
+        assert.equal(
+            ruleBody.includes("padding: 0;"),
+            true,
+            `${selectorName} must declare padding: 0 so WebKitGTK UA button padding does not offset centered icons`
+        );
+    }
+
+    const actionWorkspaceButtonBody = extractRuleBody(
+        overlaysStyles,
+        /(?:^|\n)\.tile-action-ws-btn\s*\{([^}]*)\}/,
+        ".tile-action-ws-btn"
+    );
+    assert.equal(
+        actionWorkspaceButtonBody.includes("padding: 0;") &&
+            actionWorkspaceButtonBody.includes("display: inline-flex;") &&
+            actionWorkspaceButtonBody.includes("align-items: center;") &&
+            actionWorkspaceButtonBody.includes("justify-content: center;"),
+        true,
+        ".tile-action-ws-btn must reset button padding and center its workspace index with inline-flex"
+    );
+
+    const ribbonBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon\s*\{([^}]*)\}/,
+        ".tile-ribbon"
+    );
+    const ribbonTopBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-top\s*\{([^}]*)\}/,
+        ".tile-ribbon-top"
+    );
+    const ribbonBottomBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-ribbon-bottom\s*\{([^}]*)\}/,
+        ".tile-ribbon-bottom"
+    );
+    assert.equal(
+        ribbonBody.includes("padding: 6px 0;") &&
+            ribbonTopBody.includes("padding-bottom: 6px;") &&
+            ribbonBottomBody.includes("padding-top: 6px;"),
+        true,
+        "desktop vertical ribbon must use symmetric 6px end padding matching its 6px button gap"
+    );
+
+    const mobileRibbonBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon\s*\{([^}]*)\}/,
+        "mobile .tile-ribbon"
+    );
+    const mobileRibbonTopBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-top\s*\{([^}]*)\}/,
+        "mobile .tile-ribbon-top"
+    );
+    const mobileRibbonBottomBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-bottom,\s*\n\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-bottom-plugins\s*\{([^}]*)\}/,
+        "mobile .tile-ribbon-bottom"
+    );
+    const mobileRibbonButtonBody = extractRuleBody(
+        tileShellStyles,
+        /(?:^|\n)\.tile-app-shell\[data-ribbon-placement="bottom"\]\s+\.tile-ribbon-btn\s*\{([^}]*)\}/,
+        "mobile .tile-ribbon-btn"
+    );
+    assert.equal(
+        mobileRibbonBody.includes("padding: 4px 8px;") &&
+            mobileRibbonTopBody.includes("padding-right: 8px;") &&
+            mobileRibbonBottomBody.includes("padding-left: 8px;"),
+        true,
+        "mobile bottom ribbon must match 8px outer and separator padding on leading and trailing compartments"
+    );
+    assert.equal(
+        mobileRibbonButtonBody.includes("padding: 2px 6px;"),
+        true,
+        "mobile bottom .tile-ribbon-btn must retain symmetric padding: 2px 6px override"
+    );
+});

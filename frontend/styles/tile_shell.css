@@ -240,6 +240,7 @@ body.tile-is-resizing-column {
 .tile-ws-add-btn {
     width: 24px;
     height: 24px;
+    padding: 0;
     border: 1px dashed var(--border);
     border-radius: var(--radius-sm);
     background: transparent;
@@ -450,6 +451,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 .tile-os-ctrl-btn {
     width: 28px;
     height: 28px;
+    padding: 0;
     border: none;
     border-radius: 4px;
     background: transparent;
@@ -495,7 +497,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     justify-content: space-between;
     background: var(--chrome-bg);
     border-right: 1px solid var(--border);
-    padding: 8px 0;
+    padding: 6px 0;
     user-select: none;
 }
 
@@ -511,7 +513,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 
 .tile-ribbon-top {
     flex-shrink: 0;
-    padding-bottom: 8px;
+    padding-bottom: 6px;
     margin-bottom: 6px;
     border-bottom: 1px solid var(--border-subtle);
 }
@@ -523,7 +525,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
 
 .tile-ribbon-bottom {
     flex-shrink: 0;
-    padding-top: 8px;
+    padding-top: 6px;
     border-top: 1px solid var(--border-subtle);
 }
 
@@ -531,6 +533,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     position: relative;
     width: 32px;
     height: 32px;
+    padding: 0;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -664,7 +667,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     flex-shrink: 0;
     padding-bottom: 0;
     margin-bottom: 0;
-    padding-right: 6px;
+    padding-right: 8px;
     border-bottom: none;
     border-right: 1px solid var(--border-subtle);
 }
@@ -692,7 +695,7 @@ html[data-motion="reduce"] .tile-connection-pill[data-state="reconnecting"] {
     flex-direction: row;
     flex-shrink: 0;
     padding-top: 0;
-    padding-left: 6px;
+    padding-left: 8px;
     border-top: none;
     border-left: 1px solid var(--border-subtle);
 }
