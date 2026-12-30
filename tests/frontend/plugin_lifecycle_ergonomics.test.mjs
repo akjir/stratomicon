@@ -425,8 +425,8 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
                                     {
                                         fixedArgs: [
                                             {
-                                                defaultValue: "compact",
-                                                enumValues: ["compact", "comfortable"],
+                                                defaultValue: "list",
+                                                enumValues: ["list", "cards"],
                                                 optional: false,
                                                 position: 1,
                                                 primitiveType: "enum",
@@ -434,7 +434,7 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
                                         ],
                                         maxOccurrences: 1,
                                         minOccurrences: 0,
-                                        name: "density",
+                                        name: "layout",
                                     },
                                 ],
                                 unknownFields: "reject",
@@ -444,7 +444,7 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
                         rulesets: [],
                     }),
                     kind: "test",
-                    pluginGetConfig: async () => ({ density: "comfortable" }),
+                    pluginGetConfig: async () => ({ layout: "cards" }),
                     pluginSetConfigOption: async (_id, key, val) => {
                         savedOptions.push({ key, val });
                         return { [key]: val };
@@ -493,13 +493,13 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
     await flushMicrotasks();
     await new Promise((resolve) => setTimeout(resolve, 10));
 
-    const selectControl = hostContainer.querySelector('[data-config-control="density"]');
+    const selectControl = hostContainer.querySelector('[data-config-control="layout"]');
     assert.ok(selectControl !== null, "auto_form must render schema-driven control");
-    assert.equal(selectControl.value, "comfortable");
-    selectControl.value = "compact";
+    assert.equal(selectControl.value, "cards");
+    selectControl.value = "list";
     selectControl.dispatchEvent({ type: "change" });
     await flushMicrotasks();
-    assert.deepEqual(savedOptions, [{ key: "density", val: "compact" }]);
+    assert.deepEqual(savedOptions, [{ key: "layout", val: "list" }]);
 
     unmount();
     manager.unloadPluginById("auto-demo");

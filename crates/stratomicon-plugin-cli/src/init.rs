@@ -884,16 +884,16 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20       }}\n\
          \x20   }};\n\
          \n\
-         \x20   let activeDensity = \"comfortable\";\n\
-         \x20   const densityListeners = new Set();\n\
-         \x20   trackDisposer(() => densityListeners.clear());\n\
+         \x20   let activeLayout = \"list\";\n\
+         \x20   const layoutListeners = new Set();\n\
+         \x20   trackDisposer(() => layoutListeners.clear());\n\
          \n\
          \x20   const stopConfigWatch = context.config?.watch?.(\n\
          \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
          \x20       (sectionValues) => {{\n\
-         \x20           activeDensity = normalizeDensity(sectionValues?.density);\n\
-         \x20           for (const listener of densityListeners) {{\n\
-         \x20               listener(activeDensity);\n\
+         \x20           activeLayout = normalizeLayout(sectionValues?.layout);\n\
+         \x20           for (const listener of layoutListeners) {{\n\
+         \x20               listener(activeLayout);\n\
          \x20           }}\n\
          \x20       }},\n\
          \x20       {{ immediate: true }}\n\
@@ -941,7 +941,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}\n\
          \n\
          \x20               const statusBadge = ui?.components?.createBadge?.(doc, {{\n\
-         \x20                   label: \"Density: \" + activeDensity,\n\
+         \x20                   label: \"Layout: \" + activeLayout,\n\
          \x20                   tone: \"neutral\",\n\
          \x20               }});\n\
          \x20               const note = doc.createElement(\"p\");\n\
@@ -954,19 +954,19 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}) ?? note;\n\
          \n\
          \x20               const syncWorkspaceStatus = () => {{\n\
-         \x20                   surface.setAttribute?.(\"data-density\", activeDensity);\n\
+         \x20                   surface.setAttribute?.(\"data-layout\", activeLayout);\n\
          \x20                   if (statusBadge) {{\n\
          \x20                       statusBadge.textContent = localState.trimmed\n\
          \x20                           ? \"Paused\"\n\
-         \x20                           : \"Density: \" + activeDensity;\n\
+         \x20                           : \"Layout: \" + activeLayout;\n\
          \x20                   }}\n\
          \x20                   note.textContent = localState.trimmed\n\
          \x20                       ? \"{name} workspace paused while hidden.\"\n\
-         \x20                       : \"{name} multi-window workspace is active (\" + activeDensity + \" density).\";\n\
+         \x20                       : \"{name} multi-window workspace is active (\" + activeLayout + \" layout).\";\n\
          \x20               }};\n\
          \n\
          \x20               syncWorkspaceStatus();\n\
-         \x20               densityListeners.add(syncWorkspaceStatus);\n\
+         \x20               layoutListeners.add(syncWorkspaceStatus);\n\
          \x20               container.replaceChildren(surface);\n\
          \n\
          \x20               const visibility = ui?.dom?.observeTileVisibility?.(container, {{\n\
@@ -1016,7 +1016,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}\n\
          \n\
          \x20               return () => {{\n\
-         \x20                   densityListeners.delete(syncWorkspaceStatus);\n\
+         \x20                   layoutListeners.delete(syncWorkspaceStatus);\n\
          \x20                   windowScope?.dispose();\n\
          \x20                   for (const disposeFn of windowDisposers) {{\n\
          \x20                       disposeFn();\n\
@@ -1039,8 +1039,8 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   }};\n\
          }}\n\
          \n\
-         function normalizeDensity(value) {{\n\
-         \x20   return value === \"compact\" ? \"compact\" : \"comfortable\";\n\
+         function normalizeLayout(value) {{\n\
+         \x20   return value === \"cards\" ? \"cards\" : \"list\";\n\
          }}\n"
     );
 
@@ -1275,16 +1275,16 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20       }}\n\
          \x20   }};\n\
          \n\
-         \x20   let activeDensity = \"comfortable\";\n\
-         \x20   const densityListeners = new Set();\n\
-         \x20   trackDisposer(() => densityListeners.clear());\n\
+         \x20   let activeLayout = \"list\";\n\
+         \x20   const layoutListeners = new Set();\n\
+         \x20   trackDisposer(() => layoutListeners.clear());\n\
          \n\
          \x20   const stopConfigWatch = context.config?.watch?.(\n\
          \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
          \x20       (sectionValues) => {{\n\
-         \x20           activeDensity = normalizeDensity(sectionValues?.density);\n\
-         \x20           for (const listener of densityListeners) {{\n\
-         \x20               listener(activeDensity);\n\
+         \x20           activeLayout = normalizeLayout(sectionValues?.layout);\n\
+         \x20           for (const listener of layoutListeners) {{\n\
+         \x20               listener(activeLayout);\n\
          \x20           }}\n\
          \x20       }},\n\
          \x20       {{ immediate: true }}\n\
@@ -1308,23 +1308,23 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                   }}\n\
          \x20               }};\n\
          \n\
-         \x20               const localState = {{ compact: false, trimmed: false, visible: true }};\n\
+         \x20               const localState = {{ pinned: false, trimmed: false, visible: true }};\n\
          \x20               windowShell?.setTitle?.(\"{name}\");\n\
          \n\
          \x20               const stateHandle = windowShell?.registerStateProvider?.({{\n\
          \x20                   version: 1,\n\
          \x20                   capture() {{\n\
-         \x20                       return {{ compact: localState.compact }};\n\
+         \x20                       return {{ pinned: localState.pinned }};\n\
          \x20                   }},\n\
          \x20                   restore(entry) {{\n\
-         \x20                       if (!entry || entry.version !== 1 || typeof entry.data?.compact !== \"boolean\") {{\n\
+         \x20                       if (!entry || entry.version !== 1 || typeof entry.data?.pinned !== \"boolean\") {{\n\
          \x20                           return false;\n\
          \x20                       }}\n\
-         \x20                       localState.compact = entry.data.compact;\n\
+         \x20                       localState.pinned = entry.data.pinned;\n\
          \x20                       return true;\n\
          \x20                   }},\n\
          \x20                   resetToDefault() {{\n\
-         \x20                       localState.compact = false;\n\
+         \x20                       localState.pinned = false;\n\
          \x20                   }},\n\
          \x20               }});\n\
          \x20               if (stateHandle?.dispose) {{\n\
@@ -1332,7 +1332,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}\n\
          \n\
          \x20               const statusBadge = ui?.components?.createBadge?.(doc, {{\n\
-         \x20                   label: \"Density: \" + activeDensity,\n\
+         \x20                   label: \"Layout: \" + activeLayout,\n\
          \x20                   tone: \"neutral\",\n\
          \x20               }});\n\
          \x20               const heading = doc.createElement(\"p\");\n\
@@ -1345,19 +1345,19 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}) ?? heading;\n\
          \n\
          \x20               const syncToolStatus = () => {{\n\
-         \x20                   surface.setAttribute?.(\"data-density\", activeDensity);\n\
+         \x20                   surface.setAttribute?.(\"data-layout\", activeLayout);\n\
          \x20                   if (statusBadge) {{\n\
          \x20                       statusBadge.textContent = localState.trimmed\n\
          \x20                           ? \"Paused\"\n\
-         \x20                           : \"Density: \" + activeDensity;\n\
+         \x20                           : \"Layout: \" + activeLayout;\n\
          \x20                   }}\n\
          \x20                   heading.textContent = localState.trimmed\n\
          \x20                       ? \"{name} single-window tool paused while hidden.\"\n\
-         \x20                       : \"{name} single-window tool is active (\" + activeDensity + \" density).\";\n\
+         \x20                       : \"{name} single-window tool is active (\" + activeLayout + \" layout).\";\n\
          \x20               }};\n\
          \n\
          \x20               syncToolStatus();\n\
-         \x20               densityListeners.add(syncToolStatus);\n\
+         \x20               layoutListeners.add(syncToolStatus);\n\
          \x20               container.replaceChildren(surface);\n\
          \n\
          \x20               const visibility = ui?.dom?.observeTileVisibility?.(container, {{\n\
@@ -1380,7 +1380,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20               }}\n\
          \n\
          \x20               return () => {{\n\
-         \x20                   densityListeners.delete(syncToolStatus);\n\
+         \x20                   layoutListeners.delete(syncToolStatus);\n\
          \x20                   windowScope?.dispose();\n\
          \x20                   for (const disposeFn of windowDisposers) {{\n\
          \x20                       disposeFn();\n\
@@ -1403,8 +1403,8 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   }};\n\
          }}\n\
          \n\
-         function normalizeDensity(value) {{\n\
-         \x20   return value === \"compact\" ? \"compact\" : \"comfortable\";\n\
+         function normalizeLayout(value) {{\n\
+         \x20   return value === \"cards\" ? \"cards\" : \"list\";\n\
          }}\n"
     );
 
@@ -1536,14 +1536,14 @@ fn starter_config_ruleset(ctx: &ScaffoldContext) -> String {
          \x20       description \"Persisted display preferences for {name}.\"\n\
          \x20       unknown_fields reject\n\
          \n\
-         \x20       field density {{\n\
-         \x20           name density\n\
+         \x20       field layout {{\n\
+         \x20           name layout\n\
          \x20           cardinality 0 1\n\
-         \x20           description \"Preferred layout density.\"\n\
+         \x20           description \"Preferred item layout.\"\n\
          \x20           arg 1 {{\n\
          \x20               type enum\n\
-         \x20               values compact comfortable\n\
-         \x20               default comfortable\n\
+         \x20               values list cards\n\
+         \x20               default list\n\
          \x20           }}\n\
          \x20       }}\n\
          \x20   }}\n\
@@ -1589,9 +1589,9 @@ fn starter_window_css(plugin_id: &str) -> String {
          \x20   color: var(--text);\n\
          }}\n\
          \n\
-         .{plugin_id}-surface[data-density=\"compact\"] {{\n\
-         \x20   gap: 6px;\n\
-         \x20   padding: 8px;\n\
+         .{plugin_id}-surface[data-layout=\"cards\"] {{\n\
+         \x20   gap: 12px;\n\
+         \x20   padding: 16px;\n\
          }}\n\
          \n\
          .{plugin_id}-note {{\n\

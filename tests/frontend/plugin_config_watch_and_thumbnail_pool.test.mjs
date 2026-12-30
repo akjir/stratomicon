@@ -117,7 +117,7 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     const getCalls = [];
     const pendingByCall = [];
     const sectionState = new Map([
-        ["plugin:app-sample", { density: "comfortable", nested: ["a"] }],
+        ["plugin:app-sample", { nested: ["a"], viewMode: "list" }],
         ["plugin:app-sample::preferences", { sortBy: "name" }],
         ["module:editor", { tabWidth: 4 }],
         ["module:global", { theme: "dark" }],
@@ -157,7 +157,6 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     const unsubDefault = coreConfig.watch(
         (values, meta) => {
             defaultEvents.push({
-                density: values.density,
                 frozen: Object.isFrozen(values),
                 metaFrozen: Object.isFrozen(meta),
                 nestedFrozen: Array.isArray(values.nested) ? Object.isFrozen(values.nested) : false,
@@ -165,6 +164,7 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
                 scopeKind: meta.scope.kind,
                 scopeName: meta.scope.name,
                 vaultEpoch: meta.vaultEpoch,
+                viewMode: values.viewMode,
             });
         },
         { immediate: true, tier: "vault_local" }
@@ -173,7 +173,6 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     await flushMicrotasks();
     assert.equal(defaultEvents.length, 1);
     assert.deepEqual(defaultEvents[0], {
-        density: "comfortable",
         frozen: true,
         metaFrozen: true,
         nestedFrozen: true,
@@ -181,6 +180,7 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
         scopeKind: "plugin",
         scopeName: "app-sample",
         vaultEpoch: 1,
+        viewMode: "list",
     });
     assert.equal(getCalls[0].scope.tier, "vault_local");
 
@@ -249,22 +249,22 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     const fastSecond = createDeferred();
     pendingByCall.push(slowFirst, fastSecond);
     bus.emit("core:config:changed", {
-        event: { keys: ["density"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
     bus.emit("core:config:changed", {
-        event: { keys: ["density"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
-    fastSecond.resolve({ density: "compact" });
+    fastSecond.resolve({ viewMode: "grid" });
     await flushMicrotasks();
-    slowFirst.resolve({ density: "stale-old" });
+    slowFirst.resolve({ viewMode: "stale-old" });
     await flushMicrotasks();
     assert.equal(
-        defaultEvents.at(-1).density,
-        "compact",
+        defaultEvents.at(-1).viewMode,
+        "grid",
         "older out-of-order config.get must be discarded"
     );
 
@@ -273,12 +273,12 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     pendingByCall.push(epochDeferred);
     const countBeforeEpoch = defaultEvents.length;
     bus.emit("core:config:changed", {
-        event: { keys: ["density"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
     currentVaultEpoch = 2;
-    epochDeferred.resolve({ density: "from-old-vault" });
+    epochDeferred.resolve({ viewMode: "from-old-vault" });
     await flushMicrotasks();
     assert.equal(
         defaultEvents.length,
@@ -342,19 +342,19 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
         throw new Error("watcher boom");
     });
     const unsubHealthy = coreConfig.watch((section) => {
-        siblingAfterThrow.push(section.density);
+        siblingAfterThrow.push(section.viewMode);
     });
     t.after(() => {
         unsubThrower();
         unsubHealthy();
     });
-    sectionState.set("plugin:app-sample", { density: "spacious" });
+    sectionState.set("plugin:app-sample", { viewMode: "timeline" });
     bus.emit("core:config:changed", {
-        event: { keys: ["density"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
         vaultEpoch: currentVaultEpoch,
     });
     await flushMicrotasks();
-    assert.deepEqual(siblingAfterThrow, ["spacious"]);
+    assert.deepEqual(siblingAfterThrow, ["timeline"]);
 
     // 7. signal abort automatically unsubscribes all listeners on the bus.
     coreAbort.abort();

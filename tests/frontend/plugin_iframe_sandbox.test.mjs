@@ -339,12 +339,12 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
     const cfgWrite = await dispatcher.handleRequest({
         id: 1,
         method: "config.setOption",
-        params: { key: "density", value: "compact" },
+        params: { key: "viewMode", value: "grid" },
         protocol: PLUGIN_BRIDGE_PROTOCOL,
         type: "rpc:request",
     });
     assert.equal(cfgWrite.ok, true);
-    assert.deepEqual(cfgWrite.result, { density: "compact" });
+    assert.deepEqual(cfgWrite.result, { viewMode: "grid" });
 
     const moveRes = await dispatcher.handleRequest({
         id: 2,

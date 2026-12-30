@@ -469,7 +469,7 @@ Core plugins subscribe directly to the host event bus. External plugins receive 
 
 | Event Name | Payload Shape | Core | External |
 | :--- | :--- | :---: | :---: |
-| `theme:changed` | Core: `{ theme }`; External: `{ theme, tokens, motion }` (28-token snapshot plus synced `data-motion`) | Yes | Yes |
+| `theme:changed` | Core: `{ theme }`; External: `{ theme, tokens, motion }` (28-token snapshot plus synced `data-theme` and `data-motion`; single fixed interface scale, no `data-density`) | Yes | Yes |
 | `session-state:changed` | `{ enabled: boolean }` | Yes | Yes |
 | `vault:opened` | `VaultSnapshot` (`{ entities, files, folders, stats, vaultPath }`) | Yes (awaited) | No (receives sanitized `core:vault:opened`) |
 | `index:rebuilt` | `{ stats: IndexStats }` | Yes (awaited) | No (receives sanitized `core:index:rebuilt`) |

@@ -247,6 +247,27 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     assert!(multi_window_js.contains("createDisposableScope"));
     assert!(multi_window_js.contains("observeTileVisibility"));
     assert!(multi_window_js.contains("context.config?.watch?.("));
+    assert!(multi_window_js.contains("data-layout"));
+    let multi_css =
+        fs::read_to_string(multi_dir.join("ui").join("window.css")).expect("read window.css");
+    let multi_config_ruleset =
+        fs::read_to_string(multi_dir.join("rulesets").join("config.nom")).expect("read config.nom");
+    for (label, content) in [
+        ("window-multi ui/window.js", multi_window_js.as_str()),
+        ("window-multi ui/window.css", multi_css.as_str()),
+        (
+            "window-multi rulesets/config.nom",
+            multi_config_ruleset.as_str(),
+        ),
+    ] {
+        let lower = content.to_ascii_lowercase();
+        assert!(
+            !lower.contains("density") && !lower.contains("comfortable"),
+            "{label} must not emit retired density scaffolding"
+        );
+    }
+    assert!(multi_css.contains("[data-layout=\"cards\"]"));
+    assert!(multi_config_ruleset.contains("field layout {"));
 
     let multi_settings_js =
         fs::read_to_string(multi_dir.join("ui").join("settings.js")).expect("read settings.js");
@@ -271,7 +292,7 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     assert!(multi_ci_yml.contains("strat-plugin check ."));
     assert!(multi_ci_yml.contains("strat-plugin pack ."));
 
-    // 2. window-single: auto_form manifest metadata + reactive density & lifecycle helpers
+    // 2. window-single: auto_form manifest metadata + reactive layout & lifecycle helpers
     let single_dir = root.join("demo-single");
     let single_init = run_cli([
         "strat-plugin",
@@ -315,6 +336,25 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     assert!(single_plugin_js.contains("createDisposableScope"));
     assert!(single_plugin_js.contains("observeTileVisibility"));
     assert!(single_plugin_js.contains("context.config?.watch?.("));
+    assert!(single_plugin_js.contains("data-layout"));
+    let single_css =
+        fs::read_to_string(single_dir.join("ui").join("plugin.css")).expect("read plugin.css");
+    let single_config_ruleset = fs::read_to_string(single_dir.join("rulesets").join("config.nom"))
+        .expect("read config.nom");
+    for (label, content) in [
+        ("window-single ui/plugin.js", single_plugin_js.as_str()),
+        ("window-single ui/plugin.css", single_css.as_str()),
+        (
+            "window-single rulesets/config.nom",
+            single_config_ruleset.as_str(),
+        ),
+    ] {
+        let lower = content.to_ascii_lowercase();
+        assert!(
+            !lower.contains("density") && !lower.contains("comfortable"),
+            "{label} must not emit retired density scaffolding"
+        );
+    }
 
     // 3. block-handler: defineNomElement delegation + patchNomBlockFields + dual unit tests
     let block_dir = root.join("demo-block");
@@ -482,7 +522,7 @@ plugin 1cHkTeSt05 2026-12-30T00:00:00Z {
     .expect("write minimal plugin");
     fs::write(
         lint_dir.join("ui").join("bad.css"),
-        ".bad { color: #ff0000; display: block !important; z-index: 9999; }\n",
+        ".bad { color: #ff0000; display: block !important; z-index: 9999; }\nhtml[data-density=\"compact\"] .bad { gap: 4px; }\n",
     )
     .expect("write bad css");
     fs::write(
@@ -510,6 +550,7 @@ plugin 1cHkTeSt05 2026-12-30T00:00:00Z {
         "css_hardcoded_hex_color",
         "css_forbidden_important",
         "css_z_index_exceeded",
+        "css_removed_host_density",
         "js_forbidden_dom_sink",
         "js_circular_import",
     ] {

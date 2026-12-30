@@ -268,7 +268,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                             button.type = "button";
                             button.textContent = "Save custom option";
                             button.addEventListener("click", () => {
-                                void context.config.setOption("density", "compact");
+                                void context.config.setOption("viewMode", "grid");
                             });
                             row.appendChild(button);
                             container.replaceChildren(row);
@@ -394,7 +394,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
         iframeDoc.getElementById("custom-option-save").dispatchEvent({ type: "click" });
         await settleSandboxMessages(25);
         assert.deepEqual(pluginConfigWrites, [
-            { key: "density", pluginId: "custom-options", value: "compact" },
+            { key: "viewMode", pluginId: "custom-options", value: "grid" },
         ]);
 
         // Unloading the only non-Core plugin hides Plugin options even though Core Backups stays active.

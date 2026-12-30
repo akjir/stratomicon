@@ -10,6 +10,9 @@ For normative rules, see [`docs/specs/strat-ui-kit-spec.md`](../specs/strat-ui-k
 
 Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellPluginContext` in Core `activate(context)`, sandboxed `<iframe>` `context.ui` in External plugins, `NomPluginContext` in `.nom` entity/block handlers, and `PluginFileHostContext` in file handlers), backed by host-loaded `stratomicon-ui/stratomicon-ui.css` (which automatically honors Dark/Light/System polarity and reduced-motion `html[data-motion="reduce"]` across both Core and External iframes):
 
+> [!NOTE]
+> Stratomicon uses **one single fixed interface CSS scale** (`--topbar-height: 38px`, `--ribbon-width: 44px`, `14px` body baseline). There is no interface density toggle and the host never sets `data-density` on `<html>`; only `data-theme="light"` and `data-motion="reduce"` / `"no-preference"` exist on `<html>`. Do not add `html[data-density]` or `:root[data-density]` selectors in plugin stylesheets (`strat-plugin check` rejects them as `css_removed_host_density`).
+
 | Namespace | Available In | Use When You Need |
 | :--- | :--- | :--- |
 | `context.ui.components` | Core, External iframe, Handlers | 21 ready-made safe-DOM builders: buttons, icon buttons, inputs, selects, textareas, toggles, fields, schema-driven config forms (`createConfigForm`), badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, empty states, ARIA tabs/segmented strips (`createTabs`), determinate/indeterminate progress bars (`createProgressBar`), responsive windowed virtual grids (`createVirtualGrid`), and windowed virtual lists (`createVirtualList`). |

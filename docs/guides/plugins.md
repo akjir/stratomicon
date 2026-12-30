@@ -280,9 +280,9 @@ export async function activate(context) {
         })
     );
 
-    const savedOption = await config.get({ kind: "plugin", name: context.plugin.id }, "compact");
+    const savedOption = await config.get({ kind: "plugin", name: context.plugin.id }, "showBadges");
     if (!signal?.aborted) {
-        void log.info("board.activated", { compact: String(Boolean(savedOption)) });
+        void log.info("board.activated", { showBadges: String(Boolean(savedOption)) });
     }
 
     return {
@@ -342,7 +342,7 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 1. **Three-Tier Naming & Optional Core Parity:** Only mandatory Core `app-docs` owns unprefixed `STRAT-DOC` directives (`document`, `template`, `text`, `heading`, `properties`, `callout`, `code`, `list`, `divider`). Every Optional Core plugin (`app-images`: `app-images::image`, future `table`) and External plugin (`stratomicon-mermaid`: `stratomicon-mermaid::diagram`) MUST declare `namespace <plugin_id>` and `<plugin_id>::<noun>` directive names in its own `rulesets/<domain>.nom` (`STRAT-RULESET 0.5.0`), enforced identically by `stratomicon-plugin` (`InvalidDirectiveNamespace`) and `stratomicon-core` (`RulesetOrigin::External`). Disabling the plugin removes its ruleset and block handler so existing blocks render read-only in Display mode while remaining losslessly editable in Raw `.nom` mode.
 2. **Offline Vendored Assets (`vendor/`):** Place verbatim upstream ESM chunks under `<plugin-root>/vendor/` with upstream license files and `vendor/THIRD_PARTY_NOTICES.json` pinning lowercase SHA-256 digests and GPL-3.0-compatible SPDX licenses (`0BSD`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`), checked automatically by `python3 scripts/check-rules.py`.
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
-4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
+4. **Framed Block Card Parity & Single Interface Scale (`STRAT-UI-003`, `STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices, and style for Stratomicon's single fixed interface scale (only `html[data-theme="light"]` and `html[data-motion="reduce"]` exist; never write `html[data-density]` rules).
 
 ## 6. Bundled Reference Plugins
 

@@ -42,6 +42,9 @@ const HYGIENE_TEXT_SUFFIXES: &[&str] = &[
     ".css", ".d.ts", ".html", ".js", ".json", ".md", ".mjs", ".nom", ".py", ".sh", ".yaml", ".yml",
 ];
 
+/// Maximum byte lookahead when scanning a compound `html`/`:root` selector for retired attributes.
+const MAX_CSS_SELECTOR_LOOKAHEAD_BYTES: usize = 256;
+
 /// Maximum total directory entries inspected during Stage 8 repository hygiene traversal.
 const MAX_HYGIENE_ENTRIES: usize = 8_192;
 
@@ -149,7 +152,8 @@ struct MaskedJsSource {
     comments_stripped: String,
 }
 
-/// Lints one plugin CSS stylesheet for hardcoded colors, `!important`, and `z-index > 1200`.
+/// Lints one plugin CSS stylesheet for hardcoded colors, `!important`, `z-index > 1200`, and
+/// retired host `html[data-density]` / `:root[data-density]` selectors.
 #[must_use]
 pub fn lint_css_source(relative_path: &str, source: &str) -> Vec<LintDiagnostic> {
     let bytes = source.as_bytes();
@@ -191,6 +195,17 @@ pub fn lint_css_source(relative_path: &str, source: &str) -> Vec<LintDiagnostic>
             state.current_property.clear();
             index += 1;
             continue;
+        }
+        if matches!(byte, b'h' | b'H' | b':') {
+            if let Some(prefix_len) = matches_removed_host_density_selector(bytes, index) {
+                state.push_error(
+                    "css_removed_host_density",
+                    "Stratomicon uses a single fixed interface scale; removed host selector `html[data-density]` / `:root[data-density]` is never emitted.",
+                );
+                state.current_property.clear();
+                index += prefix_len;
+                continue;
+            }
         }
         if byte == b':' && state.brace_depth > 0 && !state.in_property_value {
             state.in_property_value = true;
@@ -924,6 +939,34 @@ fn mask_js_source(source: &str) -> MaskedJsSource {
     }
 }
 
+/// Returns the matched prefix length (`4` for `html`, `5` for `:root`) when `bytes[offset..]`
+/// starts a root selector token on clean CSS identifier boundaries.
+fn match_root_selector_prefix(bytes: &[u8], offset: usize) -> Option<usize> {
+    if offset > 0 {
+        let prev = bytes[offset - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'-' | b'_' | b'.' | b'#' | b':') {
+            return None;
+        }
+    }
+    let candidates: [&[u8]; 2] = [b"html", b":root"];
+    for candidate in candidates {
+        let end = offset + candidate.len();
+        let matches_prefix = bytes
+            .get(offset..end)
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(candidate));
+        if !matches_prefix {
+            continue;
+        }
+        let boundary_after = !bytes
+            .get(end)
+            .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'-' || next == b'_');
+        if boundary_after {
+            return Some(candidate.len());
+        }
+    }
+    None
+}
+
 /// Returns `Some(name)` when `bytes[offset..]` begins a hardcoded `rgb(`, `rgba(`, `hsl(`, or `hsla(`.
 fn matches_css_color_function(bytes: &[u8], offset: usize) -> Option<&'static str> {
     if offset > 0 {
@@ -959,6 +1002,28 @@ fn matches_css_hex_color(bytes: &[u8], offset: usize) -> bool {
         .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'-' || next == b'_')
 }
 
+/// Returns true when `bytes[offset..]` starts the `data-density` attribute name inside `[...]`.
+fn matches_data_density_attr_start(bytes: &[u8], offset: usize) -> bool {
+    let mut cursor = offset;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    let attr_len = 12;
+    let Some(name) = bytes.get(cursor..cursor + attr_len) else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case(b"data-density") {
+        return false;
+    }
+    cursor += attr_len;
+    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+        cursor += 1;
+    }
+    bytes
+        .get(cursor)
+        .is_some_and(|&delim| matches!(delim, b']' | b'=' | b'~' | b'|' | b'^' | b'$' | b'*'))
+}
+
 /// Returns true when `bytes[offset..]` begins a CSS `!important` directive.
 fn matches_important_directive(bytes: &[u8], offset: usize) -> bool {
     let mut cursor = offset + 1;
@@ -974,6 +1039,76 @@ fn matches_important_directive(bytes: &[u8], offset: usize) -> bool {
     !bytes
         .get(cursor + 9)
         .is_some_and(|&next| next.is_ascii_alphanumeric() || next == b'-' || next == b'_')
+}
+
+/// Returns the root selector prefix length (`4` for `html`, `5` for `:root`) when
+/// `bytes[offset..]` starts a compound root selector matching retired host `data-density`.
+fn matches_removed_host_density_selector(bytes: &[u8], offset: usize) -> Option<usize> {
+    let prefix_len = match_root_selector_prefix(bytes, offset)?;
+    let start = offset + prefix_len;
+    let limit = bytes
+        .len()
+        .min(start.saturating_add(MAX_CSS_SELECTOR_LOOKAHEAD_BYTES));
+    let window = &bytes[..limit];
+    let mut cursor = start;
+    let mut bracket_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut in_has_paren = false;
+    let mut paren_targets_non_root = false;
+
+    while cursor < limit {
+        let ch = window[cursor];
+        if ch == b'/' && window.get(cursor + 1) == Some(&b'*') {
+            let mut ignored_line = 0;
+            cursor = skip_block_comment(window, cursor + 2, &mut ignored_line);
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            let mut ignored_line = 0;
+            cursor = skip_quoted_string(window, cursor, ch, &mut ignored_line);
+            continue;
+        }
+        if bracket_depth == 0
+            && paren_depth == 0
+            && (matches!(ch, b'{' | b'}' | b';' | b',' | b'>' | b'+' | b'~')
+                || ch.is_ascii_whitespace())
+        {
+            return None;
+        }
+        if ch == b'[' {
+            if bracket_depth == 0
+                && (paren_depth == 0 || (!in_has_paren && !paren_targets_non_root))
+                && matches_data_density_attr_start(window, cursor + 1)
+            {
+                return Some(prefix_len);
+            }
+            bracket_depth += 1;
+        } else if ch == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        } else if ch == b'(' {
+            if paren_depth == 0 {
+                in_has_paren = window
+                    .get(cursor.saturating_sub(4)..cursor)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(b":has"));
+                paren_targets_non_root = in_has_paren;
+            }
+            paren_depth += 1;
+        } else if ch == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            if paren_depth == 0 {
+                in_has_paren = false;
+                paren_targets_non_root = false;
+            }
+        } else if paren_depth > 0 && bracket_depth == 0 {
+            if ch == b',' {
+                paren_targets_non_root = in_has_paren;
+            } else if matches!(ch, b'.' | b'#' | b'>' | b'+' | b'~') || ch.is_ascii_alphanumeric() {
+                paren_targets_non_root = true;
+            }
+        }
+        cursor += 1;
+    }
+    None
 }
 
 /// Returns sorted outgoing neighbors of `node` in `graph`.
@@ -1878,6 +2013,63 @@ mod tests {
         assert!(codes.contains(&"css_hardcoded_color_function"));
         assert!(codes.contains(&"css_forbidden_important"));
         assert!(codes.contains(&"css_z_index_exceeded"));
+    }
+
+    #[test]
+    fn css_linter_flags_removed_host_density_selectors_without_false_positives() {
+        let allowed = r#"
+/* html[data-density="compact"] in comments is ignored */
+html[data-theme="light"] .card {
+    background: var(--surface);
+}
+html[data-motion="reduce"] .card {
+    transition: none;
+}
+html[data-theme="light"] .chart[data-density="high"] {
+    gap: 4px;
+}
+html:has(.chart[data-density="high"]) .panel,
+html:not(.chart[data-density="high"]) .panel {
+    gap: 4px;
+}
+.card::after {
+    content: "html[data-density='compact']";
+}
+"#;
+        assert_eq!(lint_css_source("ui/allowed.css", allowed), Vec::new());
+
+        let forbidden = r#"
+html[data-density="compact"] .row {
+    gap: 4px;
+}
+:root[data-density] .toolbar {
+    padding: 4px;
+}
+html[data-theme="light"][data-density="compact"] .panel {
+    gap: 2px;
+}
+html:not([data-density="comfortable"]) .item {
+    padding: 2px;
+}
+@media (min-width: 600px) {
+    .other:hover,
+    HTML[DATA-DENSITY="compact"] .nested {
+        gap: 2px;
+    }
+    :root[data-density="compact"] .nested-root {
+        gap: 2px;
+    }
+}
+"#;
+        let issues = lint_css_source("ui/forbidden.css", forbidden);
+        assert_eq!(
+            issues.len(),
+            6,
+            "expected 6 removed host density diagnostics, got {issues:?}"
+        );
+        assert!(issues
+            .iter()
+            .all(|issue| issue.code == "css_removed_host_density"));
     }
 
     #[test]

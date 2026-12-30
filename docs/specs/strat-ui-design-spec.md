@@ -1,6 +1,6 @@
 # Stratomicon UI Design Language Specification
 
-**Version:** 0.12.0
+**Version:** 0.13.0
 **Status:** Active (companion visual design specification to [UI Framework](strat-ui-framework-spec.md))
 **Category:** Internal Architecture (Flexible) ([Specification Governance](../spec-governance.md))
 **Normative Rule Prefix:** `STRAT-UI-*`
@@ -92,6 +92,7 @@ flowchart LR
 2. **Tier 2 (Semantic Role Tokens):** The stable public CSS custom property API exposed to the entire App Shell and all plugins. Components and plugins MUST express surfaces, borders, foreground ink, semantic signals, corner radii, elevation shadows, and font families strictly through Tier 2 tokens.
 3. **Tier 3 (Scoped Surface Bindings):** Component-specific rules and local variables scoped to their owning stylesheet. Plugins MUST NOT override or redefine Tier 2 tokens on `:root`, `html`, or `html[data-theme="light"]`.
 4. **Polarity Selection Contract:** Dark polarity is the default root token set (`:root`, `color-scheme: dark`). Light polarity activates exclusively via `html[data-theme="light"]` (`color-scheme: light`). Persisted theme preference (`global.theme` = `dark` | `light` | `system` in [STRAT-CONFIG](strat-config-spec.md)) resolves `system` against OS `prefers-color-scheme` and toggles the `data-theme="light"` attribute on `<html>` without loading duplicate stylesheets.
+5. **Single Fixed Interface Scale (No Density Modes):** Stratomicon defines one fixed interface CSS scale (`--topbar-height: 38px`, `--ribbon-width: 44px`, `14px` root body font size, `1.5` line height). Global interface density toggles (such as `comfortable` vs `compact` or `app.ui_density`) do not exist, and the host never emits `data-density` on `<html>` in either the App Shell or external sandboxed plugin iframes. The only host visual state attributes synchronized on `<html>` are `data-theme="light"` (absent in Dark mode) and `data-motion="reduce"` / `"no-preference"`. Plugins MUST NOT declare `html[data-density]` or `:root[data-density]` selectors (rejected by `strat-plugin check` with `css_removed_host_density`).
 
 ## 3. Color System, Surface Planes, and Optical Contrast
 
@@ -223,7 +224,7 @@ Corner radii follow a restrained, functional six-step scale suited to dense work
 
 ## 6. Spatial Grid, Region Geometry, and Zero-Shift Stability (`STRAT-UI-010`)
 
-Layout spacing follows a **`4px` base spatial grid** (`4`, `8`, `12`, `16`, `20`, `24`, `36`, `44px`) supplemented by `2px` optical micro-steps (`2`, `6`, `10`, `14px`) for compact interactive chrome and `1px`-border compensation.
+Layout spacing follows a single fixed interface scale on a **`4px` base spatial grid** (`4`, `8`, `12`, `16`, `20`, `24`, `36`, `44px`) supplemented by `2px` optical micro-steps (`2`, `6`, `10`, `14px`) for compact interactive chrome and `1px`-border compensation (there are no alternate global density modes or `html[data-density]` overrides).
 
 | Region / Structural Surface | Token or Normative Metric | Layout Constraints |
 | :--- | :--- | :--- |
