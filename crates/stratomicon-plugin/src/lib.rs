@@ -38,8 +38,10 @@ pub use crate::manifest::{
     PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
 };
 pub use crate::package::{
-    compute_directory_package_sha256, has_nomp_extension, ConditionalPluginAssetRead,
-    CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, NompArchive,
+    collect_plugin_runtime_files, compute_directory_package_sha256,
+    compute_plugin_package_sha256_with_options, has_nomp_extension, pack_plugin_directory,
+    pack_plugin_directory_with_options, ConditionalPluginAssetRead, CorePluginLoadReport,
+    CorePluginWhitelist, CorePluginWhitelistEntry, NompArchive, PackOptions, PluginPackReport,
     PluginPackageFormat, PluginVersion, RejectedCorePlugin, MAX_ARCHIVE_ENTRIES,
     MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES, MAX_VERSION_BYTES,
     PLUGIN_PACKAGE_EXTENSION, PLUGIN_PACKAGE_MIME_TYPE,

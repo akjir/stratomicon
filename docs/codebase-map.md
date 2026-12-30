@@ -18,7 +18,7 @@ Whenever a code, manifest, or specification change alters behavior, boundaries, 
 
 | Diagram | Visual Scope | Embedded In | Update Triggers (Code & Specs) |
 | :--- | :--- | :--- | :--- |
-| [`docs/assets/workspace-crate-dag-and-transport.svg`](assets/workspace-crate-dag-and-transport.svg) | 7-crate unidirectional DAG, `CoreBridge` single-writer + parallel WAL readers, Tauri IPC vs HTTP/SSE vs MCP `2026-07-28`. | `docs/architecture.md` | `Cargo.toml`, `crates/stratomicon-protocol/src/bridge/`, `crates/stratomicon-server/src/`, `crates/stratomicon-app/src/commands/`, `frontend/transport/index.js`, `docs/contracts/api-contract.json` |
+| [`docs/assets/workspace-crate-dag-and-transport.svg`](assets/workspace-crate-dag-and-transport.svg) | 8-crate unidirectional DAG (including `stratomicon-plugin-cli`), `CoreBridge` single-writer + parallel WAL readers, Tauri IPC vs HTTP/SSE vs MCP `2026-07-28`. | `docs/architecture.md` | `Cargo.toml`, `crates/stratomicon-protocol/src/bridge/`, `crates/stratomicon-server/src/`, `crates/stratomicon-app/src/commands/`, `frontend/transport/index.js`, `docs/contracts/api-contract.json` |
 | [`docs/assets/nom-data-model-and-layers.svg`](assets/nom-data-model-and-layers.svg) | Annotated `.nom` file, Layer 1 `NOM Base` vs Layer 2 `STRAT-RULESET`, disposable `SQLite` v7 `FTS5` cache, path-independent Base62 links. | `docs/architecture.md` | `crates/stratomicon-library/src/nom_base/`, `crates/stratomicon-ruleset/src/`, `crates/stratomicon-core/src/storage/index/`, `crates/stratomicon-core/src/query_engine/`, `plugins/core/app-docs/rulesets/document.nom`, `plugins/core/app-images/rulesets/image.nom`, `plugins/core/app-table/rulesets/table.nom` |
 | [`docs/assets/mutation-pipeline-and-events.svg`](assets/mutation-pipeline-and-events.svg) | Five-stage `MutationCoordinator`, OCC `sha256`, `index-recovery.json`, fault-isolated `HistoryStore`, `EventBus` fan-out, `vault_epoch`. | `docs/architecture.md`, `docs/specs/strat-core-state-events-spec.md` | `crates/stratomicon-core/src/mutation/`, `crates/stratomicon-core/src/events.rs`, `crates/stratomicon-core/src/history/`, `crates/stratomicon-core/src/storage/index/ledger.rs`, `crates/stratomicon-server/src/events.rs`, `crates/stratomicon-app/src/bootstrap.rs`, `crates/stratomicon-app/src/vault_watcher/` |
 | [`docs/assets/storage-config-and-sync.svg`](assets/storage-config-and-sync.svg) | Synced vs strictly local boundaries, 3-tier `config.nom` & 6-level precedence, hardened RFC 4918 WebDAV & `NOM Sync 1.0.0` cycle. | `docs/architecture.md` | `crates/stratomicon-core/src/config/`, `crates/stratomicon-core/src/sync/`, `crates/stratomicon-core/src/workspace_state/`, `crates/stratomicon-core/src/logging/`, `plugins/core/app-sync/plugin.nom`, `platforms/android/AndroidManifest.xml` |
@@ -37,8 +37,9 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
 | `stratomicon-library` | `0.18.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
-| `stratomicon-plugin` | `0.24.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
+| `stratomicon-plugin` | `0.25.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.13.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
+| `stratomicon-plugin-cli` | `0.1.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
 | `stratomicon-core` | `0.45.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
 | `stratomicon-protocol` | `0.27.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
 | `stratomicon-server` | `0.24.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
@@ -75,7 +76,7 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 
 ## 2. Rust Workspace (`crates/`)
 
-Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon-ruleset` -> `stratomicon-core` -> `stratomicon-protocol` -> `stratomicon-server` / `stratomicon-app`. Shared deps live under `[workspace.dependencies]` in root `Cargo.toml`.
+Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon-ruleset` -> `stratomicon-plugin-cli` (leaf CLI) and `stratomicon-core` -> `stratomicon-protocol` -> `stratomicon-server` / `stratomicon-app`. Shared deps live under `[workspace.dependencies]` in root `Cargo.toml`.
 
 ### `crates/stratomicon-library/src/` (Rank 0, `std`-only)
 - `lib.rs`: Public primitive re-exports.
@@ -86,7 +87,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 ### `crates/stratomicon-plugin/src/` (Rank 1, transport-agnostic plugin runtime)
 - `lib.rs`, `error.rs`, `security.rs`, `sync_contract.rs`: Facade re-exports, typed `PluginError`, risk classification & `PluginTrustPolicy`, sync rules/hooks.
 - `manifest/{mod,types,paths,validate,parser}.rs` + `manifest/blocks/{mod,args,ui_blocks,handler_blocks,runtime_blocks}.rs`: `plugin.nom` AST model, runtime path rules, validators, block decoders, top-level parser.
-- `package/{mod,archive,directory,safe_fs,version,whitelist,zip_codec}.rs`: `.nomp` ZIP reader/codec, unpacked dir scanner/hasher, TOCTOU-safe regular file opener, `PluginVersion` (backed by `stratomicon_library::semver`), `CorePluginWhitelist`.
+- `package/{mod,archive,directory,safe_fs,version,whitelist,zip_codec,zip_writer}.rs`: `.nomp` ZIP reader/codec and deterministic pure-Rust `.nomp` writer (`pack_plugin_directory`, `PackOptions`, round-trip `NompArchive` digest verification), unpacked dir scanner/hasher, TOCTOU-safe regular file opener, `PluginVersion` (backed by `stratomicon_library::semver`), `CorePluginWhitelist`.
 - `registry/{mod,store,types,discovery,assets,dispatch}.rs`: `PluginRegistry` discovery, SemVer precedence, atomic reload, bounded asset/seed/ruleset reads, dispatch.
 - `routing/{mod,file,link,nom,thumbnail,classifier}.rs`: Extension catalog, `link_handler` target catalog (`url`, `local_path`), `STRAT-PLUGIN-019` `.nom` handler resolution, `thumbnail_provider` matching (`supports_system_files`), 4-stage file classifier.
 - `views/{mod,types,validate,parser}.rs`: `NOM Base 1.0.0` declarative view model, strict allowlist validator (`table`/`list`/`board`, 6 cell renderers, 3 safe actions), non-crashing `DeclarativeViewDiagnostic`, and parser (`STRAT-PLUGIN-021`).
@@ -99,6 +100,13 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `meta_parser/{mod,types,header,rule_blocks,field_parsers}.rs`: Ruleset header, rule block builders, target/field parsers.
 - `compiler/{mod,pipeline,rooting,conflicts}.rs` + `registry/{mod,rules}.rs`: Multi-ruleset compilation pipeline, rooting, conflict checks, immutable `CompiledRegistry`.
 - `validator/{mod,context,fields,tree}.rs`: Read-only Layer 2 validator, inline counters, field/slot validation, block-tree traversal.
+
+### `crates/stratomicon-plugin-cli/src/` (Rank 2, standalone `strat-plugin` authoring CLI)
+- `main.rs`, `lib.rs`, `cli.rs`: Binary entry, structured `run_cli` dispatcher (`CliOutput`), and hand-written `std::env::args_os()` parser (`init`, `check`, `pack`, `inspect`, `dev`).
+- `init.rs`: Starter plugin scaffolding (`window-multi` with per-slot `entry`/`styles`, `window-single`, `block-handler`, `declarative`) with deterministic Base62 IDs, UTC timestamps, `jsconfig.json`, Node tests, and GitHub CI workflow.
+- `check.rs`, `js_css_lint.rs`: Host-parity validator covering `plugin.nom`, canonical runtime file & archive bounds, `STRAT-RULESET 0.5.0` compilation, declarative views, declared asset existence, `vendor/THIRD_PARTY_NOTICES.json` SHA-256/SPDX checks, static CSS token/z-index lint, and static ES-module JS sink/import/DFS-cycle lint.
+- `pack.rs`, `inspect.rs`, `dev.rs`: Checked deterministic `.nomp` packing (backed by `stratomicon-plugin::pack_plugin_directory_with_options`), JSON manifest/trust/ruleset/view introspection, and symlink-safe atomic `<vault>/.stratomicon/plugins/<id>` live mirroring (`--once` and polling).
+- `tests/cli_integration.rs`: End-to-end integration tests for all 4 templates, `check` defect detection, `inspect --json` on example plugins, and `dev --once` mirroring.
 
 ### `crates/stratomicon-core/src/` (Rank 2, passive entity-blind core behind `CoreApi`)
 - `lib.rs`, `change_group.rs`, `clock.rs`, `index_health.rs`, `revision.rs`, `fs_util.rs`, `events.rs`, `runtime.rs`, `error.rs`: `CoreApi` exports, `ChangeGroup` models, injectable UTC clocks, `IndexHealth*`, `sha256:` `Revision`, atomic/bounded `fs_util`, `EventBus`, `CoreSession`, `CoreError`.

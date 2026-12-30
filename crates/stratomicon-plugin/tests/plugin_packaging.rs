@@ -19,8 +19,10 @@ use serde_json::json;
 #[cfg(feature = "wasm-runtime")]
 use stratomicon_plugin::WasmFileInput;
 use stratomicon_plugin::{
-    NompArchive, PluginError, PluginPackageFormat, PluginRegistry, PluginStatus, PluginTrustPolicy,
-    PluginVersion, MAX_ARCHIVE_ENTRIES, MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
+    compute_directory_package_sha256, pack_plugin_directory, pack_plugin_directory_with_options,
+    NompArchive, PackOptions, PluginError, PluginPackageFormat, PluginRegistry, PluginStatus,
+    PluginTrustPolicy, PluginVersion, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,
+    MAX_VERSION_BYTES, PLUGIN_PACKAGE_EXTENSION,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -3777,4 +3779,313 @@ fn load_external_plugins_dir_propagates_non_not_found_io_errors() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_plugin_directory_is_deterministic_and_matches_directory_sha256_for_examples() {
+    let temp = unique_temp_dir("pack-examples-determinism").expect("create temp dir");
+    let examples_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("plugins")
+        .join("examples");
+
+    for (plugin_id, expected_version) in [("mock-external", "0.4.0"), ("task-tracker", "0.3.0")] {
+        let source_dir = examples_root.join(plugin_id);
+        let first_output = temp.join(format!("{plugin_id}-run1.nomp"));
+        let second_output = temp.join(format!("{plugin_id}-run2.nomp"));
+
+        let first_report =
+            pack_plugin_directory(&source_dir, &first_output).expect("first pack must succeed");
+        let second_report =
+            pack_plugin_directory(&source_dir, &second_output).expect("second pack must succeed");
+
+        assert_eq!(first_report.plugin_id, plugin_id);
+        assert_eq!(first_report.plugin_version, expected_version);
+        assert_eq!(first_report.package_sha256, second_report.package_sha256);
+        assert_eq!(first_report.file_count, second_report.file_count);
+        assert_eq!(
+            first_report.uncompressed_bytes,
+            second_report.uncompressed_bytes
+        );
+        assert_eq!(
+            first_report.compressed_bytes,
+            second_report.compressed_bytes
+        );
+
+        let first_bytes = fs::read(&first_output).expect("read first packed archive");
+        let second_bytes = fs::read(&second_output).expect("read second packed archive");
+        assert_eq!(
+            first_bytes, second_bytes,
+            "packing `{plugin_id}` twice must emit byte-identical .nomp archives"
+        );
+        assert_eq!(
+            u64::try_from(first_bytes.len()).expect("len fits u64"),
+            first_report.compressed_bytes
+        );
+
+        let expected_dir_digest =
+            compute_directory_package_sha256(&source_dir).expect("compute directory digest");
+        assert_eq!(
+            first_report.package_sha256, expected_dir_digest,
+            "pack report digest must match compute_directory_package_sha256 for `{plugin_id}`"
+        );
+
+        let reopened = NompArchive::open(&first_output).expect("NompArchive::open packed file");
+        let archive_digest = reopened
+            .compute_sha256_hex()
+            .expect("compute archive digest");
+        assert_eq!(
+            archive_digest, expected_dir_digest,
+            "NompArchive digest must equal directory digest for `{plugin_id}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn pack_plugin_directory_canonical_runtime_filter_skips_repo_dev_trees() {
+    let temp = unique_temp_dir("pack-canonical-runtime").expect("create temp dir");
+    let repo_dir = temp.join("repo-plugin");
+    fs::create_dir_all(repo_dir.join(".git")).expect("create .git");
+    fs::create_dir_all(repo_dir.join(".github").join("workflows")).expect("create .github");
+    fs::create_dir_all(repo_dir.join("docs")).expect("create docs");
+    fs::create_dir_all(repo_dir.join("scripts")).expect("create scripts");
+    fs::create_dir_all(repo_dir.join("types")).expect("create types");
+    fs::create_dir_all(repo_dir.join("tests")).expect("create tests");
+    fs::create_dir_all(repo_dir.join("dist")).expect("create dist");
+    fs::create_dir_all(repo_dir.join("ui")).expect("create ui");
+
+    let manifest = simple_ui_manifest("repo-demo", "0.1.0", "external");
+    fs::write(repo_dir.join("plugin.nom"), &manifest).expect("write manifest");
+    fs::write(
+        repo_dir.join("ui").join("view.js"),
+        "export const ready = true;\n",
+    )
+    .expect("write ui entry");
+    fs::write(repo_dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("write git");
+    fs::write(
+        repo_dir.join(".github").join("workflows").join("ci.yml"),
+        "name: ci\n",
+    )
+    .expect("write ci");
+    fs::write(repo_dir.join("docs").join("guide.md"), "# Guide\n").expect("write docs");
+    fs::write(repo_dir.join("scripts").join("dev.sh"), "#!/bin/sh\n").expect("write script");
+    fs::write(repo_dir.join("types").join("env.d.ts"), "export {};\n").expect("write types");
+    fs::write(repo_dir.join("tests").join("a.test.mjs"), "export {};\n").expect("write test");
+    fs::write(repo_dir.join("dist").join("stale.nomp"), b"not-packed").expect("write dist nomp");
+    fs::write(repo_dir.join("jsconfig.json"), "{}\n").expect("write jsconfig");
+
+    let output_path = repo_dir.join("dist").join("repo-demo-0.1.0.nomp");
+    let report = pack_plugin_directory_with_options(
+        &repo_dir,
+        &output_path,
+        PackOptions {
+            canonical_runtime_only: true,
+        },
+    )
+    .expect("canonical runtime pack must succeed on repo directory");
+    assert_eq!(report.plugin_id, "repo-demo");
+    assert_eq!(report.file_count, 2);
+
+    let archive = NompArchive::open(&output_path).expect("open packed archive");
+    assert!(archive.has_entry("plugin.nom"));
+    assert!(archive.has_entry("ui/view.js"));
+    assert!(!archive.has_entry("docs/guide.md"));
+    assert!(!archive.has_entry("jsconfig.json"));
+    assert!(!archive.has_entry("tests/a.test.mjs"));
+    assert_eq!(
+        archive.compute_sha256_hex().expect("archive sha256"),
+        report.package_sha256
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn pack_plugin_directory_fails_closed_without_partial_outputs_on_security_violations() {
+    let temp = unique_temp_dir("pack-fail-closed").expect("create temp dir");
+    let out_dir = temp.join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    // 1. Nested .nomp file inside plugin directory
+    let nested_dir = temp.join("nested-nomp");
+    write_unpacked_plugin(
+        &nested_dir,
+        "pkg",
+        &simple_ui_manifest("nested-demo", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write base plugin");
+    fs::write(nested_dir.join("pkg").join("ui").join("inner.nomp"), b"zip")
+        .expect("write nested nomp");
+    let nested_out = out_dir.join("nested.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&nested_dir.join("pkg"), &nested_out),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "nested .nomp archive must fail closed"
+    );
+    assert!(
+        !nested_out.exists(),
+        "failed pack must not create output file"
+    );
+
+    // 2. Hidden dot-file inside plugin directory
+    let hidden_dir = temp.join("hidden-dot");
+    write_unpacked_plugin(
+        &hidden_dir,
+        "pkg",
+        &simple_ui_manifest("hidden-demo", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write hidden base");
+    fs::write(hidden_dir.join("pkg").join("ui").join(".secret"), b"nope")
+        .expect("write hidden file");
+    let hidden_out = out_dir.join("hidden.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&hidden_dir.join("pkg"), &hidden_out),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "hidden dot-file must fail closed"
+    );
+    assert!(!hidden_out.exists());
+
+    // 3. Invalid manifest (traversal in ui.entry)
+    let bad_manifest_dir = temp.join("bad-manifest");
+    fs::create_dir_all(bad_manifest_dir.join("ui")).expect("create bad manifest ui");
+    fs::write(
+        bad_manifest_dir.join("plugin.nom"),
+        r#"NOM 1.0.0
+
+plugin 1pKgTeSt01 2026-12-06T00:00:00Z {
+    plugin_spec 0.5.0
+    id bad-traversal
+    name "Bad traversal"
+    version 0.1.0
+    origin external
+
+    ui ui-main 2026-12-06T00:00:00Z {
+        entry "../escape.js"
+    }
+}
+"#,
+    )
+    .expect("write traversal manifest");
+    let bad_manifest_out = out_dir.join("bad-manifest.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&bad_manifest_dir, &bad_manifest_out),
+            Err(PluginError::InvalidRelativePath)
+        ),
+        "traversal in manifest must fail closed"
+    );
+    assert!(!bad_manifest_out.exists());
+
+    // 4. Oversized file (> MAX_ARCHIVE_FILE_BYTES)
+    let oversized_dir = temp.join("oversized");
+    write_unpacked_plugin(
+        &oversized_dir,
+        "pkg",
+        &simple_ui_manifest("big-demo", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write oversized base");
+    let oversized_file = oversized_dir.join("pkg").join("ui").join("huge.bin");
+    let file = fs::File::create(&oversized_file).expect("create oversized file");
+    file.set_len(u64::try_from(MAX_ARCHIVE_FILE_BYTES + 1).expect("len fits u64"))
+        .expect("set oversized length");
+    drop(file);
+    let oversized_out = out_dir.join("oversized.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&oversized_dir.join("pkg"), &oversized_out),
+            Err(PluginError::AssetTooLarge { .. } | PluginError::InvalidArchive { .. })
+        ),
+        "file exceeding MAX_ARCHIVE_FILE_BYTES must fail closed"
+    );
+    assert!(!oversized_out.exists());
+
+    // Verify zero leftover sibling temp files in out_dir.
+    let remaining_entries: Vec<PathBuf> = fs::read_dir(&out_dir)
+        .expect("read out dir")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert!(
+        remaining_entries.is_empty(),
+        "failed packs must leave zero output or temp files: {remaining_entries:?}"
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(unix)]
+#[test]
+fn pack_plugin_directory_rejects_symlinks_and_case_collisions_without_partial_output() {
+    use std::os::unix::fs::symlink;
+
+    let temp = unique_temp_dir("pack-unix-security").expect("create temp dir");
+    let out_dir = temp.join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    // 1. Symlink inside runtime tree
+    let symlink_dir = temp.join("symlink-plugin");
+    write_unpacked_plugin(
+        &symlink_dir,
+        "pkg",
+        &simple_ui_manifest("symlink-demo", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write symlink base");
+    let outside_secret = temp.join("outside.txt");
+    fs::write(&outside_secret, b"secret").expect("write outside secret");
+    symlink(
+        &outside_secret,
+        symlink_dir.join("pkg").join("ui").join("escape.js"),
+    )
+    .expect("create symlink");
+    let symlink_out = out_dir.join("symlink.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&symlink_dir.join("pkg"), &symlink_out),
+            Err(PluginError::InvalidArchive { .. } | PluginError::InvalidRelativePath)
+        ),
+        "symlink inside plugin directory must fail closed"
+    );
+    assert!(!symlink_out.exists());
+
+    // 2. Case-colliding runtime paths (ui/View.js vs ui/view.js)
+    let collision_dir = temp.join("collision-plugin");
+    write_unpacked_plugin(
+        &collision_dir,
+        "pkg",
+        &simple_ui_manifest("collision-demo", "0.1.0", "external"),
+        "export const lower = 1;\n",
+    )
+    .expect("write collision base");
+    fs::write(
+        collision_dir.join("pkg").join("ui").join("View.js"),
+        b"export const upper = 2;\n",
+    )
+    .expect("write colliding upper file");
+    let collision_out = out_dir.join("collision.nomp");
+    assert!(
+        matches!(
+            pack_plugin_directory(&collision_dir.join("pkg"), &collision_out),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "case-colliding files must fail closed"
+    );
+    assert!(!collision_out.exists());
+
+    let remaining_entries: Vec<PathBuf> = fs::read_dir(&out_dir)
+        .expect("read out dir")
+        .map(|entry| entry.expect("entry").path())
+        .collect();
+    assert_eq!(remaining_entries, Vec::<PathBuf>::new());
+
+    let _ = fs::remove_dir_all(&temp);
 }

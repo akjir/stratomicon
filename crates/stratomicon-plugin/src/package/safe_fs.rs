@@ -265,6 +265,37 @@ where
     )
 }
 
+/// Verifies `path` is a real non-symlink directory and returns its canonicalized [`PathBuf`].
+pub(crate) fn canonicalize_verified_directory(path: &Path) -> Result<PathBuf, PluginError> {
+    let metadata = retry_windows_transient_io(|| fs::symlink_metadata(path))?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let canonical = retry_windows_transient_io(|| fs::canonicalize(path))?;
+    let canonical_meta = retry_windows_transient_io(|| fs::symlink_metadata(&canonical))?;
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(canonical)
+}
+
+/// Verifies `path` is a real non-symlink regular file matching `expected_identity` across
+/// canonicalization and returns `(canonical_path, canonical_metadata)`.
+pub(crate) fn canonicalize_verified_regular_file(
+    path: &Path,
+    expected_identity: FileIdentity,
+) -> Result<(PathBuf, Metadata), PluginError> {
+    let canonical = retry_windows_transient_io(|| fs::canonicalize(path))?;
+    let canonical_meta = retry_windows_transient_io(|| fs::symlink_metadata(&canonical))?;
+    if is_symlink_or_reparse_point(&canonical_meta)
+        || !canonical_meta.is_file()
+        || FileIdentity::from_metadata(&canonical_meta) != expected_identity
+    {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok((canonical, canonical_meta))
+}
+
 /// Returns the origin-appropriate fail-closed integrity error when a verified package file
 /// diverges from its load-time SHA-256 digest.
 #[must_use]

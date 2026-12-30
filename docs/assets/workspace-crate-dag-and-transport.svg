@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 780" width="1200" height="780" role="img" aria-labelledby="title desc">
   <title id="title">Stratomicon Workspace Crate DAG and Dual-Transport Core</title>
-  <desc id="desc">Visual map of Stratomicon's seven-crate unidirectional Rust dependency DAG (0 circular SCCs), showing how stratomicon-library, stratomicon-plugin, stratomicon-ruleset, stratomicon-core, and stratomicon-protocol serve stratomicon-app (Tauri v2 GUI), stratomicon-server HTTP/SSE, and stateless MCP 2026-07-28 AI agents over one shared entity-blind CoreApi and CoreBridge.</desc>
+  <desc id="desc">Visual map of Stratomicon's eight-crate unidirectional Rust dependency DAG (0 circular SCCs), showing how stratomicon-library, stratomicon-plugin, stratomicon-ruleset, stratomicon-plugin-cli (strat-plugin CLI), stratomicon-core, and stratomicon-protocol serve stratomicon-app (Tauri v2 GUI), stratomicon-server HTTP/SSE, and stateless MCP 2026-07-28 AI agents over one shared entity-blind CoreApi and CoreBridge.</desc>
   <defs>
     <style>
       .bg-canvas { fill: #0d1117; stroke: #2a3442; stroke-width: 1.5; }
@@ -54,7 +54,7 @@
     <text x="20" y="11" class="label-muted">Pure std-only / HTTP surface</text>
 
     <rect x="208" y="0" width="14" height="14" rx="3" class="card-plug" />
-    <text x="228" y="11" class="label-muted">Plugin runtime &amp; WASM</text>
+    <text x="228" y="11" class="label-muted">Plugin runtime, WASM &amp; CLI</text>
 
     <rect x="394" y="0" width="14" height="14" rx="3" class="card-core" />
     <text x="414" y="11" class="label-muted">Core engine, Protocol &amp; Tauri App</text>
@@ -71,7 +71,7 @@
   <text x="337" y="111" text-anchor="middle" class="mono-muted">RANK 1: PARALLEL ENGINES</text>
 
   <rect x="468" y="96" width="224" height="22" rx="4" class="pill-rank" />
-  <text x="580" y="111" text-anchor="middle" class="mono-muted">RANK 2: ENTITY-BLIND CORE</text>
+  <text x="580" y="111" text-anchor="middle" class="mono-muted">RANK 2: CORE &amp; PLUGIN CLI</text>
 
   <rect x="720" y="96" width="178" height="22" rx="4" class="pill-rank" />
   <text x="809" y="111" text-anchor="middle" class="mono-muted">RANK 3: WIRE &amp; BRIDGE</text>
@@ -110,7 +110,7 @@
   <text x="246" y="149" class="title-sm">stratomicon-plugin</text>
   <text x="246" y="166" class="mono-amber">STRAT-PLUGIN</text>
   <line x1="246" y1="176" x2="428" y2="176" stroke="#5a4926" />
-  <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp</text>
+  <text x="246" y="196" class="label-muted">• plugin.nom + dir / .nomp R/W</text>
   <text x="246" y="213" class="label-muted">• CorePluginWhitelist SHA</text>
   <text x="246" y="230" class="label-muted">• Risk &amp; trust policies</text>
   <text x="246" y="247" class="label-muted">• 4-stage file + thumb routing</text>
@@ -131,35 +131,42 @@
   <text x="246" y="504" class="mono-green">Library-only / Zero I/O</text>
 
   <!-- Rank 1 -> Rank 2 Arrows -->
-  <path d="M 440 226 L 454 226 L 454 256 L 466 256" class="pipe-amber" marker-end="url(#arrow-amber)" />
-  <path d="M 440 426 L 454 426 L 454 384 L 466 384" class="pipe-green" marker-end="url(#arrow-green)" />
+  <path d="M 440 226 L 456 226 L 456 240 L 466 240" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <path d="M 440 296 L 448 296 L 448 456 L 466 456" class="pipe-amber" marker-end="url(#arrow-amber)" />
+  <path d="M 440 392 L 456 392 L 456 364 L 466 364" class="pipe-green" marker-end="url(#arrow-green)" />
+  <path d="M 440 486 L 466 486" class="pipe-green" marker-end="url(#arrow-green)" />
 
-  <!-- ================= RANK 2: stratomicon-core ================= -->
-  <rect x="468" y="126" width="224" height="390" rx="8" class="card-core" />
-  <text x="480" y="150" class="title-sm">stratomicon-core</text>
-  <text x="480" y="167" class="mono">Passive CoreApi + ReadHandle</text>
-  <line x1="480" y1="178" x2="680" y2="178" stroke="#2c4461" />
+  <!-- ================= RANK 2A: stratomicon-core ================= -->
+  <rect x="468" y="126" width="224" height="292" rx="8" class="card-core" />
+  <text x="480" y="148" class="title-sm">stratomicon-core</text>
+  <text x="480" y="164" class="mono">Passive CoreApi + ReadHandle</text>
+  <line x1="480" y1="173" x2="680" y2="173" stroke="#2c4461" />
 
-  <text x="480" y="198" class="label-md">Authoritative Subsystems:</text>
-  <text x="480" y="218" class="label-muted">• api/ thin public facade</text>
-  <text x="480" y="236" class="label-muted">• 5-stage MutationCoordinator</text>
-  <text x="480" y="254" class="label-muted">• FileStore (atomic disk I/O)</text>
-  <text x="480" y="272" class="label-muted">• IndexService (SQLite v7)</text>
-  <text x="480" y="290" class="label-muted">• query_engine/ (VaultQuery)</text>
-  <text x="480" y="308" class="label-muted">• HistoryStore (local blobs)</text>
-  <text x="480" y="326" class="label-muted">• SyncEngine + WebDavRemote</text>
-  <text x="480" y="344" class="label-muted">• ConfigService (config.nom)</text>
-  <text x="480" y="362" class="label-muted">• workspace_state.json store</text>
-  <text x="480" y="380" class="label-muted">• EventBus + LogStore (7d)</text>
-  <text x="480" y="398" class="label-muted">• Thumbnails (OS/WASM) + Tier B</text>
-  <text x="480" y="416" class="label-muted">• Single-vault vault_epoch</text>
+  <text x="480" y="190" class="label-md">Authoritative Subsystems:</text>
+  <text x="480" y="207" class="label-muted">• api/ + 5-stage MutationCoordinator</text>
+  <text x="480" y="223" class="label-muted">• FileStore (atomic disk I/O)</text>
+  <text x="480" y="239" class="label-muted">• IndexService (SQLite v7 FTS5)</text>
+  <text x="480" y="255" class="label-muted">• query_engine/ (VaultQuery)</text>
+  <text x="480" y="271" class="label-muted">• HistoryStore + workspace_state</text>
+  <text x="480" y="287" class="label-muted">• SyncEngine + WebDavRemote</text>
+  <text x="480" y="303" class="label-muted">• ConfigService (config.nom)</text>
+  <text x="480" y="319" class="label-muted">• EventBus + LogStore (7d)</text>
+  <text x="480" y="335" class="label-muted">• Thumbnails (OS/WASM) + Tier B</text>
+  <text x="480" y="351" class="label-muted">• Single-vault vault_epoch</text>
 
-  <rect x="480" y="458" width="200" height="44" rx="5" class="sub-card" />
-  <text x="490" y="476" class="mono">100% Entity-Blind Engine</text>
-  <text x="490" y="492" class="mono-muted">No axum / Tauri / hardcoded UI</text>
+  <rect x="480" y="366" width="200" height="42" rx="5" class="sub-card" />
+  <text x="490" y="383" class="mono">100% Entity-Blind Engine</text>
+  <text x="490" y="399" class="mono-muted">No axum / Tauri / hardcoded UI</text>
+
+  <!-- ================= RANK 2B: stratomicon-plugin-cli ================= -->
+  <rect x="468" y="428" width="224" height="88" rx="8" class="card-plug" />
+  <text x="480" y="449" class="title-sm">stratomicon-plugin-cli</text>
+  <text x="480" y="465" class="mono-amber">strat-plugin (Authoring CLI)</text>
+  <text x="480" y="484" class="label-muted">• init / check / pack / inspect / dev</text>
+  <text x="480" y="501" class="mono-muted">No core / axum / Tauri</text>
 
   <!-- Rank 2 -> Rank 3 Arrow -->
-  <line x1="692" y1="320" x2="718" y2="320" class="pipe-blue" marker-end="url(#arrow-blue)" />
+  <line x1="692" y1="272" x2="718" y2="272" class="pipe-blue" marker-end="url(#arrow-blue)" />
 
   <!-- ================= RANK 3: stratomicon-protocol ================= -->
   <rect x="720" y="126" width="178" height="390" rx="8" class="card-proto" />

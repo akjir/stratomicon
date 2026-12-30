@@ -1232,7 +1232,7 @@ fn verify_canonical_directory_root_unchanged(canonical_root: &Path) -> Result<()
 /// Verifies that `canonical_path` resides strictly inside `canonical_root`, passes runtime plugin
 /// path rules after canonical expansion (blocking Windows 8.3 short-name aliases for excluded dev
 /// directories, hidden entries, and `.nomp` archives), and matches `expected_relative`.
-fn verify_canonical_runtime_relative_path(
+pub(crate) fn verify_canonical_runtime_relative_path(
     canonical_root: &Path,
     canonical_path: &Path,
     expected_relative: &str,

@@ -105,6 +105,8 @@ CRATE_ALIASES: dict[str, str] = {
     "stratomicon-ruleset": "stratomicon-ruleset",
     "plugin": "stratomicon-plugin",
     "stratomicon-plugin": "stratomicon-plugin",
+    "plugin-cli": "stratomicon-plugin-cli",
+    "stratomicon-plugin-cli": "stratomicon-plugin-cli",
     "core": "stratomicon-core",
     "stratomicon-core": "stratomicon-core",
     "protocol": "stratomicon-protocol",

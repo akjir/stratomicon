@@ -10,6 +10,7 @@ pub(crate) mod safe_fs;
 pub(crate) mod version;
 pub(crate) mod whitelist;
 mod zip_codec;
+pub(crate) mod zip_writer;
 
 pub use self::archive::{
     has_nomp_extension, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES,
@@ -21,4 +22,8 @@ pub use self::directory::{
 pub use self::version::{PluginVersion, MAX_VERSION_BYTES};
 pub use self::whitelist::{
     CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, RejectedCorePlugin,
+};
+pub use self::zip_writer::{
+    collect_plugin_runtime_files, compute_plugin_package_sha256_with_options,
+    pack_plugin_directory, pack_plugin_directory_with_options, PackOptions, PluginPackReport,
 };

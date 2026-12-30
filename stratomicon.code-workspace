@@ -442,6 +442,29 @@
                 ]
             },
             {
+                "label": "Build: Plugin CLI (strat-plugin)",
+                "type": "shell",
+                "command": "cargo",
+                "args": [
+                    "build",
+                    "-p",
+                    "stratomicon-plugin-cli",
+                    "--bin",
+                    "strat-plugin"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "group": "build",
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": [
+                    "$rustc"
+                ]
+            },
+            {
                 "label": "Build: Standalone server",
                 "type": "shell",
                 "command": "cargo",
@@ -597,6 +620,7 @@
                     "stratomicon-library",
                     "stratomicon-plugin",
                     "stratomicon-ruleset",
+                    "stratomicon-plugin-cli",
                     "stratomicon-core",
                     "stratomicon-protocol",
                     "stratomicon-server",

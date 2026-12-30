@@ -3,6 +3,7 @@ members = [
     "crates/stratomicon-library",
     "crates/stratomicon-plugin",
     "crates/stratomicon-ruleset",
+    "crates/stratomicon-plugin-cli",
     "crates/stratomicon-core",
     "crates/stratomicon-protocol",
     "crates/stratomicon-server",

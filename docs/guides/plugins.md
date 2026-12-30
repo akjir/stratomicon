@@ -65,7 +65,31 @@ sequenceDiagram
 5. **Entity-Blind Collaboration & Authoritative File/Link Routing:** To open a `.nom` document, vault file, or external link from any plugin or declarative view, call `shell.openEntity(entityId, blockId)`, `await shell.openVaultFile(relativePath, { newWindow?, siblings? })`, or `await shell.openExternalLink(kind, target, options?)`. Never assume `"app-docs"` or hardcode another plugin's ID; `openVaultFile` follows `CoreApi::open_vault_file` (`Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback), and `openExternalLink` honors `link-handling` overrides and `link_handler.window_slot` targets.
 6. **Deterministic Per-Window & Plugin Teardown:** Pass `windowContext.signal` to per-window listeners and `context.signal` to plugin-wide listeners, guard post-`await` resumes against `signal.aborted`, and return cleanup disposers from both `mount()` and `activate()`.
 
-## 3. Step-by-Step: Building a Tile Window Plugin
+## 3. Authoring Workflow with `strat-plugin` CLI
+
+Stratomicon ships the standalone `strat-plugin` binary (`crates/stratomicon-plugin-cli`) for scaffolding, host-parity validation, deterministic `.nomp` packaging, schema inspection, and local vault hot-mirroring without needing Tauri, `axum`, or `stratomicon-core`:
+
+```bash
+# Build the CLI once (or run directly via `cargo run -p stratomicon-plugin-cli -- ...`)
+cargo build -p stratomicon-plugin-cli --bin strat-plugin
+
+# 1. Scaffold a new plugin (`window-multi`, `window-single`, `block-handler`, or `declarative`)
+strat-plugin init board-view --template window-multi --dir ./board-view
+
+# 2. Validate manifest, rulesets, declarative views, vendor SHA-256, CSS tokens, and JS imports/cycles
+strat-plugin check ./board-view
+
+# 3. Mirror strictly canonical runtime files into a test vault (`--once` or continuous watch)
+strat-plugin dev ./board-view --vault /path/to/vault --once
+
+# 4. Inspect trust profile, compiled rulesets, and declarative views as JSON
+strat-plugin inspect ./board-view --json
+
+# 5. Pack a deterministic, round-trip verified `.nomp` archive (`./scripts/pack-plugin.sh` delegates here)
+strat-plugin pack ./board-view --out ./dist/board-view-0.1.0.nomp
+```
+
+## 4. Step-by-Step: Building a Tile Window Plugin
 
 ### Step 1: Declare `plugin.nom` (`plugin_spec 0.5.0`)
 
@@ -305,7 +329,7 @@ disposers.push(
 
 Call `context.state.markDirty()` on restorable UI changes (debounced `450 ms` and flushed on vault switch, hide, and exit). Never store secrets, tokens, or unsaved document buffers in `context.state`.
 
-## 4. Blueprint: Authoring `.nom` Block-Handler Plugins
+## 5. Blueprint: Authoring `.nom` Block-Handler Plugins
 
 Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when adding custom `.nom` building blocks without extending `STRAT-DOC`:
 
@@ -314,7 +338,7 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 3. **Zero-Footprint Heavy Runtime Isolation:** Keep libraries `> 100 KiB` out of the main App Shell ES Module Map by running them inside an on-demand hidden sandboxed `<iframe>`, exporting `disposePluginRuntime()` and `trimPluginMemory()`, sanitizing returned SVG/CSS to a bounded fixed point, and mounting output inside an open `ShadowRoot`.
 4. **Framed Block Card Parity (`STRAT-UI-014`):** Call `context.nom.onRegisterCardChrome("framed")` at rest and `"default"` while editing, propagate `theme:changed` in place via `updateNomContext`, and rely on `app-docs`'s `schema_fallback_cards.js` for lossless disabled/uninstalled notices.
 
-## 5. Bundled Reference Plugins
+## 6. Bundled Reference Plugins
 
 ### Mandatory Core Multi-Window Documents Workspace: `app-docs` (`plugins/core/app-docs/`)
 
