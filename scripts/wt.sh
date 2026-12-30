@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # Manages local-only wt/<slug> Git branches and sibling worktrees for isolated agent tasks.
-# Usage: scripts/wt.sh <create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks|title> [args]
+# Usage: scripts/wt.sh <create|list|ready-list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks|title> [args]
 
 DEFAULT_BASE_REF="main"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -22,16 +22,19 @@ Commands:
   create <slug> [--base <ref>] [--prefix <WT|WTC>]
                                         Create local wt/<slug> branch and sibling worktree from <ref> (default: main).
   list [--base <ref>] [--porcelain]     List active wt/* worktrees with ahead/behind and dirty status.
+  ready-list [--base <ref>] [--slug <slug>] [--allow-current-merging] [--porcelain]
+                                        Classify wt/* worktrees as ready or skip for autonomous /wt-merge all.
   status <slug> [--base <ref>]          Show metadata, commits, and diff stat for wt/<slug>.
   preflight-merge <slug> [--base <ref>] Verify main and wt/<slug> satisfy all merge safety preconditions.
   merge-squash <slug> [--base <ref>]    Run preflight and squash-merge wt/<slug> into main (clean rollback on conflict).
   rollback-main [--base <ref>]          Restore primary checkout on <ref> back to clean HEAD (keeps ignored build/target).
-  cleanup <slug> [--base <ref>]         Remove clean wt/<slug> worktree, delete local branch, and prune stale Cargo artifacts.
+  cleanup <slug> [--base <ref>] [--origin-only]
+                                        Remove clean wt/<slug> worktree, delete local branch, and prune stale Cargo artifacts.
   discard <slug> [--force]              Remove wt/<slug> worktree and delete local branch without touching main.
   gc [--dry-run] [--min-age-hours <H>] [--keep <N>] [--quiet]
                                         Prune stale version-bumped Cargo workspace artifacts while preserving third-party caches.
   install-hooks [--force]               Install local pre-push hook blocking wt/* pushes and running full verify before push.
-  title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--fallback <text>]
+  title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--fallback <text>]
                                         Sync Antigravity conversation title (WT(C): / WT(C): MERGE: / WT(C): MERGE: RUN: / base).
 
 Environment:
@@ -128,13 +131,17 @@ sync_conversation_title() {
     local fallback="$2"
     local quiet="$3"
     local prefix="$4"
-    shift 4
+    local skip_current="$5"
+    shift 5
     case "${STRATOMICON_WT_DISABLE_TITLE:-}" in
         1|true|TRUE|yes|YES|on|ON)
             return 0
             ;;
     esac
     if [[ -z "${ANTIGRAVITY_LS_ADDRESS:-}" || ! -f "$WT_TITLE_SCRIPT" ]]; then
+        return 0
+    fi
+    if [[ "$skip_current" == "true" && $# -eq 0 ]]; then
         return 0
     fi
     resolve_python_cmd || return 0
@@ -149,6 +156,9 @@ sync_conversation_title() {
     fi
     if [[ "$quiet" == "true" ]]; then
         args+=(--quiet)
+    fi
+    if [[ "$skip_current" == "true" ]]; then
+        args+=(--skip-current)
     fi
     local extra_id
     for extra_id in "$@"; do
@@ -368,6 +378,11 @@ cmd_create() {
 
     local slug branch wt_path base_commit
     slug="$(normalize_slug "$raw_slug")"
+    case "$slug" in
+        all|list|discard)
+            die "Reserved slug '$slug' cannot be created because it conflicts with /wt-merge subcommands."
+            ;;
+    esac
     branch="wt/${slug}"
     wt_path="${WT_BASE_DIR}/${slug}"
 
@@ -405,7 +420,7 @@ cmd_create() {
     base_commit="$(git -C "$PRIMARY_ROOT" rev-parse --short "${base_ref}^{commit}" | tr -d '\r')"
     record_branch_conversation_id "$branch"
     ensure_managed_pre_push_hook "true"
-    sync_conversation_title "active" "$(humanize_slug "$slug")" "true" "$prefix"
+    sync_conversation_title "active" "$(humanize_slug "$slug")" "true" "$prefix" "false"
 
     cat <<EOF
 slug=${slug}
@@ -510,6 +525,123 @@ cmd_list() {
         IFS=$'\t' read -r slug branch path ahead behind state head_info <<<"$row"
         printf '%-24s %-7s %-7s %-8s %s (%s)\n' "$slug" "$ahead" "$behind" "$state" "$path" "$head_info"
     done
+}
+
+cmd_ready_list() {
+    local base_ref="$DEFAULT_BASE_REF"
+    local raw_slug=""
+    local porcelain=false
+    local allow_current_merging=false
+    while (($# > 0)); do
+        case "$1" in
+            --base)
+                shift
+                (($# > 0)) || die "Missing value for --base."
+                base_ref="$1"
+                ;;
+            --slug)
+                shift
+                (($# > 0)) || die "Missing value for --slug."
+                raw_slug="$1"
+                ;;
+            --allow-current-merging)
+                allow_current_merging=true
+                ;;
+            --porcelain)
+                porcelain=true
+                ;;
+            *)
+                die "Unknown option for ready-list: $1"
+                ;;
+        esac
+        shift
+    done
+
+    require_base_commit "$base_ref"
+    local filter_slug=""
+    if [[ -n "$raw_slug" ]]; then
+        filter_slug="$(normalize_slug "$raw_slug")"
+    fi
+
+    [[ -f "$WT_TITLE_SCRIPT" ]] || die "Missing title script: $WT_TITLE_SCRIPT"
+    resolve_python_cmd || die "Python 3.11+ is required for ready-list."
+
+    local current_path="" current_branch="" line
+    local found=0
+    local queue_input=""
+
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        if [[ -z "$line" ]]; then
+            local is_rebasing=false
+            if [[ -z "$current_branch" && -n "$current_path" && "$current_path" != "$PRIMARY_ROOT" ]]; then
+                local rebase_ref=""
+                rebase_ref="$(worktree_rebase_branch_ref "$current_path" || true)"
+                if [[ "$rebase_ref" == refs/heads/wt/* ]]; then
+                    current_branch="$rebase_ref"
+                    is_rebasing=true
+                fi
+            fi
+            if [[ "$current_branch" == refs/heads/wt/* && -n "$current_path" ]]; then
+                local branch="${current_branch#refs/heads/}"
+                local slug="${branch#wt/}"
+                if [[ -z "$filter_slug" || "$slug" == "$filter_slug" ]]; then
+                    local ahead behind dirty_state upstream_state tip_epoch
+                    ahead="$(git -C "$PRIMARY_ROOT" rev-list --count "${base_ref}..${branch}" | tr -d '\r')"
+                    behind="$(git -C "$PRIMARY_ROOT" rev-list --count "${branch}..${base_ref}" | tr -d '\r')"
+                    if [[ "$current_path" == "$PRIMARY_ROOT" ]]; then
+                        dirty_state="primary_root"
+                    elif [[ "$is_rebasing" == "true" ]]; then
+                        dirty_state="rebasing"
+                    elif [[ -d "$current_path" ]] && is_dir_dirty "$current_path"; then
+                        dirty_state="dirty"
+                    elif [[ ! -d "$current_path" ]]; then
+                        dirty_state="missing"
+                    else
+                        dirty_state="clean"
+                    fi
+                    if branch_has_upstream "$branch"; then
+                        upstream_state="yes"
+                    else
+                        upstream_state="no"
+                    fi
+                    tip_epoch="$(git -C "$PRIMARY_ROOT" log -n 1 --format=%ct "$branch" | tr -d '\r')"
+                    local conv_csv="" conv_id
+                    while IFS= read -r conv_id; do
+                        if [[ -n "$conv_csv" ]]; then
+                            conv_csv="${conv_csv},${conv_id}"
+                        else
+                            conv_csv="$conv_id"
+                        fi
+                    done < <(read_branch_conversation_ids "$branch")
+                    queue_input+="${slug}"$'\t'"${branch}"$'\t'"${current_path}"$'\t'"${ahead}"$'\t'"${behind}"$'\t'"${dirty_state}"$'\t'"${upstream_state}"$'\t'"${tip_epoch}"$'\t'"${conv_csv}"$'\n'
+                    found=$((found + 1))
+                fi
+            fi
+            current_path=""
+            current_branch=""
+            continue
+        fi
+        case "$line" in
+            worktree\ *)
+                current_path="${line#worktree }"
+                ;;
+            branch\ *)
+                current_branch="${line#branch }"
+                ;;
+        esac
+    done < <(git -C "$PRIMARY_ROOT" worktree list --porcelain; printf '\n')
+
+    if [[ -n "$filter_slug" && "$found" -eq 0 ]]; then
+        die "No active worktree registered for 'wt/${filter_slug}'."
+    fi
+
+    local script_path
+    script_path="$(to_native_path "$WT_TITLE_SCRIPT")"
+    local py_args=("$script_path" ready-queue)
+    [[ "$porcelain" == "true" ]] && py_args+=(--porcelain)
+    [[ "$allow_current_merging" == "true" ]] && py_args+=(--allow-current-merging)
+    printf '%s' "$queue_input" | "${PYTHON_CMD[@]}" "${py_args[@]}"
 }
 
 cmd_status() {
@@ -758,17 +890,21 @@ cmd_rollback_main() {
 
 cmd_cleanup() {
     if (($# < 1)); then
-        die "Missing <slug>. Usage: scripts/wt.sh cleanup <slug> [--base <ref>]"
+        die "Missing <slug>. Usage: scripts/wt.sh cleanup <slug> [--base <ref>] [--origin-only]"
     fi
     local raw_slug="$1"
     shift
     local base_ref="$DEFAULT_BASE_REF"
+    local origin_only=false
     while (($# > 0)); do
         case "$1" in
             --base)
                 shift
                 (($# > 0)) || die "Missing value for --base."
                 base_ref="$1"
+                ;;
+            --origin-only)
+                origin_only=true
                 ;;
             *)
                 die "Unknown option for cleanup: $1"
@@ -812,7 +948,7 @@ cmd_cleanup() {
 
     git -C "$PRIMARY_ROOT" worktree prune
     git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
-    sync_conversation_title "clear" "" "true" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" "$origin_only" ${recorded_ids[@]+"${recorded_ids[@]}"}
     run_auto_cargo_gc_after_cleanup
     echo "Removed worktree and deleted local branch '$branch' (preserved cache '$CARGO_CACHE_DIR')."
 }
@@ -1052,13 +1188,13 @@ cmd_discard() {
     if [[ "$has_branch" == "true" ]]; then
         git -C "$PRIMARY_ROOT" branch -D "$branch" >/dev/null
     fi
-    sync_conversation_title "clear" "" "true" "" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "clear" "" "true" "" "false" ${recorded_ids[@]+"${recorded_ids[@]}"}
     echo "Discarded local worktree and branch '$branch'."
 }
 
 cmd_title() {
     if (($# < 1)); then
-        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--fallback <text>]"
+        die "Missing mode. Usage: scripts/wt.sh title <active|ready|merging|clear> [--prefix <WT|WTC>] [--slug <slug>] [--origin-only] [--fallback <text>]"
     fi
     local mode="$1"
     shift
@@ -1073,6 +1209,7 @@ cmd_title() {
     local raw_slug=""
     local fallback=""
     local prefix=""
+    local origin_only=false
     while (($# > 0)); do
         case "$1" in
             --prefix)
@@ -1084,6 +1221,9 @@ cmd_title() {
                 shift
                 (($# > 0)) || die "Missing value for --slug."
                 raw_slug="$1"
+                ;;
+            --origin-only)
+                origin_only=true
                 ;;
             --fallback)
                 shift
@@ -1097,17 +1237,21 @@ cmd_title() {
         shift
     done
 
+    if [[ "$origin_only" == "true" && -z "$raw_slug" ]]; then
+        die "--origin-only requires --slug <slug>."
+    fi
+
     local recorded_ids=()
     if [[ -n "$raw_slug" ]]; then
         local slug branch
         slug="$(normalize_slug "$raw_slug")"
         branch="wt/${slug}"
-        if [[ -z "$fallback" && "$mode" != "clear" ]]; then
+        if [[ -z "$fallback" && "$mode" != "clear" && "$origin_only" != "true" ]]; then
             fallback="$(humanize_slug "$slug")"
         fi
         if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
             init_repo_context
-            if [[ "$mode" == "active" || "$mode" == "ready" || "$mode" == "merging" ]]; then
+            if [[ "$origin_only" != "true" ]] && [[ "$mode" == "active" || "$mode" == "ready" || "$mode" == "merging" ]]; then
                 record_branch_conversation_id "$branch"
             fi
             local recorded_id
@@ -1117,7 +1261,7 @@ cmd_title() {
         fi
     fi
 
-    sync_conversation_title "$mode" "$fallback" "false" "$prefix" ${recorded_ids[@]+"${recorded_ids[@]}"}
+    sync_conversation_title "$mode" "$fallback" "false" "$prefix" "$origin_only" ${recorded_ids[@]+"${recorded_ids[@]}"}
 }
 
 main() {
@@ -1134,7 +1278,7 @@ main() {
             print_usage
             exit 0
             ;;
-        create|list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks)
+        create|list|ready-list|status|preflight-merge|merge-squash|rollback-main|cleanup|discard|gc|install-hooks)
             init_repo_context
             ;;
         title)
@@ -1149,6 +1293,7 @@ main() {
     case "$command" in
         create)          cmd_create "$@" ;;
         list)            cmd_list "$@" ;;
+        ready-list)      cmd_ready_list "$@" ;;
         status)          cmd_status "$@" ;;
         preflight-merge) cmd_preflight_merge "$@" ;;
         merge-squash)    cmd_merge_squash "$@" ;;

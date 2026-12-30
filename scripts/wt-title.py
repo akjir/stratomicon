@@ -16,11 +16,13 @@ import urllib.request
 
 sys.dont_write_bytecode = True
 
-WT_PREFIX_RE = re.compile(r"^\s*(WTC?)\s*:\s*(?:MERGE\s*:\s*(?:RUN\s*:\s*)?)?")
+WT_PREFIX_RE = re.compile(r"^\s*(WTC?)\s*:\s*(?:(MERGE)\s*:\s*(?:(RUN)\s*:\s*)?)?")
 VALID_ADDRESS_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]+$")
 TRUTHY_VALUES = {"1", "true", "yes", "on"}
 VALID_PREFIXES = ("WT", "WTC")
 DEFAULT_PREFIX = "WT"
+MAX_RESPONSE_BYTES = 1_048_576
+ACTIVE_RUN_STATES = {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}
 MODE_SUFFIXES = {
     "active": "",
     "ready": "MERGE: ",
@@ -33,18 +35,31 @@ def normalize_whitespace(raw_text: str) -> str:
     return " ".join(raw_text.split())
 
 
-def strip_wt_prefixes(title: str) -> tuple[str, str | None]:
-    """Strips repeated leading WT(C):, WT(C): MERGE:, and WT(C): MERGE: RUN: prefixes."""
+def parse_wt_title_state(title: str) -> tuple[str | None, str, str]:
+    """Parses leading WT(C) lifecycle prefix, state (active|ready|merging|none), and base title."""
     current = title
     detected_prefix: str | None = None
+    detected_state = "none"
     while True:
         match = WT_PREFIX_RE.match(current)
         if not match:
             break
         if detected_prefix is None:
             detected_prefix = match.group(1)
+            if match.group(3):
+                detected_state = "merging"
+            elif match.group(2):
+                detected_state = "ready"
+            else:
+                detected_state = "active"
         current = current[match.end() :]
-    return normalize_whitespace(current), detected_prefix
+    return detected_prefix, detected_state, normalize_whitespace(current)
+
+
+def strip_wt_prefixes(title: str) -> tuple[str, str | None]:
+    """Strips repeated leading WT(C):, WT(C): MERGE:, and WT(C): MERGE: RUN: prefixes."""
+    detected_prefix, _state, base_title = parse_wt_title_state(title)
+    return base_title, detected_prefix
 
 
 def resolve_root_prefix(
@@ -115,7 +130,10 @@ def post_conversation_rpc(
         },
     )
     with opener.open(request, timeout=timeout_seconds) as response:
-        raw_response = response.read().decode("utf-8", errors="replace")
+        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw_bytes) > MAX_RESPONSE_BYTES:
+        raise ValueError(f"ConversationService response exceeded {MAX_RESPONSE_BYTES} bytes")
+    raw_response = raw_bytes.decode("utf-8", errors="replace")
     parsed = json.loads(raw_response)
     if not isinstance(parsed, dict):
         raise ValueError(f"Unexpected ConversationService response type: {type(parsed).__name__}")
@@ -129,6 +147,282 @@ def extract_current_title(conversation: dict[str, object]) -> str:
         return ""
     raw_title = annotations.get("title")
     return raw_title if isinstance(raw_title, str) else ""
+
+
+def extract_run_state(conversation: dict[str, object]) -> str:
+    """Extracts state.runState from a Conversation payload."""
+    state = conversation.get("state")
+    if not isinstance(state, dict):
+        return ""
+    raw_run_state = state.get("runState")
+    return raw_run_state if isinstance(raw_run_state, str) else ""
+
+
+def inspect_conversations(
+    opener: urllib.request.OpenerDirector,
+    address: str,
+    csrf_token: str,
+    conversation_ids: list[str],
+    timeout_seconds: float,
+) -> dict[str, dict[str, object]]:
+    """Fetches title, lifecycle state, and runState for each unique conversation ID."""
+    inspected: dict[str, dict[str, object]] = {}
+    transport_failed = False
+    for raw_id in conversation_ids:
+        conversation_id = raw_id.strip()
+        if not conversation_id or conversation_id in inspected:
+            continue
+        if transport_failed:
+            inspected[conversation_id] = {"found": False, "error": "request_failed"}
+            continue
+        try:
+            conversation = post_conversation_rpc(
+                opener,
+                address,
+                csrf_token,
+                "GetConversation",
+                {"conversationId": conversation_id},
+                timeout_seconds,
+            )
+            title = extract_current_title(conversation)
+            prefix, title_state, base_title = parse_wt_title_state(title)
+            inspected[conversation_id] = {
+                "found": True,
+                "title": title,
+                "base_title": base_title,
+                "prefix": prefix,
+                "state": title_state,
+                "run_state": extract_run_state(conversation),
+            }
+        except urllib.error.HTTPError as error:
+            error_kind = "not_found" if error.code == 404 else "request_failed"
+            inspected[conversation_id] = {"found": False, "error": error_kind}
+        except (urllib.error.URLError, TimeoutError, OSError):
+            inspected[conversation_id] = {"found": False, "error": "request_failed"}
+            transport_failed = True
+        except (ValueError, json.JSONDecodeError):
+            inspected[conversation_id] = {"found": False, "error": "request_failed"}
+    return inspected
+
+
+def select_representative_conversation(
+    found_entries: list[tuple[str, dict[str, object]]],
+    preferred_state: str | None = None,
+    prefer_running: bool = False,
+    current_conversation_id: str = "",
+) -> tuple[str, str]:
+    """Selects a human-readable (conv_state, conv_title) summary from inspected entries."""
+    if not found_entries:
+        return "unavailable", ""
+    if prefer_running:
+        for conversation_id, info in found_entries:
+            if conversation_id != current_conversation_id and info.get("run_state") in ACTIVE_RUN_STATES:
+                return str(info.get("state", "none")), normalize_whitespace(str(info.get("title", "")))
+    if preferred_state is not None:
+        for _conversation_id, info in found_entries:
+            if info.get("state") == preferred_state:
+                return str(info.get("state", "none")), normalize_whitespace(str(info.get("title", "")))
+    first_info = found_entries[0][1]
+    return str(first_info.get("state", "none")), normalize_whitespace(str(first_info.get("title", "")))
+
+
+def classify_queue_entry(
+    wt_state: str,
+    has_upstream: str,
+    ahead: int,
+    conversation_ids: list[str],
+    api_available: bool,
+    inspected_by_id: dict[str, dict[str, object]],
+    current_conversation_id: str,
+    allow_current_merging: bool,
+) -> tuple[str, str, str, str]:
+    """Classifies one worktree row fail-closed into (status, reason, conv_state, conv_title)."""
+    found_entries = [
+        (conversation_id, inspected_by_id[conversation_id])
+        for conversation_id in conversation_ids
+        if inspected_by_id.get(conversation_id, {}).get("found")
+    ]
+    default_conv_state, default_conv_title = select_representative_conversation(found_entries)
+    if not conversation_ids:
+        default_conv_state = "unbound"
+    elif not api_available:
+        default_conv_state = "unavailable"
+
+    if wt_state in ("rebasing", "dirty", "missing", "primary_root"):
+        return "skip", wt_state, default_conv_state, default_conv_title
+    if has_upstream == "yes":
+        return "skip", "has_upstream", default_conv_state, default_conv_title
+    if ahead <= 0:
+        return "skip", "zero_commits", default_conv_state, default_conv_title
+    if not api_available:
+        return "skip", "title_api_unavailable", default_conv_state, default_conv_title
+    if not conversation_ids:
+        return "skip", "no_conversation_binding", default_conv_state, default_conv_title
+    has_request_failure = any(
+        inspected_by_id.get(conversation_id, {}).get("error") == "request_failed"
+        for conversation_id in conversation_ids
+    )
+    if has_request_failure or not found_entries:
+        return "skip", "conversation_unavailable", default_conv_state, default_conv_title
+
+    for conversation_id, info in found_entries:
+        if conversation_id != current_conversation_id and info.get("run_state") in ACTIVE_RUN_STATES:
+            conv_state, conv_title = select_representative_conversation(
+                found_entries,
+                prefer_running=True,
+                current_conversation_id=current_conversation_id,
+            )
+            return "skip", "conversation_running", conv_state, conv_title
+
+    for conversation_id, info in found_entries:
+        is_allowed_self_merging = allow_current_merging and conversation_id == current_conversation_id
+        if info.get("state") == "merging" and not is_allowed_self_merging:
+            conv_state, conv_title = select_representative_conversation(found_entries, preferred_state="merging")
+            return "skip", "conversation_merging", conv_state, conv_title
+
+    if any(info.get("state") == "active" for _conversation_id, info in found_entries):
+        conv_state, conv_title = select_representative_conversation(found_entries, preferred_state="active")
+        return "skip", "conversation_active", conv_state, conv_title
+
+    for _conversation_id, info in found_entries:
+        if info.get("prefix") == "WTC":
+            return (
+                "skip",
+                "conversation_campaign",
+                str(info.get("state", "none")),
+                normalize_whitespace(str(info.get("title", ""))),
+            )
+
+    for conversation_id, info in found_entries:
+        if info.get("prefix") != "WT" or not info.get("base_title"):
+            continue
+        is_ready_state = info.get("state") == "ready"
+        is_allowed_self_merging = (
+            allow_current_merging
+            and conversation_id == current_conversation_id
+            and info.get("state") == "merging"
+        )
+        if is_ready_state or is_allowed_self_merging:
+            return (
+                "ready",
+                "ready",
+                str(info.get("state", "none")),
+                normalize_whitespace(str(info.get("title", ""))),
+            )
+
+    return "skip", "conversation_unmarked", default_conv_state, default_conv_title
+
+
+def run_inspect_mode(
+    args: argparse.Namespace,
+    api_available: bool,
+    unavailable_reason: str,
+    address: str,
+    csrf_token: str,
+) -> int:
+    """Handles `wt-title.py inspect` returning structured JSON for requested conversation IDs."""
+    if not api_available:
+        payload = {
+            "available": False,
+            "reason": unavailable_reason,
+            "conversations": {},
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    inspected = inspect_conversations(
+        opener=opener,
+        address=address,
+        csrf_token=csrf_token,
+        conversation_ids=args.conversation_id,
+        timeout_seconds=args.timeout,
+    )
+    payload = {
+        "available": True,
+        "reason": "ok",
+        "conversations": inspected,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def run_ready_queue_mode(
+    args: argparse.Namespace,
+    api_available: bool,
+    address: str,
+    csrf_token: str,
+    current_conversation_id: str,
+) -> int:
+    """Classifies TSV worktree rows from stdin into deterministic ready/skip merge queue output."""
+    raw_rows: list[tuple[str, str, str, int, int, str, str, int, list[str]]] = []
+    all_conversation_ids: list[str] = []
+
+    for raw_line in sys.stdin:
+        stripped_line = raw_line.rstrip("\r\n")
+        if not stripped_line:
+            continue
+        parts = stripped_line.split("\t")
+        if len(parts) < 9:
+            continue
+        slug = parts[0]
+        branch = parts[1]
+        wt_path = parts[2]
+        ahead = int(parts[3])
+        behind = int(parts[4])
+        wt_state = parts[5]
+        has_upstream = parts[6]
+        tip_epoch = int(parts[7])
+        conv_ids = [item.strip() for item in parts[8].split(",") if item.strip()]
+        raw_rows.append((slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids))
+        all_conversation_ids.extend(conv_ids)
+
+    if not raw_rows:
+        if not args.porcelain:
+            print("No active wt/* worktrees.")
+        return 0
+
+    inspected_by_id: dict[str, dict[str, object]] = {}
+    if api_available and all_conversation_ids:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        inspected_by_id = inspect_conversations(
+            opener=opener,
+            address=address,
+            csrf_token=csrf_token,
+            conversation_ids=all_conversation_ids,
+            timeout_seconds=args.timeout,
+        )
+
+    classified: list[tuple[str, str, str, str, str, int, int, str, int, str, str]] = []
+    for slug, branch, wt_path, ahead, behind, wt_state, has_upstream, tip_epoch, conv_ids in raw_rows:
+        status, reason, conv_state, conv_title = classify_queue_entry(
+            wt_state=wt_state,
+            has_upstream=has_upstream,
+            ahead=ahead,
+            conversation_ids=conv_ids,
+            api_available=api_available,
+            inspected_by_id=inspected_by_id,
+            current_conversation_id=current_conversation_id,
+            allow_current_merging=args.allow_current_merging,
+        )
+        classified.append(
+            (status, reason, slug, branch, wt_path, ahead, behind, wt_state, tip_epoch, conv_state, conv_title)
+        )
+
+    ready_rows = sorted((row for row in classified if row[0] == "ready"), key=lambda row: (row[8], row[2]))
+    skip_rows = sorted((row for row in classified if row[0] != "ready"), key=lambda row: row[2])
+    ordered_rows = ready_rows + skip_rows
+
+    if args.porcelain:
+        for row in ordered_rows:
+            print("\t".join(str(field) for field in row))
+        return 0
+
+    print(f"{'STATUS':<7} {'SLUG':<26} {'AHEAD':<6} {'BEHIND':<7} {'STATE':<9} {'REASON':<24} {'CONVERSATION'}")
+    for status, reason, slug, _branch, _path, ahead, behind, wt_state, _epoch, _conv_state, conv_title in ordered_rows:
+        display_title = conv_title or "-"
+        print(f"{status:<7} {slug:<26} {ahead:<6} {behind:<7} {wt_state:<9} {reason:<24} {display_title}")
+    return 0
 
 
 def sync_single_conversation(
@@ -180,37 +474,60 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Sync Antigravity conversation title for /wt-task, /wt-campaign, and /wt-merge."
     )
-    parser.add_argument("mode", choices=("active", "ready", "merging", "clear"))
+    parser.add_argument("mode", choices=("active", "ready", "merging", "clear", "inspect", "ready-queue"))
     parser.add_argument("--prefix", choices=VALID_PREFIXES, default=None)
     parser.add_argument("--fallback", default="")
     parser.add_argument("--extra-conversation-id", action="append", default=[])
+    parser.add_argument("--conversation-id", action="append", default=[])
+    parser.add_argument("--skip-current", action="store_true")
+    parser.add_argument("--porcelain", action="store_true")
+    parser.add_argument("--allow-current-merging", action="store_true")
     parser.add_argument("--timeout", type=float, default=3.0)
     parser.add_argument("--quiet", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = parse_args(argv)
 
     disabled = os.environ.get("STRATOMICON_WT_DISABLE_TITLE", "").strip().lower()
-    if disabled in TRUTHY_VALUES:
-        return 0
-
     address = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
     current_conversation_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
-    if not address or not VALID_ADDRESS_RE.match(address):
+
+    if disabled in TRUTHY_VALUES:
+        api_available = False
+        unavailable_reason = "disabled"
+    elif not address or not VALID_ADDRESS_RE.match(address):
+        api_available = False
+        unavailable_reason = "unavailable"
+    else:
+        api_available = True
+        unavailable_reason = "ok"
+
+    if args.mode == "inspect":
+        return run_inspect_mode(args, api_available, unavailable_reason, address, csrf_token)
+    if args.mode == "ready-queue":
+        return run_ready_queue_mode(args, api_available, address, csrf_token, current_conversation_id)
+
+    if not api_available:
         return 0
 
     targets: list[tuple[str, bool]] = []
     seen: set[str] = set()
-    if current_conversation_id:
+    if current_conversation_id and not args.skip_current:
         targets.append((current_conversation_id, False))
         seen.add(current_conversation_id)
 
-    if args.mode in ("ready", "merging", "clear"):
+    if args.mode in ("ready", "merging", "clear") or args.skip_current:
         for raw_id in args.extra_conversation_id:
             cleaned_id = raw_id.strip()
+            if args.skip_current and cleaned_id == current_conversation_id:
+                continue
             if cleaned_id and cleaned_id not in seen:
                 targets.append((cleaned_id, True))
                 seen.add(cleaned_id)
