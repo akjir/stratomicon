@@ -2457,4 +2457,259 @@ mod tests {
             "switching device config.nom to a different WebDAV origin must purge credentials"
         );
     }
+
+    #[test]
+    fn host_secret_store_persists_webdav_credentials_across_restarts_and_degrades_explicitly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use stratomicon_core::{
+            CredentialStorageBackend, HostSecretStore, HostSecretStoreError, SecretString,
+        };
+
+        struct SimulatedOsKeyring {
+            entries: Mutex<BTreeMap<(String, String), SecretString>>,
+            get_probes: AtomicUsize,
+            locked: AtomicBool,
+        }
+
+        impl SimulatedOsKeyring {
+            fn new() -> Self {
+                Self {
+                    entries: Mutex::new(BTreeMap::new()),
+                    get_probes: AtomicUsize::new(0),
+                    locked: AtomicBool::new(false),
+                }
+            }
+        }
+
+        impl HostSecretStore for SimulatedOsKeyring {
+            fn backend_name(&self) -> &'static str {
+                "test:simulated_os_keyring"
+            }
+
+            fn delete_secret(
+                &self,
+                namespace: &str,
+                account_key: &str,
+            ) -> Result<bool, HostSecretStoreError> {
+                if self.locked.load(Ordering::Acquire) {
+                    return Err(HostSecretStoreError::Unavailable {
+                        detail: "simulated keyring locked".to_owned(),
+                    });
+                }
+                Ok(self
+                    .entries
+                    .lock()
+                    .expect("lock keyring")
+                    .remove(&(namespace.to_owned(), account_key.to_owned()))
+                    .is_some())
+            }
+
+            fn get_secret(
+                &self,
+                namespace: &str,
+                account_key: &str,
+            ) -> Result<Option<SecretString>, HostSecretStoreError> {
+                self.get_probes.fetch_add(1, Ordering::Relaxed);
+                if self.locked.load(Ordering::Acquire) {
+                    return Err(HostSecretStoreError::Unavailable {
+                        detail: "simulated keyring locked".to_owned(),
+                    });
+                }
+                Ok(self
+                    .entries
+                    .lock()
+                    .expect("lock keyring")
+                    .get(&(namespace.to_owned(), account_key.to_owned()))
+                    .cloned())
+            }
+
+            fn set_secret(
+                &self,
+                namespace: &str,
+                account_key: &str,
+                secret: &SecretString,
+            ) -> Result<(), HostSecretStoreError> {
+                if self.locked.load(Ordering::Acquire) {
+                    return Err(HostSecretStoreError::Unavailable {
+                        detail: "simulated keyring locked".to_owned(),
+                    });
+                }
+                self.entries.lock().expect("lock keyring").insert(
+                    (namespace.to_owned(), account_key.to_owned()),
+                    secret.clone(),
+                );
+                Ok(())
+            }
+        }
+
+        let temp = TempDir::new("os-keyring-e2e");
+        let app_dir = temp.path().join("app");
+        let vault_dir = temp.path().join("vault-original");
+        let moved_parent = temp.path().join("moved-parent");
+        let moved_vault_dir = moved_parent.join("vault-original");
+        fs::create_dir_all(&app_dir).expect("create app dir");
+        fs::create_dir_all(&vault_dir).expect("create vault dir");
+        fs::create_dir_all(&moved_parent).expect("create moved parent dir");
+        let config_path = app_dir.join("config.nom");
+        let keyring = Arc::new(SimulatedOsKeyring::new());
+
+        // 1. Opening an unconfigured vault must NEVER probe the OS keyring.
+        let mut core_one = CoreApi::new(RuntimeMode::LocalVault);
+        core_one.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
+        let _ = core_one
+            .configure_config_path(&config_path)
+            .expect("attach config");
+        let _ = core_one
+            .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+        let initial_cfg = core_one
+            .get_webdav_sync_config()
+            .expect("get unconfigured webdav config");
+        assert!(!initial_cfg.configured);
+        assert!(!initial_cfg.has_credentials);
+        assert_eq!(
+            initial_cfg.credential_storage.backend,
+            CredentialStorageBackend::OsKeyring
+        );
+        assert!(!initial_cfg.credential_storage.fallback_active);
+        assert_eq!(
+            keyring.get_probes.load(Ordering::Relaxed),
+            0,
+            "unconfigured vault must not probe OS keyring"
+        );
+
+        // 2. Saving WebDAV credentials stores them strictly in OS keyring (zero plaintext on disk).
+        let secret_pass = "KeyringPersistedSecret!2026";
+        let saved = core_one
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "notes".to_owned(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: Some(secret_pass.to_owned()),
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://dav.example.com/remote.php/dav".to_owned(),
+                username: "alice".to_owned(),
+            })
+            .expect("save webdav config");
+        assert!(saved.has_credentials);
+        assert_eq!(
+            saved.credential_storage.backend,
+            CredentialStorageBackend::OsKeyring
+        );
+        assert!(saved.credential_storage.persistent);
+        assert!(!saved.credential_storage.fallback_active);
+
+        let all_disk_files = collect_all_files_under(temp.path());
+        for (path, content) in &all_disk_files {
+            assert!(
+                !content.contains(secret_pass),
+                "password must never appear on disk in vault or app data: {path}"
+            );
+        }
+
+        // Move vault cleanly through CoreApi so vault_id remains immutable.
+        let vault_id = core_one
+            .list_vaults()
+            .vaults
+            .into_iter()
+            .next()
+            .expect("registered vault")
+            .id;
+        let _ = core_one
+            .move_vault(
+                &vault_id,
+                moved_parent.to_str().expect("utf8 moved parent path"),
+            )
+            .expect("move vault");
+        drop(core_one);
+
+        // 3. Simulated app restart recovers persisted credentials via immutable vault_id.
+        let mut core_two = CoreApi::new(RuntimeMode::LocalVault);
+        core_two.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
+        let _ = core_two
+            .configure_config_path(&config_path)
+            .expect("reattach config");
+        let _ = core_two
+            .open_vault(
+                moved_vault_dir.to_str().expect("utf8 moved vault path"),
+                false,
+            )
+            .expect("reopen moved vault");
+        let restarted_cfg = core_two
+            .get_webdav_sync_config()
+            .expect("read config after restart");
+        assert!(
+            restarted_cfg.has_credentials,
+            "persisted OS keyring credentials must survive restart and vault move"
+        );
+        assert_eq!(
+            restarted_cfg.credential_storage.backend,
+            CredentialStorageBackend::OsKeyring
+        );
+        let restarted_status = core_two.get_sync_status().expect("get sync status");
+        assert!(restarted_status.has_credentials);
+        assert_eq!(
+            restarted_status.credential_storage.backend,
+            CredentialStorageBackend::OsKeyring
+        );
+
+        // 4. Locking OS keyring degrades save explicitly to zero-disk RAM fallback and logs warning.
+        let logging_scope = ConfigScope::module("logging").expect("logging scope");
+        let _ = core_two
+            .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+            .expect("enable logging");
+        keyring.locked.store(true, Ordering::Release);
+        let fallback_pass = "EmergencySessionOnly!99";
+        let degraded = core_two
+            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
+                allow_insecure_local_http: false,
+                base_path: "notes".to_owned(),
+                bearer_token: None,
+                clear_credentials: false,
+                enabled: true,
+                password: Some(fallback_pass.to_owned()),
+                sync_interval_seconds: 300,
+                sync_mode: WebDavSyncMode::Manual,
+                url: "https://dav.example.com/remote.php/dav".to_owned(),
+                username: "alice".to_owned(),
+            })
+            .expect("save under locked keyring must succeed via RAM fallback");
+        assert!(degraded.has_credentials);
+        assert_eq!(
+            degraded.credential_storage.backend,
+            CredentialStorageBackend::SessionMemory
+        );
+        assert!(degraded.credential_storage.fallback_active);
+        assert!(!degraded.credential_storage.persistent);
+        assert!(degraded
+            .credential_storage
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("simulated keyring locked")));
+
+        let log_snapshot = core_two.get_log_snapshot();
+        assert!(
+            log_snapshot
+                .lines
+                .iter()
+                .any(|line| line.event.as_deref() == Some("sync.credentials.keyring_fallback")),
+            "keyring fallback must record sync.credentials.keyring_fallback warning"
+        );
+        assert!(
+            log_snapshot
+                .lines
+                .iter()
+                .all(|line| !line.text.contains(fallback_pass)),
+            "fallback password must never leak into logs"
+        );
+        for (path, content) in &collect_all_files_under(temp.path()) {
+            assert!(
+                !content.contains(fallback_pass),
+                "fallback password must never touch disk: {path}"
+            );
+        }
+    }
 }

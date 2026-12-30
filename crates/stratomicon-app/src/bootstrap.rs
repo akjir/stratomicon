@@ -33,6 +33,8 @@ use crate::core_plugins::{
     build_core_plugin_whitelist, bundle_contains_all_core_plugin_manifests,
     materialize_embedded_core_plugins,
 };
+#[cfg(not(target_os = "android"))]
+use crate::credentials::build_desktop_host_secret_store;
 use crate::dto::CoreEventEnvelopeDto;
 use crate::error::IpcError;
 use crate::ipc::AppState;
@@ -260,6 +262,23 @@ pub(crate) fn build_runtime_context() -> tauri::Context {
         cfg!(target_os = "android"),
     );
     context
+}
+
+/// Installs the platform OS keyring [`stratomicon_core::HostSecretStore`] on desktop builds
+/// (Android wires `AndroidKeyStore` via [`crate::credentials::android::init_android_credential_plugin`]).
+pub(crate) fn initialize_credentials(app_handle: &AppHandle) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let data_dir_override = env::var(DATA_DIR_ENV_VAR).ok();
+        let store =
+            build_desktop_host_secret_store(data_dir_override.as_deref(), cfg!(debug_assertions));
+        let state = app_handle.state::<AppState>();
+        let _ = state.core().set_host_secret_store(store);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app_handle;
+    }
 }
 
 /// Loads `config.nom` during startup and applies the configured desktop window frame.
@@ -1216,6 +1235,24 @@ mod tests {
         assert!(
             main_activity.contains("WindowInsetsCompat.Type.ime()"),
             "MainActivity.kt must apply IME keyboard insets"
+        );
+
+        let credential_plugin = include_str!("../../../platforms/android/CredentialStorePlugin.kt");
+        assert!(
+            credential_plugin.contains("\"AndroidKeyStore\""),
+            "CredentialStorePlugin.kt must use native AndroidKeyStore"
+        );
+        assert!(
+            credential_plugin.contains("\"AES/GCM/NoPadding\""),
+            "CredentialStorePlugin.kt must encrypt credentials with AES-GCM"
+        );
+        assert!(
+            credential_plugin.contains("noBackupFilesDir"),
+            "CredentialStorePlugin.kt must store ciphertext strictly in noBackupFilesDir"
+        );
+        assert!(
+            credential_plugin.contains("updateAAD"),
+            "CredentialStorePlugin.kt must bind AES-GCM AAD to service, namespace, and account"
         );
     }
 

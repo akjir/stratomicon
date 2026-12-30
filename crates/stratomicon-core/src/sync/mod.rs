@@ -7,6 +7,7 @@
 //! traits ([`SyncRemote`]), and multi-device local simulator harness ([`SyncSimulator`]).
 
 pub(crate) mod conflict;
+pub(crate) mod credential_status;
 pub(crate) mod credentials;
 mod device;
 mod engine;
@@ -30,9 +31,12 @@ pub use self::conflict::{
     MAX_CONFLICT_DETAIL_BYTES, MAX_CONFLICT_EXCERPT_BYTES, SYNC_CONFLICT_ID_PREFIX,
 };
 pub use self::credentials::{
-    DefaultSyncCredentialProvider, InMemoryCredentialStore, SecretString, SyncCredentialProvider,
-    WebDavAuth, ENV_WEBDAV_BEARER_TOKEN, ENV_WEBDAV_PASSWORD, ENV_WEBDAV_USERNAME,
-    MAX_WEBDAV_SECRET_BYTES,
+    webdav_account_key, CredentialStorageBackend, CredentialStorageStatus,
+    DefaultSyncCredentialProvider, HostSecretStore, HostSecretStoreError, InMemoryCredentialStore,
+    OsKeyringCredentialProvider, SecretString, SyncCredentialProvider, WebDavAuth,
+    ENV_WEBDAV_BEARER_TOKEN, ENV_WEBDAV_PASSWORD, ENV_WEBDAV_USERNAME,
+    MAX_CREDENTIAL_FALLBACK_REASON_BYTES, MAX_HOST_SECRET_RECORD_BYTES, MAX_WEBDAV_SECRET_BYTES,
+    OS_KEYRING_RETRY_COOLDOWN_SECS, WEBDAV_SECRET_NAMESPACE,
 };
 pub use self::device::{DeviceConfig, SimulatedDevice, SimulatorError};
 pub use self::engine::{

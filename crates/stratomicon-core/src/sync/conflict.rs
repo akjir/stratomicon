@@ -12,6 +12,7 @@ use stratomicon_library::{
     sanitize_single_line_label, truncate_utf8, NomUtcTimestamp, PathExclusionSet, Sha256,
 };
 
+use crate::sync::credential_status::CredentialStorageStatus;
 use crate::sync::webdav_config::{WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS};
 
 /// Maximum UTF-8 byte length retained in each base/local/remote conflict preview excerpt (`1 KiB`).
@@ -237,6 +238,8 @@ pub struct SyncStatusSnapshot {
     pub baseline_entry_count: usize,
     /// True when a non-empty `WebDAV` endpoint URL is configured for the active vault.
     pub configured: bool,
+    /// Non-secret backend and fallback status for stored `WebDAV` credentials.
+    pub credential_storage: CredentialStorageStatus,
     /// True when `WebDAV` synchronization is enabled for the active vault.
     pub enabled: bool,
     /// True when credentials are available in the active credential provider or environment.
@@ -262,6 +265,7 @@ impl Default for SyncStatusSnapshot {
         Self {
             baseline_entry_count: 0,
             configured: false,
+            credential_storage: CredentialStorageStatus::default(),
             enabled: false,
             has_credentials: false,
             last_error: None,

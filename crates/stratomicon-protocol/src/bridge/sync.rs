@@ -4,10 +4,12 @@
 //! Synchronization status, vault-local `WebDAV` configuration, connection testing, cycle execution,
 //! and conflict inspection/resolution methods on [`CoreBridge`].
 
+use std::sync::Arc;
+
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, CoreApi, CoreError, LogLevel, LogSubsystem, PreparedSyncRun,
-    ResolveSyncConflictRequest, SyncCoreAccess, SyncCycleSummary, SyncEngine, SyncError,
-    TestWebDavConnectionRequest, WebDavRemote,
+    ConfigureWebDavSyncRequest, CoreApi, CoreError, HostSecretStore, LogLevel, LogSubsystem,
+    PreparedSyncRun, ResolveSyncConflictRequest, SyncCoreAccess, SyncCredentialProvider,
+    SyncCycleSummary, SyncEngine, SyncError, TestWebDavConnectionRequest, WebDavRemote,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -109,6 +111,44 @@ impl CoreBridge {
             api.resolve_sync_conflict(&request)
         })
         .map(ResolveSyncConflictResultDto::from)
+    }
+
+    /// Installs a platform [`HostSecretStore`] (OS keyring) on the underlying [`CoreApi`], binding
+    /// `WebDAV` synchronization credentials to an OS-keyring-backed provider with RAM fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the core mutex is poisoned.
+    pub fn set_host_secret_store(
+        &self,
+        store: Arc<dyn HostSecretStore>,
+    ) -> Result<(), CoreBridgeError> {
+        self.mutate_core("set_host_secret_store", |api| {
+            api.set_host_secret_store(store);
+            Ok(())
+        })
+    }
+
+    /// Replaces the runtime [`SyncCredentialProvider`] on the underlying [`CoreApi`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the core mutex is poisoned.
+    pub fn set_sync_credential_provider(
+        &self,
+        provider: Arc<dyn SyncCredentialProvider>,
+    ) -> Result<(), CoreBridgeError> {
+        self.mutate_core("set_sync_credential_provider", |api| {
+            api.set_sync_credential_provider(provider);
+            Ok(())
+        })
+    }
+
+    /// Wipes any in-memory credential cache held by the active credential provider on exit.
+    pub fn wipe_credential_cache(&self) {
+        if let Ok(core) = self.lock_core() {
+            core.wipe_credential_cache();
+        }
     }
 
     /// Tests connectivity, TLS, authentication, and `WebDAV` capability off the core writer lock.

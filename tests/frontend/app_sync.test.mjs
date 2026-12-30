@@ -795,3 +795,95 @@ test("app-sync save completes and clears busy even when core:config:changed trig
         abortController.abort();
     }
 });
+
+test("app-sync settings renders OS keyring status and explicit session fallback warning banner", async () => {
+    const abortController = new AbortController();
+    const harness = createAppSyncHarness({
+        config: {
+            allowInsecureLocalHttp: false,
+            basePath: "/vault",
+            configured: true,
+            credentialStorage: {
+                backend: "os_keyring",
+                fallbackActive: false,
+                fallbackReason: null,
+                persistent: true,
+            },
+            enabled: true,
+            hasCredentials: true,
+            syncIntervalSeconds: 300,
+            syncMode: "manual",
+            url: "https://dav.example.com/files",
+            username: "alice",
+        },
+    });
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    try {
+        const container = harness.documentObject.createElement("div");
+        const unmount = harness.getSettingsRegistration().mount(container, {});
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        const statusNode = container.querySelector('[data-sync-role="credentials-status"]');
+        const warningHost = container.querySelector('[data-sync-role="credential-warning-host"]');
+        assert.ok(statusNode !== null && warningHost !== null);
+        assert.ok(
+            statusNode.textContent.includes("OS keyring"),
+            "healthy OS keyring mode must display OS keyring storage status"
+        );
+        assert.equal(
+            warningHost.querySelector('[data-sync-banner="credential-fallback"]') === null,
+            true,
+            "healthy OS keyring mode must not display fallback warning banner"
+        );
+
+        // Simulate degraded emergency fallback returned on save.
+        harness.transport.configureWebdavSync = async (request) => ({
+            ...harness.state.config,
+            credentialStorage: {
+                backend: "session_memory",
+                fallbackActive: true,
+                fallbackReason:
+                    "OS keyring is unavailable or locked (Secret Service unavailable). Credentials are kept in memory for this session only.",
+                persistent: false,
+            },
+            hasCredentials: true,
+            url: request.url,
+        });
+        const passwordInput = container.querySelector('[data-sync-field="password"]');
+        const saveButton = container.querySelector('[data-sync-action="save-config"]');
+        assert.ok(passwordInput !== null && saveButton !== null);
+        passwordInput.value = "FallbackSecret!42";
+        passwordInput.dispatchEvent({ type: "input" });
+        saveButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const fallbackBanner = warningHost.querySelector('[data-sync-banner="credential-fallback"]');
+        assert.ok(
+            fallbackBanner !== null,
+            "degraded session fallback must render an explicit warning banner"
+        );
+        assert.ok(
+            fallbackBanner.textContent.includes("Secret Service unavailable"),
+            "fallback warning banner must include sanitized fallbackReason"
+        );
+        assert.ok(
+            statusNode.textContent.includes("session memory only"),
+            "credentials status text must explicitly reflect session-only RAM fallback"
+        );
+        assert.equal(
+            passwordInput.value,
+            "",
+            "password input must always clear after save"
+        );
+        unmount();
+    } finally {
+        activated.dispose();
+        abortController.abort();
+    }
+});

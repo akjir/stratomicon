@@ -183,11 +183,55 @@ export function createSyncSettingsViewController(options) {
         dom.syncNowButton.disabled = busy || !canRunManualSync();
     };
 
+    const renderCredentialStorageBanner = (config) => {
+        if (!dom?.credentialWarningHost) {
+            return;
+        }
+        const storage = config?.credentialStorage ?? null;
+        if (storage?.fallbackActive === true) {
+            const detail =
+                typeof storage.fallbackReason === "string" && storage.fallbackReason.trim().length > 0
+                    ? storage.fallbackReason.trim()
+                    : "OS keyring is unavailable or locked. Credentials are kept in memory for this session only and will be cleared when Stratomicon closes.";
+            const banner = ui.components.createBanner(documentObject, {
+                message: detail,
+                title: "Session-only credential fallback active",
+                tone: "warn",
+            });
+            banner.dataset.syncBanner = "credential-fallback";
+            dom.credentialWarningHost.replaceChildren(banner);
+            return;
+        }
+        dom.credentialWarningHost.replaceChildren();
+    };
+
+    const formatCredentialsStatusText = (config) => {
+        const storage = config?.credentialStorage ?? null;
+        const hasCredentials = Boolean(config?.hasCredentials);
+        if (storage?.fallbackActive === true) {
+            return hasCredentials
+                ? "Credentials are held in session memory only (OS keyring fallback). Re-enter after restart."
+                : "OS keyring is unavailable or locked. New secrets will be kept in session memory only.";
+        }
+        if (storage?.backend === "os_keyring") {
+            return hasCredentials
+                ? "Credentials are stored in the OS keyring for this vault (outside the vault). Leave the secret field empty to keep them."
+                : "No credentials stored yet. New secrets will be stored in the OS keyring (outside the vault).";
+        }
+        if (storage?.backend === "environment") {
+            return "Credentials are supplied by process environment variables.";
+        }
+        return hasCredentials
+            ? "Credentials are kept in memory for this session only and will be cleared on exit. Leave the secret field empty to keep them."
+            : "No credentials stored yet. Secrets are kept in memory for this session only.";
+    };
+
     const applyConfigToForm = (config, applyOptions = {}) => {
         loadedConfig = config;
         if (!dom) {
             return;
         }
+        renderCredentialStorageBanner(config);
         if (applyOptions.background === true && (formDirty || hasFocusedFormInput())) {
             dom.clearCredsButton.hidden = !config?.hasCredentials;
             dom.clearCredsButton.disabled = busy || !config?.hasCredentials;
@@ -208,9 +252,7 @@ export function createSyncSettingsViewController(options) {
         );
         dom.intervalField.root.hidden = dom.modeSelect.value !== "interval";
         dom.allowInsecureToggle.setChecked(Boolean(config?.allowInsecureLocalHttp));
-        dom.credentialsStatus.textContent = config?.hasCredentials
-            ? "Credentials are stored securely for this vault. Leave the secret field empty to keep them."
-            : "No credentials stored yet.";
+        dom.credentialsStatus.textContent = formatCredentialsStatusText(config);
         dom.clearCredsButton.hidden = !config?.hasCredentials;
         dom.clearCredsButton.disabled = busy || !config?.hasCredentials;
         dom.syncNowButton.disabled = busy || !canRunManualSync();
@@ -513,15 +555,24 @@ export function createSyncSettingsViewController(options) {
         passwordInput.dataset.nomPlainInput = "true";
         const credentialsStatus = documentObject.createElement("p");
         credentialsStatus.className = "sync-settings-hint";
+        credentialsStatus.dataset.syncRole = "credentials-status";
+        const credentialWarningHost = documentObject.createElement("div");
+        credentialWarningHost.className = "sync-settings-banner-host";
+        credentialWarningHost.dataset.syncRole = "credential-warning-host";
         passwordInput.addEventListener(
             "input",
             () => {
                 formDirty = true;
                 if (passwordInput.value.length > 0 && clearStoredCredentials) {
                     clearStoredCredentials = false;
+                    const targetLabel =
+                        loadedConfig?.credentialStorage?.backend === "os_keyring" &&
+                        loadedConfig?.credentialStorage?.fallbackActive !== true
+                            ? "in the OS keyring"
+                            : "in session memory";
                     credentialsStatus.textContent = loadedConfig?.hasCredentials
                         ? "A new secret will replace the stored credentials when you save settings."
-                        : "New credentials will be stored securely when you save settings.";
+                        : `New credentials will be stored ${targetLabel} when you save settings.`;
                 }
             },
             { signal }
@@ -623,6 +674,7 @@ export function createSyncSettingsViewController(options) {
                 usernameField.root,
                 passwordField.root,
                 credentialsStatus,
+                credentialWarningHost,
                 modeField.root,
                 intervalField.root,
                 allowInsecureToggle.root,
@@ -639,6 +691,7 @@ export function createSyncSettingsViewController(options) {
             allowInsecureToggle,
             basePathInput,
             clearCredsButton,
+            credentialWarningHost,
             credentialsStatus,
             enabledToggle,
             feedbackHost,

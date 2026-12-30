@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.15.0
+**Version:** 0.16.0
 **Status:** Active (Layer 2 Entity Specification on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config`
@@ -328,7 +328,7 @@ Controls the local-first `axum` HTTP/SSE and MCP server (desktop Windows/Linux e
   - `webdav_sync_mode` (`enum`: `manual` | `interval`, default `manual`, `local_only`): Selects manual trigger-only sync (`manual`) or periodic interval scheduling (`interval`).
   - `webdav_sync_interval_seconds` (`int`, `range 30 86400`, default `300`, `local_only`): Periodic synchronization interval in seconds when `webdav_sync_mode == interval`.
   - `webdav_allow_insecure_local_http` (`bool`, default `false`, `local_only`): Explicit opt-in allowing unencrypted `http://` exclusively for loopback or private LAN WebDAV servers in local testing or LAN environments; public remote `http://` endpoints remain unconditionally rejected.
-- **Strict Credential Separation (`STRAT-CONFIG-013`):** Passwords, Bearer tokens, API keys, and `Authorization` values MUST NEVER be stored in `config.nom` (any tier). Any key inside `sync` whose ASCII-lowercased name contains `password`, `passwd`, `secret`, `token`, `credential`, `authorization`, `api_key`, `apikey`, `bearer`, or `private_key` MUST be rejected at validation and write time (`ConfigInvalidKey`). Secret credentials are supplied exclusively at runtime via `SyncCredentialProvider` (OS keyring, environment variables, or protected in-memory host storage) and registered with `LogStore` for redaction.
+- **Strict Credential Separation (`STRAT-CONFIG-013`):** Passwords, Bearer tokens, API keys, and `Authorization` values MUST NEVER be stored in `config.nom` (any tier) or inside any vault directory. Any key inside `sync` whose ASCII-lowercased name contains `password`, `passwd`, `secret`, `token`, `credential`, `authorization`, `api_key`, `apikey`, `bearer`, or `private_key` MUST be rejected at validation and write time (`ConfigInvalidKey`). Secret credentials are stored exclusively outside the vault via `SyncCredentialProvider` (`OsKeyringCredentialProvider` backed by `HostSecretStore` on Windows Credential Manager, Linux Secret Service, and Android `AndroidKeyStore`, degrading explicitly to zero-disk RAM session storage plus process environment variables when unavailable or locked, or `DefaultSyncCredentialProvider` in standalone headless server mode) and registered with `LogStore` for redaction.
 
 #### 11. `vaults` (`device_only`)
 

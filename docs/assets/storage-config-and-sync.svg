@@ -85,8 +85,8 @@
   <text x="854" y="230" class="label-muted">  excluded_paths, restore, watch, bookmarks</text>
   <text x="854" y="250" class="mono-purple">• vaults/&lt;id&gt;/workspace_state + thumbnails/</text>
   <text x="854" y="266" class="label-muted">  Disposable BSP state &amp; LRU thumb cache</text>
-  <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keychain</text>
-  <text x="854" y="302" class="label-muted">  Credentials stay in keychain; 0 secrets in .nom</text>
+  <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keyring</text>
+  <text x="854" y="302" class="label-muted">  Win/Linux/Android keyring + zero-disk RAM fallback</text>
 
   <!-- ================= BAND 2: 6-LEVEL CONFIG PRECEDENCE ================= -->
   <rect x="28" y="346" width="1144" height="114" rx="8" class="panel" />

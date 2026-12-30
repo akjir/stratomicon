@@ -9,6 +9,7 @@ mod bootstrap;
 mod cli;
 mod commands;
 mod core_plugins;
+mod credentials;
 #[cfg(not(target_os = "android"))]
 mod dev_plugin_watcher;
 mod dto;
@@ -109,6 +110,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
     #[cfg(target_os = "android")]
     let builder = builder
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(credentials::android::init_android_credential_plugin())
         .plugin(thumbnails_android::init_android_thumbnail_plugin());
     #[cfg(not(target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_opener::init());
@@ -119,6 +121,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
         .manage(app_state)
         .on_window_event(handle_window_event)
         .setup(move |app| {
+            bootstrap::initialize_credentials(app.handle());
             bootstrap::initialize_core_event_bridge(app.handle());
             bootstrap::initialize_system_fs_job_progress_bridge(app.handle());
             bootstrap::initialize_config(app.handle());

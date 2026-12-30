@@ -849,6 +849,7 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
     let status_dto = SyncStatusDto::from(SyncStatusSnapshot {
         baseline_entry_count: 12,
         configured: true,
+        credential_storage: stratomicon_core::CredentialStorageStatus::os_keyring(),
         enabled: true,
         has_credentials: true,
         last_error: None,
@@ -865,6 +866,12 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
         json!({
             "baselineEntryCount": 12,
             "configured": true,
+            "credentialStorage": {
+                "backend": "os_keyring",
+                "fallbackActive": false,
+                "fallbackReason": null,
+                "persistent": true
+            },
             "enabled": true,
             "hasCredentials": true,
             "lastError": null,
@@ -874,6 +881,19 @@ fn sync_conflict_report_status_summary_and_event_dtos_serialize_camel_case_contr
             "syncIntervalSeconds": 300,
             "syncMode": "manual",
             "unresolvedConflictCount": 1
+        })
+    );
+
+    let fallback_dto = stratomicon_protocol::CredentialStorageStatusDto::from(
+        stratomicon_core::CredentialStorageStatus::session_fallback("Keyring locked"),
+    );
+    assert_eq!(
+        serde_json::to_value(&fallback_dto).expect("serialize fallback credential storage"),
+        json!({
+            "backend": "session_memory",
+            "fallbackActive": true,
+            "fallbackReason": "Keyring locked",
+            "persistent": false
         })
     );
 

@@ -803,10 +803,22 @@ interface ResolveSyncConflictResult {
 /** Configured WebDAV synchronization trigger mode. */
 type WebDavSyncMode = "interval" | "manual";
 
+/** Non-secret discriminator for the active credential storage backend. */
+type CredentialStorageBackend = "environment" | "os_keyring" | "session_memory";
+
+/** Non-secret status metadata describing where WebDAV credentials are stored and whether fallback is active. */
+interface CredentialStorageStatus {
+    backend: CredentialStorageBackend;
+    fallbackActive: boolean;
+    fallbackReason: string | null;
+    persistent: boolean;
+}
+
 /** Aggregate vault synchronization and WebDAV runtime status DTO returned by `getSyncStatus`. */
 interface SyncStatus {
     baselineEntryCount: number;
     configured: boolean;
+    credentialStorage?: CredentialStorageStatus;
     enabled: boolean;
     hasCredentials: boolean;
     lastError: string | null;
@@ -837,6 +849,7 @@ interface WebDavSyncConfig {
     allowInsecureLocalHttp: boolean;
     basePath: string;
     configured: boolean;
+    credentialStorage?: CredentialStorageStatus;
     enabled: boolean;
     hasCredentials: boolean;
     syncIntervalSeconds: number;

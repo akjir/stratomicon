@@ -148,8 +148,17 @@ impl CoreApi {
         }
 
         let snapshot = self.get_webdav_sync_config()?;
+        self.log_credential_fallback_if_active(&snapshot.credential_storage, "configure");
         self.record_sync_log_lazy(LogLevel::Info, "sync.webdav.configured", None, |fields| {
             fields.insert("configured".to_owned(), snapshot.configured.to_string());
+            fields.insert(
+                "credential_backend".to_owned(),
+                snapshot.credential_storage.backend.as_str().to_owned(),
+            );
+            fields.insert(
+                "credential_fallback".to_owned(),
+                snapshot.credential_storage.fallback_active.to_string(),
+            );
             fields.insert("enabled".to_owned(), snapshot.enabled.to_string());
             fields.insert(
                 "has_credentials".to_owned(),
@@ -175,14 +184,17 @@ impl CoreApi {
     pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigSnapshot, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
         let config = self.config.webdav_sync_config();
+        let configured = !config.endpoint_url.trim().is_empty();
         let has_credentials = self
             .sync_credentials
-            .has_credentials(&vault_key)
+            .has_credentials_with_probe(&vault_key, configured)
             .unwrap_or(false);
+        let credential_storage = self.sync_credentials.storage_status(&vault_key);
         Ok(WebDavSyncConfigSnapshot {
             allow_insecure_local_http: config.allow_insecure_local_http,
             base_path: config.base_path,
-            configured: !config.endpoint_url.trim().is_empty(),
+            configured,
+            credential_storage,
             enabled: config.enabled,
             has_credentials,
             sync_interval_seconds: config.sync_interval_seconds,
@@ -252,11 +264,16 @@ impl CoreApi {
             );
         let auth = match explicit_auth {
             Some(candidate) => candidate,
-            None if can_reuse_saved_credentials => self
-                .sync_credentials
-                .resolve(&vault_key, effective_username.as_deref())
-                .map_err(SyncError::into_core_error)?
-                .unwrap_or(WebDavAuth::None),
+            None if can_reuse_saved_credentials => {
+                let resolved = self
+                    .sync_credentials
+                    .resolve(&vault_key, effective_username.as_deref())
+                    .map_err(SyncError::into_core_error)?
+                    .unwrap_or(WebDavAuth::None);
+                let storage = self.sync_credentials.storage_status(&vault_key);
+                self.log_credential_fallback_if_active(&storage, "connection_test");
+                resolved
+            }
             None => WebDavAuth::None,
         };
         self.register_sync_redaction_tokens(&auth.redaction_tokens());
@@ -369,6 +386,8 @@ impl CoreApi {
             .resolve(&vault_key, config.username.as_deref())
             .map_err(SyncError::into_core_error)?
             .unwrap_or(WebDavAuth::None);
+        let storage = self.sync_credentials.storage_status(&vault_key);
+        self.log_credential_fallback_if_active(&storage, "sync_run");
         self.register_sync_redaction_tokens(&auth.redaction_tokens());
         WebDavRemote::new(config, auth).map_err(|error| SyncError::Remote(error).into_core_error())
     }
@@ -467,11 +486,13 @@ impl CoreApi {
     ) -> Result<SyncStatusSnapshot, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
         let config = self.config.webdav_sync_config();
+        let configured = !config.endpoint_url.trim().is_empty();
         let has_credentials = self
             .sync_credentials
-            .has_credentials(&vault_key)
+            .has_credentials_with_probe(&vault_key, configured)
             .unwrap_or(false);
-        status.configured = !config.endpoint_url.trim().is_empty();
+        status.configured = configured;
+        status.credential_storage = self.sync_credentials.storage_status(&vault_key);
         status.enabled = config.enabled;
         status.has_credentials = has_credentials;
         status.last_error.clone_from(&self.sync_last_error);
@@ -479,6 +500,27 @@ impl CoreApi {
         status.sync_interval_seconds = config.sync_interval_seconds;
         status.sync_mode = config.sync_mode;
         Ok(status)
+    }
+
+    /// Emits a sanitized warning log entry when OS keyring storage degraded to RAM session fallback.
+    fn log_credential_fallback_if_active(
+        &mut self,
+        status: &crate::sync::credentials::CredentialStorageStatus,
+        operation: &str,
+    ) {
+        if !status.fallback_active {
+            return;
+        }
+        self.record_sync_log_lazy(
+            LogLevel::Warn,
+            "sync.credentials.keyring_fallback",
+            status.fallback_reason.as_deref(),
+            |fields| {
+                fields.insert("backend".to_owned(), status.backend.as_str().to_owned());
+                fields.insert("operation".to_owned(), operation.to_owned());
+                fields.insert("persistent".to_owned(), status.persistent.to_string());
+            },
+        );
     }
 
     /// Finalizes a failed sync run, persists the sanitized last error, logs it, and emits

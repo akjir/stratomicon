@@ -9,6 +9,8 @@
 import { TransportError, requireArray, requireRecord } from "./errors.js";
 import { normalizeIndexStatus } from "./norm_nom.js";
 
+const VALID_CREDENTIAL_STORAGE_BACKENDS = new Set(["environment", "os_keyring", "session_memory"]);
+
 /**
  * Validates one persisted synchronization conflict report returned by `listSyncConflicts` or `getSyncConflict`.
  * @param {unknown} payload Raw deserialized conflict report.
@@ -231,6 +233,7 @@ export function normalizeSyncStatus(payload, transportKind) {
     return {
         baselineEntryCount: /** @type {number} */ (record.baselineEntryCount),
         configured: record.configured,
+        credentialStorage: normalizeCredentialStorageStatus(record.credentialStorage),
         enabled: record.enabled,
         hasCredentials: record.hasCredentials,
         lastError: normalizeOptionalString(record.lastError),
@@ -294,6 +297,7 @@ export function normalizeWebdavSyncConfig(payload, transportKind) {
         allowInsecureLocalHttp: record.allowInsecureLocalHttp,
         basePath: record.basePath,
         configured: record.configured,
+        credentialStorage: normalizeCredentialStorageStatus(record.credentialStorage),
         enabled: record.enabled,
         hasCredentials: record.hasCredentials,
         syncIntervalSeconds: /** @type {number} */ (record.syncIntervalSeconds),
@@ -337,6 +341,38 @@ export function normalizeWebdavConnectionTestResult(payload, transportKind) {
         latencyMs: /** @type {number} */ (record.latencyMs),
         message: record.message,
         ok: record.ok,
+    };
+}
+
+/**
+ * Validates optional non-secret credential storage backend metadata with safe defaults.
+ * @param {unknown} payload Candidate `credentialStorage` object.
+ * @returns {CredentialStorageStatus}
+ */
+export function normalizeCredentialStorageStatus(payload) {
+    if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+        return {
+            backend: "session_memory",
+            fallbackActive: false,
+            fallbackReason: null,
+            persistent: false,
+        };
+    }
+    const record = /** @type {Record<string, unknown>} */ (payload);
+    const backend =
+        typeof record.backend === "string" && VALID_CREDENTIAL_STORAGE_BACKENDS.has(record.backend)
+            ? /** @type {CredentialStorageBackend} */ (record.backend)
+            : "session_memory";
+    const fallbackActive = record.fallbackActive === true;
+    const persistent =
+        typeof record.persistent === "boolean"
+            ? record.persistent
+            : backend === "os_keyring" || backend === "environment";
+    return {
+        backend,
+        fallbackActive,
+        fallbackReason: normalizeOptionalString(record.fallbackReason),
+        persistent,
     };
 }
 

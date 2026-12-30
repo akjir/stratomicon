@@ -13,6 +13,7 @@ use stratomicon_library::{
 };
 
 use crate::logging::sanitize_log_text;
+use crate::sync::credential_status::CredentialStorageStatus;
 use crate::sync::remote::{validate_remote_path, RemoteError};
 
 /// Default TCP/TLS connect timeout for `WebDAV` requests (`10` seconds).
@@ -292,6 +293,8 @@ pub struct WebDavSyncConfigSnapshot {
     pub base_path: String,
     /// True when a non-empty `WebDAV` endpoint URL is configured.
     pub configured: bool,
+    /// Non-secret backend and fallback status for stored `WebDAV` credentials.
+    pub credential_storage: CredentialStorageStatus,
     /// True when `WebDAV` synchronization is enabled for the active vault.
     pub enabled: bool,
     /// True when credentials are available in the active credential provider or environment.
@@ -313,6 +316,7 @@ impl Debug for WebDavSyncConfigSnapshot {
             .field("allow_insecure_local_http", &self.allow_insecure_local_http)
             .field("base_path", &self.base_path)
             .field("configured", &self.configured)
+            .field("credential_storage", &self.credential_storage)
             .field("enabled", &self.enabled)
             .field("has_credentials", &self.has_credentials)
             .field("sync_interval_seconds", &self.sync_interval_seconds)
@@ -1360,6 +1364,7 @@ mod tests {
             allow_insecure_local_http: false,
             base_path: String::new(),
             configured: true,
+            credential_storage: CredentialStorageStatus::default(),
             enabled: true,
             has_credentials: false,
             sync_interval_seconds: DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,

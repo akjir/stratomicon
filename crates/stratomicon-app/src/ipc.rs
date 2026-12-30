@@ -991,6 +991,7 @@ impl AppState {
         }
         #[cfg(not(target_os = "android"))]
         self.vault_watcher.shutdown();
+        self.bridge.wipe_credential_cache();
         self.bridge.shutdown_thumbnail_workers();
     }
 

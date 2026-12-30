@@ -1048,6 +1048,12 @@ test("transport parity: Tauri IPC and HTTP adapters normalize WebDAV sync comman
     const sampleStatus = {
         baselineEntryCount: 14,
         configured: true,
+        credentialStorage: {
+            backend: "os_keyring",
+            fallbackActive: false,
+            fallbackReason: null,
+            persistent: true,
+        },
         enabled: true,
         hasCredentials: true,
         lastError: null,
@@ -1062,6 +1068,12 @@ test("transport parity: Tauri IPC and HTTP adapters normalize WebDAV sync comman
         allowInsecureLocalHttp: false,
         basePath: "vault-main",
         configured: true,
+        credentialStorage: {
+            backend: "os_keyring",
+            fallbackActive: false,
+            fallbackReason: null,
+            persistent: true,
+        },
         enabled: true,
         hasCredentials: true,
         syncIntervalSeconds: 300,

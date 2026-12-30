@@ -842,7 +842,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-sync")
         .expect("bundled core app-sync plugin must be discovered");
     assert!(app_sync.required);
-    assert_eq!(app_sync.version, "0.4.0");
+    assert_eq!(app_sync.version, "0.5.0");
     assert_eq!(app_sync.config_modules, vec!["sync".to_owned()]);
     assert!(app_sync.permissions.contains(&PluginPermission::SyncManage));
     assert!(app_sync

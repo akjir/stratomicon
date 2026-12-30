@@ -12,12 +12,12 @@ use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    ConfigureWebDavSyncRequest, ConflictKind, DeletionResolution, ResolveSyncConflictRequest,
-    SyncBlockMergeChoice, SyncConflictBlockDiff, SyncConflictBlockStatus, SyncConflictDetail,
-    SyncConflictReport, SyncConflictResolutionResult, SyncConflictResolutionStrategy,
-    SyncConflictSideSnapshot, SyncCycleSummary, SyncStatusSnapshot, TestWebDavConnectionRequest,
-    WebDavConnectionTestResult, WebDavSyncConfigSnapshot, WebDavSyncMode,
-    DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
+    ConfigureWebDavSyncRequest, ConflictKind, CredentialStorageBackend, CredentialStorageStatus,
+    DeletionResolution, ResolveSyncConflictRequest, SyncBlockMergeChoice, SyncConflictBlockDiff,
+    SyncConflictBlockStatus, SyncConflictDetail, SyncConflictReport, SyncConflictResolutionResult,
+    SyncConflictResolutionStrategy, SyncConflictSideSnapshot, SyncCycleSummary, SyncStatusSnapshot,
+    TestWebDavConnectionRequest, WebDavConnectionTestResult, WebDavSyncConfigSnapshot,
+    WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
 };
 
 /// Wire classification of an unresolved synchronization conflict (`snake_case`).
@@ -255,6 +255,64 @@ impl From<WebDavSyncModeDto> for WebDavSyncMode {
     }
 }
 
+/// Wire discriminator describing which backend stores or supplies `WebDAV` credentials.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStorageBackendDto {
+    /// Credentials are supplied by process environment variables (`STRATOMICON_WEBDAV_*`).
+    Environment,
+    /// Credentials are persisted in the native OS keyring outside the vault.
+    OsKeyring,
+    /// Credentials are kept strictly in RAM for the current session only.
+    #[default]
+    SessionMemory,
+}
+
+impl From<CredentialStorageBackend> for CredentialStorageBackendDto {
+    fn from(backend: CredentialStorageBackend) -> Self {
+        match backend {
+            CredentialStorageBackend::Environment => Self::Environment,
+            CredentialStorageBackend::OsKeyring => Self::OsKeyring,
+            CredentialStorageBackend::SessionMemory => Self::SessionMemory,
+        }
+    }
+}
+
+impl From<CredentialStorageBackendDto> for CredentialStorageBackend {
+    fn from(backend: CredentialStorageBackendDto) -> Self {
+        match backend {
+            CredentialStorageBackendDto::Environment => Self::Environment,
+            CredentialStorageBackendDto::OsKeyring => Self::OsKeyring,
+            CredentialStorageBackendDto::SessionMemory => Self::SessionMemory,
+        }
+    }
+}
+
+/// Non-secret wire DTO describing the active credential storage backend and fallback status.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialStorageStatusDto {
+    /// Active backend holding credentials (`os_keyring`, `environment`, or `session_memory`).
+    pub backend: CredentialStorageBackendDto,
+    /// True when the OS keyring failed or is locked and degraded to zero-disk RAM fallback.
+    pub fallback_active: bool,
+    /// Optional sanitized Sentence-case explanation when `fallback_active` is `true`.
+    pub fallback_reason: Option<String>,
+    /// True when stored credentials persist across restarts (`os_keyring` or `environment`).
+    pub persistent: bool,
+}
+
+impl From<CredentialStorageStatus> for CredentialStorageStatusDto {
+    fn from(status: CredentialStorageStatus) -> Self {
+        Self {
+            backend: CredentialStorageBackendDto::from(status.backend),
+            fallback_active: status.fallback_active,
+            fallback_reason: status.fallback_reason,
+            persistent: status.persistent,
+        }
+    }
+}
+
 /// Serializable camelCase snapshot of a vault's local synchronization and `WebDAV` runtime state.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +321,9 @@ pub struct SyncStatusDto {
     pub baseline_entry_count: usize,
     /// True when a non-empty `WebDAV` endpoint URL is configured for the active vault.
     pub configured: bool,
+    /// Non-secret credential storage backend and emergency fallback status.
+    #[serde(default)]
+    pub credential_storage: CredentialStorageStatusDto,
     /// True when `WebDAV` synchronization is enabled for the active vault.
     pub enabled: bool,
     /// True when credentials are available in the runtime credential provider or environment.
@@ -288,6 +349,7 @@ impl From<SyncStatusSnapshot> for SyncStatusDto {
         Self {
             baseline_entry_count: status.baseline_entry_count,
             configured: status.configured,
+            credential_storage: CredentialStorageStatusDto::from(status.credential_storage),
             enabled: status.enabled,
             has_credentials: status.has_credentials,
             last_error: status.last_error,
@@ -311,6 +373,9 @@ pub struct WebDavSyncConfigDto {
     pub base_path: String,
     /// True when a non-empty `WebDAV` endpoint URL is configured.
     pub configured: bool,
+    /// Non-secret credential storage backend and emergency fallback status.
+    #[serde(default)]
+    pub credential_storage: CredentialStorageStatusDto,
     /// True when `WebDAV` synchronization is enabled for the active vault.
     pub enabled: bool,
     /// True when credentials are available in the active credential provider or environment.
@@ -331,6 +396,7 @@ impl From<WebDavSyncConfigSnapshot> for WebDavSyncConfigDto {
             allow_insecure_local_http: snapshot.allow_insecure_local_http,
             base_path: snapshot.base_path,
             configured: snapshot.configured,
+            credential_storage: CredentialStorageStatusDto::from(snapshot.credential_storage),
             enabled: snapshot.enabled,
             has_credentials: snapshot.has_credentials,
             sync_interval_seconds: snapshot.sync_interval_seconds,
