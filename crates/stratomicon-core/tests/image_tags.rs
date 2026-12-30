@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! End-to-end integration tests for vault image hierarchical XMP tags across `CoreApi`,
+//! disposable `SQLite` v8 indexing/rebuilds, sidecar vs embedded storage modes, companion `.xmp`
+//! lifecycle pairing, `core.excluded_paths`, external watcher reconciliation, and multi-device
+//! three-way `.xmp` synchronization.
+
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use stratomicon_core::{
+        CoreApi, CoreError, CoreEvent, EventReplay, ExternalVaultChangeBatch, FileTagSource,
+        MutationSource, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue,
+        SettingsWriteOptions, SimulatedRemote, SyncEngine, SystemClock, VaultFileTagFilter,
+        MAX_BATCH_FILE_TAG_PATHS,
+    };
+    use stratomicon_library::{
+        crc32_ieee, extract_embedded_xmp, extract_tags_from_xmp_bytes, render_canonical_xmp_packet,
+        splice_embedded_xmp, ExtractedImageXmp,
+    };
+
+    use crate::common::unique_temp_vault;
+
+    fn minimal_jpeg_bytes() -> Vec<u8> {
+        let mut bytes = vec![0xFF, 0xD8];
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x07, b'J', b'F', b'I', b'F', 0x00]);
+        bytes.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x03, 0x00, 0x04, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0xAB, 0xCD, 0xFF, 0xD9]);
+        bytes
+    }
+
+    fn minimal_png_bytes() -> Vec<u8> {
+        fn chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
+            out.extend_from_slice(&kind);
+            out.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(&kind);
+            crc_in.extend_from_slice(data);
+            out.extend_from_slice(&crc32_ieee(&crc_in).to_be_bytes());
+            out
+        }
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        out.extend_from_slice(&chunk(*b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]));
+        out.extend_from_slice(&chunk(*b"IDAT", &[0x08, 0x1D, 0x01, 0x00]));
+        out.extend_from_slice(&chunk(*b"IEND", &[]));
+        out
+    }
+
+    fn open_test_core(label: &str) -> (PathBuf, CoreApi) {
+        let vault_dir = unique_temp_vault(label);
+        fs::create_dir_all(&vault_dir).expect("create temp vault");
+        let mut core = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("open vault");
+        (vault_dir, core)
+    }
+
+    #[test]
+    fn sidecar_mode_persists_xmp_rebuilds_sqlite_and_cleans_empty_sidecars() {
+        let (vault_dir, mut core) = open_test_core("img-sidecar-rebuild");
+
+        let jpeg = minimal_jpeg_bytes();
+        let _ = core
+            .create_binary_vault_file_bytes("assets/vacation.jpg", &jpeg)
+            .expect("create image");
+
+        let seq_before = core.current_event_seq();
+        let updated = core
+            .set_vault_file_tags(
+                "assets/vacation.jpg",
+                &[
+                    "#Travel/Europe/Italy".to_owned(),
+                    "People/Family".to_owned(),
+                    "travel/europe/italy".to_owned(),
+                ],
+            )
+            .expect("set image tags");
+        assert_eq!(updated.source, FileTagSource::Sidecar);
+        assert_eq!(
+            updated.sidecar_path.as_deref(),
+            Some("assets/vacation.jpg.xmp")
+        );
+        assert_eq!(
+            updated.tags,
+            vec!["People/Family".to_owned(), "Travel/Europe/Italy".to_owned(),]
+        );
+        // Original image bytes remain completely untouched in sidecar mode.
+        assert_eq!(
+            fs::read(vault_dir.join("assets/vacation.jpg")).expect("read jpg"),
+            jpeg
+        );
+        // Sidecar file exists and parses cleanly as XMP with digiKam:TagsList + lr:hierarchicalSubject.
+        let sidecar_bytes =
+            fs::read(vault_dir.join("assets/vacation.jpg.xmp")).expect("read xmp sidecar");
+        let sidecar_text = std::str::from_utf8(&sidecar_bytes).expect("utf8 xmp");
+        assert!(sidecar_text.contains("<digiKam:TagsList>"));
+        assert!(sidecar_text.contains("Travel/Europe/Italy"));
+        assert!(sidecar_text.contains("Travel|Europe|Italy"));
+
+        // Emitted VaultFileTagsUpdated event.
+        let EventReplay::Events(replayed) = core.events_since(seq_before) else {
+            assert_eq!(1, 0, "expected event replay");
+            return;
+        };
+        assert!(replayed.iter().any(|env| matches!(
+            &env.event,
+            CoreEvent::VaultFileTagsUpdated { relative_path, tags, .. }
+                if relative_path == "assets/vacation.jpg" && tags.len() == 2
+        )));
+
+        // Vault file listing flags paired .xmp as is_sidecar = true.
+        let files = core.list_vault_files().expect("list vault files");
+        let sidecar_entry = files
+            .iter()
+            .find(|f| f.relative_path == "assets/vacation.jpg.xmp")
+            .expect("sidecar entry");
+        assert!(sidecar_entry.is_sidecar);
+
+        // Rolled-up ancestor tag counts include Travel, Travel/Europe, Travel/Europe/Italy.
+        let listing = core
+            .list_vault_file_tags(&VaultFileTagFilter {
+                folder_prefix: Some("assets".to_owned()),
+                include_untagged: false,
+                tag_prefix: Some("travel/europe".to_owned()),
+            })
+            .expect("list tags");
+        assert_eq!(listing.files.len(), 1);
+        assert!(listing
+            .tag_counts
+            .iter()
+            .any(|c| c.key == "travel" && c.count == 1));
+        assert!(listing
+            .tag_counts
+            .iter()
+            .any(|c| c.key == "travel/europe" && c.count == 1));
+
+        // Delete disposable SQLite index, reopen vault, and verify 100% rebuild parity from disk.
+        let _ = core.close_vault();
+        let index_db = vault_dir.join(".stratomicon").join("index.sqlite3");
+        if index_db.exists() {
+            fs::remove_file(&index_db).expect("delete index.sqlite3");
+        }
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("reopen vault");
+        let after_rebuild = core
+            .get_vault_file_tags("assets/vacation.jpg")
+            .expect("get after rebuild");
+        assert_eq!(after_rebuild.tags, updated.tags);
+        assert_eq!(after_rebuild.source, FileTagSource::Sidecar);
+
+        // Clearing all tags removes the empty tag-only sidecar file cleanly.
+        let cleared = core
+            .set_vault_file_tags("assets/vacation.jpg", &[])
+            .expect("clear tags");
+        assert_eq!(cleared.source, FileTagSource::None);
+        assert_eq!(cleared.tags, Vec::<String>::new());
+        assert!(!vault_dir.join("assets/vacation.jpg.xmp").exists());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn embedded_mode_splices_jpeg_and_png_losslessly_and_falls_back_to_sidecar_for_bmp() {
+        let (vault_dir, mut core) = open_test_core("img-embedded-mode");
+        let core_scope = SettingsScope::global("core").expect("core scope");
+        let _ = core
+            .settings_set(
+                &core_scope,
+                "image_tag_storage",
+                SettingsValue::String("embedded".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set core.image_tag_storage=embedded");
+
+        let _ = core
+            .create_binary_vault_file_bytes("photos/peak.jpg", &minimal_jpeg_bytes())
+            .expect("create jpg");
+        let _ = core
+            .create_binary_vault_file_bytes("photos/ui.png", &minimal_png_bytes())
+            .expect("create png");
+        let _ = core
+            .create_binary_vault_file_bytes("photos/legacy.bmp", b"BM\x00\x00\x00\x00")
+            .expect("create bmp");
+
+        let jpg_detail = core
+            .set_vault_file_tags("photos/peak.jpg", &["Nature/Mountains/Alps".to_owned()])
+            .expect("embed jpg tags");
+        assert_eq!(jpg_detail.source, FileTagSource::Embedded);
+        assert!(jpg_detail.sidecar_path.is_none());
+        assert!(!vault_dir.join("photos/peak.jpg.xmp").exists());
+
+        let jpg_disk = fs::read(vault_dir.join("photos/peak.jpg")).expect("read jpg");
+        let xml = match extract_embedded_xmp(&jpg_disk).expect("extract embedded jpg") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&xml).expect("parse").tags,
+            vec!["Nature/Mountains/Alps".to_owned()]
+        );
+
+        let png_detail = core
+            .set_vault_file_tags("photos/ui.png", &["Design/Mockup".to_owned()])
+            .expect("embed png tags");
+        assert_eq!(png_detail.source, FileTagSource::Embedded);
+
+        // BMP does not support embedded XMP -> falls back cleanly to .xmp sidecar.
+        let bmp_detail = core
+            .set_vault_file_tags("photos/legacy.bmp", &["Archive/Old".to_owned()])
+            .expect("fallback bmp tags");
+        assert_eq!(bmp_detail.source, FileTagSource::Sidecar);
+        assert_eq!(
+            bmp_detail.sidecar_path.as_deref(),
+            Some("photos/legacy.bmp.xmp")
+        );
+        assert!(vault_dir.join("photos/legacy.bmp.xmp").exists());
+
+        // Switching back to Sidecar mode and clearing tags on an embedded JPEG creates an empty-tag
+        // override sidecar so the untouched embedded tag does not resurrect.
+        let _ = core
+            .settings_set(
+                &core_scope,
+                "image_tag_storage",
+                SettingsValue::String("sidecar".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("switch back to sidecar");
+        let cleared = core
+            .set_vault_file_tags("photos/peak.jpg", &[])
+            .expect("clear tags in sidecar mode");
+        assert_eq!(cleared.tags, Vec::<String>::new());
+        assert_eq!(cleared.source, FileTagSource::Sidecar);
+        assert!(vault_dir.join("photos/peak.jpg.xmp").exists());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn companion_sidecar_follows_move_copy_delete_folder_ops_and_external_reconcile() {
+        let (vault_dir, mut core) = open_test_core("img-companion-lifecycle");
+
+        // Import a pre-tagged embedded JPEG: tags are indexed immediately on create_binary_vault_file.
+        let packet = render_canonical_xmp_packet(&["Imported/Camera".to_owned()])
+            .expect("render")
+            .expect("packet");
+        let tagged_jpeg =
+            splice_embedded_xmp(&minimal_jpeg_bytes(), Some(&packet)).expect("splice");
+        let _ = core
+            .create_binary_vault_file_bytes("inbox/shot.jpg", &tagged_jpeg)
+            .expect("import tagged jpeg");
+        let imported = core
+            .get_vault_file_tags("inbox/shot.jpg")
+            .expect("get imported");
+        assert_eq!(imported.source, FileTagSource::Embedded);
+        assert_eq!(imported.tags, vec!["Imported/Camera".to_owned()]);
+
+        // Write sidecar tags, then move, copy, folder-rename, and delete.
+        let _ = core
+            .set_vault_file_tags("inbox/shot.jpg", &["Trips/2026/Japan".to_owned()])
+            .expect("set sidecar");
+        assert!(vault_dir.join("inbox/shot.jpg.xmp").exists());
+
+        let _ = core
+            .move_vault_file("inbox/shot.jpg", "gallery/kyoto.jpg", None)
+            .expect("move image");
+        assert!(!vault_dir.join("inbox/shot.jpg.xmp").exists());
+        assert!(vault_dir.join("gallery/kyoto.jpg.xmp").exists());
+        assert_eq!(
+            core.get_vault_file_tags("gallery/kyoto.jpg")
+                .expect("get moved")
+                .tags,
+            vec!["Trips/2026/Japan".to_owned()]
+        );
+
+        let _ = core
+            .copy_vault_file("gallery/kyoto.jpg", "gallery/kyoto-copy.jpg")
+            .expect("copy image");
+        assert!(vault_dir.join("gallery/kyoto-copy.jpg.xmp").exists());
+        assert_eq!(
+            core.get_vault_file_tags("gallery/kyoto-copy.jpg")
+                .expect("get copy")
+                .tags,
+            vec!["Trips/2026/Japan".to_owned()]
+        );
+
+        // Folder rename updates indexed image tag paths cleanly.
+        let _ = core
+            .rename_folder("gallery", "albums")
+            .expect("rename folder");
+        assert_eq!(
+            core.get_vault_file_tags("albums/kyoto.jpg")
+                .expect("get after folder rename")
+                .tags,
+            vec!["Trips/2026/Japan".to_owned()]
+        );
+
+        // External modification to .xmp sidecar reconciles SQLite and emits VaultFileTagsUpdated.
+        let external_xmp = render_canonical_xmp_packet(&["External/Immich/Sync".to_owned()])
+            .expect("render")
+            .expect("packet");
+        fs::write(vault_dir.join("albums/kyoto.jpg.xmp"), &external_xmp)
+            .expect("write external xmp");
+        let seq = core.current_event_seq();
+        let _ = core
+            .reconcile_external_changes(
+                &ExternalVaultChangeBatch {
+                    file_paths: vec!["albums/kyoto.jpg.xmp".to_owned()],
+                    ..ExternalVaultChangeBatch::default()
+                },
+                MutationSource::FileWatcher,
+            )
+            .expect("reconcile external xmp");
+        assert_eq!(
+            core.get_vault_file_tags("albums/kyoto.jpg")
+                .expect("get after external")
+                .tags,
+            vec!["External/Immich/Sync".to_owned()]
+        );
+        let EventReplay::Events(events) = core.events_since(seq) else {
+            assert_eq!(1, 0, "expected events");
+            return;
+        };
+        assert!(events.iter().any(|env| matches!(
+        &env.event,
+        CoreEvent::VaultFileTagsUpdated { relative_path, tags, .. }
+            if relative_path == "albums/kyoto.jpg" && tags == &vec!["External/Immich/Sync".to_owned()]
+    )));
+
+        // Deleting image deletes its companion sidecar too.
+        let _ = core
+            .delete_vault_file("albums/kyoto.jpg", None)
+            .expect("delete image");
+        assert!(!vault_dir.join("albums/kyoto.jpg.xmp").exists());
+
+        let _ = fs::remove_dir_all(&vault_dir);
+    }
+
+    #[test]
+    fn enforces_excluded_paths_non_oracle_batch_bounds_and_sync_three_way_xmp_merge() {
+        let (vault_dir, mut core) = open_test_core("img-exclusions-batch");
+        let _ = core
+            .create_binary_vault_file_bytes("private/secret.jpg", &minimal_jpeg_bytes())
+            .expect("create private image");
+        let _ = core
+            .create_binary_vault_file_bytes("public/one.jpg", &minimal_jpeg_bytes())
+            .expect("create public one");
+        let _ = core
+            .create_binary_vault_file_bytes("public/two.jpg", &minimal_jpeg_bytes())
+            .expect("create public two");
+
+        let core_scope = SettingsScope::global("core").expect("core scope");
+        let _ = core
+            .settings_set(
+                &core_scope,
+                "excluded_paths",
+                SettingsValue::StringList(vec!["private/**".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set excluded_paths");
+
+        assert!(matches!(
+            core.get_vault_file_tags("private/secret.jpg"),
+            Err(CoreError::PathExcluded)
+        ));
+        assert!(matches!(
+            core.set_vault_file_tags("private/secret.jpg", &["Leak".to_owned()]),
+            Err(CoreError::PathExcluded)
+        ));
+
+        // Batch update handles partial failure cleanly and enforces MAX_BATCH_FILE_TAG_PATHS.
+        let batch = core
+            .batch_update_vault_file_tags(
+                &[
+                    "public/one.jpg".to_owned(),
+                    "public/two.jpg".to_owned(),
+                    "private/secret.jpg".to_owned(),
+                ],
+                &["Work/Deck".to_owned()],
+                &[],
+            )
+            .expect("batch add");
+        assert_eq!(batch.updated.len(), 2);
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].relative_path, "private/secret.jpg");
+
+        let oversized: Vec<String> = (0..=MAX_BATCH_FILE_TAG_PATHS)
+            .map(|i| format!("public/img-{i}.jpg"))
+            .collect();
+        assert!(matches!(
+            core.batch_update_vault_file_tags(&oversized, &["A".to_owned()], &[]),
+            Err(CoreError::InvalidQuery { .. })
+        ));
+
+        // Verify SyncEngine uses XmpTagMergeHandler by default for .xmp concurrent tag edits.
+        let remote = SimulatedRemote::new(Arc::new(SystemClock));
+        let engine = SyncEngine::new();
+        let (vault_a, mut core_a) = open_test_core("img-sync-xmp-a");
+        let (vault_b, mut core_b) = open_test_core("img-sync-xmp-b");
+
+        let _ = core_a
+            .create_binary_vault_file_bytes("pic.jpg", &minimal_jpeg_bytes())
+            .expect("a create pic");
+        let _ = core_a
+            .set_vault_file_tags("pic.jpg", &["Shared/Base".to_owned()])
+            .expect("a tag base");
+
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a push");
+        let _ = engine.sync_once(&mut core_b, &remote).expect("b pull");
+
+        // Both devices concurrently edit tags offline without touching pic.jpg bytes!
+        let _ = core_a
+            .set_vault_file_tags(
+                "pic.jpg",
+                &["Shared/Base".to_owned(), "DeviceA/Tag".to_owned()],
+            )
+            .expect("a tag offline");
+        let _ = core_b
+            .set_vault_file_tags(
+                "pic.jpg",
+                &["Shared/Base".to_owned(), "DeviceB/Tag".to_owned()],
+            )
+            .expect("b tag offline");
+
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a sync 2");
+        let summary_b = engine.sync_once(&mut core_b, &remote).expect("b sync 2");
+        assert!(!summary_b.has_unresolved_conflicts());
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a sync 3");
+
+        let expected = vec![
+            "DeviceA/Tag".to_owned(),
+            "DeviceB/Tag".to_owned(),
+            "Shared/Base".to_owned(),
+        ];
+        assert_eq!(
+            core_a.get_vault_file_tags("pic.jpg").expect("a final").tags,
+            expected
+        );
+        assert_eq!(
+            core_b.get_vault_file_tags("pic.jpg").expect("b final").tags,
+            expected
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&vault_a);
+        let _ = fs::remove_dir_all(&vault_b);
+    }
+}

@@ -3,6 +3,7 @@
 
 //! Local vault filesystem storage, disposable `SQLite` index, and vault service.
 
+pub(crate) mod file_tags;
 pub(crate) mod files;
 pub(crate) mod index;
 pub(crate) mod vault;

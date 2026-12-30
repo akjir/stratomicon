@@ -28,6 +28,9 @@ use crate::nom::{
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::{
+    inspect_vault_image_tags_on_disk, VaultFileTagDetail, VaultFileTagFilter, VaultFileTagsListing,
+};
 use crate::storage::files::{
     extract_file_name, FileStore, OpenedVaultFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
     DEFAULT_VAULT_FILES_PAGE_LIMIT, MAX_VAULT_FILES_PAGE_LIMIT,
@@ -154,6 +157,34 @@ impl CoreReadHandle {
     /// Returns [`CoreError`] when no vault is open or traversal fails.
     pub fn list_vault_files(&self) -> Result<Vec<VaultFileEntry>, CoreError> {
         self.begin_read().list_vault_files()
+    }
+
+    /// Reads hierarchical XMP tags for one vault image over a WAL read-only connection, falling
+    /// back directly to bounded disk XMP extraction when the index is `Degraded` or uncached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is unsafe/excluded/non-image/missing,
+    /// or disk/index I/O fails.
+    pub fn get_vault_file_tags(
+        &self,
+        relative_path: &str,
+    ) -> Result<VaultFileTagDetail, CoreError> {
+        self.begin_read().get_vault_file_tags(relative_path)
+    }
+
+    /// Lists indexed image tag summaries and rolled-up hierarchical counts over a WAL read-only
+    /// connection without contending on the single-writer mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the filter is invalid, the index is degraded,
+    /// or the `SQLite` query fails.
+    pub fn list_vault_file_tags(
+        &self,
+        filter: &VaultFileTagFilter,
+    ) -> Result<VaultFileTagsListing, CoreError> {
+        self.begin_read().list_vault_file_tags(filter)
     }
 
     /// Lists a paginated, optionally folder-scoped slice of non-hidden regular vault files.
@@ -571,6 +602,65 @@ impl CoreReadSession {
             offset: effective_offset,
             total_count,
         })
+    }
+
+    /// Reads hierarchical XMP tags for one vault image over a WAL read-only connection, falling
+    /// back directly to bounded disk XMP extraction when the index is `Degraded` or uncached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is unsafe/excluded/non-image/missing,
+    /// or disk/index I/O fails.
+    pub fn get_vault_file_tags(
+        &self,
+        relative_path: &str,
+    ) -> Result<VaultFileTagDetail, CoreError> {
+        let snapshot = self.active_vault_snapshot()?;
+        let validated = RelativeVaultPath::parse(relative_path)?;
+        snapshot
+            .files
+            .ensure_file_not_excluded(validated.as_str())?;
+        if !stratomicon_library::is_taggable_image_path(validated.as_str()) {
+            return Err(CoreError::InvalidRelativeVaultPath);
+        }
+        let image_abs = snapshot.files.resolve_contained_file(&validated)?;
+        let canonical_rel = snapshot
+            .files
+            .canonical_relative_path(&image_abs)
+            .unwrap_or_else(|| validated.as_str().to_owned());
+
+        match snapshot.read_pool.acquire() {
+            Ok((connection, wait)) => {
+                self.record_wait(wait);
+                if let Some(detail) = connection.index()?.get_vault_file_tags(&canonical_rel)? {
+                    return Ok(detail);
+                }
+            }
+            Err(CoreError::IndexDegraded) => {}
+            Err(error) => return Err(error),
+        }
+
+        inspect_vault_image_tags_on_disk(&snapshot.files, &canonical_rel)
+            .map(|prepared| prepared.to_detail())
+    }
+
+    /// Lists indexed image tag summaries and rolled-up hierarchical counts over a WAL read-only
+    /// connection without contending on the single-writer mutex.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the filter is invalid, the index is degraded,
+    /// or the `SQLite` query fails.
+    pub fn list_vault_file_tags(
+        &self,
+        filter: &VaultFileTagFilter,
+    ) -> Result<VaultFileTagsListing, CoreError> {
+        let snapshot = self.active_vault_snapshot()?;
+        let (connection, wait) = snapshot.read_pool.acquire()?;
+        self.record_wait(wait);
+        connection
+            .index()?
+            .list_vault_file_tags(filter, connection.health_status())
     }
 
     /// Loads any native `.nom` file (valid, invalid, or degraded) without acquiring the writer lock.

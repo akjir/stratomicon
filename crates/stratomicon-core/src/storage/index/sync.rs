@@ -16,6 +16,7 @@ use crate::error::CoreError;
 use crate::fs_util::FileStatSignature;
 
 use super::extract::parse_and_prepare_nom_file_for_index;
+use super::file_tags_index::{rebuild_vault_file_tags_in_tx, sync_vault_file_tags_in_tx};
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::query::collect_rows;
 use super::schema::{
@@ -60,6 +61,7 @@ pub(super) fn rebuild_staging_bulk_from_vault_directory(
             insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
+    rebuild_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
     {
         let mut meta_statement = transaction
             .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
@@ -118,6 +120,7 @@ pub(super) fn rebuild_connection_from_vault_directory(
             insert_rebuild_batch(&mut statements, &mut seen_ids, &mut seen_paths, &batch)?;
         }
     }
+    rebuild_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
     {
         let mut meta_statement = transaction
             .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
@@ -169,43 +172,48 @@ pub(super) fn sync_connection_from_vault_directory(
     let indexed_by_path = load_indexed_path_states(connection)?;
     let partition = partition_incremental_changes(&discovered, &indexed_by_path);
 
-    if partition.to_parse.is_empty()
-        && partition.stale_ids.is_empty()
-        && !exclusion_fingerprint_changed
-    {
-        return Ok(false);
-    }
+    let nom_changed = !partition.to_parse.is_empty()
+        || !partition.stale_ids.is_empty()
+        || exclusion_fingerprint_changed;
 
     let transaction = connection.transaction().map_err(wrap_sqlite_error)?;
-    // Pass 1: remove every deleted, excluded, or modified path's previous row before inserting replacements.
-    delete_entity_ids_in_tx(&transaction, &partition.stale_ids)?;
-    // Pass 2: parse changed/added files in bounded parallel chunks and insert non-colliding entities.
-    {
-        let mut statements = InsertStatements::prepare(&transaction)?;
-        let mut inserted_ids: HashSet<String> = HashSet::with_capacity(partition.to_parse.len());
-        let mut inserted_paths: HashSet<String> = HashSet::with_capacity(partition.to_parse.len());
-        for chunk in partition.to_parse.chunks(INDEX_BATCH_SIZE) {
-            let batch = parse_incremental_chunk_in_parallel(chunk, registry);
-            insert_incremental_batch(
-                &mut statements,
-                &partition.unchanged_ids,
-                &partition.unchanged_paths,
-                &mut inserted_ids,
-                &mut inserted_paths,
-                &batch,
-            )?;
+    if nom_changed {
+        // Pass 1: remove every deleted, excluded, or modified path's previous row before inserting replacements.
+        delete_entity_ids_in_tx(&transaction, &partition.stale_ids)?;
+        // Pass 2: parse changed/added files in bounded parallel chunks and insert non-colliding entities.
+        {
+            let mut statements = InsertStatements::prepare(&transaction)?;
+            let mut inserted_ids: HashSet<String> =
+                HashSet::with_capacity(partition.to_parse.len());
+            let mut inserted_paths: HashSet<String> =
+                HashSet::with_capacity(partition.to_parse.len());
+            for chunk in partition.to_parse.chunks(INDEX_BATCH_SIZE) {
+                let batch = parse_incremental_chunk_in_parallel(chunk, registry);
+                insert_incremental_batch(
+                    &mut statements,
+                    &partition.unchanged_ids,
+                    &partition.unchanged_paths,
+                    &mut inserted_ids,
+                    &mut inserted_paths,
+                    &batch,
+                )?;
+            }
+        }
+        if exclusion_fingerprint_changed || stored_exclusion_fingerprint.is_none() {
+            let mut meta_statement = transaction
+                .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
+                .map_err(wrap_sqlite_error)?;
+            meta_statement
+                .execute(params![
+                    EXCLUSION_FINGERPRINT_META_KEY,
+                    exclusions.fingerprint()
+                ])
+                .map_err(wrap_sqlite_error)?;
         }
     }
-    if exclusion_fingerprint_changed || stored_exclusion_fingerprint.is_none() {
-        let mut meta_statement = transaction
-            .prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES (?1, ?2)")
-            .map_err(wrap_sqlite_error)?;
-        meta_statement
-            .execute(params![
-                EXCLUSION_FINGERPRINT_META_KEY,
-                exclusions.fingerprint()
-            ])
-            .map_err(wrap_sqlite_error)?;
+    let image_tags_changed = sync_vault_file_tags_in_tx(&transaction, vault_root, exclusions)?;
+    if !nom_changed && !image_tags_changed {
+        return Ok(false);
     }
     transaction.commit().map_err(wrap_sqlite_error)?;
     let _ = connection.execute_batch("PRAGMA analysis_limit = 400; PRAGMA optimize;");

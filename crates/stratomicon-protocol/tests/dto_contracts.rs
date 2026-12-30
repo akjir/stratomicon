@@ -502,6 +502,12 @@ fn sample_runtime_and_vault_events(stats: IndexStats) -> Vec<CoreEvent> {
             new_relative_path: "docs/notes.txt".to_owned(),
             old_relative_path: "notes.txt".to_owned(),
         },
+        CoreEvent::VaultFileTagsUpdated {
+            relative_path: "assets/photo.jpg".to_owned(),
+            sidecar_path: Some("assets/photo.jpg.xmp".to_owned()),
+            source: stratomicon_core::FileTagSource::Sidecar,
+            tags: vec!["Travel/Italy".to_owned()],
+        },
         CoreEvent::VaultOpened {
             stats,
             vault_id: Some("4vAuLt0001".to_owned()),
@@ -528,8 +534,8 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
     events.extend(sample_runtime_and_vault_events(stats));
     assert_eq!(
         events.len(),
-        22,
-        "all 22 CoreEvent variants must be covered"
+        23,
+        "all 23 CoreEvent variants must be covered"
     );
 
     for (index, event) in events.into_iter().enumerate() {

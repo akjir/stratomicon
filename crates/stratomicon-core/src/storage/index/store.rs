@@ -22,8 +22,17 @@ use crate::index_health::IndexHealthStatus;
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::runtime::RelativeNomPath;
+use crate::storage::file_tags::{
+    PreparedVaultFileTags, VaultFileTagDetail, VaultFileTagFilter, VaultFileTagsListing,
+};
 
 use super::extract::prepare_entity_rows_with_validation;
+use super::file_tags_index::{
+    delete_vault_file_tags_on_connection, delete_vault_file_tags_under_folder_on_connection,
+    find_image_paths_referencing_sidecar, query_vault_file_tags_by_path,
+    query_vault_file_tags_listing, rename_vault_file_tags_folder_on_connection,
+    upsert_vault_file_tags_on_connection, validate_lookup_relative_path,
+};
 use super::fingerprint::compute_ruleset_fingerprint;
 use super::graph::{
     query_link_graph, GraphQueryCaches, LinkGraph, LinkGraphRequest, VaultGraphTotals,
@@ -227,6 +236,32 @@ impl ReadOnlyVaultIndex {
     ) -> Result<Vec<EntityPathMetadata>, CoreError> {
         self.inner
             .list_entity_path_metadata_in_folder(folder_prefix)
+    }
+
+    /// Queries indexed hierarchical image tags for one vault-relative image path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::IndexFailure`].
+    pub(crate) fn get_vault_file_tags(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<VaultFileTagDetail>, CoreError> {
+        self.inner.get_vault_file_tags(relative_path)
+    }
+
+    /// Lists indexed image tag summaries and rolled-up hierarchical counts matching `filter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeFolderPath`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
+    pub(crate) fn list_vault_file_tags(
+        &self,
+        filter: &VaultFileTagFilter,
+        index_status: IndexHealthStatus,
+    ) -> Result<VaultFileTagsListing, CoreError> {
+        self.inner.list_vault_file_tags(filter, index_status)
     }
 
     /// Executes an arbitrary read-only SQL check in unit tests to verify `PRAGMA query_only = ON`.
@@ -1275,6 +1310,91 @@ impl VaultIndex {
     #[cfg(test)]
     pub(super) const fn connection_for_test(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Deletes one vault image's metadata and cascading tag rows from `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` delete fails.
+    pub(crate) fn delete_vault_file_tags(&mut self, relative_path: &str) -> Result<(), CoreError> {
+        delete_vault_file_tags_on_connection(&mut self.connection, relative_path)
+    }
+
+    /// Deletes all indexed vault image metadata rows strictly beneath `folder_prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` delete fails.
+    pub(crate) fn delete_vault_file_tags_under_folder(
+        &mut self,
+        folder_prefix: &str,
+    ) -> Result<(), CoreError> {
+        delete_vault_file_tags_under_folder_on_connection(&mut self.connection, folder_prefix)
+    }
+
+    /// Resolves indexed image paths whose `sidecar_path` equals `sidecar_rel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` lookup fails.
+    pub(crate) fn find_image_paths_referencing_sidecar(
+        &self,
+        sidecar_rel: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        find_image_paths_referencing_sidecar(&self.connection, sidecar_rel)
+    }
+
+    /// Queries indexed hierarchical image tags for one vault-relative image path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeVaultPath`] or [`CoreError::IndexFailure`].
+    pub(crate) fn get_vault_file_tags(
+        &self,
+        relative_path: &str,
+    ) -> Result<Option<VaultFileTagDetail>, CoreError> {
+        let validated = validate_lookup_relative_path(relative_path)?;
+        query_vault_file_tags_by_path(&self.connection, &validated)
+    }
+
+    /// Lists indexed image tag summaries and rolled-up hierarchical counts matching `filter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidRelativeFolderPath`], [`CoreError::InvalidQuery`], or
+    /// [`CoreError::IndexFailure`].
+    pub(crate) fn list_vault_file_tags(
+        &self,
+        filter: &VaultFileTagFilter,
+        index_status: IndexHealthStatus,
+    ) -> Result<VaultFileTagsListing, CoreError> {
+        query_vault_file_tags_listing(&self.connection, filter, index_status)
+    }
+
+    /// Rewrites indexed image metadata paths beneath `old_folder` to `new_folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` update fails.
+    pub(crate) fn rename_vault_file_tags_folder(
+        &mut self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<(), CoreError> {
+        rename_vault_file_tags_folder_on_connection(&mut self.connection, old_folder, new_folder)
+    }
+
+    /// Upserts one image's metadata and hierarchical tags atomically into `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexFailure`] if the `SQLite` upsert fails.
+    pub(crate) fn upsert_vault_file_tags(
+        &mut self,
+        prepared: &PreparedVaultFileTags,
+    ) -> Result<(), CoreError> {
+        upsert_vault_file_tags_on_connection(&mut self.connection, prepared)
     }
 
     /// Computes fresh uncached [`IndexStats`] directly from `SQLite` in unit tests.

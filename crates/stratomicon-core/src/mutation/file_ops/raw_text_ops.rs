@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use stratomicon_library::{is_xmp_sidecar_path, resolve_paired_image_for_xmp};
 use stratomicon_plugin::{has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES};
 
 use crate::error::CoreError;
@@ -13,6 +14,7 @@ use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
 use crate::runtime::RelativeVaultPath;
+use crate::storage::file_tags::inspect_vault_image_tags_on_disk;
 use crate::storage::files::{extract_file_name, FileStore, RawTextFileDetail};
 
 use super::super::coordinator::MutationCoordinator;
@@ -92,7 +94,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 })
                 .with_resulting_revision(Some(revision)))
             },
-            |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
+            |files, index, _rulesets, detail| {
+                if !index.is_degraded() && is_xmp_sidecar_path(&detail.relative_path) {
+                    if let Some(paired) =
+                        resolve_paired_image_for_xmp(&detail.relative_path, |candidate| {
+                            RelativeVaultPath::parse(candidate)
+                                .ok()
+                                .and_then(|rel| files.resolve_contained_file(&rel).ok())
+                                .is_some()
+                        })
+                    {
+                        if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, &paired) {
+                            let _ = index.upsert_vault_file_tags(&prepared);
+                        }
+                    }
+                }
+                Stage4Outcome::Synced(detail)
+            },
             |sink, detail| {
                 sink.record_log_lazy(
                     LogLevel::Info,
@@ -235,7 +253,23 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     .with_resulting_revision(Some(revision)))
                 }
             },
-            |_files, _index, _rulesets, detail| Stage4Outcome::Synced(detail),
+            |files, index, _rulesets, detail| {
+                if !index.is_degraded() && is_xmp_sidecar_path(&detail.relative_path) {
+                    if let Some(paired) =
+                        resolve_paired_image_for_xmp(&detail.relative_path, |candidate| {
+                            RelativeVaultPath::parse(candidate)
+                                .ok()
+                                .and_then(|rel| files.resolve_contained_file(&rel).ok())
+                                .is_some()
+                        })
+                    {
+                        if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, &paired) {
+                            let _ = index.upsert_vault_file_tags(&prepared);
+                        }
+                    }
+                }
+                Stage4Outcome::Synced(detail)
+            },
             |sink, detail| {
                 sink.record_log_lazy(
                     LogLevel::Info,

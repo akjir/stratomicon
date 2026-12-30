@@ -26,6 +26,7 @@ use crate::revision::Revision;
 #[cfg(test)]
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath};
+use crate::storage::file_tags::PreparedVaultFileTags;
 use crate::storage::files::FileStore;
 
 use super::graph::{LinkGraph, LinkGraphRequest};
@@ -1036,6 +1037,68 @@ impl IndexService {
         prepared: &PreparedEntityRows,
     ) -> Result<(), CoreError> {
         self.require_index_mut()?.upsert_prepared_entity(prepared)
+    }
+
+    /// Deletes one vault image's metadata and cascading tag rows from `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn delete_vault_file_tags(&mut self, relative_path: &str) -> Result<(), CoreError> {
+        self.require_index_mut()?
+            .delete_vault_file_tags(relative_path)
+    }
+
+    /// Deletes all indexed vault image metadata rows strictly beneath `folder_prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn delete_vault_file_tags_under_folder(
+        &mut self,
+        folder_prefix: &str,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?
+            .delete_vault_file_tags_under_folder(folder_prefix)
+    }
+
+    /// Resolves indexed image paths whose `sidecar_path` equals `sidecar_rel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn find_image_paths_referencing_sidecar(
+        &self,
+        sidecar_rel: &str,
+    ) -> Result<Vec<String>, CoreError> {
+        self.require_index()?
+            .find_image_paths_referencing_sidecar(sidecar_rel)
+    }
+
+    /// Rewrites indexed image metadata paths beneath `old_folder` to `new_folder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn rename_vault_file_tags_folder(
+        &mut self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?
+            .rename_vault_file_tags_folder(old_folder, new_folder)
+    }
+
+    /// Upserts one image's metadata and hierarchical tags atomically into `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::IndexDegraded`] or [`CoreError::IndexFailure`].
+    pub(crate) fn upsert_vault_file_tags(
+        &mut self,
+        prepared: &PreparedVaultFileTags,
+    ) -> Result<(), CoreError> {
+        self.require_index_mut()?.upsert_vault_file_tags(prepared)
     }
 
     /// Installs a deterministic fault-injection mode for unit tests in `stratomicon-core`.

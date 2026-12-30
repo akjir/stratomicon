@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent};
 use stratomicon_library::{
-    compose_renamed_folder_relative_path, is_valid_folder_name, rewrite_relative_path_prefix,
-    NomUtcTimestamp,
+    compose_renamed_folder_relative_path, is_taggable_image_path, is_valid_folder_name,
+    rewrite_relative_path_prefix, NomUtcTimestamp,
 };
 use stratomicon_plugin::has_nom_extension;
 use stratomicon_ruleset::CompiledRegistry;
@@ -23,6 +23,7 @@ use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::inspect_vault_image_tags_on_disk;
 use crate::storage::files::{
     CopiedFolder, DeletedFolder, FileStore, RenamedFolder, MAX_COPY_FOLDER_BYTES,
     MAX_VAULT_BINARY_BYTES,
@@ -249,6 +250,9 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, index, _rulesets, folder| {
                 let relative_path = folder.as_str().to_owned();
                 let delete_result = index.delete_entities_in_folder(folder.as_str());
+                if !index.is_degraded() {
+                    let _ = index.delete_vault_file_tags_under_folder(folder.as_str());
+                }
                 let folders = files
                     .discover_folders()
                     .unwrap_or_else(|_| files.discover_folders_best_effort());
@@ -457,6 +461,18 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         nom_file.revision,
                         nom_file.meta,
                     ));
+                }
+
+                if index_error.is_none() && !index.is_degraded() {
+                    for (copied_path, _) in &created_non_nom_files {
+                        if is_taggable_image_path(copied_path) {
+                            if let Ok(prepared) =
+                                inspect_vault_image_tags_on_disk(files, copied_path)
+                            {
+                                let _ = index.upsert_vault_file_tags(&prepared);
+                            }
+                        }
+                    }
                 }
 
                 let folders = files.discover_folders().unwrap_or_else(|_| {
@@ -685,6 +701,12 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         .apply_folder_prefix_rename(&planned_updates)
                         .map(|()| planned_updates.len())
                 };
+                if index_update_result.is_ok() && !index.is_degraded() {
+                    let _ = index.rename_vault_file_tags_folder(
+                        source_folder.as_str(),
+                        target_folder.as_str(),
+                    );
+                }
                 let folders = files.discover_folders().unwrap_or_else(|_| {
                     derive_relocated_folders(
                         &previous_folders,

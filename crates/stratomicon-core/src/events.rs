@@ -14,6 +14,7 @@ use crate::error::CoreError;
 use crate::index_health::IndexHealthSnapshot;
 use crate::nom::IndexStats;
 use crate::settings::{SettingsBucket, SettingsScope};
+use crate::storage::file_tags::FileTagSource;
 
 /// Maximum unique vault-relative paths reconciled individually before escalating to a bulk rescan.
 pub const MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS: usize = 64;
@@ -265,6 +266,17 @@ pub enum CoreEvent {
         /// Normalized relative vault file path before moving or renaming.
         old_relative_path: String,
     },
+    /// Hierarchical XMP metadata tags for a vault image were created, updated, or cleared.
+    VaultFileTagsUpdated {
+        /// Normalized forward-slash vault-relative path of the image.
+        relative_path: String,
+        /// Normalized vault-relative path of the active `.xmp` sidecar when present.
+        sidecar_path: Option<String>,
+        /// Active on-disk metadata source (`sidecar`, `embedded`, or `none`).
+        source: FileTagSource,
+        /// Updated canonically sorted hierarchical tags (`tag/subtag/...`).
+        tags: Vec<String>,
+    },
     /// A vault finished opening, indexing, and loading its external plugins.
     VaultOpened {
         /// Aggregate `SQLite` index statistics for the newly opened vault.
@@ -309,6 +321,7 @@ impl CoreEvent {
             Self::VaultClosing { .. } => "vault_closing",
             Self::VaultFileChanged { .. } => "vault_file_changed",
             Self::VaultFileMoved { .. } => "vault_file_moved",
+            Self::VaultFileTagsUpdated { .. } => "vault_file_tags_updated",
             Self::VaultOpened { .. } => "vault_opened",
             Self::VaultRegistryChanged => "vault_registry_changed",
         }
@@ -762,6 +775,7 @@ const fn advances_content_revision(event: &CoreEvent) -> bool {
             | CoreEvent::FolderDeleted { .. }
             | CoreEvent::VaultFileChanged { .. }
             | CoreEvent::VaultFileMoved { .. }
+            | CoreEvent::VaultFileTagsUpdated { .. }
             | CoreEvent::PluginsChanged
     )
 }
@@ -980,6 +994,15 @@ mod tests {
                     old_relative_path: "notes.txt".to_owned(),
                 },
                 "vault_file_moved",
+            ),
+            (
+                CoreEvent::VaultFileTagsUpdated {
+                    relative_path: "assets/photo.jpg".to_owned(),
+                    sidecar_path: Some("assets/photo.jpg.xmp".to_owned()),
+                    source: FileTagSource::Sidecar,
+                    tags: vec!["Travel/Italy".to_owned()],
+                },
+                "vault_file_tags_updated",
             ),
             (
                 CoreEvent::VaultOpened {

@@ -112,6 +112,8 @@ PRAGMA busy_timeout = 5000;
 pub(super) const INDEX_RESET_SQL: &str = "
 PRAGMA foreign_keys = OFF;
 DROP TRIGGER IF EXISTS trg_entities_after_delete;
+DROP TABLE IF EXISTS vault_file_tags;
+DROP TABLE IF EXISTS vault_file_metadata;
 DROP TABLE IF EXISTS entity_search_fts;
 DROP TABLE IF EXISTS index_meta;
 DROP TABLE IF EXISTS entity_diagnostics;
@@ -231,6 +233,25 @@ CREATE TRIGGER IF NOT EXISTS trg_entities_after_delete
 AFTER DELETE ON entities BEGIN
     DELETE FROM entity_search_fts WHERE rowid = OLD.rowid;
 END;
+
+CREATE TABLE IF NOT EXISTS vault_file_metadata (
+    relative_path TEXT PRIMARY KEY,
+    relative_path_lower TEXT NOT NULL,
+    file_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    sidecar_path TEXT,
+    sidecar_mtime_ns INTEGER,
+    sidecar_size_bytes INTEGER,
+    tag_source TEXT NOT NULL DEFAULT 'none'
+);
+
+CREATE TABLE IF NOT EXISTS vault_file_tags (
+    relative_path TEXT NOT NULL,
+    tag_key TEXT NOT NULL,
+    tag_display TEXT NOT NULL,
+    PRIMARY KEY (relative_path, tag_key),
+    FOREIGN KEY (relative_path) REFERENCES vault_file_metadata(relative_path) ON DELETE CASCADE
+);
 ";
 
 /// Secondary B-tree index DDL (`30` indexes) applied immediately on normal open or after bulk row
@@ -266,10 +287,13 @@ CREATE INDEX IF NOT EXISTS idx_links_source_block ON links(source_entity_id, sou
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_entity ON entity_diagnostics(entity_id, top_block_id, severity, code);
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_severity ON entity_diagnostics(severity, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_entity_diagnostics_top_code ON entity_diagnostics(code, entity_id, top_block_id) WHERE top_block_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_vault_file_metadata_path_lower ON vault_file_metadata(relative_path_lower, relative_path);
+CREATE INDEX IF NOT EXISTS idx_vault_file_metadata_sidecar ON vault_file_metadata(sidecar_path) WHERE sidecar_path IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_vault_file_tags_key_path ON vault_file_tags(tag_key, relative_path);
 ";
 
 /// Current `PRAGMA user_version` for the disposable `SQLite` cache schema.
-pub(super) const INDEX_SCHEMA_VERSION: i64 = 7;
+pub(super) const INDEX_SCHEMA_VERSION: i64 = 8;
 
 /// Metadata key storing the active [`PathExclusionSet`] fingerprint in `index_meta`.
 pub(super) const EXCLUSION_FINGERPRINT_META_KEY: &str = "exclusion_fingerprint";

@@ -174,6 +174,11 @@ pub use crate::settings::{
     SETTINGS_JSON_SCHEMA_VERSION, SETTINGS_NOM_SPEC_VERSION, VAULT_SHARED_ROOT_ENTITY_ID,
     VAULT_SHARED_SETTINGS_FILE_NAME,
 };
+pub use crate::storage::file_tags::{
+    BatchFileTagFailure, BatchUpdateVaultFileTagsResult, FileTagSource, ImageTagStorageMode,
+    VaultFileTagDetail, VaultFileTagFilter, VaultFileTagSummary, VaultFileTagsListing,
+    VaultTagCount, MAX_BATCH_FILE_TAG_PATHS,
+};
 pub use crate::storage::files::{
     CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,
     LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
@@ -220,8 +225,8 @@ pub use crate::sync::{
     SyncRemote, SyncSimulator, SyncStatusSnapshot, TestWebDavConnectionRequest,
     ValidatedWebDavEndpoint, VaultConvergenceReport, VaultIntegrityReport, WebDavAuth,
     WebDavConfig, WebDavConnectionTestResult, WebDavRemote, WebDavRetryDiagnostic,
-    WebDavSyncConfigSnapshot, WebDavSyncMode, WriteFailureMode, BINARY_ATOMIC_HANDLER_ID,
-    DEFAULT_WEBDAV_CONNECT_TIMEOUT_MS, DEFAULT_WEBDAV_MAX_RETRIES,
+    WebDavSyncConfigSnapshot, WebDavSyncMode, WriteFailureMode, XmpTagMergeHandler,
+    BINARY_ATOMIC_HANDLER_ID, DEFAULT_WEBDAV_CONNECT_TIMEOUT_MS, DEFAULT_WEBDAV_MAX_RETRIES,
     DEFAULT_WEBDAV_REQUEST_TIMEOUT_MS, DEFAULT_WEBDAV_RETRY_BASE_DELAY_MS,
     DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS, ENV_WEBDAV_BEARER_TOKEN, ENV_WEBDAV_PASSWORD,
     ENV_WEBDAV_USERNAME, MAX_CONFLICT_BLOCK_RESOLUTIONS, MAX_CONFLICT_DETAIL_BYTES,
@@ -237,7 +242,7 @@ pub use crate::sync::{
     MIN_WEBDAV_REQUEST_TIMEOUT_MS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS, NOM_SYNC_HANDLER_ID,
     OS_KEYRING_RETRY_COOLDOWN_SECS, PLUGIN_SYNC_HANDLER_PREFIX, SHARED_VAULT_CONFIG_REMOTE_PATH,
     SYNC_CONFLICT_ID_PREFIX, SYNC_ENGINE_HANDLER_ID, SYNC_STORE_SCHEMA_VERSION,
-    WEBDAV_SECRET_NAMESPACE,
+    WEBDAV_SECRET_NAMESPACE, XMP_TAG_MERGE_HANDLER_ID,
 };
 pub use crate::thumbnails::{
     build_folder_preview, build_nom_entity_preview, build_regular_file_preview,

@@ -15,6 +15,9 @@ use std::path::PathBuf;
 
 use stratomicon_library::nom_base::model::MAX_FILE_BYTES;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent, FileNode};
+use stratomicon_library::{
+    is_taggable_image_path, is_xmp_sidecar_path, resolve_paired_image_for_xmp,
+};
 use stratomicon_plugin::has_nom_extension;
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -26,6 +29,7 @@ use crate::index_health::{DirtyLedgerScope, IndexHealthStatus};
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::{inspect_vault_image_tags_on_disk, VaultFileTagDetail};
 use crate::storage::files::{FileStore, MAX_VAULT_BINARY_BYTES};
 use crate::storage::index::IndexService;
 
@@ -111,6 +115,7 @@ struct SyncEntityEventMeta {
 struct SyncWriteEventOutput {
     entity_event: Option<SyncEntityEventMeta>,
     outcome: SyncWriteOutcome,
+    updated_file_tags: Vec<VaultFileTagDetail>,
 }
 
 impl WithIndexStatus for SyncWriteEventOutput {
@@ -303,8 +308,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 })
                 .with_resulting_revision(Some(revision_string)))
             },
-            |_files, index, rulesets, persisted| {
-                apply_sync_stage4_index_update(index, rulesets, persisted)
+            |files, index, rulesets, persisted| {
+                apply_sync_stage4_index_update(files, index, rulesets, persisted)
             },
             emit_sync_stage5_events,
         )?;
@@ -437,8 +442,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 })
                 .with_resulting_revision(Some(revision_string)))
             },
-            |_files, index, rulesets, persisted| {
-                apply_sync_stage4_index_update(index, rulesets, persisted)
+            |files, index, rulesets, persisted| {
+                apply_sync_stage4_index_update(files, index, rulesets, persisted)
             },
             emit_sync_stage5_events,
         )?;
@@ -448,6 +453,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
 /// Applies Stage 4 `SQLite` indexing for a committed sync or conflict-resolution write.
 fn apply_sync_stage4_index_update(
+    files: &FileStore,
     index: &mut IndexService,
     rulesets: &CompiledRegistry,
     persisted: PersistedSyncWrite,
@@ -488,6 +494,7 @@ fn apply_sync_stage4_index_update(
                     relative_path: target_relative,
                     revision,
                 },
+                updated_file_tags: Vec::new(),
             };
             match write_result {
                 Ok(()) => Stage4Outcome::Synced(event_output),
@@ -497,17 +504,64 @@ fn apply_sync_stage4_index_update(
                 },
             }
         }
-        SyncWriteContent::BinaryOrText { .. } => Stage4Outcome::Synced(SyncWriteEventOutput {
-            entity_event: None,
-            outcome: SyncWriteOutcome {
-                entity_id: None,
-                existed_before,
-                index_status: index.health_status(),
-                relative_path: target_relative,
-                revision,
-            },
-        }),
+        SyncWriteContent::BinaryOrText { .. } => {
+            let updated_file_tags = reindex_synced_image_or_xmp(files, index, &target_relative);
+            Stage4Outcome::Synced(SyncWriteEventOutput {
+                entity_event: None,
+                outcome: SyncWriteOutcome {
+                    entity_id: None,
+                    existed_before,
+                    index_status: index.health_status(),
+                    relative_path: target_relative,
+                    revision,
+                },
+                updated_file_tags,
+            })
+        }
     }
+}
+
+/// Re-indexes affected vault images in `SQLite` when sync writes an image or `.xmp` sidecar.
+fn reindex_synced_image_or_xmp(
+    files: &FileStore,
+    index: &mut IndexService,
+    relative_path: &str,
+) -> Vec<VaultFileTagDetail> {
+    if index.is_degraded() {
+        return Vec::new();
+    }
+    let mut updated = Vec::new();
+    if is_taggable_image_path(relative_path) {
+        if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, relative_path) {
+            let detail = prepared.to_detail();
+            if index.upsert_vault_file_tags(&prepared).is_ok() {
+                updated.push(detail);
+            }
+        }
+    } else if is_xmp_sidecar_path(relative_path) {
+        let mut affected = index
+            .find_image_paths_referencing_sidecar(relative_path)
+            .unwrap_or_default();
+        if let Some(paired) = resolve_paired_image_for_xmp(relative_path, |candidate| {
+            RelativeVaultPath::parse(candidate)
+                .ok()
+                .and_then(|rel| files.resolve_contained_file(&rel).ok())
+                .is_some()
+        }) {
+            if !affected.iter().any(|existing| existing == &paired) {
+                affected.push(paired);
+            }
+        }
+        for image_rel in affected {
+            if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, &image_rel) {
+                let detail = prepared.to_detail();
+                if index.upsert_vault_file_tags(&prepared).is_ok() {
+                    updated.push(detail);
+                }
+            }
+        }
+    }
+    updated
 }
 
 /// Emits Stage 5 diagnostic logs and domain events for a committed sync write.
@@ -571,6 +625,14 @@ fn emit_sync_stage5_events(
             relative_path: outcome.relative_path.clone(),
             revision: Some(outcome.revision.as_str().to_owned()),
         });
+        for detail in &event_output.updated_file_tags {
+            sink.emit(CoreEvent::VaultFileTagsUpdated {
+                relative_path: detail.relative_path.clone(),
+                sidecar_path: detail.sidecar_path.clone(),
+                source: detail.source,
+                tags: detail.tags.clone(),
+            });
+        }
     }
 }
 

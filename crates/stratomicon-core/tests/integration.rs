@@ -19,6 +19,7 @@ mod concurrency_conflicts;
 mod crash_recovery;
 mod declarative_views;
 mod entity_conformance;
+mod image_tags;
 mod index_consistency;
 mod mutation_pipeline;
 mod occ_revisions;

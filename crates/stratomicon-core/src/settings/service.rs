@@ -13,6 +13,7 @@ use stratomicon_plugin::{FileDispatchResult, PluginRegistry};
 use crate::error::CoreError;
 use crate::history::HistoryRetentionPolicy;
 use crate::revision::Revision;
+use crate::storage::file_tags::ImageTagStorageMode;
 use crate::storage::files::{
     FileHandlerPreferenceEntry, LinkHandlerPreferenceEntry, SystemFileDispatch,
 };
@@ -185,6 +186,22 @@ impl SettingsService {
         plugins: &PluginRegistry,
     ) -> Vec<FileHandlerPreferenceEntry> {
         domains::list_file_handlers(self.store.effective(), plugins)
+    }
+
+    /// Returns the effective `core.image_tag_storage` persistence mode (`Sidecar` default or `Embedded`).
+    #[must_use]
+    pub(crate) fn image_tag_storage_mode(&self) -> ImageTagStorageMode {
+        self.store
+            .effective()
+            .get(
+                &SettingsScope::Global("core".to_owned()),
+                "image_tag_storage",
+            )
+            .and_then(|value| match value {
+                SettingsValue::String(raw) => ImageTagStorageMode::from_str_name(raw),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 
     /// Lists all supported external link targets with active plugin options and local overrides.

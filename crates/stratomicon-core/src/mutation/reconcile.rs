@@ -12,6 +12,9 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
+use stratomicon_library::{
+    is_taggable_image_path, is_xmp_sidecar_path, resolve_paired_image_for_xmp,
+};
 use stratomicon_plugin::has_nom_extension;
 
 use crate::error::CoreError;
@@ -25,6 +28,7 @@ use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::IndexStats;
 use crate::revision::Revision;
 use crate::runtime::{RelativeFolderPath, RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::{inspect_vault_image_tags_on_disk, VaultFileTagDetail};
 use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 
@@ -83,6 +87,7 @@ struct ReconciledExternalOutput {
     outcome: ExternalFileReconcileOutcome,
     replaced_entity: Option<(String, String)>,
     revision: Option<String>,
+    updated_file_tags: Vec<VaultFileTagDetail>,
 }
 
 impl WithIndexStatus for ReconciledExternalOutput {
@@ -272,7 +277,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 // never be rewritten unnecessarily.
                 Ok(PersistedStage::no_disk_commit(prepared))
             },
-            |_files, index, rulesets, plan| match plan {
+            |files, index, rulesets, plan| match plan {
                 PreparedExternalReconcile::Unchanged => {
                     Stage4Outcome::Synced(ReconciledExternalOutput {
                         entity_delta: None,
@@ -280,6 +285,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         outcome: ExternalFileReconcileOutcome::Unchanged,
                         replaced_entity: None,
                         revision: None,
+                        updated_file_tags: Vec::new(),
                     })
                 }
                 PreparedExternalReconcile::DeleteIndexedNom {
@@ -295,6 +301,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         },
                         replaced_entity: None,
                         revision: None,
+                        updated_file_tags: Vec::new(),
                     }),
                     Err(error) => Stage4Outcome::Failed(error),
                 },
@@ -319,21 +326,27 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         },
                         replaced_entity: None,
                         revision,
+                        updated_file_tags: Vec::new(),
                     })
                 }
                 PreparedExternalReconcile::NonNomFileChanged {
                     change_kind,
                     relative_path,
-                } => Stage4Outcome::Synced(ReconciledExternalOutput {
-                    entity_delta: None,
-                    invalidated_nom: None,
-                    outcome: ExternalFileReconcileOutcome::FileChanged {
-                        change_kind,
-                        relative_path,
-                    },
-                    replaced_entity: None,
-                    revision: None,
-                }),
+                } => {
+                    let updated_file_tags =
+                        reconcile_non_nom_image_tags(files, index, &relative_path, change_kind);
+                    Stage4Outcome::Synced(ReconciledExternalOutput {
+                        entity_delta: None,
+                        invalidated_nom: None,
+                        outcome: ExternalFileReconcileOutcome::FileChanged {
+                            change_kind,
+                            relative_path,
+                        },
+                        replaced_entity: None,
+                        revision: None,
+                        updated_file_tags,
+                    })
+                }
                 PreparedExternalReconcile::UpsertNom {
                     entity_directive,
                     entity_id,
@@ -388,6 +401,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         outcome,
                         replaced_entity,
                         revision: Some(revision),
+                        updated_file_tags: Vec::new(),
                     })
                 }
             },
@@ -548,6 +562,14 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                             relative_path: relative_path.clone(),
                             revision: reconciled.revision.clone(),
                         });
+                        for detail in &reconciled.updated_file_tags {
+                            sink.emit(CoreEvent::VaultFileTagsUpdated {
+                                relative_path: detail.relative_path.clone(),
+                                sidecar_path: detail.sidecar_path.clone(),
+                                source: detail.source,
+                                tags: detail.tags.clone(),
+                            });
+                        }
                     }
                     ExternalFileReconcileOutcome::Unchanged => {}
                 }
@@ -798,6 +820,56 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
         )?;
         Ok(output.emitted)
     }
+}
+
+/// Re-indexes affected vault image tags in `SQLite` when an image or `.xmp` sidecar changes
+/// externally, returning updated tag details for `VaultFileTagsUpdated` publication.
+fn reconcile_non_nom_image_tags(
+    files: &FileStore,
+    index: &mut IndexService,
+    relative_path: &str,
+    change_kind: VaultFileChangeKind,
+) -> Vec<VaultFileTagDetail> {
+    if index.is_degraded() {
+        return Vec::new();
+    }
+    let mut updated = Vec::new();
+    if is_taggable_image_path(relative_path) {
+        if change_kind == VaultFileChangeKind::Deleted {
+            let _ = index.delete_vault_file_tags(relative_path);
+        } else if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, relative_path) {
+            let detail = prepared.to_detail();
+            if index.upsert_vault_file_tags(&prepared).is_ok() {
+                updated.push(detail);
+            }
+        }
+        return updated;
+    }
+
+    if is_xmp_sidecar_path(relative_path) {
+        let mut affected = index
+            .find_image_paths_referencing_sidecar(relative_path)
+            .unwrap_or_default();
+        if let Some(paired) = resolve_paired_image_for_xmp(relative_path, |candidate| {
+            RelativeVaultPath::parse(candidate)
+                .ok()
+                .and_then(|rel| files.resolve_contained_file(&rel).ok())
+                .is_some()
+        }) {
+            if !affected.iter().any(|existing| existing == &paired) {
+                affected.push(paired);
+            }
+        }
+        for image_rel in affected {
+            if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, &image_rel) {
+                let detail = prepared.to_detail();
+                if index.upsert_vault_file_tags(&prepared).is_ok() {
+                    updated.push(detail);
+                }
+            }
+        }
+    }
+    updated
 }
 
 /// Builds a Stage 1 plan for a missing `.nom` file, deleting any indexed row or healing the path.

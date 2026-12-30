@@ -6,8 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use stratomicon_library::mime_type_for_path;
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent, FileNode};
+use stratomicon_library::{
+    is_taggable_image_path, is_xmp_sidecar_path, mime_type_for_path, resolve_paired_image_for_xmp,
+};
 use stratomicon_plugin::has_nom_extension;
 use stratomicon_ruleset::{validate, CompiledRegistry};
 
@@ -20,6 +22,11 @@ use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::nom::{EntityDetail, IndexStats};
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::storage::file_tags::{
+    copy_companion_sidecar_if_present, delete_companion_sidecar_if_present,
+    inspect_vault_image_tags_on_disk, move_companion_sidecar_if_present, persist_vault_image_tags,
+    ImageTagStorageMode, PreparedVaultFileTags, VaultFileTagDetail,
+};
 use crate::storage::files::{
     extract_file_name, FileStore, MovedVaultFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
@@ -308,6 +315,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } => {
                     let target_absolute = files.prepare_create_target_for_write(target.as_str())?;
                     files.write_copied_bytes_atomically_new(&target_absolute, &bytes)?;
+                    let _ =
+                        copy_companion_sidecar_if_present(files, source.as_str(), target.as_str());
                     let revision = Revision::from_bytes(&bytes).into_string();
                     let entry =
                         FileStore::build_file_entry(&target_absolute, target.as_str(), None, None)
@@ -327,7 +336,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     }))
                 }
             },
-            |_files, index, rulesets, persisted| match persisted {
+            |files, index, rulesets, persisted| match persisted {
                 PersistedCopyFile::NomValid {
                     directive,
                     entity_id,
@@ -377,13 +386,22 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     entry,
                     revision,
                     source_path,
-                } => Stage4Outcome::Synced(CopiedFileOutput {
-                    copy_kind: "binary",
-                    created_entity: None,
-                    entry,
-                    revision,
-                    source_path,
-                }),
+                } => {
+                    if !index.is_degraded() && is_taggable_image_path(&entry.relative_path) {
+                        if let Ok(prepared) =
+                            inspect_vault_image_tags_on_disk(files, &entry.relative_path)
+                        {
+                            let _ = index.upsert_vault_file_tags(&prepared);
+                        }
+                    }
+                    Stage4Outcome::Synced(CopiedFileOutput {
+                        copy_kind: "binary",
+                        created_entity: None,
+                        entry,
+                        revision,
+                        source_path,
+                    })
+                }
             },
             |sink, output| {
                 sink.record_log_lazy(
@@ -484,7 +502,16 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 })
                 .with_resulting_revision(Some(revision)))
             },
-            |_files, _index, _rulesets, persisted| Stage4Outcome::Synced(persisted),
+            |files, index, _rulesets, persisted| {
+                if !index.is_degraded() && is_taggable_image_path(&persisted.entry.relative_path) {
+                    if let Ok(prepared) =
+                        inspect_vault_image_tags_on_disk(files, &persisted.entry.relative_path)
+                    {
+                        let _ = index.upsert_vault_file_tags(&prepared);
+                    }
+                }
+                Stage4Outcome::Synced(persisted)
+            },
             |sink, created| {
                 sink.record_log_lazy(
                     LogLevel::Info,
@@ -621,9 +648,17 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             |files, target| {
                 files.delete_contained_file_checked(&target, expected_revision)?;
+                let _ = delete_companion_sidecar_if_present(files, target.as_str());
                 Ok(PersistedStage::committed(()))
             },
-            |_files, index, _rulesets, ()| {
+            |files, index, _rulesets, ()| {
+                if !is_nom && !index.is_degraded() {
+                    if is_taggable_image_path(&target_path) {
+                        let _ = index.delete_vault_file_tags(&target_path);
+                    } else if is_xmp_sidecar_path(&target_path) {
+                        reindex_images_for_sidecar_change(files, index, &target_path);
+                    }
+                }
                 if !is_nom && index.is_degraded() {
                     return Stage4Outcome::Synced(IndexStats {
                         index_status: index.health_status(),
@@ -845,6 +880,8 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                         &target_absolute,
                         expected_revision,
                     )?;
+                    let _ =
+                        move_companion_sidecar_if_present(files, source.as_str(), target.as_str());
                     let size_bytes = FileStore::file_size_bytes_at(&target_absolute)?;
                     Ok(PersistedStage::committed(PersistedFileMove {
                         moved: MovedVaultFile {
@@ -868,7 +905,37 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     stat,
                     target_absolute,
                 } = persisted;
-                if !moved.is_nom || moved.old_relative_path == moved.new_relative_path {
+                if !moved.is_nom {
+                    if moved.old_relative_path != moved.new_relative_path && !index.is_degraded() {
+                        if is_taggable_image_path(&moved.old_relative_path) {
+                            let _ = index.delete_vault_file_tags(&moved.old_relative_path);
+                        }
+                        if is_taggable_image_path(&moved.new_relative_path) {
+                            if let Ok(prepared) =
+                                inspect_vault_image_tags_on_disk(files, &moved.new_relative_path)
+                            {
+                                let _ = index.upsert_vault_file_tags(&prepared);
+                            }
+                        } else {
+                            if is_xmp_sidecar_path(&moved.old_relative_path) {
+                                reindex_images_for_sidecar_change(
+                                    files,
+                                    index,
+                                    &moved.old_relative_path,
+                                );
+                            }
+                            if is_xmp_sidecar_path(&moved.new_relative_path) {
+                                reindex_images_for_sidecar_change(
+                                    files,
+                                    index,
+                                    &moved.new_relative_path,
+                                );
+                            }
+                        }
+                    }
+                    return Stage4Outcome::Synced(moved);
+                }
+                if moved.old_relative_path == moved.new_relative_path {
                     return Stage4Outcome::Synced(moved);
                 }
                 if index.is_degraded() {
@@ -943,6 +1010,107 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
         )
     }
+
+    /// Replaces hierarchical XMP tags on a single vault image through the five-stage mutation
+    /// pipeline, updating `SQLite` and emitting [`CoreEvent::VaultFileTagsUpdated`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the path is invalid, excluded, non-image, missing, any tag is
+    /// invalid, or disk persistence fails.
+    pub(crate) fn set_vault_file_tags(
+        &mut self,
+        relative_path: &str,
+        raw_tags: &[String],
+        storage_mode: ImageTagStorageMode,
+    ) -> Result<VaultFileTagDetail, CoreError> {
+        let check = RevisionCheck::OptionalExact(None);
+        let detail = self.run_five_stage_pipeline(
+            MutationKind::StructuralPathOperation,
+            &check,
+            |files, _index, _rulesets| {
+                let validated = RelativeVaultPath::parse(relative_path)?;
+                files.ensure_file_not_excluded(validated.as_str())?;
+                if !is_taggable_image_path(validated.as_str()) {
+                    return Err(CoreError::InvalidRelativeVaultPath);
+                }
+                let _ = files.resolve_contained_file(&validated)?;
+                Ok(PreparedStage::new(
+                    validated.as_str().to_owned(),
+                    ObservedRevision::UncheckedExisting,
+                    validated,
+                ))
+            },
+            |files, validated| {
+                let prepared =
+                    persist_vault_image_tags(files, validated.as_str(), raw_tags, storage_mode)?;
+                Ok(PersistedStage::committed(prepared))
+            },
+            |_files, index, _rulesets, prepared: PreparedVaultFileTags| {
+                let detail = prepared.to_detail();
+                if index.is_degraded() {
+                    return Stage4Outcome::Synced(detail);
+                }
+                match index.upsert_vault_file_tags(&prepared) {
+                    Ok(()) => Stage4Outcome::Synced(detail),
+                    Err(error) => Stage4Outcome::CommittedWithIndexError {
+                        error,
+                        output: detail,
+                    },
+                }
+            },
+            |sink, detail| {
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault_file.tags.update",
+                    None,
+                    |fields| {
+                        fields.insert("path".to_owned(), detail.relative_path.clone());
+                        fields.insert("source".to_owned(), detail.source.as_str().to_owned());
+                        fields.insert("tag_count".to_owned(), detail.tags.len().to_string());
+                    },
+                );
+                sink.emit(CoreEvent::VaultFileTagsUpdated {
+                    relative_path: detail.relative_path.clone(),
+                    sidecar_path: detail.sidecar_path.clone(),
+                    source: detail.source,
+                    tags: detail.tags.clone(),
+                });
+            },
+        )?;
+        Ok(detail)
+    }
+}
+
+impl WithIndexStatus for VaultFileTagDetail {
+    fn set_index_status(&mut self, _status: IndexHealthStatus) {}
+}
+
+/// Re-indexes any vault images paired with `sidecar_path` when the sidecar is deleted or moved.
+fn reindex_images_for_sidecar_change(
+    files: &FileStore,
+    index: &mut IndexService,
+    sidecar_path: &str,
+) {
+    let mut affected = index
+        .find_image_paths_referencing_sidecar(sidecar_path)
+        .unwrap_or_default();
+    if let Some(paired) = resolve_paired_image_for_xmp(sidecar_path, |candidate| {
+        RelativeVaultPath::parse(candidate)
+            .ok()
+            .and_then(|rel| files.resolve_contained_file(&rel).ok())
+            .is_some()
+    }) {
+        if !affected.iter().any(|existing| existing == &paired) {
+            affected.push(paired);
+        }
+    }
+    for image_rel in affected {
+        if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, &image_rel) {
+            let _ = index.upsert_vault_file_tags(&prepared);
+        }
+    }
 }
 
 /// Builds a fallback [`VaultFileEntry`] when post-commit metadata lookup fails after Stage 3
@@ -965,6 +1133,7 @@ fn build_fallback_vault_file_entry(
         file_name: extract_file_name(normalized_relative_path),
         is_hidden,
         is_nom,
+        is_sidecar: false,
         mime_type: mime_type_for_path(normalized_relative_path).to_owned(),
         modified_at_ms,
         relative_path: normalized_relative_path.to_owned(),

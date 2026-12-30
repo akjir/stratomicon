@@ -3,7 +3,7 @@
 
 //! Vault file discovery, containment checks, bounded reads/writes, and file copy/move/delete ops.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fs::{self, DirEntry, Metadata};
@@ -14,7 +14,8 @@ use std::path::{Component, Path, PathBuf};
 
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, is_valid_relative_path_segment,
-    mime_type_for_path, system_time_to_unix_ms, PathExclusionSet,
+    is_xmp_sidecar_path, mime_type_for_path, resolve_paired_image_for_xmp, system_time_to_unix_ms,
+    PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, TEXT_SNIFF_BYTES};
 
@@ -155,6 +156,7 @@ pub(crate) fn discover_vault_files_and_folders(
     }
 
     discovered_files.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    mark_paired_xmp_sidecars(&mut discovered_files);
     discovered_folders.sort_unstable();
     Ok((discovered_files, discovered_folders))
 }
@@ -202,6 +204,7 @@ pub(crate) fn discover_vault_files_scoped(
     }
 
     discovered.sort_unstable_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    mark_paired_xmp_sidecars(&mut discovered);
     Ok(discovered)
 }
 
@@ -699,10 +702,35 @@ fn build_vault_file_entry_from_metadata(
         file_name: extract_file_name(normalized_relative_path),
         is_hidden,
         is_nom,
+        is_sidecar: false,
         mime_type: mime_type_for_path(normalized_relative_path).to_owned(),
         modified_at_ms: metadata.modified().ok().and_then(system_time_to_unix_ms),
         relative_path: normalized_relative_path.to_owned(),
         size_bytes: metadata.len(),
+    }
+}
+
+/// Marks `.xmp` entries that pair unambiguously with a discovered sibling vault image as `is_sidecar = true`.
+fn mark_paired_xmp_sidecars(entries: &mut [VaultFileEntry]) {
+    let has_any_xmp = entries
+        .iter()
+        .any(|entry| is_xmp_sidecar_path(&entry.relative_path));
+    if !has_any_xmp {
+        return;
+    }
+    let known_paths: HashSet<String> = entries
+        .iter()
+        .map(|entry| entry.relative_path.clone())
+        .collect();
+    for entry in entries.iter_mut() {
+        if is_xmp_sidecar_path(&entry.relative_path)
+            && resolve_paired_image_for_xmp(&entry.relative_path, |candidate| {
+                known_paths.contains(candidate)
+            })
+            .is_some()
+        {
+            entry.is_sidecar = true;
+        }
     }
 }
 

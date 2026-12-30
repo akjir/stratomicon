@@ -291,6 +291,18 @@ pub enum CoreEventDto {
         /// Normalized relative vault file path before moving or renaming.
         old_relative_path: String,
     },
+    /// Hierarchical XMP metadata tags for a vault image were created, updated, or cleared.
+    #[serde(rename_all = "camelCase")]
+    VaultFileTagsUpdated {
+        /// Normalized relative vault file path of the image.
+        relative_path: String,
+        /// Normalized relative path of the active `.xmp` sidecar when present.
+        sidecar_path: Option<String>,
+        /// Active metadata source (`sidecar`, `embedded`, or `none`).
+        source: &'static str,
+        /// Updated canonically sorted hierarchical tags.
+        tags: Vec<String>,
+    },
     /// A vault finished opening, indexing, and loading external plugins.
     #[serde(rename_all = "camelCase")]
     VaultOpened {
@@ -429,6 +441,17 @@ impl From<CoreEvent> for CoreEventDto {
                     change_kind: change_kind.as_str(),
                     relative_path,
                     revision,
+                },
+                CoreEvent::VaultFileTagsUpdated {
+                    relative_path,
+                    sidecar_path,
+                    source,
+                    tags,
+                } => Self::VaultFileTagsUpdated {
+                    relative_path,
+                    sidecar_path,
+                    source: source.as_str(),
+                    tags,
                 },
                 CoreEvent::VaultOpened { stats, vault_id, vault_path } => Self::VaultOpened {
                     stats: IndexStatsDto::from(stats),

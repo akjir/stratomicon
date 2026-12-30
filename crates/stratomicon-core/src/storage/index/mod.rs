@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Universal, entity-blind disposable `SQLite` index layer (`INDEX_SCHEMA_VERSION = 7`),
+//! Universal, entity-blind disposable `SQLite` index layer (`INDEX_SCHEMA_VERSION = 8`),
 //! encapsulated behind [`IndexService`] with separated read and write paths and off-lock
 //! staging rebuild handles.
 
 mod extract;
+mod file_tags_index;
 mod fingerprint;
 mod graph;
 mod ledger;

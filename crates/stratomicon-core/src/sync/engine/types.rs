@@ -33,6 +33,7 @@ use crate::sync::nom_reconcile::NomSyncHandler;
 use crate::sync::remote::{RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote};
 use crate::sync::resolution::format_bounded_conflict_copy_path;
 use crate::sync::store::{PersistentBaselineEntry, PersistentBaselineState};
+use crate::sync::xmp_merge::XmpTagMergeHandler;
 
 /// Default upper bound on compare-and-swap (`If-Match` / `If-None-Match`) publish retry attempts.
 pub const MAX_PUBLISH_RETRIES: usize = 5;
@@ -158,10 +159,12 @@ impl SyncEngine {
         let nom_handler = NomSyncHandler::new()
             .with_escalate_concurrent_block_edits(config.escalate_concurrent_block_edits)
             .with_escalate_expired_tombstones(config.escalate_expired_tombstones);
+        let mut extension_handlers: BTreeMap<String, Arc<dyn SyncHandler>> = BTreeMap::new();
+        extension_handlers.insert("xmp".to_owned(), Arc::new(XmpTagMergeHandler::new()));
         Self {
             config,
             deletion_resolutions: BTreeMap::new(),
-            extension_handlers: BTreeMap::new(),
+            extension_handlers,
             nom_handler,
         }
     }

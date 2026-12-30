@@ -143,6 +143,10 @@ pub(crate) fn default_global_document() -> BTreeMap<SettingsScope, BTreeMap<Stri
         "excluded_paths".to_owned(),
         SettingsValue::StringList(Vec::new()),
     );
+    core.insert(
+        "image_tag_storage".to_owned(),
+        SettingsValue::String("sidecar".to_owned()),
+    );
     core.insert("seed_starter_vault".to_owned(), SettingsValue::Bool(true));
     scopes.insert(SettingsScope::Global("core".to_owned()), core);
 
@@ -263,7 +267,9 @@ pub(crate) fn default_global_write_bucket(
     vault_open: bool,
 ) -> SettingsBucket {
     match (domain, key) {
-        ("core", "excluded_paths") | ("editor", _) | ("sync", "tombstone_retention_days") => {
+        ("core", "excluded_paths" | "image_tag_storage")
+        | ("editor", _)
+        | ("sync", "tombstone_retention_days") => {
             if vault_open {
                 SettingsBucket::VaultShared
             } else {
@@ -515,6 +521,12 @@ pub(crate) fn validate_global_option(
                         .iter()
                         .all(|item| is_valid_path_exclusion_pattern(item)) =>
             {
+                Ok(())
+            }
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("core", "image_tag_storage") => match value {
+            SettingsValue::String(mode) if matches!(mode.as_str(), "sidecar" | "embedded") => {
                 Ok(())
             }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),

@@ -10,6 +10,7 @@ mod change_groups;
 mod entities;
 mod events;
 mod file_handlers;
+mod file_tags;
 mod files;
 mod history;
 mod logging;

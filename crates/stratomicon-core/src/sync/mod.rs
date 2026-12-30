@@ -24,6 +24,7 @@ mod verify;
 pub(crate) mod webdav_config;
 pub(crate) mod webdav_remote;
 pub(crate) mod webdav_xml;
+mod xmp_merge;
 
 pub use self::conflict::{
     ConflictKind, SyncConflictBuilder, SyncConflictReport, SyncStatusSnapshot,
@@ -102,3 +103,4 @@ pub use self::webdav_xml::{
     parse_http_or_iso_timestamp, parse_propfind_multistatus, DavPropfindEntry,
     MAX_PROPFIND_XML_BYTES,
 };
+pub use self::xmp_merge::{XmpTagMergeHandler, XMP_TAG_MERGE_HANDLER_ID};
