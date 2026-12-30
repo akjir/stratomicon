@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Stefan Stark
+
+name: Verify External Plugin
+
+on:
+  workflow_call:
+    inputs:
+      plugin_dir:
+        description: Relative path to the external plugin root directory containing plugin.nom.
+        required: false
+        type: string
+        default: "."
+      stratomicon_ref:
+        description: Pinned Stratomicon tag (X.Y.Z without leading v) or commit SHA.
+        required: false
+        type: string
+        default: "main"
+      run_tsc:
+        description: Run TypeScript static type checks against the Stratomicon Plugin Dev SDK .d.ts.
+        required: false
+        type: boolean
+        default: true
+      jsconfig_path:
+        description: Relative path to the plugin jsconfig.json used by tsc --noEmit.
+        required: false
+        type: string
+        default: "jsconfig.json"
+      test_glob:
+        description: Node test glob executed under node --test.
+        required: false
+        type: string
+        default: "tests/**/*.test.mjs"
+      pack_nomp:
+        description: Package a deterministic .nomp archive with strat-plugin pack.
+        required: false
+        type: boolean
+        default: true
+      upload_artifact:
+        description: Upload the packaged .nomp archive and SHA-256 digest as a workflow artifact.
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-plugin:
+    name: Verify plugin (${{ inputs.plugin_dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout plugin repository
+        uses: actions/checkout@v7
+
+      - name: Checkout pinned Stratomicon toolchain and SDK
+        uses: actions/checkout@v7
+        with:
+          repository: akjir/stratomicon
+          ref: ${{ inputs.stratomicon_ref }}
+          path: _stratomicon
+
+      - name: Read pinned Rust toolchain
+        id: rust_toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' _stratomicon/rust-toolchain.toml | tr -d '\r')"
+          test -n "$channel"
+          echo "channel=${channel}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust_toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Cache strat-plugin Cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: _stratomicon -> _stratomicon/build/cargo
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install pinned TypeScript CLI
+        if: inputs.run_tsc
+        shell: bash
+        run: |
+          npm install -g typescript@7.1.2
+          tsc --version
+
+      - name: Build strat-plugin CLI and Dev SDK bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd _stratomicon && cargo build --release -p stratomicon-plugin-cli --bin strat-plugin)
+          mkdir -p _sdk_extract
+          ./_stratomicon/scripts/build-plugin-sdk.sh --out-dir _sdk_dist
+          tar -xzf _sdk_dist/stratomicon-plugin-sdk-*.tar.gz -C _sdk_extract
+          sdk_dir="$(find _sdk_extract -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          test -n "${sdk_dir}"
+          echo "STRATOMICON_SDK_DIR=$(cd "${sdk_dir}" && pwd)" >> "$GITHUB_ENV"
+
+      - name: Validate plugin manifest, rulesets, views, and hygiene
+        shell: bash
+        env:
+          INPUT_PLUGIN_DIR: ${{ inputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          ./_stratomicon/build/cargo/release/strat-plugin check "${INPUT_PLUGIN_DIR}"
+          python3 "${STRATOMICON_SDK_DIR}/tools/check-plugin-hygiene.py" "${INPUT_PLUGIN_DIR}"
+
+      - name: Run static TypeScript type check
+        if: inputs.run_tsc
+        shell: bash
+        env:
+          INPUT_JSCONFIG_PATH: ${{ inputs.jsconfig_path }}
+        run: |
+          set -euo pipefail
+          if [[ -f "${INPUT_JSCONFIG_PATH}" ]]; then
+            tsc --noEmit -p "${INPUT_JSCONFIG_PATH}"
+          else
+            echo "Skipping tsc: ${INPUT_JSCONFIG_PATH} not found."
+          fi
+
+      - name: Run plugin Node test suite
+        shell: bash
+        env:
+          INPUT_TEST_GLOB: ${{ inputs.test_glob }}
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          pattern = os.environ.get("INPUT_TEST_GLOB", "tests/**/*.test.mjs").strip()
+          matches = sorted(
+              path.as_posix()
+              for path in pathlib.Path(".").glob(pattern)
+              if path.is_file()
+          )
+          if not matches:
+              print(f"No plugin test files matched '{pattern}'.")
+              raise SystemExit(0)
+          cmd = ["node", "--test", "--test-force-exit", "--test-timeout=60000", *matches]
+          result = subprocess.run(cmd, timeout=180, check=False)
+          raise SystemExit(result.returncode)
+          PY
+
+      - name: Pack deterministic .nomp archive
+        if: inputs.pack_nomp
+        shell: bash
+        env:
+          INPUT_PLUGIN_DIR: ${{ inputs.plugin_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p _plugin_dist
+          ./_stratomicon/build/cargo/release/strat-plugin pack "${INPUT_PLUGIN_DIR}" --out-dir _plugin_dist
+
+      - name: Upload packaged plugin artifact
+        if: inputs.pack_nomp && inputs.upload_artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: stratomicon-plugin-nomp
+          path: _plugin_dist/*.nomp
+          if-no-files-found: error
+          retention-days: 14

@@ -129,6 +129,10 @@ JS_TRANSPORT_CALL_KEY_RE = re.compile(r'\[\s*"([a-z0-9_]+)"\s*,')
 TS_INTERFACE_METHOD_RE = re.compile(r"^\s{4}([a-zA-Z0-9_]+)\??\s*:", re.MULTILINE)
 API_CONTRACT_REL_PATH = "docs/contracts/api-contract.json"
 API_OVERVIEW_REL_PATH = "docs/contracts/api-overview.md"
+PLUGIN_API_CONTRACT_REL_PATH = "docs/contracts/plugin-api-contract.json"
+PLUGIN_API_OVERVIEW_REL_PATH = "docs/contracts/plugin-api-overview.md"
+PLUGIN_SDK_DTS_REL_PATH = "sdk/types/stratomicon-plugin-sdk.d.ts"
+PLUGIN_VERIFY_WORKFLOW_REL_PATH = ".github/workflows/plugin-verify.yml"
 SPEC_FILENAME_RE = re.compile(
     r"^(?P<family>(?:nom|strat)-[a-z0-9]+(?:-[a-z0-9]+)*-spec)\.md$"
 )
@@ -2674,6 +2678,227 @@ def check_api_contract_parity(
     check_contract_frontend_and_overview_parity(contract, commands, auxiliary, root, errors)
 
 
+def _extract_js_object_top_level_keys(source: str, marker: str) -> set[str]:
+    """Extracts top-level property names from a JS object literal starting after `marker`."""
+    idx = source.find(marker)
+    if idx < 0:
+        return set()
+    brace = source.find("{", idx)
+    if brace < 0:
+        return set()
+    depth = 0
+    end = brace
+    in_str: str | None = None
+    escaped = False
+    for pos in range(brace, len(source)):
+        ch = source[pos]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = pos
+                break
+    body = source[brace + 1 : end]
+    items: list[str] = []
+    cur: list[str] = []
+    brace_d = paren_d = bracket_d = 0
+    in_str = None
+    escaped = False
+    for ch in body:
+        if in_str is not None:
+            cur.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+            cur.append(ch)
+            continue
+        if ch == "{":
+            brace_d += 1
+        elif ch == "}":
+            brace_d -= 1
+        elif ch == "(":
+            paren_d += 1
+        elif ch == ")":
+            paren_d -= 1
+        elif ch == "[":
+            bracket_d += 1
+        elif ch == "]":
+            bracket_d -= 1
+        if ch == "," and brace_d == 0 and paren_d == 0 and bracket_d == 0:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        items.append("".join(cur).strip())
+    keys: set[str] = set()
+    for item in items:
+        cleaned = re.sub(r"//[^\n]*", "", item).strip()
+        if not cleaned:
+            continue
+        match = re.match(r"^(?:async\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\b", cleaned)
+        if match:
+            keys.add(match.group(1))
+    return keys
+
+
+def _load_plugin_api_sync_module(root: pathlib.Path):
+    """Dynamically imports scripts/sync-plugin-api.py to verify generated overview and SDK .d.ts."""
+    sync_script = root / "scripts" / "sync-plugin-api.py"
+    if not sync_script.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("stratomicon_sync_plugin_api", sync_script)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def check_plugin_api_contract_parity(
+    errors: list[str], root: pathlib.Path = ROOT
+) -> None:
+    """Enforces 1:1 parity across plugin-api-contract.json, sandbox APIs, stratomicon-ui, and generated SDK artifacts."""
+    contract_path = root / PLUGIN_API_CONTRACT_REL_PATH
+    if not contract_path.is_file():
+        errors.append(f"{PLUGIN_API_CONTRACT_REL_PATH}: missing machine-readable plugin API contract")
+        return
+    try:
+        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        errors.append(f"{PLUGIN_API_CONTRACT_REL_PATH}: invalid JSON ({error})")
+        return
+    if not isinstance(contract, dict):
+        errors.append(f"{PLUGIN_API_CONTRACT_REL_PATH}: top-level value must be a JSON object")
+        return
+
+    # 1. Verify windowShell 1:1 parity against sandbox_window_shell.js
+    win_shell_path = root / "frontend" / "plugin-host" / "sandbox_window_shell.js"
+    if win_shell_path.is_file():
+        actual_win = _extract_js_object_top_level_keys(
+            win_shell_path.read_text(encoding="utf-8"),
+            "const windowShellApi = Object.freeze({",
+        )
+        expected_win = set(contract.get("windowShell") or [])
+        report_set_diff("plugin-api windowShell", actual_win, expected_win, errors)
+
+    # 2. Verify sandboxContext top-level keys and namespace methods against sandbox_context.js
+    sandbox_ctx_path = root / "frontend" / "plugin-host" / "sandbox_context.js"
+    if sandbox_ctx_path.is_file():
+        ctx_text = sandbox_ctx_path.read_text(encoding="utf-8")
+        sandbox_cfg = contract.get("sandboxContext") or {}
+        if isinstance(sandbox_cfg, dict):
+            actual_top = _extract_js_object_top_level_keys(
+                ctx_text, "const sandboxContext = Object.freeze({"
+            )
+            report_set_diff(
+                "plugin-api sandboxContext.topLevelKeys",
+                actual_top,
+                set(sandbox_cfg.get("topLevelKeys") or []),
+                errors,
+            )
+            ns_map = sandbox_cfg.get("namespaces") or {}
+            if isinstance(ns_map, dict):
+                marker_by_ns = {
+                    "bridge": "const bridge = Object.freeze({",
+                    "config": "const config = Object.freeze({",
+                    "files": "const files = Object.freeze({",
+                    "previews": "const previews = Object.freeze({",
+                    "shell": "const shell = Object.freeze({",
+                    "shell.clipboard": "const clipboard = Object.freeze({",
+                    "state": "const state = Object.freeze({",
+                    "systemFs": "const SYSTEM_FS_WRAPPERS = {",
+                    "thumbnails": "const thumbnails = Object.freeze({",
+                    "transport": "const transport = Object.freeze({",
+                }
+                for ns_key, marker in marker_by_ns.items():
+                    if ns_key in ns_map:
+                        actual_ns = _extract_js_object_top_level_keys(ctx_text, marker)
+                        report_set_diff(
+                            f"plugin-api sandboxContext.{ns_key}",
+                            actual_ns,
+                            set(ns_map[ns_key]),
+                            errors,
+                        )
+                log_idx = ctx_text.find("const buildSandboxLogApi")
+                if log_idx >= 0 and "log" in ns_map:
+                    actual_log = _extract_js_object_top_level_keys(
+                        ctx_text[log_idx:], "return Object.freeze({"
+                    )
+                    report_set_diff(
+                        "plugin-api sandboxContext.log",
+                        actual_log,
+                        set(ns_map["log"]),
+                        errors,
+                    )
+
+    # 3. Verify context.ui namespaces and symbols against frontend/stratomicon-ui/index.js
+    ui_index_path = root / "frontend" / "stratomicon-ui" / "index.js"
+    if ui_index_path.is_file():
+        ui_text = ui_index_path.read_text(encoding="utf-8")
+        ui_cfg = contract.get("uiKit") or {}
+        if isinstance(ui_cfg, dict):
+            ui_ns = ui_cfg.get("namespaces") or {}
+            if isinstance(ui_ns, dict):
+                for ns_name, expected_symbols in ui_ns.items():
+                    actual_symbols = _extract_js_object_top_level_keys(
+                        ui_text, f"{ns_name}: Object.freeze({{"
+                    )
+                    report_set_diff(
+                        f"plugin-api uiKit.{ns_name}",
+                        actual_symbols,
+                        set(expected_symbols),
+                        errors,
+                    )
+
+    # 4. Verify generated docs/contracts/plugin-api-overview.md and sdk/types/stratomicon-plugin-sdk.d.ts
+    sync_mod = _load_plugin_api_sync_module(root)
+    if sync_mod is not None:
+        expected_overview = sync_mod.render_plugin_api_overview(contract)
+        overview_path = root / PLUGIN_API_OVERVIEW_REL_PATH
+        if not overview_path.is_file():
+            errors.append(
+                f"{PLUGIN_API_OVERVIEW_REL_PATH}: missing generated overview "
+                "(run: python3 scripts/sync-plugin-api.py --write)"
+            )
+        elif overview_path.read_text(encoding="utf-8") != expected_overview:
+            errors.append(
+                f"{PLUGIN_API_OVERVIEW_REL_PATH}: out of sync with {PLUGIN_API_CONTRACT_REL_PATH} "
+                "(run: python3 scripts/sync-plugin-api.py --write)"
+            )
+
+        expected_dts = sync_mod.render_plugin_sdk_dts(contract, root / "types" / "frontend")
+        sdk_dts_path = root / PLUGIN_SDK_DTS_REL_PATH
+        if not sdk_dts_path.is_file():
+            errors.append(
+                f"{PLUGIN_SDK_DTS_REL_PATH}: missing generated SDK declarations "
+                "(run: python3 scripts/sync-plugin-api.py --write)"
+            )
+        elif sdk_dts_path.read_text(encoding="utf-8") != expected_dts:
+            errors.append(
+                f"{PLUGIN_SDK_DTS_REL_PATH}: out of sync with types/frontend/*.d.ts or "
+                f"{PLUGIN_API_CONTRACT_REL_PATH} (run: python3 scripts/sync-plugin-api.py --write)"
+            )
+
+
 def load_toml_table(
     path: pathlib.Path,
     errors: list[str],
@@ -4061,6 +4286,30 @@ def check_ci_workflow_pinning(
     if "./scripts/verify.sh --full" not in text:
         errors.append(f"{CI_WORKFLOW_REL_PATH}: must execute './scripts/verify.sh --full'")
 
+    plugin_wf_path = root / PLUGIN_VERIFY_WORKFLOW_REL_PATH
+    if plugin_wf_path.is_file():
+        plugin_wf_text = plugin_wf_path.read_text(encoding="utf-8")
+        if CI_FLOATING_RUST_RE.search(plugin_wf_text):
+            errors.append(
+                f"{PLUGIN_VERIFY_WORKFLOW_REL_PATH}: floating dtolnay/rust-toolchain channel is forbidden"
+            )
+        if RUST_TOOLCHAIN_FILENAME not in plugin_wf_text:
+            errors.append(
+                f"{PLUGIN_VERIFY_WORKFLOW_REL_PATH}: must source pinned Rust toolchain from {RUST_TOOLCHAIN_FILENAME}"
+            )
+        if CI_UNPINNED_TYPESCRIPT_RE.search(plugin_wf_text):
+            errors.append(
+                f"{PLUGIN_VERIFY_WORKFLOW_REL_PATH}: unpinned 'npm install -g typescript' is forbidden"
+            )
+        if CI_DEPRECATED_NODE20_ACTIONS_RE.search(plugin_wf_text):
+            errors.append(
+                f"{PLUGIN_VERIFY_WORKFLOW_REL_PATH}: deprecated Node 20 GitHub Action major version detected"
+            )
+        if "timeout-minutes:" not in plugin_wf_text:
+            errors.append(
+                f"{PLUGIN_VERIFY_WORKFLOW_REL_PATH}: CI jobs must set explicit timeout-minutes"
+            )
+
 
 def _extract_shell_commands(function_body: str, command_prefix: str) -> list[str]:
     """Joins backslash-continued lines in a shell function and returns commands matching prefix."""
@@ -4601,6 +4850,7 @@ def main() -> int:
 
     if is_full:
         check_api_contract_parity(all_files, errors)
+        check_plugin_api_contract_parity(errors)
         check_code_workspace(all_files, errors)
         check_toolchain_and_ci_parity(errors)
 

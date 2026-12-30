@@ -4,7 +4,7 @@
 
 This reference documents every public function, namespace, event, permission gate, numeric bound, and security boundary exposed by the Stratomicon **Tile App Shell** and **Plugin Runtime**. It covers both **Verified Core plugins** (`app-docs`, `app-sync`, `app-log`, `app-images`, `app-gallery`, `app-graph`, `app-pdf`, `app-table`) and **Sandboxed External plugins** (`<iframe sandbox="allow-scripts">` over `plugin-bridge/1` RPC, Declarative-Only plugins, and `wasmi` ABI v2 modules).
 
-For visual walkthroughs and step-by-step tutorials, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md), [Tile Shell Architecture](tile-shell-architecture.md), [Plugin Development Guide](plugins.md), and [UI Kit Developer Guide](ui-kit.md). For normative contracts, see [STRAT-PLUGIN](../specs/strat-plugin-spec.md), [UI Framework](../specs/strat-ui-framework-spec.md), and [UI Kit](../specs/strat-ui-kit-spec.md).
+For visual walkthroughs and step-by-step tutorials, see the [Plugin Capabilities and Delivery Guide](plugin-capabilities-overview.md), [Tile Shell Architecture](tile-shell-architecture.md), [Plugin Development Guide](plugins.md), and [UI Kit Developer Guide](ui-kit.md). For machine-readable contracts and derived external SDK summaries, see [`docs/contracts/plugin-api-contract.json`](../contracts/plugin-api-contract.json) and [`docs/contracts/plugin-api-overview.md`](../contracts/plugin-api-overview.md). For normative contracts, see [STRAT-PLUGIN](../specs/strat-plugin-spec.md), [UI Framework](../specs/strat-ui-framework-spec.md), and [UI Kit](../specs/strat-ui-kit-spec.md).
 
 ## 1. Execution Models and Entrypoints
 

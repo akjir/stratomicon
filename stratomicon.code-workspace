@@ -609,6 +609,22 @@
                 "problemMatcher": [
                     "$rustc"
                 ]
+            },
+            {
+                "label": "Build: Plugin Dev SDK",
+                "type": "shell",
+                "command": "bash",
+                "args": [
+                    "scripts/build-plugin-sdk.sh"
+                ],
+                "options": {
+                    "cwd": "${workspaceFolder}"
+                },
+                "presentation": {
+                    "reveal": "always",
+                    "panel": "shared"
+                },
+                "problemMatcher": []
             }
         ],
         "inputs": [

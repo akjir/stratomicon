@@ -392,3 +392,21 @@ rustup target add wasm32-unknown-unknown
 
 - Ships `version 0.1.0` with only `plugin.nom`, `rulesets/tasks.nom`, and three `NOM Base 1.0.0` `view_file` definitions (`task-board.nom`, `task-table.nom`, `task-list.nom`) with zero JS and zero WASM (`DeclarativeOnly`, `Low` risk).
 - When external plugins are enabled, the Shell automatically registers **Task board**, **Task table**, and **Task list** as `window_mode multi` Tile Windows in Region A (Ribbon) so you can tile a Kanban board directly beside `.nom` documents. Clicking any task triggers `shell.openEntity(...)`, opening it inside any active `nom_entity_host` window cleanly.
+
+## 7. Plugin Dev SDK, Official Test Host, and Reusable CI
+
+External plugin repositories do not need to duplicate host `mock_dom.mjs`, TypeScript declarations, or repository verification scripts:
+
+- **Machine-readable contract:** [`docs/contracts/plugin-api-contract.json`](../contracts/plugin-api-contract.json) defines `plugin_spec`, `stratomicon-ui`, `windowShell`, `context.*`, `plugin-bridge/1` RPC methods, permissions, and limits. Regenerate [`docs/contracts/plugin-api-overview.md`](../contracts/plugin-api-overview.md) and `sdk/types/stratomicon-plugin-sdk.d.ts` with `python3 scripts/sync-plugin-api.py --write`.
+- **Official Plugin Test Host (`createPluginTestHost`):** Import `{ createPluginTestHost, loadPluginDescriptorFromDir, STRATOMICON_UI, createMockDocument }` from `sdk/plugin-test-host/index.mjs` (or `<sdkDir>/test-host/index.mjs` inside an extracted Dev SDK bundle). `createPluginTestHost({ pluginDir, testContext })` reads `plugin.nom` and `rulesets/*.nom` directly from disk, detects manifest drift immediately, and boots the real Tile App Shell + `<iframe sandbox="allow-scripts">` runtime over Node `MessageChannel`.
+- **Versioned Dev SDK bundle:** Run `./scripts/build-plugin-sdk.sh [--version <X.Y.Z>]` to produce a byte-deterministic `dist/sdk/stratomicon-plugin-sdk-<version>.tar.gz` and `.sha256` archive containing `sdk-manifest.json`, `plugin-api-contract.json`, `plugin-api-overview.md`, `types/stratomicon-plugin-sdk.d.ts`, `stratomicon-ui/`, `test-host/index.mjs`, and `tools/check-plugin-hygiene.py`.
+- **Reusable GitHub Workflow:** External plugin repos can validate manifests, rulesets, hygiene, `tsc`, Node tests, and `.nomp` packaging by pinning Stratomicon's reusable workflow by SemVer tag (omitting leading `v`):
+
+```yaml
+jobs:
+  verify:
+    uses: akjir/stratomicon/.github/workflows/plugin-verify.yml@<X.Y.Z>
+    with:
+      plugin_dir: "."
+      stratomicon_ref: "<X.Y.Z>"
+```

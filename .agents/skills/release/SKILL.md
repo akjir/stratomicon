@@ -15,7 +15,8 @@ Trigger: `/release <X.Y.Z>` or `/release v<X.Y.Z>`. Invoking `/release` is the e
    - Local tags: `git tag -l "<VERSION>" "v<VERSION>"`
    - Remote tags: `git ls-remote --tags origin "refs/tags/<VERSION>" "refs/tags/v<VERSION>"`
    - GitHub Releases: `gh release view "<VERSION>"` or `gh release view "v<VERSION>"`
-5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the workspace (`update-documentation`). Run `scripts/verify.sh` (which includes `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`); abort on failure.
+5. **Docs & Baseline Gates:** Verify `README.md`, `AGENTS.md`, and `docs/` match the workspace (`update-documentation`). Run `scripts/verify.sh` (which includes `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`) and verify `python3 scripts/sync-plugin-api.py --check`; abort on failure.
+6. **Plugin Dev SDK Artifact:** Build the deterministic release Dev SDK tarball and checksum via `./scripts/build-plugin-sdk.sh --version "<VERSION>"` (`dist/sdk/stratomicon-plugin-sdk-<VERSION>.tar.gz` + `.sha256`, gitignored under `dist/`) to attach alongside GitHub Release assets when publishing external release artifacts.
 
 ## 2. Version Alignment
 1. `Cargo.toml` and `crates/*/Cargo.toml`: set `[workspace.package]` `version = "<VERSION>"` in root `Cargo.toml` (removing or syncing `[workspace.metadata.stratomicon].version`), and inspect every `crates/*/Cargo.toml` for explicit `version = "..."` overrides introduced by commit-time bumps. By default restore `version.workspace = true` so all workspace crates align to `<VERSION>` (or, if all crates retain independent versions, store `<VERSION>` under `[workspace.metadata.stratomicon].version` and omit `[workspace.package].version`).

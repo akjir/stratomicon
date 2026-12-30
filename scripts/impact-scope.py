@@ -69,6 +69,9 @@ API_CONTRACT_JS_TESTS = (
     "tests/frontend/api_contract.test.mjs",
     "tests/frontend/transport.test.mjs",
 )
+PLUGIN_API_CONTRACT_JS_TESTS = (
+    "tests/frontend/plugin_dev_sdk.test.mjs",
+)
 API_CONTRACT_RUST_CRATES = (
     "stratomicon-protocol",
     "stratomicon-server",
@@ -95,6 +98,7 @@ FULL_RULES_FILES = frozenset(
         "CHANGELOG.md",
         "stratomicon.code-workspace",
         ".github/workflows/ci.yml",
+        ".github/workflows/plugin-verify.yml",
     }
 )
 
@@ -251,6 +255,7 @@ def build_js_import_graph(
     for base_rel, pattern in (
         ("frontend", "*.js"),
         ("plugins/core", "*.js"),
+        ("sdk/plugin-test-host", "*.mjs"),
         ("tests/frontend", "*.mjs"),
     ):
         base_dir = root / base_rel
@@ -517,6 +522,8 @@ def resolve_script_tests_for_path(root: pathlib.Path, rel_path: str) -> tuple[se
         script_tests.add("tests/scripts/test_bump_versions.py")
     elif rel_path == "scripts/check-rules.py":
         script_tests.add("tests/scripts/test_check_rules.py")
+    elif rel_path in {"scripts/sync-plugin-api.py", "scripts/build-plugin-sdk.sh"}:
+        script_tests.add("tests/scripts/test_plugin_sdk.py")
     elif rel_path == "tests/scripts/shell_helpers.py":
         script_tests.update(all_script_tests)
     elif rel_path.startswith("tests/scripts/test_") and rel_path.endswith(".py"):
@@ -536,6 +543,7 @@ def verify_frontend_test_coverage(root: pathlib.Path) -> list[str]:
         set(FRONTEND_STYLE_TESTS)
         | set(FRONTEND_INDEX_HTML_TESTS)
         | set(API_CONTRACT_JS_TESTS)
+        | set(PLUGIN_API_CONTRACT_JS_TESTS)
     )
     for explicit_test in sorted(explicit_tests):
         if explicit_test not in all_frontend_tests:
@@ -671,6 +679,23 @@ def resolve_impact_plan(
             add_existing_js_tests(API_CONTRACT_JS_TESTS)
             rule_paths.add(rel_path)
             reasons.append("api-contract.json -> protocol/server/app + frontend contract tests")
+            continue
+
+        if rel_path in {
+            "docs/contracts/plugin-api-contract.json",
+            "docs/contracts/plugin-api-overview.md",
+        } or rel_path.startswith("sdk/"):
+            check_full_rules = True
+            run_tsc = True
+            add_existing_js_tests(PLUGIN_API_CONTRACT_JS_TESTS)
+            if (root / "tests/scripts/test_plugin_sdk.py").is_file():
+                script_tests.add("tests/scripts/test_plugin_sdk.py")
+            if rel_path.startswith("sdk/plugin-test-host/") and rel_path.endswith(".mjs"):
+                js_source_seeds.add(rel_path)
+            rule_paths.add(rel_path)
+            sdk_reason = "plugin-api-contract / sdk -> plugin_dev_sdk.test.mjs + test_plugin_sdk.py"
+            if sdk_reason not in reasons:
+                reasons.append(sdk_reason)
             continue
 
         if rel_path.startswith("platforms/android/"):
