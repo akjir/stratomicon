@@ -173,6 +173,7 @@ macro_rules! build_tauri_invoke_handler {
             system_fs::plugin_system_fs_delete_permanently,
             system_fs::plugin_system_fs_eject_device,
             system_fs::plugin_system_fs_empty_trash,
+            system_fs::plugin_system_fs_extract_archive,
             system_fs::plugin_system_fs_get_capabilities,
             system_fs::plugin_system_fs_get_disk_space,
             system_fs::plugin_system_fs_list_devices,

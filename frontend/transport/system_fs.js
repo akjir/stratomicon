@@ -342,6 +342,7 @@ export function normalizeSystemFsCapabilities(payload, transportKind) {
         canCreateSymlink: Boolean(record.canCreateSymlink),
         canDiskSpace: Boolean(record.canDiskSpace),
         canEject: Boolean(record.canEject),
+        canExtract: Boolean(record.canExtract),
         canMountDevice: Boolean(record.canMountDevice),
         canOpenTerminal: Boolean(record.canOpenTerminal),
         canOpenWith: Boolean(record.canOpenWith),
@@ -416,6 +417,37 @@ export function normalizeSystemFsEntryList(payload, transportKind) {
         transportKind
     );
     return rawItems.map((entry) => normalizeSystemFsEntry(entry, transportKind));
+}
+
+/**
+ * Normalizes an archive extraction summary returned by `plugin_system_fs_extract_archive`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemFsExtractResult}
+ */
+export function normalizeSystemFsExtractResult(payload, transportKind) {
+    const message = "Backend returned an invalid archive extraction summary.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.destinationPath !== "string" || !Array.isArray(record.entries)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        destinationPath: record.destinationPath,
+        entries: normalizeSystemFsEntryList(record.entries, transportKind),
+        extractedDirs: Number.isFinite(record.extractedDirs)
+            ? /** @type {number} */ (record.extractedDirs)
+            : 0,
+        extractedFiles: Number.isFinite(record.extractedFiles)
+            ? /** @type {number} */ (record.extractedFiles)
+            : 0,
+        skippedEntries: Number.isFinite(record.skippedEntries)
+            ? /** @type {number} */ (record.skippedEntries)
+            : 0,
+        totalBytes: Number.isFinite(record.totalBytes)
+            ? /** @type {number} */ (record.totalBytes)
+            : 0,
+        truncated: Boolean(record.truncated),
+    };
 }
 
 /**

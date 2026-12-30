@@ -181,6 +181,7 @@ interface SystemFsCapabilities {
     canCreateSymlink: boolean;
     canDiskSpace: boolean;
     canEject: boolean;
+    canExtract: boolean;
     canMountDevice: boolean;
     canOpenTerminal: boolean;
     canOpenWith: boolean;
@@ -246,6 +247,25 @@ interface SystemCreateSymlinkOptions {
     targetKind?: "auto" | "directory" | "file" | null;
 }
 
+/** Options accepted by `context.systemFs.extractArchive`. */
+interface SystemExtractOptions {
+    conflictPolicy?: "fail" | "overwrite" | "rename" | "skip";
+    format?: "tar" | "tar.gz" | "tgz" | "zip";
+    jobId?: string;
+    subfolderMode?: "always" | "auto" | "never";
+}
+
+/** Extraction summary DTO returned by `context.systemFs.extractArchive`. */
+interface SystemFsExtractResult {
+    destinationPath: string;
+    entries: SystemFsEntry[];
+    extractedDirs: number;
+    extractedFiles: number;
+    skippedEntries: number;
+    totalBytes: number;
+    truncated: boolean;
+}
+
 /** Options accepted by `context.systemFs.measureDirectorySize`. */
 interface SystemMeasureDirectorySizeOptions {
     jobId?: string | null;
@@ -291,6 +311,11 @@ interface SystemFsHostApi {
     deletePermanently?: (paths: string[], options?: SystemDeleteOptions | null) => Promise<null>;
     ejectDevice?: (deviceId: string) => Promise<null>;
     emptyTrash?: () => Promise<null>;
+    extractArchive?: (
+        archivePath: string,
+        targetDir: string,
+        options?: SystemExtractOptions | null
+    ) => Promise<SystemFsExtractResult>;
     getCapabilities: () => Promise<SystemFsCapabilities>;
     getDiskSpace?: (path: string) => Promise<SystemDiskSpace>;
     listDevices?: () => Promise<SystemDeviceEntry[]>;

@@ -13,12 +13,12 @@ use super::dto::{
     SystemAppInfoDto, SystemDefaultAppDto, SystemDeviceEntryDto, SystemDirListingDto,
     SystemDirectorySizeDto, SystemDiskSpaceDto, SystemFsBatchOutcomeDto,
     SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto,
-    SystemFsPermissionsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
-    SystemPlaceEntryDto, SystemTrashEntryDto,
+    SystemFsExtractOptionsDto, SystemFsExtractResultDto, SystemFsPermissionsOptionsDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 use super::{
-    archive_ops, devices, launch_ops, places_recents, read_ops, shared, transfer_ops, trash_ops,
-    write_ops,
+    archive_extract, archive_ops, devices, launch_ops, places_recents, read_ops, shared,
+    transfer_ops, trash_ops, write_ops,
 };
 
 /// Compresses selected OS entries into a `.zip` or `.tar.gz` archive on desktop targets.
@@ -118,6 +118,20 @@ pub(crate) fn eject_device(device_id: &str) -> Result<(), IpcError> {
 /// Returns [`IpcError`] on Trash backend failure.
 pub(crate) fn empty_trash() -> Result<(), IpcError> {
     trash_ops::empty_trash()
+}
+
+/// Extracts a `.zip`, `.tar.gz`/`.tgz`, or `.tar` archive into `target_dir` on desktop targets.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on validation, unsupported format, conflict, cancellation, or I/O failure.
+pub(crate) fn extract_archive(
+    archive_path: &str,
+    target_dir: &str,
+    options: &SystemFsExtractOptionsDto,
+    cancel_flag: &AtomicBool,
+) -> Result<SystemFsExtractResultDto, IpcError> {
+    archive_extract::extract_archive(archive_path, target_dir, options, cancel_flag)
 }
 
 /// Queries total, free, and available disk space plus filesystem metadata for `raw_path`.

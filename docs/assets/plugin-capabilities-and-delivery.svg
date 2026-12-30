@@ -340,7 +340,7 @@
     <text x="12" y="109" class="mono-amber">listPlaces / diskSpace / stat / measureSize</text>
     <text x="12" y="124" class="mono-amber">listDir / searchDir / recents / watch / job</text>
     <text x="12" y="142" class="label-md">system_fs:write &amp; system_fs:trash:</text>
-    <text x="12" y="157" class="mono-amber">create/symlink, mv/cp, zip, chmod, rm</text>
+    <text x="12" y="157" class="mono-amber">create/symlink, mv/cp, zip/unzip, chmod, rm</text>
     <text x="12" y="172" class="mono-amber">trashEntries / list / restore / emptyTrash</text>
     <text x="12" y="190" class="label-md">system_devices:read|manage &amp; os:launch:</text>
     <text x="12" y="205" class="mono-amber">listDevices / watchDevices / unwatchDevices</text>

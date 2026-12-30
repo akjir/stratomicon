@@ -4928,6 +4928,53 @@
         "method": null
       },
       "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsExtractArchive",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_extract_archive",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, archivePath: string, targetDir: string, options?: SystemFsExtractOptionsDto | null }",
+      "responseType": "SystemFsExtractResultDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_extract_archive",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
         "plugin_not_found",
         "state_unavailable"
       ],

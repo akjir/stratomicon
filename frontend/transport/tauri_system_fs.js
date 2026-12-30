@@ -24,6 +24,7 @@ import {
     normalizeSystemFsCapabilities,
     normalizeSystemFsEntry,
     normalizeSystemFsEntryList,
+    normalizeSystemFsExtractResult,
     normalizeSystemPlaceList,
     normalizeSystemTrashIds,
     normalizeSystemTrashList,
@@ -133,6 +134,15 @@ export function createTauriSystemFsMethods(invoke) {
         async pluginSystemFsEmptyTrash(pluginId) {
             await invoke("plugin_system_fs_empty_trash", { pluginId });
             return null;
+        },
+        async pluginSystemFsExtractArchive(pluginId, archivePath, targetDir, options = null) {
+            const payload = await invoke("plugin_system_fs_extract_archive", {
+                archivePath,
+                options,
+                pluginId,
+                targetDir,
+            });
+            return normalizeSystemFsExtractResult(payload, "tauri");
         },
         async pluginSystemFsGetCapabilities(pluginId) {
             const payload = await invoke("plugin_system_fs_get_capabilities", { pluginId });

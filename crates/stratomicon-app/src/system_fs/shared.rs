@@ -49,9 +49,21 @@ use super::dto::SystemFsCapabilitiesDto;
 #[cfg(not(target_os = "android"))]
 use super::dto::SystemFsEntryDto;
 
-/// Maximum archive entries packed in a single `compressEntries` call.
+/// Maximum directory nesting depth permitted for paths inside an extracted archive.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_ARCHIVE_DEPTH: usize = 64;
+
+/// Maximum archive entries packed or extracted in a single archive operation.
 #[cfg(not(target_os = "android"))]
 pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+
+/// Maximum UTF-8 byte length permitted for a single relative entry path inside an archive.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_ARCHIVE_ENTRY_PATH_BYTES: usize = 2_048;
+
+/// Maximum total uncompressed payload bytes extracted by `extractArchive` (512 MiB).
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_ARCHIVE_EXTRACT_BYTES: u64 = MAX_ARCHIVE_INPUT_BYTES;
 
 /// Maximum total uncompressed payload bytes packed by `compressEntries` (512 MiB).
 #[cfg(not(target_os = "android"))]
@@ -64,6 +76,10 @@ pub(super) const MAX_BATCH_PATHS: usize = 10_000;
 /// Maximum entries returned by `listDirectory` before setting `truncated = true`.
 #[cfg(not(target_os = "android"))]
 pub(super) const MAX_DIR_ENTRIES: usize = 10_000;
+
+/// Maximum top-level extracted entries serialized in `SystemFsExtractResultDto::entries`.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_EXTRACT_RESULT_ENTRIES: usize = 1_000;
 
 /// Maximum directories visited during a single `measureDirectorySize` traversal.
 #[cfg(not(target_os = "android"))]
@@ -331,6 +347,7 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
         can_create_symlink: can_write,
         can_disk_space: can_read,
         can_eject: can_manage_devices,
+        can_extract: can_write,
         can_mount_device: is_linux && can_manage_devices,
         can_open_terminal: can_launch,
         can_open_with: can_launch,

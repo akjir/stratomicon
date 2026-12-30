@@ -40,6 +40,7 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canCreateSymlink: false,
     canDiskSpace: false,
     canEject: false,
+    canExtract: false,
     canMountDevice: false,
     canOpenTerminal: false,
     canOpenWith: false,

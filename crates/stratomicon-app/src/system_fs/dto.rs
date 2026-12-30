@@ -211,6 +211,8 @@ pub struct SystemFsCapabilitiesDto {
     pub can_disk_space: bool,
     /// True when ejecting removable drives (`ejectDevice`) is supported and permitted (`system_devices:manage`).
     pub can_eject: bool,
+    /// True when archive extraction (`extractArchive`) is supported and permitted.
+    pub can_extract: bool,
     /// True when mounting unmounted volumes (`mountDevice`) is supported and permitted (`system_devices:manage`).
     pub can_mount_device: bool,
     /// True when launching a desktop terminal (`openTerminal`) is supported and permitted.
@@ -307,6 +309,44 @@ pub struct SystemFsEntryDto {
     pub size_bytes: u64,
     /// Link target string when `is_symlink` is true.
     pub symlink_target: Option<String>,
+}
+
+/// Serializable options accepted by `extractArchive`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsExtractOptionsDto {
+    /// Collision resolution policy: `"fail"` (default), `"rename"`, `"overwrite"`, or `"skip"`.
+    #[serde(default)]
+    pub conflict_policy: Option<String>,
+    /// Optional explicit archive format (`"zip"`, `"tar.gz"`, `"tgz"`, or `"tar"`). Auto-detected when omitted.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Optional caller-supplied job identifier for cancellation via `cancelJob`.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Subfolder creation policy: `"never"` (default), `"always"`, or `"auto"`.
+    #[serde(default)]
+    pub subfolder_mode: Option<String>,
+}
+
+/// Serializable extraction summary returned by `extractArchive`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsExtractResultDto {
+    /// Absolute path of the directory containing the extracted entries.
+    pub destination_path: String,
+    /// Sorted top-level extracted entries inside `destination_path`, bounded by `MAX_EXTRACT_RESULT_ENTRIES`.
+    pub entries: Vec<SystemFsEntryDto>,
+    /// Number of directories created or materialized during extraction.
+    pub extracted_dirs: usize,
+    /// Number of regular files written into `destination_path`.
+    pub extracted_files: usize,
+    /// Number of entries skipped due to conflict policy or unsupported symlink/hardlink/special types.
+    pub skipped_entries: usize,
+    /// Total uncompressed regular-file bytes written into `destination_path`.
+    pub total_bytes: u64,
+    /// True when top-level extracted entries exceeded `MAX_EXTRACT_RESULT_ENTRIES` and were truncated.
+    pub truncated: bool,
 }
 
 /// Serializable options accepted by `listDirectory`.

@@ -537,6 +537,8 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("systemFs.deletePermanently", { options, paths }),
         ejectDevice: (deviceId) => sendRpcRequest("systemFs.ejectDevice", { deviceId }),
         emptyTrash: () => sendRpcRequest("systemFs.emptyTrash", {}),
+        extractArchive: (archivePath, targetDir, options = null) =>
+            sendRpcRequest("systemFs.extractArchive", { archivePath, options, targetDir }),
         getCapabilities: () => sendRpcRequest("systemFs.getCapabilities", {}),
         getDiskSpace: (path) => sendRpcRequest("systemFs.getDiskSpace", { path }),
         listDevices: () => sendRpcRequest("systemFs.listDevices", {}),

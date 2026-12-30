@@ -13,8 +13,8 @@ use super::dto::{
     SystemAppInfoDto, SystemDefaultAppDto, SystemDeviceEntryDto, SystemDirListingDto,
     SystemDirectorySizeDto, SystemDiskSpaceDto, SystemFsBatchOutcomeDto,
     SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto,
-    SystemFsPermissionsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
-    SystemPlaceEntryDto, SystemTrashEntryDto,
+    SystemFsExtractOptionsDto, SystemFsExtractResultDto, SystemFsPermissionsOptionsDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 
 /// Mobile stub rejecting archive compression on Android.
@@ -107,6 +107,20 @@ pub(crate) fn eject_device(_device_id: &str) -> Result<(), IpcError> {
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 pub(crate) fn empty_trash() -> Result<(), IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting archive extraction on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn extract_archive(
+    _archive_path: &str,
+    _target_dir: &str,
+    _options: &SystemFsExtractOptionsDto,
+    _cancel_flag: &AtomicBool,
+) -> Result<SystemFsExtractResultDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 

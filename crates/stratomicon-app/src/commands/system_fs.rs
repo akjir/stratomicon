@@ -18,8 +18,9 @@ use tauri::{AppHandle, State};
 use crate::commands;
 use crate::dto::{
     SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsDeleteOptionsDto,
-    SystemFsListOptionsDto, SystemFsMeasureOptionsDto, SystemFsPermissionsOptionsDto,
-    SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
+    SystemFsExtractOptionsDto, SystemFsListOptionsDto, SystemFsMeasureOptionsDto,
+    SystemFsPermissionsOptionsDto, SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto,
+    SystemFsTransferOptionsDto,
 };
 use crate::ipc::{AppState, IpcError};
 use crate::system_fs;
@@ -265,6 +266,30 @@ pub(crate) async fn plugin_system_fs_empty_trash(
         PluginPermission::SystemFsTrash,
         "Handled plugin_system_fs_empty_trash IPC request.",
         system_fs::empty_trash,
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_extract_archive` IPC command (`system_fs:write`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_extract_archive(
+    plugin_id: String,
+    archive_path: String,
+    target_dir: String,
+    options: Option<SystemFsExtractOptionsDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let extract_options = options.unwrap_or_default();
+    let job_id = extract_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
+        "Handled plugin_system_fs_extract_archive IPC request.",
+        move |cancel_flag| {
+            system_fs::extract_archive(&archive_path, &target_dir, &extract_options, cancel_flag)
+        },
     )
     .await
 }

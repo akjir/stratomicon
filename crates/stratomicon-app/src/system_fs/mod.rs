@@ -10,11 +10,19 @@
 #[cfg(target_os = "android")]
 mod android_stub;
 #[cfg(not(target_os = "android"))]
+mod archive_extract;
+#[cfg(not(target_os = "android"))]
 mod archive_ops;
+#[cfg(not(target_os = "android"))]
+mod archive_staging;
 #[cfg(not(target_os = "android"))]
 mod archive_tar;
 #[cfg(not(target_os = "android"))]
+mod archive_tar_extract;
+#[cfg(not(target_os = "android"))]
 mod archive_zip;
+#[cfg(not(target_os = "android"))]
+mod archive_zip_extract;
 #[cfg(not(target_os = "android"))]
 mod desktop;
 #[cfg(not(target_os = "android"))]
@@ -58,20 +66,20 @@ use self::dto::SystemFsCapabilitiesDto;
 #[cfg(target_os = "android")]
 pub(crate) use android_stub::{
     compress_entries, copy_entries, create_directory, create_file, create_symlink,
-    delete_permanently, eject_device, empty_trash, get_disk_space, list_devices, list_directory,
-    list_open_with_apps, list_places, list_recents, list_trash, measure_directory_size,
-    mount_device, move_entries, open_terminal, open_with_app, rename_entry, restore_trash_entries,
-    search_directory, set_default_app, set_executable, set_permissions, stat_path, trash_entries,
-    unmount_device,
+    delete_permanently, eject_device, empty_trash, extract_archive, get_disk_space, list_devices,
+    list_directory, list_open_with_apps, list_places, list_recents, list_trash,
+    measure_directory_size, mount_device, move_entries, open_terminal, open_with_app, rename_entry,
+    restore_trash_entries, search_directory, set_default_app, set_executable, set_permissions,
+    stat_path, trash_entries, unmount_device,
 };
 #[cfg(not(target_os = "android"))]
 pub(crate) use desktop::{
     compress_entries, copy_entries, create_directory, create_file, create_symlink,
-    delete_permanently, eject_device, empty_trash, get_disk_space, list_devices, list_directory,
-    list_open_with_apps, list_places, list_recents, list_trash, measure_directory_size,
-    mount_device, move_entries, open_terminal, open_with_app, rename_entry, restore_trash_entries,
-    search_directory, set_default_app, set_executable, set_permissions, stat_path, trash_entries,
-    unmount_device,
+    delete_permanently, eject_device, empty_trash, extract_archive, get_disk_space, list_devices,
+    list_directory, list_open_with_apps, list_places, list_recents, list_trash,
+    measure_directory_size, mount_device, move_entries, open_terminal, open_with_app, rename_entry,
+    restore_trash_entries, search_directory, set_default_app, set_executable, set_permissions,
+    stat_path, trash_entries, unmount_device,
 };
 pub(crate) use grants::is_valid_grant_token;
 pub(crate) use jobs::JobLease;

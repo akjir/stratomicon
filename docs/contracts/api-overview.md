@@ -12,8 +12,8 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `194` |
-| Tauri IPC commands (`tauri.enabled`) | `194` |
+| Total public RPC commands | `195` |
+| Tauri IPC commands (`tauri.enabled`) | `195` |
 | HTTP RPC commands (`http.enabled`) | `135` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
@@ -148,6 +148,7 @@
 | `plugin_system_fs_delete_permanently` | `system_fs` | `write` | `none` | `plugin_system_fs_delete_permanently` | off | off | `pluginSystemFsDeletePermanently` | `null` | `desktop_host_only` |
 | `plugin_system_fs_eject_device` | `system_fs` | `write` | `none` | `plugin_system_fs_eject_device` | off | off | `pluginSystemFsEjectDevice` | `null` | `desktop_host_only` |
 | `plugin_system_fs_empty_trash` | `system_fs` | `write` | `none` | `plugin_system_fs_empty_trash` | off | off | `pluginSystemFsEmptyTrash` | `null` | `desktop_host_only` |
+| `plugin_system_fs_extract_archive` | `system_fs` | `write` | `none` | `plugin_system_fs_extract_archive` | off | off | `pluginSystemFsExtractArchive` | `SystemFsExtractResultDto` | `desktop_host_only` |
 | `plugin_system_fs_get_capabilities` | `system_fs` | `read` | `none` | `plugin_system_fs_get_capabilities` | off | off | `pluginSystemFsGetCapabilities` | `SystemFsCapabilitiesDto` | `desktop_host_only` |
 | `plugin_system_fs_get_disk_space` | `system_fs` | `read` | `none` | `plugin_system_fs_get_disk_space` | off | off | `pluginSystemFsGetDiskSpace` | `SystemDiskSpaceDto` | `desktop_host_only` |
 | `plugin_system_fs_list_devices` | `system_fs` | `read` | `none` | `plugin_system_fs_list_devices` | off | off | `pluginSystemFsListDevices` | `Vec<SystemDeviceEntryDto>` | `desktop_host_only` |

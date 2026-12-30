@@ -492,6 +492,7 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
                 canChmod: false,
                 canCompress: false,
                 canCreateSymlink: false,
+                canExtract: false,
                 canOpenTerminal: false,
                 canOpenWith: false,
                 canRead: true,
@@ -528,6 +529,18 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
         async pluginSystemFsCreateSymlink(pluginId, parentPath, name, targetPath, options) {
             rawCalls.push({ name, op: "sysfs:symlink", options, parentPath, pluginId, targetPath });
             return { isSymlink: true, name, path: `${parentPath}/${name}`, symlinkTarget: targetPath };
+        },
+        async pluginSystemFsExtractArchive(pluginId, archivePath, targetDir, options) {
+            rawCalls.push({ archivePath, op: "sysfs:extract", options, pluginId, targetDir });
+            return {
+                destinationPath: targetDir,
+                entries: [],
+                extractedDirs: 0,
+                extractedFiles: 1,
+                skippedEntries: 0,
+                totalBytes: 12,
+                truncated: false,
+            };
         },
         async pluginSystemFsSetPermissions(pluginId, path, options) {
             rawCalls.push({ op: "sysfs:chmod", options, path, pluginId });
@@ -580,6 +593,7 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
     assert.equal(typeof unapprovedSystemFs.getCapabilities, "function");
     assert.equal(unapprovedSystemFs.listDirectory, undefined);
     assert.equal(unapprovedSystemFs.createDirectory, undefined);
+    assert.equal(unapprovedSystemFs.extractArchive, undefined);
     assert.equal(unapprovedSystemFs.trashEntries, undefined);
     assert.equal(unapprovedSystemFs.openTerminal, undefined);
 
@@ -604,6 +618,7 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
     // Declared system_fs:write is NOT approved -> omitted.
     assert.equal(systemFs.createDirectory, undefined);
     assert.equal(systemFs.createSymlink, undefined);
+    assert.equal(systemFs.extractArchive, undefined);
     assert.equal(systemFs.setPermissions, undefined);
     // Approved system_fs:trash is NOT declared in manifest -> omitted!
     assert.equal(systemFs.trashEntries, undefined);
@@ -673,6 +688,7 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
     const httpCaps = await httpSystemFs.getCapabilities();
     assert.equal(httpCaps.canRead, false);
     assert.equal(httpCaps.canCreateSymlink, false);
+    assert.equal(httpCaps.canExtract, false);
     assert.equal(httpCaps.canSetDefaultApp, false);
     assert.equal(httpCaps.platform, "browser");
 });
@@ -908,6 +924,7 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                                 canChmod: true,
                                 canCompress: true,
                                 canCreateSymlink: true,
+                                canExtract: true,
                                 canOpenTerminal: true,
                                 canOpenWith: true,
                                 canRead: true,
@@ -1028,6 +1045,34 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                                     status: "ok",
                                 },
                             ];
+                        case "plugin_system_fs_extract_archive":
+                            return {
+                                destinationPath: "/tmp/extracted",
+                                entries: [
+                                    {
+                                        childCount: null,
+                                        createdAtMs: 100,
+                                        extension: "txt",
+                                        isDir: false,
+                                        isExecutable: false,
+                                        isHidden: false,
+                                        isReadonly: false,
+                                        isSymlink: false,
+                                        mimeType: "text/plain",
+                                        modifiedAtMs: 200,
+                                        name: "hello.txt",
+                                        path: "/tmp/extracted/hello.txt",
+                                        permissionsText: "rw-r--r--",
+                                        sizeBytes: 42,
+                                        symlinkTarget: null,
+                                    },
+                                ],
+                                extractedDirs: 0,
+                                extractedFiles: 1,
+                                skippedEntries: 0,
+                                totalBytes: 42,
+                                truncated: false,
+                            };
                         case "plugin_system_fs_watch_directory":
                             return "watch-1";
                         case "plugin_system_fs_unwatch_directory":
@@ -1155,6 +1200,7 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
     assert.equal(desktopCaps.canRead, true);
     assert.equal(desktopCaps.canWrite, true);
     assert.equal(desktopCaps.canCreateSymlink, true);
+    assert.equal(desktopCaps.canExtract, true);
     assert.equal(desktopCaps.canSetDefaultApp, true);
     assert.equal((await tauriTransport.pluginSystemFsListPlaces("files"))[0].path, "/home/demo");
     const listedDir = await tauriTransport.pluginSystemFsListDirectory("files", "/home/demo");
@@ -1202,6 +1248,15 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
         (await tauriTransport.pluginSystemFsCopyEntries("files", ["/home/demo/hello.txt"], "/tmp/dst"))[0].status,
         "ok"
     );
+    const extracted = await tauriTransport.pluginSystemFsExtractArchive(
+        "files",
+        "/home/demo/bundle.zip",
+        "/tmp/extracted",
+        { conflictPolicy: "rename", subfolderMode: "auto" }
+    );
+    assert.equal(extracted.destinationPath, "/tmp/extracted");
+    assert.equal(extracted.extractedFiles, 1);
+    assert.equal(extracted.entries[0].name, "hello.txt");
     assert.equal(await tauriTransport.pluginSystemFsWatchDirectory("files", "/home/demo"), "watch-1");
     assert.equal(await tauriTransport.pluginSystemFsUnwatchDirectory("files", "watch-1"), true);
     assert.equal(await tauriTransport.pluginSystemFsCancelJob("files", "job-1"), true);
@@ -1209,9 +1264,11 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
     const browserCaps = await httpTransport.pluginSystemFsGetCapabilities("files");
     assert.equal(browserCaps.canRead, false);
     assert.equal(browserCaps.canCreateSymlink, false);
+    assert.equal(browserCaps.canExtract, false);
     assert.equal(browserCaps.canSetDefaultApp, false);
     assert.equal(browserCaps.platform, "browser");
     assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsListDirectory, undefined);
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsExtractArchive, undefined);
     assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsMeasureDirectorySize, undefined);
     assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsCreateSymlink, undefined);
     assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsSetPermissions, undefined);
@@ -1567,6 +1624,7 @@ test("context menu uses passive scroll capture and ignores scroll events origina
 
 test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-enabled methods into external iframes", async () => {
     const cancelCalls = [];
+    const extractCalls = [];
     const desktopTransport = {
         kind: "tauri",
         async pluginSystemFsCancelJob(pluginId, jobId) {
@@ -1576,10 +1634,23 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
         async pluginSystemFsCreateDirectory(pluginId, parentPath, name) {
             return { name, path: `${parentPath}/${name}` };
         },
+        async pluginSystemFsExtractArchive(pluginId, archivePath, targetDir, options) {
+            extractCalls.push({ archivePath, options, pluginId, targetDir });
+            return {
+                destinationPath: targetDir,
+                entries: [],
+                extractedDirs: 1,
+                extractedFiles: 2,
+                skippedEntries: 0,
+                totalBytes: 64,
+                truncated: false,
+            };
+        },
         async pluginSystemFsGetCapabilities() {
             return {
                 canChmod: false,
                 canCompress: false,
+                canExtract: true,
                 canOpenTerminal: false,
                 canOpenWith: false,
                 canRead: false,
@@ -1644,6 +1715,7 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
 
     const observedHttpKeys = [];
     const observedDesktopKeys = [];
+    let iframeExtractOutcome = null;
     const harness = createSandboxTestHarness({
         modulesByPluginId: {
             "ext-http-sysfs": {
@@ -1653,8 +1725,13 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
                 },
             },
             "ext-write-sysfs": {
-                activate(ctx) {
+                async activate(ctx) {
                     observedDesktopKeys.push(...Object.keys(ctx.systemFs).sort());
+                    iframeExtractOutcome = await ctx.systemFs.extractArchive(
+                        "/tmp/archive.tar.gz",
+                        "/tmp/out",
+                        { conflictPolicy: "skip", subfolderMode: "always" }
+                    );
                     return { dispose() {} };
                 },
             },
@@ -1679,6 +1756,7 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
         documentObject: doc,
         entrySource: "mock-desktop-sysfs",
         globalObject: harness.globalObject,
+        isAuthorizedInteractive: () => true,
         onIframeMounted: harness.onSandboxIframeMounted,
         plugin: {
             approvedHostPermissions: ["system_fs:write", "system_fs:trash"],
@@ -1700,9 +1778,18 @@ test("systemFs binds cancelJob for read, write, or trash and mirrors exact host-
         );
         assert.deepEqual(
             observedDesktopKeys,
-            ["cancelJob", "createDirectory", "getCapabilities"],
+            ["cancelJob", "createDirectory", "extractArchive", "getCapabilities"],
             "desktop external iframe must expose exact declared+approved+host-supported systemFs methods"
         );
+        assert.deepEqual(extractCalls, [
+            {
+                archivePath: "/tmp/archive.tar.gz",
+                options: { conflictPolicy: "skip", subfolderMode: "always" },
+                pluginId: "ext-write-sysfs",
+                targetDir: "/tmp/out",
+            },
+        ]);
+        assert.equal(iframeExtractOutcome?.extractedFiles, 2);
     } finally {
         await httpHandle.disposeAsync();
         await desktopHandle.disposeAsync();

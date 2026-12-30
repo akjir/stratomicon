@@ -1605,3 +1605,306 @@ fn desktop_capabilities_and_new_system_fs_endpoints_validate_end_to_end() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn desktop_extract_archive_round_trips_zip_and_tar_gz_and_enforces_policies_and_subfolders() {
+    use std::collections::BTreeSet;
+    use stratomicon_core::PluginPermission;
+
+    let mut approved = BTreeSet::new();
+    approved.insert(PluginPermission::SystemFsWrite);
+    let capabilities = shared::build_capabilities(&approved);
+    assert!(capabilities.can_compress);
+    assert!(capabilities.can_extract);
+
+    let root = unique_temp_dir("extract-roundtrip").expect("temp dir");
+    let source_dir = root.join("src");
+    fs::create_dir_all(source_dir.join("Docs/Sub")).expect("create nested dir");
+    let large_body = "Stratomicon archive extraction test line.\n".repeat(1_500);
+    fs::write(source_dir.join("Docs/large.txt"), &large_body).expect("write large");
+    fs::write(source_dir.join("Docs/Sub/empty.txt"), b"").expect("write empty");
+    fs::write(source_dir.join("root-note.txt"), "top level").expect("write root note");
+
+    let cancel = AtomicBool::new(false);
+    let compress_inputs = vec![
+        source_dir.join("Docs").to_string_lossy().into_owned(),
+        source_dir
+            .join("root-note.txt")
+            .to_string_lossy()
+            .into_owned(),
+    ];
+
+    let zip_path = root.join("release.zip");
+    let _zip_entry = compress_entries(
+        &compress_inputs,
+        zip_path.to_str().expect("utf8 zip"),
+        &SystemFsCompressOptionsDto {
+            format: Some("zip".to_owned()),
+            job_id: None,
+        },
+        &cancel,
+    )
+    .expect("compress zip");
+
+    let tar_gz_path = root.join("release.tar.gz");
+    let _tar_entry = compress_entries(
+        &compress_inputs,
+        tar_gz_path.to_str().expect("utf8 tar.gz"),
+        &SystemFsCompressOptionsDto {
+            format: Some("tar.gz".to_owned()),
+            job_id: None,
+        },
+        &cancel,
+    )
+    .expect("compress tar.gz");
+
+    // 1. Direct extraction (subfolder_mode = "never") round-trips both ZIP and TAR.GZ cleanly.
+    let zip_out = root.join("zip-out");
+    fs::create_dir_all(&zip_out).expect("create zip-out");
+    let zip_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        zip_out.to_str().expect("utf8 zip-out"),
+        &SystemFsExtractOptionsDto::default(),
+        &cancel,
+    )
+    .expect("extract zip directly");
+    assert_eq!(zip_res.destination_path, zip_out.to_string_lossy());
+    assert_eq!(zip_res.extracted_files, 3);
+    assert_eq!(zip_res.extracted_dirs, 2);
+    assert_eq!(zip_res.skipped_entries, 0);
+    assert!(!zip_res.truncated);
+    assert_eq!(zip_res.entries.len(), 2);
+    assert_eq!(
+        fs::read_to_string(zip_out.join("Docs/large.txt")).expect("read large"),
+        large_body
+    );
+    assert_eq!(
+        fs::read(zip_out.join("Docs/Sub/empty.txt")).expect("read empty"),
+        b""
+    );
+    assert_eq!(
+        fs::read_to_string(zip_out.join("root-note.txt")).expect("read root-note"),
+        "top level"
+    );
+
+    let tar_out = root.join("tar-out");
+    fs::create_dir_all(&tar_out).expect("create tar-out");
+    let tar_res = extract_archive(
+        tar_gz_path.to_str().expect("utf8 tar.gz"),
+        tar_out.to_str().expect("utf8 tar-out"),
+        &SystemFsExtractOptionsDto::default(),
+        &cancel,
+    )
+    .expect("extract tar.gz directly");
+    assert_eq!(tar_res.extracted_files, 3);
+    assert_eq!(
+        fs::read_to_string(tar_out.join("Docs/large.txt")).expect("read tar large"),
+        large_body
+    );
+
+    // 2. subfolder_mode = "auto" creates `<stem>/` for multi-root archive, and stays direct for single-root.
+    let auto_multi_out = root.join("auto-multi");
+    fs::create_dir_all(&auto_multi_out).expect("create auto-multi");
+    let auto_multi_res = extract_archive(
+        tar_gz_path.to_str().expect("utf8 tar.gz"),
+        auto_multi_out.to_str().expect("utf8 auto-multi"),
+        &SystemFsExtractOptionsDto {
+            subfolder_mode: Some("auto".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    )
+    .expect("extract multi-root tar.gz with auto subfolder");
+    assert_eq!(
+        auto_multi_res.destination_path,
+        auto_multi_out.join("release").to_string_lossy()
+    );
+    assert!(auto_multi_out.join("release/root-note.txt").is_file());
+
+    let single_zip = root.join("single.zip");
+    let _ = compress_entries(
+        &[source_dir.join("Docs").to_string_lossy().into_owned()],
+        single_zip.to_str().expect("utf8 single zip"),
+        &SystemFsCompressOptionsDto {
+            format: Some("zip".to_owned()),
+            job_id: None,
+        },
+        &cancel,
+    )
+    .expect("compress single-root zip");
+    let auto_single_out = root.join("auto-single");
+    fs::create_dir_all(&auto_single_out).expect("create auto-single");
+    let auto_single_res = extract_archive(
+        single_zip.to_str().expect("utf8 single zip"),
+        auto_single_out.to_str().expect("utf8 auto-single"),
+        &SystemFsExtractOptionsDto {
+            subfolder_mode: Some("auto".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    )
+    .expect("extract single-root zip with auto subfolder");
+    assert_eq!(
+        auto_single_res.destination_path,
+        auto_single_out.to_string_lossy()
+    );
+    assert!(auto_single_out.join("Docs/large.txt").is_file());
+
+    // 3. Conflict policies: fail (atomic zero-mutation), skip, rename, overwrite.
+    let conflict_out = root.join("conflicts");
+    fs::create_dir_all(&conflict_out).expect("create conflicts");
+    fs::write(conflict_out.join("root-note.txt"), "existing-precious").expect("seed conflict");
+
+    let fail_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        conflict_out.to_str().expect("utf8 conflicts"),
+        &SystemFsExtractOptionsDto {
+            conflict_policy: Some("fail".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    );
+    assert!(matches!(fail_res, Err(IpcError::SystemFsConflict)));
+    assert!(
+        fs::symlink_metadata(conflict_out.join("Docs")).is_err(),
+        "fail conflict policy must not leave partial extracted directories"
+    );
+
+    let skip_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        conflict_out.to_str().expect("utf8 conflicts"),
+        &SystemFsExtractOptionsDto {
+            conflict_policy: Some("skip".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    )
+    .expect("skip conflict policy succeeds");
+    assert_eq!(skip_res.skipped_entries, 1);
+    assert_eq!(skip_res.extracted_files, 2);
+    assert_eq!(
+        fs::read_to_string(conflict_out.join("root-note.txt")).expect("existing preserved"),
+        "existing-precious"
+    );
+
+    let rename_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        conflict_out.to_str().expect("utf8 conflicts"),
+        &SystemFsExtractOptionsDto {
+            conflict_policy: Some("rename".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    )
+    .expect("rename conflict policy succeeds");
+    assert_eq!(rename_res.extracted_files, 3);
+    assert_eq!(
+        fs::read_to_string(conflict_out.join("root-note (copy).txt")).expect("renamed copy"),
+        "top level"
+    );
+
+    let overwrite_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        conflict_out.to_str().expect("utf8 conflicts"),
+        &SystemFsExtractOptionsDto {
+            conflict_policy: Some("overwrite".to_owned()),
+            ..SystemFsExtractOptionsDto::default()
+        },
+        &cancel,
+    )
+    .expect("overwrite conflict policy succeeds");
+    assert_eq!(overwrite_res.extracted_files, 3);
+    assert_eq!(
+        fs::read_to_string(conflict_out.join("root-note.txt")).expect("overwritten"),
+        "top level"
+    );
+
+    // 4. Cancellation stops cleanly without leaving artifacts.
+    let cancelled_out = root.join("cancelled");
+    fs::create_dir_all(&cancelled_out).expect("create cancelled");
+    let cancelled = AtomicBool::new(true);
+    let cancel_res = extract_archive(
+        zip_path.to_str().expect("utf8 zip"),
+        cancelled_out.to_str().expect("utf8 cancelled"),
+        &SystemFsExtractOptionsDto::default(),
+        &cancelled,
+    );
+    assert!(matches!(cancel_res, Err(IpcError::SystemFsJobCancelled)));
+    assert_eq!(
+        fs::read_dir(&cancelled_out)
+            .expect("read cancelled")
+            .count(),
+        0
+    );
+
+    // 5. Symlinked archive path or target directory is rejected on Unix.
+    #[cfg(unix)]
+    {
+        let linked_zip = root.join("linked.zip");
+        std::os::unix::fs::symlink(&zip_path, &linked_zip).expect("symlink zip");
+        assert!(matches!(
+            extract_archive(
+                linked_zip.to_str().expect("utf8 linked zip"),
+                cancelled_out.to_str().expect("utf8 out"),
+                &SystemFsExtractOptionsDto::default(),
+                &cancel,
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+
+        let linked_dir = root.join("linked-dir");
+        std::os::unix::fs::symlink(&cancelled_out, &linked_dir).expect("symlink dir");
+        assert!(matches!(
+            extract_archive(
+                zip_path.to_str().expect("utf8 zip"),
+                linked_dir.to_str().expect("utf8 linked dir"),
+                &SystemFsExtractOptionsDto::default(),
+                &cancel,
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+
+        // 6. Existing symlinked subdirectory inside targetDir is never traversed under any policy.
+        let outside = root.join("outside-escape");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        for policy in ["fail", "overwrite", "skip", "rename"] {
+            let policy_dir = root.join(format!("symlink-sub-{policy}"));
+            fs::create_dir_all(&policy_dir).expect("create policy dir");
+            std::os::unix::fs::symlink(&outside, policy_dir.join("Docs")).expect("symlink Docs");
+            let outcome = extract_archive(
+                single_zip.to_str().expect("utf8 single zip"),
+                policy_dir.to_str().expect("utf8 policy dir"),
+                &SystemFsExtractOptionsDto {
+                    conflict_policy: Some(policy.to_owned()),
+                    ..SystemFsExtractOptionsDto::default()
+                },
+                &cancel,
+            );
+            match policy {
+                "fail" | "overwrite" => {
+                    assert!(
+                        matches!(outcome, Err(IpcError::SystemFsConflict)),
+                        "policy `{policy}` must reject symlinked subdirectory collision"
+                    );
+                }
+                "skip" => {
+                    let summary = outcome.expect("skip policy skips symlinked dir collision");
+                    assert_eq!(summary.extracted_files, 0);
+                }
+                "rename" => {
+                    let summary = outcome.expect("rename policy allocates non-colliding folder");
+                    assert!(policy_dir.join("Docs (copy)/large.txt").is_file());
+                    assert_eq!(summary.extracted_files, 2);
+                }
+                _ => {}
+            }
+            assert_eq!(
+                fs::read_dir(&outside).expect("read outside").count(),
+                0,
+                "policy `{policy}` must never write through symlinked subdirectory into outside dir"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

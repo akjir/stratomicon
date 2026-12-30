@@ -555,6 +555,12 @@ interface StratomiconTransport {
     ) => Promise<null>;
     pluginSystemFsEjectDevice?: (pluginId: string, deviceId: string) => Promise<null>;
     pluginSystemFsEmptyTrash?: (pluginId: string) => Promise<null>;
+    pluginSystemFsExtractArchive?: (
+        pluginId: string,
+        archivePath: string,
+        targetDir: string,
+        options?: SystemExtractOptions | null
+    ) => Promise<SystemFsExtractResult>;
     pluginSystemFsGetCapabilities?: (pluginId: string) => Promise<SystemFsCapabilities>;
     pluginSystemFsGetDiskSpace?: (pluginId: string, path: string) => Promise<SystemDiskSpace>;
     pluginSystemFsListDevices?: (pluginId: string) => Promise<SystemDeviceEntry[]>;
