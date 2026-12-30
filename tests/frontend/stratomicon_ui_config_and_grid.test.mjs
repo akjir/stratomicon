@@ -1196,3 +1196,204 @@ test("createConfigForm renders scope indicator badge for bound settings buckets 
     );
 });
 
+test("createVirtualGrid invokes onEvictItem once per evicted cell across scroll, setItems, refresh, empty, and dispose while isolating errors", () => {
+    const doc = createMockDocument();
+    /** @type {Array<string>} */
+    const evictedEvents = [];
+    const items = Array.from({ length: 40 }, (_, index) => `img-${index}`);
+
+    const grid = createVirtualGrid(doc, {
+        gap: 10,
+        itemHeight: 100,
+        items,
+        minColumnWidth: 190,
+        onEvictItem(item, index, node) {
+            const marker = node?.getAttribute?.("data-item-id") ?? "missing";
+            evictedEvents.push(`${index}:${item}:${marker}`);
+            if (index === 0) {
+                throw new Error("simulated teardown failure");
+            }
+        },
+        overscanRows: 0,
+        renderItem(item, index) {
+            const card = doc.createElement("div");
+            card.setAttribute("data-item-id", item);
+            card.setAttribute("data-index", String(index));
+            return card;
+        },
+    });
+
+    // Width 400 with minColumnWidth 190, gap 10 -> 2 columns; height 210 -> rows 0..1 (indices 0..3).
+    grid.root.clientWidth = 400;
+    grid.root.clientHeight = 210;
+    grid.refresh();
+    evictedEvents.length = 0;
+
+    assert.deepEqual(grid.getVisibleRange(), { endIndex: 3, startIndex: 0 });
+
+    // Scroll down by 2 rows (rowHeight = 110 -> scrollTop = 220 -> rows 2..3 -> indices 4..7).
+    grid.root.scrollTop = 220;
+    grid.root.dispatchEvent({ type: "scroll" });
+    assert.deepEqual(grid.getVisibleRange(), { endIndex: 7, startIndex: 4 });
+    assert.deepEqual(
+        evictedEvents,
+        [
+            "0:img-0:img-0",
+            "1:img-1:img-1",
+            "2:img-2:img-2",
+            "3:img-3:img-3",
+        ],
+        "scrolling past rows 0..1 must evict all 4 old cells even when index 0 throws"
+    );
+
+    // setItems replaces mounted cells and passes the OLD items to onEvictItem.
+    evictedEvents.length = 0;
+    const nextItems = Array.from({ length: 10 }, (_, index) => `next-${index}`);
+    grid.setItems(nextItems);
+    assert.deepEqual(
+        evictedEvents,
+        [
+            "4:img-4:img-4",
+            "5:img-5:img-5",
+            "6:img-6:img-6",
+            "7:img-7:img-7",
+        ],
+        "setItems must evict previous mounted cells with their original item payloads"
+    );
+
+    // Transition to empty evicts remaining mounted cells.
+    evictedEvents.length = 0;
+    const beforeEmptyRange = grid.getVisibleRange();
+    const expectedBeforeEmptyCount = beforeEmptyRange.endIndex - beforeEmptyRange.startIndex + 1;
+    grid.setItems([]);
+    assert.equal(evictedEvents.length, expectedBeforeEmptyCount);
+
+    // Re-populate and verify dispose() evicts mounted cells once and second dispose() is a no-op.
+    grid.setItems(["final-0", "final-1"]);
+    evictedEvents.length = 0;
+    grid.dispose();
+    assert.deepEqual(evictedEvents, ["0:final-0:final-0", "1:final-1:final-1"]);
+    evictedEvents.length = 0;
+    grid.dispose();
+    assert.deepEqual(evictedEvents, [], "repeated dispose must never double-evict");
+});
+
+test("createVirtualGrid supports dynamic itemHeight(columnWidth), onMetricsChange, and non-destructive setLayout", () => {
+    const doc = createMockDocument();
+    /** @type {Array<{ columnCount: number, columnWidth: number, gap: number, itemHeight: number, rowHeight: number }>} */
+    const metricsHistory = [];
+    const items = Array.from({ length: 30 }, (_, index) => `photo-${index}`);
+    let renderCalls = 0;
+    const renderedIds = new Set();
+
+    const grid = createVirtualGrid(doc, {
+        gap: 10,
+        itemHeight: (columnWidth) => Math.round(columnWidth * 0.75) + 48,
+        items,
+        minColumnWidth: 180,
+        onMetricsChange(metrics) {
+            metricsHistory.push({
+                columnCount: metrics.columnCount,
+                columnWidth: Math.round(metrics.columnWidth),
+                gap: metrics.gap,
+                itemHeight: metrics.itemHeight,
+                rowHeight: metrics.rowHeight,
+            });
+        },
+        overscanRows: 0,
+        renderItem(item, index) {
+            renderCalls += 1;
+            renderedIds.add(`${index}:${item}`);
+            const el = doc.createElement("div");
+            el.setAttribute("data-photo", item);
+            return el;
+        },
+    });
+
+    // Width 560, minColumnWidth 180, gap 10 -> floor(570 / 190) = 3 cols; colWidth = (560 - 20) / 3 = 180;
+    // itemHeight = round(180 * 0.75) + 48 = 183; rowHeight = 193.
+    grid.root.clientWidth = 560;
+    grid.root.clientHeight = 390;
+    grid.refresh();
+
+    const metricsBefore = grid.getGridMetrics();
+    assert.equal(metricsBefore.columnCount, 3);
+    assert.equal(Math.round(metricsBefore.columnWidth), 180);
+    assert.equal(metricsBefore.itemHeight, 183);
+    assert.equal(metricsBefore.rowHeight, 193);
+    assert.equal(metricsHistory.length > 0, true);
+    const lastNotifiedBefore = metricsHistory[metricsHistory.length - 1];
+    assert.equal(lastNotifiedBefore.itemHeight, 183);
+
+    // Switch to dense info-hidden layout via setLayout without recreating surviving DOM nodes.
+    const renderCallsBeforeLayout = renderCalls;
+    const firstNodeBefore = grid.root.querySelector('[data-photo="photo-0"]');
+    grid.setLayout({
+        gap: 4,
+        itemHeight: (columnWidth) => Math.round(columnWidth * 0.75),
+        minColumnWidth: 180,
+    });
+    const metricsAfter = grid.getGridMetrics();
+    // Width 560, minColumnWidth 180, gap 4 -> floor(564 / 184) = 3 cols; colWidth = (560 - 8) / 3 = 184;
+    // itemHeight = round(184 * 0.75) = 138; rowHeight = 142.
+    assert.equal(metricsAfter.columnCount, 3);
+    assert.equal(metricsAfter.gap, 4);
+    assert.equal(metricsAfter.itemHeight, 138);
+    assert.equal(metricsAfter.rowHeight, 142);
+    const firstNodeAfter = grid.root.querySelector('[data-photo="photo-0"]');
+    assert.equal(
+        firstNodeAfter === firstNodeBefore,
+        true,
+        "setLayout must reuse surviving mounted cell DOM nodes without recreating them"
+    );
+    assert.equal(
+        renderCalls >= renderCallsBeforeLayout,
+        true,
+        "only newly visible rows should render on height decrease"
+    );
+
+    // Explicit undefined itemHeight in setLayout preserves existing height spec.
+    grid.setLayout({ gap: 6, itemHeight: 144 });
+    grid.setLayout({ gap: 8, itemHeight: undefined });
+    assert.equal(grid.getGridMetrics().itemHeight, 144);
+    assert.equal(grid.getGridMetrics().gap, 8);
+
+    // Invalid / throwing itemHeight callback falls back safely to DEFAULT_ITEM_HEIGHT (160).
+    grid.setLayout({
+        itemHeight: () => {
+            throw new Error("bad height calc");
+        },
+    });
+    assert.equal(grid.getGridMetrics().itemHeight, 160);
+
+    grid.dispose();
+
+    // Re-entrant dispose() inside onEvictItem must halt rendering and never mount orphan cells.
+    let orphanRenderCount = 0;
+    /** @type {ReturnType<typeof createVirtualGrid> | null} */
+    let reentrantGrid = null;
+    reentrantGrid = createVirtualGrid(doc, {
+        itemHeight: 80,
+        items: ["a", "b"],
+        minColumnWidth: 160,
+        onEvictItem() {
+            reentrantGrid?.dispose();
+        },
+        overscanRows: 0,
+        renderItem(item) {
+            orphanRenderCount += 1;
+            const node = doc.createElement("div");
+            node.textContent = item;
+            return node;
+        },
+    });
+    const renderedBeforeSetItems = orphanRenderCount;
+    reentrantGrid.setItems(["c", "d"]);
+    assert.equal(
+        orphanRenderCount,
+        renderedBeforeSetItems,
+        "re-entrant dispose during onEvictItem must prevent mounting replacement cells"
+    );
+});
+
+

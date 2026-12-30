@@ -2381,6 +2381,15 @@ interface UiVirtualGridMetrics {
     rowHeight: number;
 }
 
+/** Mutable layout options accepted by `UiVirtualGridHandle.setLayout`. */
+interface UiVirtualGridLayoutOptions {
+    gap?: number;
+    itemHeight?: number | ((columnWidth: number) => number);
+    itemWidth?: number;
+    minColumnWidth?: number;
+    overscanRows?: number;
+}
+
 /** Windowed virtual-scroll grid options accepted by `context.ui.components.createVirtualGrid`. */
 interface UiVirtualGridOptions<T = unknown> {
     ariaLabel?: string;
@@ -2388,10 +2397,12 @@ interface UiVirtualGridOptions<T = unknown> {
     className?: string | ReadonlyArray<string | false | null | undefined>;
     emptyState?: Node | string | null;
     gap?: number;
-    itemHeight: number;
+    itemHeight: number | ((columnWidth: number) => number);
     itemWidth?: number;
     items?: ReadonlyArray<T>;
     minColumnWidth?: number;
+    onEvictItem?: (item: T, index: number, node: HTMLElement) => void;
+    onMetricsChange?: (metrics: UiVirtualGridMetrics) => void;
     overscanRows?: number;
     renderItem: (item: T, index: number) => HTMLElement;
     signal?: AbortSignal;
@@ -2406,6 +2417,7 @@ interface UiVirtualGridHandle<T = unknown> {
     root: HTMLElement;
     scrollToIndex: (index: number, align?: "auto" | "center" | "end" | "start") => void;
     setItems: (nextItems: ReadonlyArray<T>) => void;
+    setLayout: (nextLayout: UiVirtualGridLayoutOptions) => void;
 }
 
 /** Visible inclusive row index range returned by `UiVirtualListHandle.getVisibleRange`. */

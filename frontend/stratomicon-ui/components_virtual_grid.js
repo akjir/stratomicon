@@ -36,29 +36,17 @@ export function createVirtualGrid(documentObject, options) {
         itemHeight: DEFAULT_ITEM_HEIGHT,
         renderItem: () => createElement(documentObject, "div"),
     };
-    const itemHeight =
-        typeof safeOptions.itemHeight === "number" &&
-        Number.isFinite(safeOptions.itemHeight) &&
-        safeOptions.itemHeight >= 1
-            ? safeOptions.itemHeight
-            : DEFAULT_ITEM_HEIGHT;
-    const minColumnWidth = resolvePositiveNumber(
+    let itemHeightSpec = normalizeItemHeightSpec(safeOptions.itemHeight, DEFAULT_ITEM_HEIGHT);
+    let minColumnWidth = resolvePositiveNumber(
         safeOptions.minColumnWidth,
         resolvePositiveNumber(safeOptions.itemWidth, DEFAULT_MIN_COLUMN_WIDTH)
     );
-    const gap =
-        typeof safeOptions.gap === "number" &&
-        Number.isFinite(safeOptions.gap) &&
-        safeOptions.gap >= 0
-            ? safeOptions.gap
-            : DEFAULT_GAP;
-    const overscanRows =
-        typeof safeOptions.overscanRows === "number" &&
-        Number.isFinite(safeOptions.overscanRows) &&
-        safeOptions.overscanRows >= 0
-            ? Math.floor(safeOptions.overscanRows)
-            : DEFAULT_OVERSCAN_ROWS;
-    const rowHeight = itemHeight + gap;
+    let gap = normalizeNonNegativeNumber(safeOptions.gap, DEFAULT_GAP);
+    let overscanRows = normalizeNonNegativeInt(safeOptions.overscanRows, DEFAULT_OVERSCAN_ROWS);
+    const onEvictItem =
+        typeof safeOptions.onEvictItem === "function" ? safeOptions.onEvictItem : null;
+    const onMetricsChange =
+        typeof safeOptions.onMetricsChange === "function" ? safeOptions.onMetricsChange : null;
     const renderItem =
         typeof safeOptions.renderItem === "function" ? safeOptions.renderItem : null;
 
@@ -91,17 +79,74 @@ export function createVirtualGrid(documentObject, options) {
     let renderVersion = 1;
     let renderedVersion = 0;
     let renderedColumnCount = 0;
+    let renderedGap = -1;
+    let renderedItemHeight = 0;
     let scrollFrameScheduled = false;
     let visibleStartIndex = 0;
     let visibleEndIndex = -1;
-    /** @type {Map<number, Node>} */
-    const renderedCellNodes = new Map();
+    /** @type {UiVirtualGridMetrics | null} */
+    let lastNotifiedMetrics = null;
+    /** @type {Map<number, { item: T, node: Node }>} */
+    const renderedCellEntries = new Map();
     /** @type {ResizeObserver | null} */
     let resizeObserver = null;
 
     const animationFrameHost = resolveAnimationFrameHost(documentObject);
     const localController = new AbortController();
     const externalSignal = isAbortSignalLike(safeOptions.signal) ? safeOptions.signal : null;
+
+    const evictCellEntry = (index, entry) => {
+        if (onEvictItem === null) {
+            return;
+        }
+        try {
+            onEvictItem(entry.item, index, /** @type {HTMLElement} */ (entry.node));
+        } catch {
+            // Isolate caller cell-teardown errors so remaining cells still evict cleanly.
+        }
+    };
+
+    const evictAllMountedCells = () => {
+        if (renderedCellEntries.size === 0) {
+            return;
+        }
+        const entries = [...renderedCellEntries.entries()];
+        renderedCellEntries.clear();
+        for (const [index, entry] of entries) {
+            evictCellEntry(index, entry);
+        }
+    };
+
+    const notifyMetricsIfChanged = (metrics) => {
+        if (onMetricsChange === null) {
+            return;
+        }
+        if (
+            lastNotifiedMetrics !== null &&
+            lastNotifiedMetrics.columnCount === metrics.columnCount &&
+            lastNotifiedMetrics.columnWidth === metrics.columnWidth &&
+            lastNotifiedMetrics.gap === metrics.gap &&
+            lastNotifiedMetrics.itemHeight === metrics.itemHeight &&
+            lastNotifiedMetrics.rowCount === metrics.rowCount &&
+            lastNotifiedMetrics.rowHeight === metrics.rowHeight
+        ) {
+            return;
+        }
+        const snapshot = {
+            columnCount: metrics.columnCount,
+            columnWidth: metrics.columnWidth,
+            gap: metrics.gap,
+            itemHeight: metrics.itemHeight,
+            rowCount: metrics.rowCount,
+            rowHeight: metrics.rowHeight,
+        };
+        lastNotifiedMetrics = snapshot;
+        try {
+            onMetricsChange({ ...snapshot });
+        } catch {
+            // Isolate caller metrics listener errors.
+        }
+    };
 
     const cancelPendingScrollFrame = () => {
         if (!scrollFrameScheduled) {
@@ -129,7 +174,7 @@ export function createVirtualGrid(documentObject, options) {
         return minColumnWidth * DEFAULT_FALLBACK_COLUMNS + gap * (DEFAULT_FALLBACK_COLUMNS - 1);
     };
 
-    const readViewportHeight = () => {
+    const readViewportHeight = (fallbackRowHeight) => {
         if (Number.isFinite(root.clientHeight) && root.clientHeight > 0) {
             return root.clientHeight;
         }
@@ -137,7 +182,7 @@ export function createVirtualGrid(documentObject, options) {
         if (rect !== null && Number.isFinite(rect.height) && rect.height > 0) {
             return rect.height;
         }
-        return rowHeight * DEFAULT_FALLBACK_VISIBLE_ROWS;
+        return fallbackRowHeight * DEFAULT_FALLBACK_VISIBLE_ROWS;
     };
 
     const computeMetrics = () => {
@@ -147,6 +192,8 @@ export function createVirtualGrid(documentObject, options) {
             Math.floor((viewportWidth + gap) / (minColumnWidth + gap))
         );
         const columnWidth = Math.max(1, (viewportWidth - gap * (columnCount - 1)) / columnCount);
+        const itemHeight = resolveItemHeight(itemHeightSpec, columnWidth);
+        const rowHeight = itemHeight + gap;
         const rowCount = items.length === 0 ? 0 : Math.ceil(items.length / columnCount);
         const totalHeight =
             rowCount === 0 ? 0 : rowCount * itemHeight + Math.max(0, rowCount - 1) * gap;
@@ -170,11 +217,13 @@ export function createVirtualGrid(documentObject, options) {
             if (!force && renderedVersion === renderVersion && visibleEndIndex === -1) {
                 return;
             }
-            renderedCellNodes.clear();
+            evictAllMountedCells();
             visibleStartIndex = 0;
             visibleEndIndex = -1;
             renderedVersion = renderVersion;
             renderedColumnCount = 0;
+            renderedGap = gap;
+            renderedItemHeight = 0;
             spacer.hidden = emptyNode !== null;
             spacer.style.height = "0px";
             viewport.style.transform = "translateY(0px)";
@@ -182,11 +231,14 @@ export function createVirtualGrid(documentObject, options) {
             if (emptyNode !== null) {
                 emptyNode.hidden = false;
             }
+            if (onMetricsChange !== null) {
+                notifyMetricsIfChanged(computeMetrics());
+            }
             return;
         }
 
         const metrics = computeMetrics();
-        const viewportHeight = readViewportHeight();
+        const viewportHeight = readViewportHeight(metrics.rowHeight);
         const maxScrollTop = Math.max(0, metrics.totalHeight - viewportHeight);
         if (Number.isFinite(root.scrollTop) && root.scrollTop > maxScrollTop) {
             root.scrollTop = maxScrollTop;
@@ -195,11 +247,14 @@ export function createVirtualGrid(documentObject, options) {
 
         const firstVisibleRow = Math.max(
             0,
-            Math.min(metrics.rowCount - 1, Math.floor(scrollTop / rowHeight))
+            Math.min(metrics.rowCount - 1, Math.floor(scrollTop / metrics.rowHeight))
         );
         const lastVisibleRow = Math.max(
             firstVisibleRow,
-            Math.min(metrics.rowCount - 1, Math.floor((scrollTop + viewportHeight - 1) / rowHeight))
+            Math.min(
+                metrics.rowCount - 1,
+                Math.floor((scrollTop + viewportHeight - 1) / metrics.rowHeight)
+            )
         );
         const startRow = Math.max(0, firstVisibleRow - overscanRows);
         const endRow = Math.min(metrics.rowCount - 1, lastVisibleRow + overscanRows);
@@ -210,30 +265,39 @@ export function createVirtualGrid(documentObject, options) {
             !force &&
             renderedVersion === renderVersion &&
             renderedColumnCount === metrics.columnCount &&
+            renderedItemHeight === metrics.itemHeight &&
+            renderedGap === metrics.gap &&
             startIndex === visibleStartIndex &&
             endIndex === visibleEndIndex
         ) {
+            notifyMetricsIfChanged(metrics);
             return;
         }
 
         const fullRebuild = force || renderedVersion !== renderVersion;
         if (fullRebuild) {
-            renderedCellNodes.clear();
+            evictAllMountedCells();
         } else {
-            for (const [cachedIndex, cachedNode] of [...renderedCellNodes.entries()]) {
+            for (const [cachedIndex, cachedEntry] of [...renderedCellEntries.entries()]) {
                 if (cachedIndex < startIndex || cachedIndex > endIndex) {
-                    renderedCellNodes.delete(cachedIndex);
-                    if (cachedNode.parentNode === viewport) {
-                        viewport.removeChild(cachedNode);
+                    renderedCellEntries.delete(cachedIndex);
+                    if (cachedEntry.node.parentNode === viewport) {
+                        viewport.removeChild(cachedEntry.node);
                     }
+                    evictCellEntry(cachedIndex, cachedEntry);
                 }
             }
+        }
+        if (disposed) {
+            return;
         }
 
         visibleStartIndex = startIndex;
         visibleEndIndex = endIndex;
         renderedVersion = renderVersion;
         renderedColumnCount = metrics.columnCount;
+        renderedItemHeight = metrics.itemHeight;
+        renderedGap = metrics.gap;
 
         spacer.hidden = false;
         if (emptyNode !== null) {
@@ -241,27 +305,29 @@ export function createVirtualGrid(documentObject, options) {
         }
         spacer.style.height = `${metrics.totalHeight}px`;
         viewport.style.gridTemplateColumns = `repeat(${metrics.columnCount}, minmax(0, 1fr))`;
-        viewport.style.gridAutoRows = `${itemHeight}px`;
-        viewport.style.gap = `${gap}px`;
-        viewport.style.transform = `translateY(${startRow * rowHeight}px)`;
+        viewport.style.gridAutoRows = `${metrics.itemHeight}px`;
+        viewport.style.gap = `${metrics.gap}px`;
+        viewport.style.transform = `translateY(${startRow * metrics.rowHeight}px)`;
 
         /** @type {Array<Node>} */
         const desiredNodes = [];
         if (renderItem !== null) {
             for (let index = startIndex; index <= endIndex; index += 1) {
-                const cachedNode = renderedCellNodes.get(index);
-                if (cachedNode !== undefined) {
-                    desiredNodes.push(cachedNode);
+                const cachedEntry = renderedCellEntries.get(index);
+                if (cachedEntry !== undefined) {
+                    desiredNodes.push(cachedEntry.node);
                     continue;
                 }
-                const cellNode = renderItem(items[index], index);
+                const currentItem = items[index];
+                const cellNode = renderItem(currentItem, index);
                 if (cellNode && typeof cellNode === "object" && "nodeType" in cellNode) {
-                    renderedCellNodes.set(index, cellNode);
+                    renderedCellEntries.set(index, { item: currentItem, node: cellNode });
                     desiredNodes.push(cellNode);
                 }
             }
         }
         reconcileViewportCells(documentObject, viewport, desiredNodes, fullRebuild);
+        notifyMetricsIfChanged(metrics);
     };
 
     const onScroll = () => {
@@ -302,11 +368,14 @@ export function createVirtualGrid(documentObject, options) {
             resizeObserver = null;
         }
         localController.abort();
-        renderedCellNodes.clear();
+        evictAllMountedCells();
         items = [];
         visibleStartIndex = 0;
         visibleEndIndex = -1;
         renderedColumnCount = 0;
+        renderedGap = -1;
+        renderedItemHeight = 0;
+        lastNotifiedMetrics = null;
         viewport.replaceChildren();
     };
 
@@ -333,11 +402,12 @@ export function createVirtualGrid(documentObject, options) {
     return {
         dispose,
         getGridMetrics() {
-            const { columnCount, columnWidth, rowCount } = computeMetrics();
+            const { columnCount, columnWidth, gap: currentGap, itemHeight, rowCount, rowHeight } =
+                computeMetrics();
             return {
                 columnCount,
                 columnWidth,
-                gap,
+                gap: currentGap,
                 itemHeight,
                 rowCount,
                 rowHeight,
@@ -363,15 +433,15 @@ export function createVirtualGrid(documentObject, options) {
             const metrics = computeMetrics();
             const safeIndex = clampNumber(Math.floor(index), 0, items.length - 1);
             const targetRow = Math.floor(safeIndex / metrics.columnCount);
-            const viewportHeight = readViewportHeight();
+            const viewportHeight = readViewportHeight(metrics.rowHeight);
             const currentScrollTop =
                 Number.isFinite(root.scrollTop) && root.scrollTop > 0 ? root.scrollTop : 0;
-            const rowTop = targetRow * rowHeight;
-            const rowBottom = rowTop + itemHeight;
+            const rowTop = targetRow * metrics.rowHeight;
+            const rowBottom = rowTop + metrics.itemHeight;
             const maxScrollTop = Math.max(0, metrics.totalHeight - viewportHeight);
             let targetScrollTop = rowTop;
             if (align === "center") {
-                targetScrollTop = rowTop - Math.max(0, (viewportHeight - itemHeight) / 2);
+                targetScrollTop = rowTop - Math.max(0, (viewportHeight - metrics.itemHeight) / 2);
             } else if (align === "end") {
                 targetScrollTop = rowBottom - viewportHeight;
             } else if (align === "auto") {
@@ -396,12 +466,40 @@ export function createVirtualGrid(documentObject, options) {
             const maxScrollTop =
                 items.length === 0
                     ? 0
-                    : Math.max(0, metrics.totalHeight - readViewportHeight());
+                    : Math.max(0, metrics.totalHeight - readViewportHeight(metrics.rowHeight));
             if (Number.isFinite(root.scrollTop) && root.scrollTop > maxScrollTop) {
                 root.scrollTop = maxScrollTop;
             }
             renderVersion += 1;
             renderWindow(true);
+        },
+        setLayout(nextLayout) {
+            if (disposed || !nextLayout || typeof nextLayout !== "object") {
+                return;
+            }
+            if ("gap" in nextLayout) {
+                gap = normalizeNonNegativeNumber(nextLayout.gap, gap);
+            }
+            if ("itemHeight" in nextLayout && nextLayout.itemHeight !== undefined) {
+                itemHeightSpec = normalizeItemHeightSpec(nextLayout.itemHeight, itemHeightSpec);
+            }
+            if ("minColumnWidth" in nextLayout) {
+                minColumnWidth = resolvePositiveNumber(nextLayout.minColumnWidth, minColumnWidth);
+            } else if ("itemWidth" in nextLayout) {
+                minColumnWidth = resolvePositiveNumber(nextLayout.itemWidth, minColumnWidth);
+            }
+            if ("overscanRows" in nextLayout) {
+                overscanRows = normalizeNonNegativeInt(nextLayout.overscanRows, overscanRows);
+            }
+            cancelPendingScrollFrame();
+            if (items.length === 0) {
+                renderedGap = gap;
+                if (onMetricsChange !== null) {
+                    notifyMetricsIfChanged(computeMetrics());
+                }
+                return;
+            }
+            renderWindow(false);
         },
     };
 }
@@ -468,6 +566,46 @@ function isAbortSignalLike(signal) {
 }
 
 /**
+ * Normalizes an `itemHeight` option (`number | ((columnWidth: number) => number)`).
+ * @param {unknown} candidate Raw itemHeight option.
+ * @param {number | ((columnWidth: number) => number)} fallback Fallback height spec.
+ * @returns {number | ((columnWidth: number) => number)}
+ */
+function normalizeItemHeightSpec(candidate, fallback) {
+    if (typeof candidate === "function") {
+        return /** @type {(columnWidth: number) => number} */ (candidate);
+    }
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 1) {
+        return candidate;
+    }
+    return fallback;
+}
+
+/**
+ * Normalizes a non-negative integer value with fallback.
+ * @param {unknown} candidate Candidate integer.
+ * @param {number} fallback Fallback integer.
+ * @returns {number}
+ */
+function normalizeNonNegativeInt(candidate, fallback) {
+    return typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0
+        ? Math.floor(candidate)
+        : fallback;
+}
+
+/**
+ * Normalizes a finite non-negative number with fallback.
+ * @param {unknown} candidate Candidate number.
+ * @param {number} fallback Fallback number.
+ * @returns {number}
+ */
+function normalizeNonNegativeNumber(candidate, fallback) {
+    return typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0
+        ? candidate
+        : fallback;
+}
+
+/**
  * Reconciles `viewport`'s child nodes against `desiredNodes`, preserving surviving DOM nodes in
  * place via `insertBefore` when available and batching full rebuilds with a `DocumentFragment`.
  * @param {Document} documentObject DOM document factory.
@@ -503,18 +641,6 @@ function reconcileViewportCells(documentObject, viewport, desiredNodes, fullRebu
 }
 
 /**
- * Resolves a finite number `>= 1` or returns `fallback`.
- * @param {unknown} candidate Candidate numeric dimension.
- * @param {number} fallback Fallback value when `candidate` is invalid.
- * @returns {number}
- */
-function resolvePositiveNumber(candidate, fallback) {
-    return typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 1
-        ? candidate
-        : fallback;
-}
-
-/**
  * Resolves the animation-frame scheduler host (`documentObject.defaultView` or `globalThis`).
  * @param {Document} documentObject DOM document factory.
  * @returns {{ cancelAnimationFrame?: (id: number) => void, requestAnimationFrame?: (callback: FrameRequestCallback) => number } | null}
@@ -530,4 +656,33 @@ function resolveAnimationFrameHost(documentObject) {
         return globalThis;
     }
     return null;
+}
+
+/**
+ * Evaluates a static or column-width-derived item height safely.
+ * @param {number | ((columnWidth: number) => number)} spec Validated height spec.
+ * @param {number} columnWidth Computed grid column width in pixels.
+ * @returns {number}
+ */
+function resolveItemHeight(spec, columnWidth) {
+    if (typeof spec === "function") {
+        try {
+            return resolvePositiveNumber(spec(columnWidth), DEFAULT_ITEM_HEIGHT);
+        } catch {
+            return DEFAULT_ITEM_HEIGHT;
+        }
+    }
+    return resolvePositiveNumber(spec, DEFAULT_ITEM_HEIGHT);
+}
+
+/**
+ * Resolves a finite number `>= 1` or returns `fallback`.
+ * @param {unknown} candidate Candidate numeric dimension.
+ * @param {number} fallback Fallback value when `candidate` is invalid.
+ * @returns {number}
+ */
+function resolvePositiveNumber(candidate, fallback) {
+    return typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 1
+        ? candidate
+        : fallback;
 }
