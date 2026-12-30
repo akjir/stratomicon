@@ -13,15 +13,18 @@
 pub mod base64;
 pub mod http;
 pub mod identifier;
+pub mod image_xmp;
 pub mod nom_base;
 pub mod nom_id;
 pub mod path;
 pub mod path_exclusion;
 pub mod semver;
 pub mod sha256;
+pub mod tags;
 pub mod thumbnail;
 pub mod time;
 pub mod uri;
+pub mod xmp;
 
 pub use crate::base64::{decode_base64_strict, encode_base64, Base64DecodeError};
 pub use crate::http::{
@@ -36,6 +39,14 @@ pub use crate::identifier::{
     is_valid_lowercase_directive, is_valid_lowercase_identifier, is_valid_namespace,
     is_valid_plugin_id, is_validly_prefixed_directive, sanitize_slug_token,
     MAX_CONFIG_SECTION_SUFFIX_BYTES, MAX_IDENTIFIER_BYTES, MAX_PLUGIN_ID_BYTES,
+};
+pub use crate::image_xmp::{
+    detect_image_xmp_container, extract_embedded_xmp, fallback_xmp_sidecar_path,
+    is_taggable_image_path, is_xmp_sidecar_path, parse_png_itxt_xmp_chunk,
+    preferred_xmp_sidecar_path, resolve_paired_image_for_xmp, splice_embedded_xmp,
+    ExtractedImageXmp, ImageXmpContainer, ImageXmpError, MAX_EMBEDDED_IMAGE_BYTES,
+    MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_JPEG_APP1_XMP_BYTES, PNG_XMP_ITXT_KEYWORD,
+    TAGGABLE_IMAGE_EXTENSIONS,
 };
 pub use crate::nom_base::{
     format_canonical_entity_fields_block, format_canonical_top_level_block,
@@ -71,6 +82,11 @@ pub use crate::sha256::{
     CanonicalDigestHasher, Sha256, PLUGIN_PACKAGE_EXCLUDED_TOP_DIRS, PLUGIN_PACKAGE_HASH_DOMAIN,
     SHA256_DIGEST_BYTES, SHA256_HEX_LEN,
 };
+pub use crate::tags::{
+    merge_tag_sets, normalize_tag, normalize_tag_key, normalize_tag_list, normalize_tag_list_lossy,
+    tag_ancestor_paths, tag_leaf_segment, TagError, MAX_TAGS_PER_FILE, MAX_TAG_DEPTH,
+    MAX_TAG_LENGTH,
+};
 pub use crate::thumbnail::{
     compute_thumbnail_cache_key, crc32_ieee, encode_posix_file_uri_bytes, inspect_image_header,
     is_animated_image_bytes, is_potentially_animated_mime, md5_hex_lower,
@@ -88,4 +104,8 @@ pub use crate::uri::{
     is_truthy_env_flag, is_valid_http_url, is_valid_inline_local_path,
     normalize_file_uri_to_local_path, percent_decode_utf8, sanitize_single_line_label,
     truncate_utf8, PercentDecodeError, MAX_HTTP_URL_BYTES, MAX_INLINE_LOCAL_PATH_BYTES,
+};
+pub use crate::xmp::{
+    extract_tags_from_xmp_bytes, has_non_tag_xmp_difference, render_canonical_xmp_packet,
+    update_xmp_packet_tags, XmpError, XmpExtractedTags, MAX_XMP_PACKET_BYTES,
 };
