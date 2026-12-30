@@ -1,6 +1,6 @@
 # Stratomicon UI Kit Specification
 
-**Version:** 0.13.0
+**Version:** 0.14.0
 **Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
@@ -58,7 +58,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 2. **Deep Immutability:** `STRATOMICON_UI` (`createStratomiconUiApi()`) MUST be frozen (`Object.freeze`) at the top level and across all seven sub-namespaces (`components`, `dom`, `overlays`, `pointerDrag`, `selection`, `shortcuts`, `theme`), plus static token/tier tables (`UI_TOKENS`, `UI_Z_INDEX`), preventing cross-plugin prototype or property tampering.
 3. **Universal Context Delivery:** The App Shell MUST attach the frozen `STRATOMICON_UI` API as `context.ui` across:
    - `ShellPluginContext` (`frontend/shell/plugins.js`, direct frozen host instance for Core plugins),
-   - Sandboxed external `<iframe>` plugin contexts (`frontend/plugin-host/sandbox_bootstrap.js`, receiving host-injected `stratomicon-ui.css` plus frozen sandbox-local `components` [all 21 builders via `frontend/plugin-host/sandbox_ui_components.js`], `dom`, `overlays` [delegating confirm/prompt/dialog to host RPC], `pointerDrag`, `selection`, `shortcuts`, and `theme` namespaces over `plugin-bridge/1`),
+   - Sandboxed external `<iframe>` plugin contexts (`frontend/plugin-host/sandbox_bootstrap.js`, receiving host-injected `stratomicon-ui.css` plus the single canonical `frontend/stratomicon-ui/` ES modules wrapped by `frontend/plugin-host/sandbox_ui_adapter.js` for all 7 namespaces: `components` [all 21 builders], `dom`, `overlays` [delegating confirm/prompt/dialog to host RPC while falling back to local safe-DOM modals when `validate` callbacks are provided], `pointerDrag`, `selection`, `shortcuts`, and `theme` over `plugin-bridge/1`),
    - `NomPluginContext` (`frontend/plugin-host/nom_views.js`), and
    - `PluginFileHostContext` (`frontend/plugin-host/file_views.js`).
 4. **Runtime Version:** `context.ui.version` (`STRATOMICON_UI_VERSION`) MUST report a SemVer string (`"1.0.0"`).
@@ -128,7 +128,7 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 
 ### 3.3 Composable UI Components (`context.ui.components`, `STRAT-UIKIT-007`)
 
-`context.ui.components` exports 21 composable safe-DOM builders implementing `STRAT-UI-013` and `STRAT-UI-014` across both Core plugins (`frontend/stratomicon-ui/`) and external sandboxed iframes (`frontend/plugin-host/sandbox_ui_components.js`). Every interactive builder accepts optional `signal?: AbortSignal` for automatic listener disposal (ignoring `null`/`undefined` safely without throwing) and `className` / `attrs` for customization:
+`context.ui.components` exports 21 composable safe-DOM builders implementing `STRAT-UI-013` and `STRAT-UI-014` from a single canonical source (`frontend/stratomicon-ui/`) across both Core plugins and external sandboxed iframes (`frontend/plugin-host/sandbox_kit_entry.js` + `sandbox_ui_adapter.js`). Every interactive builder accepts optional `signal?: AbortSignal` for automatic listener disposal (ignoring `null`/`undefined` safely without throwing) and `className` / `attrs` for customization:
 
 | Builder | Root / Return Handle | Purpose & Key Options |
 | :--- | :--- | :--- |

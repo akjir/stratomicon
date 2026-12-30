@@ -30,6 +30,9 @@ export function createOverlayService(options) {
     const documentObject = options.documentObject;
     const globalObject = options.globalObject ?? globalThis;
     const shell = options.shell ?? {};
+    const delegateValidatedPrompt =
+        /** @type {{ delegateValidatedPrompt?: boolean }} */ (options).delegateValidatedPrompt !==
+        false;
 
     /** @type {Set<() => void>} */
     const activeModalClosers = new Set();
@@ -308,7 +311,10 @@ export function createOverlayService(options) {
             return Promise.resolve(null);
         }
         closeActivePopover();
-        if (typeof shell.showPrompt === "function") {
+        if (
+            typeof shell.showPrompt === "function" &&
+            (delegateValidatedPrompt || typeof spec?.validate !== "function")
+        ) {
             const showPrompt = shell.showPrompt;
             return trackDelegatedModal(() => showPrompt.call(shell, spec));
         }

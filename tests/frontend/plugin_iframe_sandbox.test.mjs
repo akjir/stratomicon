@@ -41,7 +41,6 @@ import {
     computeSha256Base64,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import { SANDBOX_BASE_STYLES } from "../../frontend/plugin-host/sandbox_crypto.js";
-import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
 import { createTilingStage } from "../../frontend/tiling/stage.js";

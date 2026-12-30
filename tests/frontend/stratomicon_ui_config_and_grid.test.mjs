@@ -8,7 +8,10 @@
  */
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import {
@@ -16,10 +19,11 @@ import {
     createVirtualGrid,
 } from "../../frontend/stratomicon-ui/components.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
+import { fetchSandboxRuntimeModuleGraph } from "../../frontend/plugin-host/iframe_assets.js";
 import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_host.js";
 import { buildSandboxFrameDocument } from "../../frontend/plugin-host/sandbox_bootstrap.js";
-import { createSandboxComponents } from "../../frontend/plugin-host/sandbox_ui_components.js";
-import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
+import { SANDBOX_KIT } from "../../frontend/plugin-host/sandbox_kit_entry.js";
+import { createSandboxUiAdapter } from "../../frontend/plugin-host/sandbox_ui_adapter.js";
 import { createMockDocument, flushMicrotasks } from "./helpers/mock_dom.mjs";
 import { createSandboxTestHarness, settleSandboxMessages } from "./helpers/sandbox_bridge.mjs";
 
@@ -693,15 +697,59 @@ test("sandbox createSandboxComponents achieves 100% parity for createConfigForm,
             disconnect() {}
         },
     };
-    const domAndTheme = createSandboxDomAndTheme({
+    const uiAdapter = createSandboxUiAdapter({
+        activeLocalOverlayServices: new Set(),
+        defaultShell: null,
         documentObject: sandboxDoc,
         getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
+        uiKit: SANDBOX_KIT.STRATOMICON_UI,
+        windowObject: sandboxDoc.defaultView,
     });
-    const components = createSandboxComponents(domAndTheme.helpers);
+    const components = uiAdapter.components;
     assert.equal(Object.isFrozen(components), true);
     assert.equal(typeof components.createConfigForm, "function");
     assert.equal(typeof components.createVirtualGrid, "function");
     assert.equal(typeof components.createVirtualList, "function");
+
+    // Verify host fetchSandboxRuntimeModuleGraph loads the full canonical SANDBOX_KIT ES graph from disk.
+    const frontendDir = fileURLToPath(new URL("../../frontend/", import.meta.url));
+    const fetchedPaths = [];
+    const diskFetch = async (rawUrl) => {
+        const parsed = new URL(rawUrl);
+        const rel = parsed.pathname.replace(/^\/+/, "");
+        fetchedPaths.push(rel);
+        const fullPath = path.resolve(frontendDir, rel);
+        const text = fs.readFileSync(fullPath, "utf8");
+        return {
+            headers: new Headers(),
+            ok: true,
+            status: 200,
+            async text() {
+                return text;
+            },
+        };
+    };
+    const runtimeGraph = await fetchSandboxRuntimeModuleGraph({
+        baseHref: "http://127.0.0.1:3847/",
+        fetchImpl: diskFetch,
+    });
+    assert.ok(runtimeGraph !== null, "fetchSandboxRuntimeModuleGraph must load the canonical kit graph");
+    assert.equal(runtimeGraph.entryPath, "plugin-host/sandbox_kit_entry.js");
+    const loadedModulePaths = runtimeGraph.modules.map((mod) => mod.path);
+    assert.equal(loadedModulePaths.includes("stratomicon-ui/index.js"), true);
+    assert.equal(loadedModulePaths.includes("stratomicon-ui/components_config_form.js"), true);
+    assert.equal(loadedModulePaths.includes("shared/context_menu_budget.js"), true);
+    assert.equal(loadedModulePaths.includes("shared/plugin_config_watch.js"), true);
+    assert.equal(loadedModulePaths.includes("shared/plugin_thumbnail_pool.js"), true);
+    assert.equal(loadedModulePaths.at(-1), "plugin-host/sandbox_kit_entry.js");
+    // Second call with the same baseHref + fetchImpl hits cache with zero extra fetches.
+    const initialFetchCount = fetchedPaths.length;
+    const cachedGraph = await fetchSandboxRuntimeModuleGraph({
+        baseHref: "http://127.0.0.1:3847/",
+        fetchImpl: diskFetch,
+    });
+    assert.ok(cachedGraph === runtimeGraph);
+    assert.equal(fetchedPaths.length, initialFetchCount);
 
     // 2a. Sandbox createConfigForm with single-argument shorthand `(opts)`.
     const blockRule = buildAllTypesBlockRule();

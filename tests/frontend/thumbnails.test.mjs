@@ -20,6 +20,8 @@ import { mountSandboxedPluginIframe } from "../../frontend/plugin-host/iframe_ho
 import { buildRpcMethodTable } from "../../frontend/plugin-host/iframe_rpc_methods.js";
 import { mountNomPluginElement } from "../../frontend/plugin-host/nom_views.js";
 import { createSandboxPluginContext } from "../../frontend/plugin-host/sandbox_context.js";
+import { SANDBOX_KIT } from "../../frontend/plugin-host/sandbox_kit_entry.js";
+import { createSandboxUiAdapter } from "../../frontend/plugin-host/sandbox_ui_adapter.js";
 import {
     createSandboxThumbnailRpcHandler,
     createScopedPluginPreviewsApi,
@@ -464,10 +466,9 @@ test("sandboxed external iframe plugin-bridge/1 exposes identical context.thumbn
             stateSaveTimerId: null,
         },
         runtimeModules: {
-            createSandboxComponents: () => ({}),
-            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
-            createSandboxOverlayService: () => ({}),
+            createSandboxUiAdapter,
         },
+        sandboxKit: SANDBOX_KIT,
         async sendRpcRequest(method, params) {
             const handler = rpcTable.get(method);
             assert.ok(handler, `RPC method ${method} must be registered`);
@@ -781,10 +782,9 @@ test("sandboxed context.thumbnails forwards cacheBustToken, trims active binding
             stateSaveTimerId: null,
         },
         runtimeModules: {
-            createSandboxComponents: () => ({}),
-            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
-            createSandboxOverlayService: () => ({}),
+            createSandboxUiAdapter,
         },
+        sandboxKit: SANDBOX_KIT,
         async sendRpcRequest(method, params) {
             const handler = rpcTable.get(method);
             assert.ok(handler, `RPC method ${method} must be registered`);
@@ -1024,10 +1024,9 @@ test("sandbox thumbnail RPC validates cacheBustToken types and disposed contexts
         protocol: "plugin-bridge/1",
         runtime,
         runtimeModules: {
-            createSandboxComponents: () => ({}),
-            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
-            createSandboxOverlayService: () => ({}),
+            createSandboxUiAdapter,
         },
+        sandboxKit: SANDBOX_KIT,
         sendRpcRequest: () =>
             new Promise((resolve) => {
                 resolveInFlightRpc = resolve;
@@ -1217,10 +1216,9 @@ test("bindImage with lazy:true defers detached images to IntersectionObserver in
             stateSaveTimerId: null,
         },
         runtimeModules: {
-            createSandboxComponents: () => ({}),
-            createSandboxInteractions: () => ({ pointerDrag: {}, selection: {}, shortcuts: {} }),
-            createSandboxOverlayService: () => ({}),
+            createSandboxUiAdapter,
         },
+        sandboxKit: SANDBOX_KIT,
         async sendRpcRequest() {
             sandboxRpcCalls += 1;
             return {

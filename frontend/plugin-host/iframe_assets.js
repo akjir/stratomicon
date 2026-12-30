@@ -20,9 +20,13 @@ const ALLOWED_SANDBOX_FRAME_URLS = new Set([
 const ALL_SANDBOX_THEME_VARS = Object.freeze(Object.values(UI_TOKENS));
 const HOST_BOUND_FETCH_CACHE = new WeakMap();
 const MAX_CACHED_PLUGIN_ASSETS = 256;
+const MAX_SANDBOX_RUNTIME_CACHE_ENTRIES = 16;
 const PLUGIN_ASSET_INFLIGHT_CACHE = new WeakMap();
 const PLUGIN_ASSET_TEXT_CACHE = new WeakMap();
 const PLUGIN_REWRITTEN_MODULE_CACHE = new WeakMap();
+const SANDBOX_RUNTIME_ENTRY_PATH = "plugin-host/sandbox_kit_entry.js";
+const SANDBOX_RUNTIME_GRAPH_CACHE = new WeakMap();
+const SANDBOX_RUNTIME_GRAPH_INFLIGHT = new WeakMap();
 const THEME_PAYLOAD_CACHE = new WeakMap();
 
 /**
@@ -337,11 +341,25 @@ export async function initializeSandboxSession(context) {
               }).catch(() => null)
             : Promise.resolve(uiKitStylesSource);
 
-    const [entryResult, resolvedStyles, resolvedUiKitStyles] = await Promise.all([
-        entryFetchPromise,
-        stylesFetchPromise,
-        uiKitFetchPromise,
-    ]);
+    /** @type {Promise<{ entryPath: string, modules: Array<import("./sandbox_modules.js").RewrittenPluginModule> } | null>} */
+    const sandboxRuntimeFetchPromise =
+        options.sandboxRuntimeModules !== undefined
+            ? Promise.resolve(options.sandboxRuntimeModules)
+            : baseHref && hostFetch !== null
+              ? fetchSandboxRuntimeModuleGraph({
+                    baseHref,
+                    fetchImpl: hostFetch,
+                    signal: fetchAbortController.signal,
+                }).catch(() => null)
+              : Promise.resolve(null);
+
+    const [entryResult, resolvedStyles, resolvedUiKitStyles, resolvedSandboxRuntime] =
+        await Promise.all([
+            entryFetchPromise,
+            stylesFetchPromise,
+            uiKitFetchPromise,
+            sandboxRuntimeFetchPromise,
+        ]);
 
     if (entryResult.error !== null) {
         if (!isDisposedOrUnmounting()) {
@@ -359,6 +377,8 @@ export async function initializeSandboxSession(context) {
     resolvedEntryPath = entryResult.entryPath;
     stylesSource = resolvedStyles;
     uiKitStylesSource = resolvedUiKitStyles;
+    let sandboxRuntimeEntryPath = resolvedSandboxRuntime?.entryPath ?? null;
+    let sandboxRuntimeModules = resolvedSandboxRuntime?.modules ?? null;
 
     if (isDisposedOrUnmounting()) {
         return false;
@@ -435,6 +455,8 @@ export async function initializeSandboxSession(context) {
             protocol: PLUGIN_BRIDGE_PROTOCOL,
             restoredState: options.restoredState ?? null,
             restoreWorkspaceState: options.restoreWorkspaceState !== false,
+            sandboxRuntimeEntryPath,
+            sandboxRuntimeModules,
             size: {
                 height: Number.isFinite(container.clientHeight) ? container.clientHeight : 0,
                 width: Number.isFinite(container.clientWidth) ? container.clientWidth : 0,
@@ -475,6 +497,8 @@ export async function initializeSandboxSession(context) {
             }
             entryModules = null;
             entrySource = null;
+            sandboxRuntimeEntryPath = null;
+            sandboxRuntimeModules = null;
             stylesSource = null;
             uiKitStylesSource = null;
             resolve(ok);
@@ -777,6 +801,91 @@ function fetchCachedPluginAssetText(fetchAsset, plugin, assetPath, assetUrl, fet
     return awaitSharedInflightAsset(inflightEntry, fetchOptions?.signal ?? null, () => {
         if (inflightForFetcher.get(cacheKey) === inflightEntry) {
             inflightForFetcher.delete(cacheKey);
+        }
+    });
+}
+
+/**
+ * Fetches, rewrites, and caches the canonical single-source `SANDBOX_KIT` ES module graph
+ * (`plugin-host/sandbox_kit_entry.js` -> `stratomicon-ui/*` + `shared/{context_menu_budget,plugin_runtime_helpers}.js`)
+ * once per `(baseHref, fetchImpl)` with waiter-refcounted abort isolation.
+ * @param {{ baseHref?: string | null, fetchImpl?: typeof fetch | null, signal?: AbortSignal | null }} [options] Fetch options.
+ * @returns {Promise<{ entryPath: string, modules: Array<import("./sandbox_modules.js").RewrittenPluginModule> } | null>}
+ */
+export function fetchSandboxRuntimeModuleGraph(options = {}) {
+    const baseHref = options.baseHref ?? null;
+    const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : null;
+    if (!baseHref || typeof baseHref !== "string" || fetchImpl === null) {
+        return Promise.resolve(null);
+    }
+    if (options.signal?.aborted) {
+        return Promise.resolve(null);
+    }
+    let cacheForFetcher = SANDBOX_RUNTIME_GRAPH_CACHE.get(fetchImpl);
+    if (!cacheForFetcher) {
+        cacheForFetcher = new Map();
+        SANDBOX_RUNTIME_GRAPH_CACHE.set(fetchImpl, cacheForFetcher);
+    }
+    if (cacheForFetcher.has(baseHref)) {
+        const cachedGraph = cacheForFetcher.get(baseHref);
+        cacheForFetcher.delete(baseHref);
+        cacheForFetcher.set(baseHref, cachedGraph);
+        return Promise.resolve(cachedGraph);
+    }
+    let inflightForFetcher = SANDBOX_RUNTIME_GRAPH_INFLIGHT.get(fetchImpl);
+    if (!inflightForFetcher) {
+        inflightForFetcher = new Map();
+        SANDBOX_RUNTIME_GRAPH_INFLIGHT.set(fetchImpl, inflightForFetcher);
+    }
+    let inflightEntry = inflightForFetcher.get(baseHref);
+    if (!inflightEntry) {
+        const sharedController = new AbortController();
+        const sharedPromise = loadPluginModuleGraph({
+            entryPath: SANDBOX_RUNTIME_ENTRY_PATH,
+            fetchModuleText: (relativePath) =>
+                fetchPluginAssetText(relativePath, {
+                    baseHref,
+                    fetchImpl,
+                    maxBytes: 524_288,
+                    signal: sharedController.signal,
+                    timeoutMs: 4_000,
+                }),
+            signal: sharedController.signal,
+        }).then(
+            (graph) => {
+                if (inflightForFetcher.get(baseHref) === inflightEntry) {
+                    inflightForFetcher.delete(baseHref);
+                }
+                const frozenGraph = Object.freeze({
+                    entryPath: graph.entryPath,
+                    modules: Object.freeze(graph.modules),
+                });
+                if (cacheForFetcher.size >= MAX_SANDBOX_RUNTIME_CACHE_ENTRIES) {
+                    const oldestKey = cacheForFetcher.keys().next().value;
+                    if (oldestKey !== undefined) {
+                        cacheForFetcher.delete(oldestKey);
+                    }
+                }
+                cacheForFetcher.set(baseHref, frozenGraph);
+                return frozenGraph;
+            },
+            () => {
+                if (inflightForFetcher.get(baseHref) === inflightEntry) {
+                    inflightForFetcher.delete(baseHref);
+                }
+                return null;
+            }
+        );
+        inflightEntry = {
+            activeWaiters: 0,
+            controller: sharedController,
+            promise: sharedPromise,
+        };
+        inflightForFetcher.set(baseHref, inflightEntry);
+    }
+    return awaitSharedInflightAsset(inflightEntry, options.signal ?? null, () => {
+        if (inflightForFetcher.get(baseHref) === inflightEntry) {
+            inflightForFetcher.delete(baseHref);
         }
     });
 }

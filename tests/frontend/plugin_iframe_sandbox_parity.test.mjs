@@ -41,7 +41,6 @@ import {
     computeSha256Base64,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import { SANDBOX_BASE_STYLES } from "../../frontend/plugin-host/sandbox_crypto.js";
-import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
 import { createTilingStage } from "../../frontend/tiling/stage.js";
@@ -641,17 +640,29 @@ test("sandbox host never leaks globalThis.fetch, closes port2 on fatal crash, un
             await noFetchHandle.disposeAsync({ immediate: true });
         }
 
-        // When globalObject.fetch IS provided, stratomicon-ui.css is fetched and cached per globalObject.
-        let globalUiKitFetches = 0;
+        // When globalObject.fetch IS provided, both stratomicon-ui.css and the single-source
+        // sandbox runtime entry graph are fetched once and reused via WeakMap cache across mounts.
+        let globalUiKitCssFetches = 0;
+        let globalRuntimeKitFetches = 0;
         const withFetchHarness = createSandboxTestHarness({
             baseGlobal: {
-                fetch: async () => {
-                    globalUiKitFetches += 1;
+                fetch: async (rawUrl) => {
+                    const urlText = String(rawUrl ?? "");
+                    if (urlText.includes("stratomicon-ui.css")) {
+                        globalUiKitCssFetches += 1;
+                        return {
+                            headers: new Headers({ "content-length": "12" }),
+                            ok: true,
+                            status: 200,
+                            text: async () => ".skit-btn{}",
+                        };
+                    }
+                    globalRuntimeKitFetches += 1;
                     return {
-                        headers: new Headers({ "content-length": "12" }),
+                        headers: new Headers({ "content-length": "25" }),
                         ok: true,
                         status: 200,
-                        text: async () => ".skit-btn{}",
+                        text: async () => "export const SANDBOX_KIT={};",
                     };
                 },
             },
@@ -676,9 +687,14 @@ test("sandbox host never leaks globalThis.fetch, closes port2 on fatal crash, un
             }
         }
         assert.equal(
-            globalUiKitFetches,
+            globalUiKitCssFetches,
             1,
             "globalObject.fetch must fetch stratomicon-ui.css once and reuse WeakMap cache across mounts"
+        );
+        assert.equal(
+            globalRuntimeKitFetches,
+            1,
+            "globalObject.fetch must fetch sandbox runtime module graph once and reuse WeakMap cache across mounts"
         );
     } finally {
         globalThis.fetch = originalGlobalFetch;

@@ -41,8 +41,8 @@ import {
     computeSha256Base64,
 } from "../../frontend/plugin-host/sandbox_bootstrap.js";
 import { SANDBOX_BASE_STYLES } from "../../frontend/plugin-host/sandbox_crypto.js";
-import { createSandboxDomAndTheme } from "../../frontend/plugin-host/sandbox_ui_dom.js";
-import { createSandboxOverlayService } from "../../frontend/plugin-host/sandbox_ui_overlays.js";
+import { SANDBOX_KIT } from "../../frontend/plugin-host/sandbox_kit_entry.js";
+import { createSandboxUiAdapter } from "../../frontend/plugin-host/sandbox_ui_adapter.js";
 import { createSandboxWindowController } from "../../frontend/plugin-host/sandbox_window_shell.js";
 import { MAX_CLIPBOARD_ACTIONS_PER_EXTERNAL_PLUGIN } from "../../frontend/shared/data_transfer.js";
 import { createShellSessionStateController } from "../../frontend/shell/session_state.js";
@@ -1614,11 +1614,15 @@ test("Pass 2 audit regressions (plugin-host): ancestor focus check, drawer size 
         nomSetterHandle.dispose({ immediate: true });
     }
 
-    // Finding 6: sandbox_ui_dom isEditableTarget parity with dom_helpers.js:
+    // Finding 6: single-source sandbox adapter isEditableTarget parity with dom_helpers.js:
     // Text/SVG inside <textarea>/<select>, exact un-trimmed contenteditable="", and target.closest fallback.
-    const domThemeApi = createSandboxDomAndTheme({
+    const domThemeApi = createSandboxUiAdapter({
+        activeLocalOverlayServices: new Set(),
+        defaultShell: null,
         documentObject: doc,
         getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
+        uiKit: SANDBOX_KIT.STRATOMICON_UI,
+        windowObject: globalThis,
     });
     const { isEditableTarget } = domThemeApi.dom;
 
@@ -3931,17 +3935,15 @@ test("sandbox_ui_overlays enforces modal aria-labelledby, Tab wrap, Escape focus
             }
         },
     };
-    const domAndTheme = createSandboxDomAndTheme({
-        documentObject: doc,
-        getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
-    });
-    const overlaysApi = createSandboxOverlayService({
+    const uiAdapter = createSandboxUiAdapter({
         activeLocalOverlayServices: new Set(),
         defaultShell: null,
         documentObject: doc,
-        domHelpers: domAndTheme.helpers,
+        getThemeState: () => ({ cssVars: {}, theme: "dark", tokens: {} }),
+        uiKit: SANDBOX_KIT.STRATOMICON_UI,
         windowObject: sandboxWindow,
     });
+    const overlaysApi = uiAdapter.overlays;
     const overlay = overlaysApi.createOverlayService({
         documentObject: doc,
         globalObject: sandboxWindow,

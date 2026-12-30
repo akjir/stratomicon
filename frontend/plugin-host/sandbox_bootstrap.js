@@ -15,11 +15,9 @@ import {
     buildSandboxFrameCsp,
     computeSha256Base64,
 } from "./sandbox_crypto.js";
+import { SANDBOX_KIT } from "./sandbox_kit_entry.js";
 import { createSandboxWindowTransferController } from "./sandbox_transfer.js";
-import { createSandboxComponents } from "./sandbox_ui_components.js";
-import { createSandboxDomAndTheme } from "./sandbox_ui_dom.js";
-import { createSandboxInteractions } from "./sandbox_ui_interactions.js";
-import { createSandboxOverlayService } from "./sandbox_ui_overlays.js";
+import { createSandboxDomBootstrap, createSandboxUiAdapter } from "./sandbox_ui_adapter.js";
 import { createSandboxWindowController } from "./sandbox_window_shell.js";
 
 /** @type {Readonly<{ csp: string, html: string, scriptSha256Base64: string, scriptSource: string }> | null} */
@@ -38,19 +36,15 @@ export function buildSandboxBootstrapScriptSource() {
     return [
         "(() => {",
         '"use strict";',
-        createSandboxDomAndTheme.toString(),
-        createSandboxComponents.toString(),
-        createSandboxOverlayService.toString(),
-        createSandboxInteractions.toString(),
+        createSandboxDomBootstrap.toString(),
+        createSandboxUiAdapter.toString(),
         createSandboxWindowTransferController.toString(),
         createSandboxWindowController.toString(),
         createSandboxPluginContext.toString(),
         `(${runSandboxBootstrap.toString()})(window, document, undefined, {`,
-        "    createSandboxComponents,",
-        "    createSandboxDomAndTheme,",
-        "    createSandboxInteractions,",
-        "    createSandboxOverlayService,",
+        "    createSandboxDomBootstrap,",
         "    createSandboxPluginContext,",
+        "    createSandboxUiAdapter,",
         "    createSandboxWindowController,",
         "    createSandboxWindowTransferController,",
         `    shellIcons: ${serializedShellIcons},`,
@@ -98,13 +92,12 @@ export function buildSandboxFrameDocument() {
  */
 export function runSandboxBootstrap(windowObject, documentObject, testOptions, runtimeModules) {
     const resolvedModules = runtimeModules ?? {
-        createSandboxComponents,
-        createSandboxDomAndTheme,
-        createSandboxInteractions,
-        createSandboxOverlayService,
+        createSandboxDomBootstrap,
         createSandboxPluginContext,
+        createSandboxUiAdapter,
         createSandboxWindowController,
         createSandboxWindowTransferController,
+        sandboxKit: SANDBOX_KIT,
         shellIcons: Object.fromEntries(ICON_DEFINITIONS),
     };
 
@@ -263,13 +256,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
     const inflightDynamicImports = new Map();
     const resolvedDynamicSpecifiers = new Map();
 
-    const domAndTheme = resolvedModules.createSandboxDomAndTheme({
+    const domBootstrap = resolvedModules.createSandboxDomBootstrap({
         documentObject,
-        getThemeState: () => ({
-            cssVars: runtime.activeCssVars,
-            theme: runtime.activeTheme,
-            tokens: runtime.activeTokens,
-        }),
     });
 
     const postBridgeMessage = (payload) => {
@@ -296,7 +284,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         rootElement.setAttribute?.(attrName, value);
     };
     const applyThemeSnapshot = (snapshot) => {
-        const applied = domAndTheme.applyThemeSnapshot(snapshot);
+        const applied = domBootstrap.applyThemeSnapshot(snapshot);
         if (applied !== null) {
             runtime.activeTheme = applied.theme;
             runtime.activeCssVars = applied.cssVars;
@@ -1265,6 +1253,81 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         scheduleMeasure();
     };
 
+    const loadRuntimeSandboxKit = async (initPayload) => {
+        if (resolvedModules.sandboxKit) {
+            return resolvedModules.sandboxKit;
+        }
+        const runtimeModulesList = Array.isArray(initPayload?.sandboxRuntimeModules)
+            ? initPayload.sandboxRuntimeModules
+            : null;
+        const runtimeEntryPath =
+            typeof initPayload?.sandboxRuntimeEntryPath === "string"
+                ? initPayload.sandboxRuntimeEntryPath
+                : null;
+        if (runtimeModulesList === null || runtimeModulesList.length === 0 || runtimeEntryPath === null) {
+            throw makeBridgeError(
+                "Sandbox UI runtime modules were not provided by the host.",
+                "module_load_error"
+            );
+        }
+        /** @type {Map<string, string>} */
+        const runtimeBlobUrls = new Map();
+        try {
+            for (const mod of runtimeModulesList) {
+                if (
+                    !mod ||
+                    typeof mod.path !== "string" ||
+                    typeof mod.source !== "string" ||
+                    runtimeBlobUrls.has(mod.path)
+                ) {
+                    continue;
+                }
+                let finalSource = mod.source;
+                const replacements = Array.isArray(mod.staticReplacements)
+                    ? mod.staticReplacements
+                    : [];
+                if (replacements.length > 0) {
+                    const pieces = [];
+                    let cursor = 0;
+                    for (const span of replacements) {
+                        const depPath = span[2];
+                        const depUrl = runtimeBlobUrls.get(depPath);
+                        if (typeof depUrl !== "string") {
+                            throw makeBridgeError(
+                                `Missing materialized sandbox runtime dependency: ${String(depPath)}.`,
+                                "module_load_error"
+                            );
+                        }
+                        pieces.push(finalSource.slice(cursor, span[0]), JSON.stringify(depUrl));
+                        cursor = span[1];
+                    }
+                    pieces.push(finalSource.slice(cursor));
+                    finalSource = pieces.join("");
+                }
+                const blobUrl = URL.createObjectURL(
+                    new Blob([`${finalSource}\n//# sourceURL=stratomicon-runtime://${mod.path}\n`], {
+                        type: "text/javascript",
+                    })
+                );
+                runtimeBlobUrls.set(mod.path, blobUrl);
+            }
+            const entryBlobUrl = runtimeBlobUrls.get(runtimeEntryPath);
+            if (typeof entryBlobUrl !== "string") {
+                throw makeBridgeError(
+                    `Sandbox runtime entry module ${runtimeEntryPath} was not materialized.`,
+                    "module_load_error"
+                );
+            }
+            const imported = await import(entryBlobUrl);
+            return imported?.SANDBOX_KIT ?? imported;
+        } finally {
+            for (const blobUrl of runtimeBlobUrls.values()) {
+                runIsolated(() => URL.revokeObjectURL(blobUrl));
+            }
+            runtimeBlobUrls.clear();
+        }
+    };
+
     const loadAndMountPlugin = async (initPayload) => {
         runtime.activeSurface = typeof initPayload.surface === "string" ? initPayload.surface : "background";
         runtime.activeSlotId = typeof initPayload.slotId === "string" ? initPayload.slotId : null;
@@ -1316,8 +1379,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         }
         runtime.activeRestoreWorkspaceState = initPayload.restoreWorkspaceState !== false;
         applyThemeSnapshot(initPayload.themeSnapshot);
-        domAndTheme.appendInlineStyle("data-stratomicon-ui-kit", "true", initPayload.uiKitStylesSource);
-        domAndTheme.appendInlineStyle(
+        domBootstrap.appendInlineStyle("data-stratomicon-ui-kit", "true", initPayload.uiKitStylesSource);
+        domBootstrap.appendInlineStyle(
             "data-plugin-sandbox-style",
             String(initPayload.plugin?.id ?? ""),
             initPayload.stylesSource
@@ -1368,6 +1431,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         if (runtime.disposed) {
             return;
         }
+        const sandboxKit = await loadRuntimeSandboxKit(initPayload);
+        if (runtime.disposed) {
+            return;
+        }
 
         const contextBundle = resolvedModules.createSandboxPluginContext({
             activeLocalOverlayServices,
@@ -1376,15 +1443,20 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             contextMenuHandlers,
             createWindowController: buildWindowController,
             documentObject,
-            domAndTheme,
             eventListeners,
             flushDirtyStateProviders,
+            getThemeState: () => ({
+                cssVars: runtime.activeCssVars,
+                theme: runtime.activeTheme,
+                tokens: runtime.activeTokens,
+            }),
             initPayload,
             lifecycleSignal: lifecycleController.signal,
             mountedCleanups,
             protocol: PROTOCOL,
             runtime,
             runtimeModules: resolvedModules,
+            sandboxKit,
             sendRpcRequest,
             slotActionHandlers,
             slotActivateHandlers,
@@ -1407,7 +1479,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 runtime.activeNomBaseContext = baseContext;
                 runtime.activeNomContextBuilder = contextBuilder;
                 runtime.mountedTagName = tagName;
-                runtime.mountedElement = domAndTheme.mountCustomElement(
+                runtime.mountedElement = domBootstrap.mountCustomElement(
                     rootElement,
                     tagName,
                     "nom-plugin-mounted-element",
@@ -1420,7 +1492,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
             }
         } else if (runtime.activeSurface === "file_handler") {
             runtime.mountedTagName = tagName;
-            runtime.mountedElement = domAndTheme.mountCustomElement(
+            runtime.mountedElement = domBootstrap.mountCustomElement(
                 rootElement,
                 tagName,
                 "plugin-mounted-element",

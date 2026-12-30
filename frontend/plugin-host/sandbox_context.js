@@ -19,9 +19,9 @@
  *   contextMenuHandlers?: Map<string, Function>,
  *   createWindowController: (rootElement: any, initialDrawerState: any) => any,
  *   documentObject: any,
- *   domAndTheme: { dom: any, helpers: any, theme: any },
  *   eventListeners: Map<string, Set<Function>>,
  *   flushDirtyStateProviders: () => void,
+ *   getThemeState?: () => { cssVars: Record<string, string>, theme: "dark" | "light", tokens: Record<string, string> },
  *   initPayload: Record<string, any>,
  *   lifecycleSignal: AbortSignal,
  *   mountedCleanups: Array<() => void>,
@@ -29,12 +29,14 @@
  *   runtime: {
  *     activeClipboardCutState?: Readonly<ClipboardCutState>,
  *     activeClipboardInfo?: Readonly<Record<string, any>>,
+ *     activeCssVars?: Record<string, string>,
  *     activeHostContextMenuOpen?: boolean,
  *     activeHostModalOpen?: boolean,
  *     activeRestoreWorkspaceState: boolean,
  *     activeSlotId: string | null,
  *     activeSurface: string,
  *     activeTheme: "dark" | "light",
+ *     activeTokens?: Record<string, string>,
  *     activeVaultEpoch: number,
  *     activeWindowController: any,
  *     activeWindowId: string | null,
@@ -46,11 +48,10 @@
  *     trimThumbnailsMemory?: (() => void) | null,
  *   },
  *   runtimeModules: {
- *     createSandboxComponents: (domHelpers: any) => any,
- *     createSandboxInteractions: (deps: any) => { pointerDrag: any, selection: any, shortcuts: any },
- *     createSandboxOverlayService: (deps: any) => any,
+ *     createSandboxUiAdapter: (deps: any) => any,
  *     shellIcons?: Record<string, Array<readonly [string, Record<string, string>]>>,
  *   },
+ *   sandboxKit: Record<string, any>,
  *   sendRpcRequest: (method: string, params?: Record<string, any>) => Promise<any>,
  *   slotActionHandlers: Array<{ id: any, onClick: Function }>,
  *   slotActivateHandlers: Array<Function>,
@@ -71,15 +72,20 @@ export function createSandboxPluginContext(runtimeDeps) {
         contextMenuHandlers = new Map(),
         createWindowController,
         documentObject,
-        domAndTheme,
         eventListeners,
         flushDirtyStateProviders,
+        getThemeState = () => ({
+            cssVars: runtime.activeCssVars ?? Object.freeze({}),
+            theme: runtime.activeTheme ?? "dark",
+            tokens: runtime.activeTokens ?? Object.freeze({}),
+        }),
         initPayload,
         lifecycleSignal,
         mountedCleanups,
         protocol,
         runtime,
         runtimeModules,
+        sandboxKit,
         sendRpcRequest,
         slotActionHandlers,
         slotActivateHandlers,
@@ -151,348 +157,28 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const bridge = Object.freeze({ on: onLocal, protocol, request: sendRpcRequest });
 
-    const SANDBOX_PUBLIC_CONFIG_MODULES = new Set(["editor", "global"]);
-    const SANDBOX_CONFIG_SECTION_SUFFIX_PATTERN = /^[a-z][a-z0-9-]{0,29}$/;
-    const SANDBOX_CONFIG_MODULE_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
-    const SANDBOX_MAX_CONFIG_FREEZE_DEPTH = 8;
-    const pluginPermissionsSet = new Set(
-        Array.isArray(pluginMeta.permissions) ? pluginMeta.permissions : []
-    );
+    const makeSandboxRuntimeError = (code, message) => Object.assign(new Error(message), { code });
 
-    const makeSandboxConfigError = (code, message) => Object.assign(new Error(message), { code });
-
-    const cloneAndFreezeSandboxConfigValue = (value, depth = 0) => {
-        if (value === null || typeof value !== "object" || depth > SANDBOX_MAX_CONFIG_FREEZE_DEPTH) {
-            return value;
-        }
-        if (Array.isArray(value)) {
-            return Object.freeze(
-                value.map((entry) => cloneAndFreezeSandboxConfigValue(entry, depth + 1))
-            );
-        }
-        /** @type {Record<string, unknown>} */
-        const copy = {};
-        for (const [key, entryValue] of Object.entries(value)) {
-            if (key === "__proto__" || key === "constructor" || key === "prototype") {
-                continue;
-            }
-            copy[key] = cloneAndFreezeSandboxConfigValue(entryValue, depth + 1);
-        }
-        return Object.freeze(copy);
-    };
-
-    const normalizeSandboxConfigWatchScope = (rawScope, optionTier) => {
-        if (pluginId.length > 0 && !pluginPermissionsSet.has("config:read")) {
-            throw makeSandboxConfigError(
-                "permission_denied",
-                `Plugin ${pluginId} lacks required permission config:read.`
-            );
-        }
-        const rawTier =
-            rawScope &&
-            typeof rawScope === "object" &&
-            !Array.isArray(rawScope) &&
-            rawScope.tier !== undefined &&
-            rawScope.tier !== null
-                ? rawScope.tier
-                : optionTier;
-        /** @type {"device" | "vault_local" | undefined} */
-        let normalizedTier = undefined;
-        if (rawTier !== undefined && rawTier !== null) {
-            if (rawTier !== "device" && rawTier !== "vault_local") {
-                throw makeSandboxConfigError(
-                    "config_scope_forbidden",
-                    "Config watch tier must be 'device' or 'vault_local'."
-                );
-            }
-            normalizedTier = rawTier;
-        }
-        const isCorePlugin = pluginMeta.origin === "core";
-        /** @type {"module" | "plugin"} */
-        let kind;
-        /** @type {string} */
-        let name;
-        if (rawScope === null || rawScope === undefined) {
-            kind = "plugin";
-            name = pluginId;
-        } else if (typeof rawScope === "string") {
-            const trimmed = rawScope.trim();
-            if (trimmed.length === 0) {
-                throw makeSandboxConfigError(
-                    "config_scope_forbidden",
-                    "Config watch scope name must be non-empty."
-                );
-            }
-            if (SANDBOX_PUBLIC_CONFIG_MODULES.has(trimmed)) {
-                kind = "module";
-                name = trimmed;
-            } else if (trimmed === pluginId) {
-                kind = "plugin";
-                name = pluginId;
-            } else if (trimmed.includes("::")) {
-                kind = "plugin";
-                name = trimmed;
-            } else if (SANDBOX_CONFIG_SECTION_SUFFIX_PATTERN.test(trimmed) && pluginId.length > 0) {
-                kind = "plugin";
-                name = `${pluginId}::${trimmed}`;
-            } else {
-                throw makeSandboxConfigError(
-                    "config_scope_forbidden",
-                    "Plugins may watch only readable configuration scopes."
-                );
-            }
-        } else if (typeof rawScope === "object" && !Array.isArray(rawScope)) {
-            const normalizedKind = rawScope.kind === "section" ? "module" : rawScope.kind;
-            const normalizedName =
-                typeof rawScope.name === "string" ? rawScope.name.trim() : "";
-            if (
-                (normalizedKind !== "plugin" && normalizedKind !== "module") ||
-                normalizedName.length === 0
-            ) {
-                throw makeSandboxConfigError(
-                    "config_scope_forbidden",
-                    "Config watch scope must declare valid kind and non-empty name."
-                );
-            }
-            kind = normalizedKind;
-            name = normalizedName;
-        } else {
-            throw makeSandboxConfigError(
-                "config_scope_forbidden",
-                "Config watch scope must be a string, scope object, or omitted."
-            );
-        }
-
-        const readable =
-            kind === "plugin"
-                ? pluginId.length > 0 &&
-                  (name === pluginId ||
-                      (name.startsWith(`${pluginId}::`) &&
-                          SANDBOX_CONFIG_SECTION_SUFFIX_PATTERN.test(
-                              name.slice(pluginId.length + 2)
-                          )))
-                : SANDBOX_CONFIG_MODULE_NAME_PATTERN.test(name) &&
-                  (isCorePlugin || SANDBOX_PUBLIC_CONFIG_MODULES.has(name));
-        if (!readable) {
-            throw makeSandboxConfigError(
-                "config_scope_forbidden",
-                "Plugins may watch only readable configuration scopes."
-            );
-        }
-
-        return normalizedTier !== undefined
-            ? Object.freeze({ kind, name, tier: normalizedTier })
-            : Object.freeze({ kind, name });
-    };
-
-    const matchesSandboxWatchedConfigEvent = (envelope, watchedScope) => {
-        const event = envelope?.event;
-        if (!event || typeof event !== "object") {
-            return null;
-        }
-        if (event.type === "resync_required") {
-            return { keys: [], reason: "resync" };
-        }
-        if (event.type !== "config_changed") {
-            return null;
-        }
-        if (Array.isArray(event.keys) && event.keys.length === 0) {
-            return { keys: [], reason: "config_changed" };
-        }
-        const eventScope = event.scope;
-        if (!eventScope || typeof eventScope !== "object" || typeof eventScope.name !== "string") {
-            return null;
-        }
-        const eventKind = eventScope.kind === "section" ? "module" : eventScope.kind;
-        const eventName = eventScope.name.trim();
-        const isExactMatch = eventKind === watchedScope.kind && eventName === watchedScope.name;
-        const isPrimarySectionAlias =
-            pluginId.length > 0 &&
-            watchedScope.kind === "plugin" &&
-            eventKind === "plugin" &&
-            ((watchedScope.name === `${pluginId}::config` && eventName === pluginId) ||
-                (watchedScope.name === pluginId && eventName === `${pluginId}::config`));
-        if (!isExactMatch && !isPrimarySectionAlias) {
-            return null;
-        }
-        const keys = Array.isArray(event.keys)
-            ? event.keys.filter((key) => typeof key === "string")
-            : [];
-        return { keys, reason: "config_changed" };
-    };
-
-    const watchSandboxConfig = (scopeOrCallback, callbackOrOptions, maybeOptions) => {
-        /** @type {unknown} */
-        let rawScope = null;
-        /** @type {Function | null} */
-        let callback = null;
-        /** @type {Record<string, any> | undefined} */
-        let watchOptions = undefined;
-        if (typeof scopeOrCallback === "function") {
-            callback = scopeOrCallback;
-            watchOptions =
-                callbackOrOptions && typeof callbackOrOptions === "object"
-                    ? callbackOrOptions
-                    : undefined;
-        } else {
-            rawScope = scopeOrCallback;
-            callback = typeof callbackOrOptions === "function" ? callbackOrOptions : null;
-            watchOptions =
-                maybeOptions && typeof maybeOptions === "object" ? maybeOptions : undefined;
-        }
-        if (callback === null) {
-            return () => {};
-        }
-        const listener = callback;
-
-        const watchedScope = normalizeSandboxConfigWatchScope(rawScope, watchOptions?.tier);
-        if (runtime.disposed || lifecycleSignal?.aborted) {
-            return () => {};
-        }
-
-        let unsubscribed = false;
-        let scheduled = false;
-        let generation = 0;
-        /** @type {{ keys: Set<string>, rawAll: boolean, reason: "config_changed" | "immediate" | "resync" } | null} */
-        let pendingTrigger = null;
-
-        const isDisposed = () =>
-            unsubscribed || runtime.disposed || Boolean(lifecycleSignal?.aborted);
-
-        const runFetch = async (trigger) => {
-            if (isDisposed()) {
-                return;
-            }
-            const fetchGeneration = ++generation;
-            const epochBefore = runtime.activeVaultEpoch;
-            let fetched;
-            try {
-                fetched = await sendRpcRequest("config.get", { key: null, scope: watchedScope });
-            } catch {
-                return;
-            }
-            if (isDisposed() || fetchGeneration !== generation) {
-                return;
-            }
-            const epochAfter = runtime.activeVaultEpoch;
-            if (epochAfter !== epochBefore) {
-                return;
-            }
-            const frozenSection =
-                fetched !== null && typeof fetched === "object" && !Array.isArray(fetched)
-                    ? cloneAndFreezeSandboxConfigValue(fetched, 0)
-                    : Object.freeze({});
-            const meta = Object.freeze({
-                keys: Object.freeze([...trigger.keys]),
-                reason: trigger.reason,
-                scope: watchedScope,
-                vaultEpoch: epochAfter,
-            });
-            try {
-                listener(frozenSection, meta);
-            } catch {
-                // Isolate sandbox config watcher callback errors.
-            }
-        };
-
-        const scheduleFetch = (match) => {
-            if (isDisposed()) {
-                return;
-            }
-            if (pendingTrigger === null) {
-                pendingTrigger = {
-                    keys: new Set(match.keys),
-                    rawAll: match.keys.length === 0,
-                    reason: match.reason,
-                };
-            } else {
-                if (match.reason === "resync") {
-                    pendingTrigger.reason = "resync";
+    const watchSandboxConfig = (scopeOrCallback, callbackOrOptions, maybeOptions) =>
+        sandboxKit.createPluginConfigWatcher({
+            callbackOrOptions,
+            getConfig: (scope) => sendRpcRequest("config.get", { key: null, scope }),
+            getVaultEpoch: () => runtime.activeVaultEpoch,
+            isDisposed: () => runtime.disposed,
+            lifecycleSignal,
+            makeError: makeSandboxRuntimeError,
+            maybeOptions,
+            onShellEvent: onLocal,
+            plugin: pluginMeta,
+            registerCleanup: (fn) => mountedCleanups.push(fn),
+            scopeOrCallback,
+            unregisterCleanup: (fn) => {
+                const cleanupIndex = mountedCleanups.indexOf(fn);
+                if (cleanupIndex >= 0) {
+                    mountedCleanups.splice(cleanupIndex, 1);
                 }
-                if (match.keys.length === 0) {
-                    pendingTrigger.rawAll = true;
-                    pendingTrigger.keys.clear();
-                } else if (!pendingTrigger.rawAll) {
-                    for (const key of match.keys) {
-                        pendingTrigger.keys.add(key);
-                    }
-                }
-            }
-            if (scheduled) {
-                return;
-            }
-            scheduled = true;
-            queueMicrotask(() => {
-                scheduled = false;
-                const trigger = pendingTrigger;
-                pendingTrigger = null;
-                if (trigger === null || isDisposed()) {
-                    return;
-                }
-                void runFetch({
-                    keys: trigger.rawAll ? [] : [...trigger.keys],
-                    reason: trigger.reason,
-                });
-            });
-        };
-
-        const stopConfig = onLocal("core:config:changed", (envelope) => {
-            if (isDisposed()) {
-                return;
-            }
-            if (
-                Number.isFinite(envelope?.vaultEpoch) &&
-                envelope.vaultEpoch !== runtime.activeVaultEpoch
-            ) {
-                return;
-            }
-            const match = matchesSandboxWatchedConfigEvent(envelope, watchedScope);
-            if (match !== null) {
-                scheduleFetch(match);
-            }
+            },
         });
-        const stopResync = onLocal("core:resync", (envelope) => {
-            if (isDisposed()) {
-                return;
-            }
-            if (
-                Number.isFinite(envelope?.vaultEpoch) &&
-                envelope.vaultEpoch !== runtime.activeVaultEpoch
-            ) {
-                return;
-            }
-            scheduleFetch({ keys: [], reason: "resync" });
-        });
-
-        const disposeWatch = () => {
-            if (unsubscribed) {
-                return;
-            }
-            unsubscribed = true;
-            generation += 1;
-            pendingTrigger = null;
-            const cleanupIndex = mountedCleanups.indexOf(disposeWatch);
-            if (cleanupIndex >= 0) {
-                mountedCleanups.splice(cleanupIndex, 1);
-            }
-            if (lifecycleSignal && typeof lifecycleSignal.removeEventListener === "function") {
-                lifecycleSignal.removeEventListener("abort", disposeWatch);
-            }
-            stopConfig();
-            stopResync();
-        };
-
-        mountedCleanups.push(disposeWatch);
-        if (lifecycleSignal && typeof lifecycleSignal.addEventListener === "function") {
-            lifecycleSignal.addEventListener("abort", disposeWatch, { once: true });
-        }
-
-        if (watchOptions?.immediate === true) {
-            void runFetch({ keys: [], reason: "immediate" });
-        }
-
-        return disposeWatch;
-    };
 
     const config = Object.freeze({
         get: (scope, key = null) => sendRpcRequest("config.get", { key, scope }),
@@ -943,8 +629,9 @@ export function createSandboxPluginContext(runtimeDeps) {
             typeof iconName === "string" && Object.hasOwn(iconMap, iconName)
                 ? iconMap[iconName]
                 : (iconMap.plug ?? []);
-        return domAndTheme.dom.createSvgIcon(documentObject, shapes, {
-            className: domAndTheme.helpers.composeClasses("ui-icon", extraClass),
+        const baseDom = sandboxKit.STRATOMICON_UI.dom;
+        return baseDom.createSvgIcon(documentObject, shapes, {
+            className: baseDom.composeClasses("ui-icon", extraClass),
             fill: "none",
             strokeWidth: "1.8",
             viewBox: "0 0 24 24",
@@ -1198,143 +885,13 @@ export function createSandboxPluginContext(runtimeDeps) {
         return false;
     };
 
-    const budgetSandboxMenuItems = (rawItems, maxTopLevelOverride) => {
-        const maxTopLevel =
-            typeof maxTopLevelOverride === "number" && Number.isFinite(maxTopLevelOverride)
-                ? Math.max(2, Math.min(MAX_SANDBOX_CONTEXT_MENU_ITEMS, Math.floor(maxTopLevelOverride)))
-                : DEFAULT_SANDBOX_MAX_TOP_LEVEL_ITEMS;
-
-        const normalizeList = (items) => {
-            const cleaned = [];
-            for (const item of items) {
-                if (!item || typeof item !== "object") {
-                    continue;
-                }
-                if (item.type === "separator") {
-                    if (cleaned.length === 0 || cleaned[cleaned.length - 1].type === "separator") {
-                        continue;
-                    }
-                    cleaned.push(item);
-                    continue;
-                }
-                cleaned.push(item);
-            }
-            while (cleaned.length > 0 && cleaned[cleaned.length - 1].type === "separator") {
-                cleaned.pop();
-            }
-            return cleaned;
-        };
-
-        const MAX_TRAVERSAL_DEPTH = 16;
-        const MAX_TRAVERSAL_NODES = 512;
-        const visitedArrays = new WeakSet();
-        let visitedNodeCount = 0;
-
-        const flattenAtDepth = (items, depth, rawDepth = 1) => {
-            if (
-                !Array.isArray(items) ||
-                rawDepth > MAX_TRAVERSAL_DEPTH ||
-                visitedArrays.has(items)
-            ) {
-                return [];
-            }
-            visitedArrays.add(items);
-            const out = [];
-            try {
-                for (const entry of items) {
-                    if (visitedNodeCount >= MAX_TRAVERSAL_NODES) {
-                        break;
-                    }
-                    if (!entry || typeof entry !== "object") {
-                        continue;
-                    }
-                    visitedNodeCount += 1;
-                    if (entry.type === "separator") {
-                        out.push({ type: "separator" });
-                        continue;
-                    }
-                    if (Array.isArray(entry.children)) {
-                        if (entry.children.length === 0) {
-                            if (typeof entry.onSelect === "function") {
-                                const leaf = { ...entry };
-                                delete leaf.children;
-                                out.push(leaf);
-                            }
-                            continue;
-                        }
-                        if (depth >= MAX_SANDBOX_CONTEXT_MENU_DEPTH) {
-                            const flattened = flattenAtDepth(entry.children, depth, rawDepth + 1);
-                            for (const child of flattened) {
-                                if (child.type !== "separator") {
-                                    out.push(child);
-                                }
-                            }
-                            continue;
-                        }
-                        const nested = normalizeList(
-                            flattenAtDepth(entry.children, depth + 1, rawDepth + 1)
-                        );
-                        if (nested.length === 0) {
-                            continue;
-                        }
-                        out.push({ ...entry, children: nested });
-                        continue;
-                    }
-                    out.push({ ...entry });
-                }
-            } finally {
-                visitedArrays.delete(items);
-            }
-            return normalizeList(out);
-        };
-
-        const countTree = (items) => {
-            let total = 0;
-            for (const item of items) {
-                total += 1;
-                if (Array.isArray(item.children) && item.children.length > 0) {
-                    total += countTree(item.children);
-                }
-            }
-            return total;
-        };
-
-        const stripSeparators = (items) => {
-            const out = [];
-            for (const item of items) {
-                if (item.type === "separator") {
-                    continue;
-                }
-                if (Array.isArray(item.children) && item.children.length > 0) {
-                    const stripped = stripSeparators(item.children);
-                    if (stripped.length > 0) {
-                        out.push({ ...item, children: stripped });
-                    }
-                } else {
-                    out.push(item);
-                }
-            }
-            return out;
-        };
-
-        let normalized = flattenAtDepth(rawItems, 1);
-        if (countTree(normalized) > MAX_SANDBOX_CONTEXT_MENU_ITEMS) {
-            normalized = stripSeparators(normalized);
-        }
-        if (normalized.length > maxTopLevel) {
-            const directLimit = Math.max(1, maxTopLevel - 1);
-            const leading = normalizeList(normalized.slice(0, directLimit));
-            const overflowChildren = normalizeList(flattenAtDepth(normalized.slice(directLimit), 2));
-            if (overflowChildren.length > 0) {
-                const folded = [...leading, { children: overflowChildren, label: "More" }];
-                normalized =
-                    countTree(folded) > MAX_SANDBOX_CONTEXT_MENU_ITEMS
-                        ? stripSeparators(folded)
-                        : folded;
-            }
-        }
-        return normalized;
-    };
+    const budgetSandboxMenuItems = (rawItems, maxTopLevelOverride) =>
+        sandboxKit.budgetContextMenuItems(rawItems, {
+            maxDepth: MAX_SANDBOX_CONTEXT_MENU_DEPTH,
+            maxItems: MAX_SANDBOX_CONTEXT_MENU_ITEMS,
+            maxTopLevelItems: maxTopLevelOverride ?? DEFAULT_SANDBOX_MAX_TOP_LEVEL_ITEMS,
+            overflowLabel: "More",
+        });
 
     const shell = Object.freeze({
         clipboard,
@@ -1652,29 +1209,13 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("shell.spawnWindow", { options, typeId }),
     });
 
-    const components = runtimeModules.createSandboxComponents(domAndTheme.helpers);
-    const overlays = runtimeModules.createSandboxOverlayService({
+    const ui = runtimeModules.createSandboxUiAdapter({
         activeLocalOverlayServices,
         defaultShell: initPayload.hasShellApi ? shell : null,
         documentObject,
-        domHelpers: domAndTheme.helpers,
+        getThemeState,
+        uiKit: sandboxKit.STRATOMICON_UI,
         windowObject,
-    });
-    const { pointerDrag, selection, shortcuts } = runtimeModules.createSandboxInteractions({
-        defaultShell: initPayload.hasShellApi ? shell : null,
-        documentObject,
-        domHelpers: domAndTheme.helpers,
-        windowObject,
-    });
-    const ui = Object.freeze({
-        components,
-        dom: domAndTheme.dom,
-        overlays,
-        pointerDrag,
-        selection,
-        shortcuts,
-        theme: domAndTheme.theme,
-        version: "1.0.0",
     });
 
     /** @type {Set<string>} */
@@ -1685,29 +1226,6 @@ export function createSandboxPluginContext(runtimeDeps) {
     const activeSandboxThumbnailPools = new Set();
     /** @type {(() => void) | null} */
     let sandboxVisibilityCleanup = null;
-
-    const isSandboxThumbnailVisibleForRestore = (imageElement) => {
-        if (!imageElement || imageElement.isConnected === false) {
-            return false;
-        }
-        let current = /** @type {any} */ (imageElement);
-        while (current !== null && current !== undefined) {
-            const hasAttr = typeof current.getAttribute === "function";
-            if (
-                current.hidden ||
-                current.inert ||
-                (hasAttr &&
-                    (current.getAttribute("hidden") !== null ||
-                        current.getAttribute("inert") !== null ||
-                        current.getAttribute("aria-hidden") === "true")) ||
-                current.classList?.contains?.("is-hidden-tile")
-            ) {
-                return false;
-            }
-            current = current.parentNode ?? null;
-        }
-        return true;
-    };
 
     const ensureSandboxVisibilityListener = () => {
         if (
@@ -1871,1004 +1389,54 @@ export function createSandboxPluginContext(runtimeDeps) {
         });
     };
 
-    const bindSandboxThumbnailImage = (imageElement, initialOptions) => {
-        if (runtime.disposed) {
-            return {
-                dispose() {},
-                reload() {},
-                restoreIfTrimmed() {},
-                trimMemory() {},
-            };
-        }
-        let currentOptions = initialOptions;
-        let disposed = false;
-        let generation = 0;
-        /** @type {(() => void) | null} */
-        let activeRelease = null;
-        /** @type {IntersectionObserver | null} */
-        let observer = null;
-        let loadScheduled = false;
-        let trimmed = false;
-
-        const clearRelease = () => {
-            if (activeRelease !== null) {
-                const releaseCallback = activeRelease;
-                activeRelease = null;
-                releaseCallback();
-            }
-        };
-
-        const disconnectObserver = () => {
-            if (observer !== null) {
-                try {
-                    observer.disconnect();
-                } catch {
-                    // Ignore observer teardown errors.
-                }
-                observer = null;
-            }
-        };
-
-        const runLoad = async (loadGeneration) => {
-            if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
-                return;
-            }
-            imageElement.setAttribute("data-thumbnail-state", "loading");
-            imageElement.removeAttribute("data-thumbnail-error-code");
-            try {
-                const result = await requestSandboxThumbnail({
-                    cacheBustToken: currentOptions?.cacheBustToken ?? null,
-                    preserveAnimation: Boolean(currentOptions?.preserveAnimation),
-                    signal: currentOptions?.signal ?? null,
-                    size: currentOptions?.size ?? "md",
-                    target: currentOptions?.target,
-                });
-                if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
-                    if (result.status === "ready") {
-                        result.release();
-                    }
-                    return;
-                }
-                if (result.status === "unsupported") {
-                    clearRelease();
-                    imageElement.removeAttribute("src");
-                    imageElement.setAttribute("data-thumbnail-state", "unsupported");
-                    imageElement.setAttribute(
-                        "data-thumbnail-animated",
-                        result.animated ? "true" : "false"
-                    );
-                    currentOptions?.onUnsupported?.(result);
-                    return;
-                }
-                clearRelease();
-                activeRelease = result.release;
-                imageElement.setAttribute("data-thumbnail-state", "ready");
-                imageElement.setAttribute(
-                    "data-thumbnail-animated",
-                    result.animated ? "true" : "false"
-                );
-                imageElement.setAttribute("data-thumbnail-provider", result.providerId);
-                imageElement.src = result.url;
-                currentOptions?.onLoaded?.(result);
-            } catch (error) {
-                if (disposed || trimmed || runtime.disposed || loadGeneration !== generation) {
-                    return;
-                }
-                clearRelease();
-                imageElement.removeAttribute("src");
-                const code = typeof error?.code === "string" ? error.code : "thumbnail_load_failed";
-                imageElement.setAttribute("data-thumbnail-state", "error");
-                imageElement.setAttribute("data-thumbnail-error-code", code);
-                currentOptions?.onError?.(error);
-            }
-        };
-
-        const schedule = () => {
-            if (disposed || trimmed || runtime.disposed || !currentOptions?.target) {
-                return;
-            }
-            const loadGeneration = ++generation;
-            disconnectObserver();
-            loadScheduled = true;
-            const ObserverCtor = windowObject?.IntersectionObserver;
-            if (currentOptions?.lazy !== false && typeof ObserverCtor === "function") {
-                const nextObserver = new ObserverCtor(
-                    (entries) => {
-                        if (disposed || trimmed || loadGeneration !== generation) {
-                            return;
-                        }
-                        if (entries.some((entry) => entry.isIntersecting)) {
-                            disconnectObserver();
-                            void runLoad(loadGeneration);
-                        }
-                    },
-                    { rootMargin: "200px" }
-                );
-                observer = nextObserver;
-                nextObserver.observe(imageElement);
-                return;
-            }
-            void runLoad(loadGeneration);
-        };
-
-        const restoreIfTrimmed = () => {
-            if (!disposed && trimmed) {
-                trimmed = false;
-                if (loadScheduled) {
-                    schedule();
-                }
-            }
-        };
-
-        const trimMemory = () => {
-            if (disposed || trimmed) {
-                return;
-            }
-            trimmed = true;
-            generation += 1;
-            disconnectObserver();
-            clearRelease();
-            imageElement.removeAttribute("src");
-        };
-
-        /** @type {{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }} */
-        const registryEntry = {
-            dispose() {
-                disposeBinding();
-            },
-            isRestorableOnVisibility() {
-                return isSandboxThumbnailVisibleForRestore(imageElement);
-            },
-            restoreIfTrimmed,
-            trimMemory,
-        };
-
-        const disposeBinding = () => {
-            if (disposed) {
-                return;
-            }
-            disposed = true;
-            generation += 1;
-            disconnectObserver();
-            clearRelease();
-            imageElement.removeAttribute("src");
-            activeSandboxThumbnailBindings.delete(registryEntry);
-            releaseSandboxVisibilityListenerIfUnused();
-        };
-        activeSandboxThumbnailBindings.add(registryEntry);
+    const isSandboxThumbnailDisposed = () => runtime.disposed || Boolean(lifecycleSignal?.aborted);
+    const registerSandboxThumbnailBinding = (entry) => {
+        activeSandboxThumbnailBindings.add(entry);
         ensureSandboxVisibilityListener();
-        schedule();
-
-        return {
-            dispose: disposeBinding,
-            reload(nextOptions) {
-                if (disposed) {
-                    return;
-                }
-                if (nextOptions && typeof nextOptions === "object") {
-                    currentOptions = { ...currentOptions, ...nextOptions };
-                }
-                trimmed = false;
-                schedule();
-            },
-            restoreIfTrimmed,
-            trimMemory,
-        };
+    };
+    const unregisterSandboxThumbnailBinding = (entry) => {
+        activeSandboxThumbnailBindings.delete(entry);
+        releaseSandboxVisibilityListenerIfUnused();
     };
 
-    const SANDBOX_VALID_THUMBNAIL_SIZES = new Set(["lg", "md", "sm", "xl"]);
-
-    const clampSandboxPoolInt = (rawValue, fallback, minValue, maxValue) => {
-        if (typeof rawValue !== "number" || !Number.isFinite(rawValue)) {
-            return fallback;
-        }
-        return Math.min(maxValue, Math.max(minValue, Math.floor(rawValue)));
-    };
-
-    const makeSandboxThumbnailError = (code, message) => Object.assign(new Error(message), { code });
-
-    const normalizeSandboxPoolRequest = (rawRequest) => {
-        const rawTarget = rawRequest?.target;
-        if (typeof rawTarget !== "object" || rawTarget === null) {
-            throw makeSandboxThumbnailError(
-                "invalid_thumbnail_target",
-                "Target must be an object with kind 'vault' or 'system'."
-            );
-        }
-        let target;
-        let targetIdentity;
-        if (rawTarget.kind === "vault") {
-            const relativePath =
-                typeof rawTarget.relativePath === "string" ? rawTarget.relativePath.trim() : "";
-            if (relativePath.length === 0) {
-                throw makeSandboxThumbnailError(
-                    "invalid_relative_vault_path",
-                    "Vault target requires a non-empty relativePath."
-                );
-            }
-            target = { kind: "vault", relativePath };
-            targetIdentity = relativePath;
-        } else if (rawTarget.kind === "system") {
-            const systemPath = typeof rawTarget.path === "string" ? rawTarget.path.trim() : "";
-            if (systemPath.length === 0) {
-                throw makeSandboxThumbnailError(
-                    "system_fs_invalid_path",
-                    "System target requires a non-empty absolute path."
-                );
-            }
-            target = { kind: "system", path: systemPath };
-            const rawGrantToken =
-                typeof rawTarget.grantToken === "string" ? rawTarget.grantToken.trim() : "";
-            targetIdentity =
-                rawGrantToken.length > 0 ? `${systemPath}\u0000${rawGrantToken}` : systemPath;
-        } else {
-            throw makeSandboxThumbnailError(
-                "invalid_thumbnail_target",
-                "Target kind must be either 'vault' or 'system'."
-            );
-        }
-
-        const rawSize = rawRequest?.size;
-        let size = "md";
-        if (rawSize !== undefined && rawSize !== null && rawSize !== "") {
-            if (typeof rawSize !== "string" || !SANDBOX_VALID_THUMBNAIL_SIZES.has(rawSize)) {
-                throw makeSandboxThumbnailError(
-                    "invalid_thumbnail_bucket",
-                    "Thumbnail size bucket must be one of sm, md, lg, or xl."
-                );
-            }
-            size = rawSize;
-        }
-        const preserveAnimation = Boolean(rawRequest?.preserveAnimation);
-        const cacheBustToken = normalizeSandboxCacheBustToken(rawRequest?.cacheBustToken);
-        const key = JSON.stringify([
-            target.kind,
-            targetIdentity,
-            size,
-            preserveAnimation ? 1 : 0,
-            cacheBustToken === null ? "" : String(cacheBustToken),
-        ]);
-        return { cacheBustToken, key, preserveAnimation, size, target };
-    };
+    const bindSandboxThumbnailImage = (imageElement, initialOptions) =>
+        sandboxKit.createManagedThumbnailBinding({
+            globalObject: windowObject,
+            imageElement,
+            isContextDisposed: isSandboxThumbnailDisposed,
+            options: initialOptions,
+            registerBinding: registerSandboxThumbnailBinding,
+            requestThumbnail: requestSandboxThumbnail,
+            unregisterBinding: unregisterSandboxThumbnailBinding,
+        });
 
     const createSandboxThumbnailPool = (poolOptions = {}) => {
-        const maxConcurrent = clampSandboxPoolInt(poolOptions?.maxConcurrent, 4, 1, 8);
-        const maxEntries = clampSandboxPoolInt(poolOptions?.maxEntries, 128, 16, 512);
-        let poolDisposed = runtime.disposed || Boolean(lifecycleSignal?.aborted);
-        let activeCount = 0;
-        /** @type {Map<string, { key: string, refCount: number, released: boolean, result: any }>} */
-        const cache = new Map();
-        /** @type {Map<string, any>} */
-        const inflightByKey = new Map();
-        /** @type {Set<any>} */
-        const highQueue = new Set();
-        /** @type {Set<any>} */
-        const lowQueue = new Set();
-        /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
-        const poolBindings = new Set();
-
-        const releaseCacheEntry = (entry) => {
-            if (entry.released) {
-                return;
-            }
-            entry.released = true;
-            try {
-                entry.result.release();
-            } catch {
-                // Isolate Blob URL revocation errors.
-            }
-        };
-
-        const evictUnpinnedOverflow = () => {
-            if (cache.size <= maxEntries) {
-                return;
-            }
-            for (const [key, entry] of [...cache.entries()]) {
-                if (cache.size <= maxEntries) {
-                    break;
+        /** @type {(() => void) | null} */
+        let abortCleanup = null;
+        return sandboxKit.createManagedThumbnailPool({
+            globalObject: windowObject,
+            isContextDisposed: isSandboxThumbnailDisposed,
+            makeError: makeSandboxRuntimeError,
+            poolOptions,
+            registerBinding: registerSandboxThumbnailBinding,
+            registerPool: (poolEntry) => {
+                activeSandboxThumbnailPools.add(poolEntry);
+                if (lifecycleSignal && typeof lifecycleSignal.addEventListener === "function") {
+                    const onAbort = () => poolEntry.dispose();
+                    lifecycleSignal.addEventListener("abort", onAbort, { once: true });
+                    abortCleanup = () => lifecycleSignal.removeEventListener("abort", onAbort);
                 }
-                if (entry.refCount === 0) {
-                    cache.delete(key);
-                    releaseCacheEntry(entry);
-                }
-            }
-        };
-
-        const createPinHandle = (entry) => {
-            entry.refCount += 1;
-            let handleReleased = false;
-            return Object.freeze({
-                key: entry.key,
-                release() {
-                    if (handleReleased) {
-                        return;
-                    }
-                    handleReleased = true;
-                    entry.refCount = Math.max(0, entry.refCount - 1);
-                    if (!poolDisposed && entry.refCount === 0 && cache.size > maxEntries) {
-                        evictUnpinnedOverflow();
-                    }
-                },
-                result: entry.result,
-                url: entry.result.url,
-            });
-        };
-
-        const settleWaiterAborted = (waiter) => {
-            if (waiter.settled) {
-                return;
-            }
-            waiter.settled = true;
-            waiter.cleanupSignal();
-            if (waiter.kind === "prefetch") {
-                waiter.resolve(false);
-            } else {
-                waiter.reject(
-                    makeSandboxThumbnailError("aborted", "Thumbnail request was aborted.")
-                );
-            }
-        };
-
-        const dequeueNextTask = () => {
-            if (highQueue.size > 0) {
-                const nextHigh = highQueue.values().next().value;
-                highQueue.delete(nextHigh);
-                return nextHigh;
-            }
-            if (lowQueue.size > 0) {
-                const nextLow = lowQueue.values().next().value;
-                lowQueue.delete(nextLow);
-                return nextLow;
-            }
-            return null;
-        };
-
-        const startTask = (task) => {
-            task.started = true;
-            activeCount += 1;
-            void (async () => {
-                try {
-                    const result = await requestSandboxThumbnail({
-                        cacheBustToken: task.request.cacheBustToken,
-                        preserveAnimation: task.request.preserveAnimation,
-                        signal: task.abortController.signal,
-                        size: task.request.size,
-                        target: task.request.target,
-                    });
-                    if (
-                        poolDisposed ||
-                        runtime.disposed ||
-                        lifecycleSignal?.aborted ||
-                        task.waiters.size === 0
-                    ) {
-                        if (result.status === "ready") {
-                            try {
-                                result.release();
-                            } catch {
-                                // Ignore release errors on abandoned sandbox loads.
-                            }
-                        }
-                        for (const waiter of [...task.waiters]) {
-                            task.waiters.delete(waiter);
-                            settleWaiterAborted(waiter);
-                        }
-                        return;
-                    }
-                    if (result.status === "unsupported") {
-                        for (const waiter of [...task.waiters]) {
-                            task.waiters.delete(waiter);
-                            if (waiter.settled) {
-                                continue;
-                            }
-                            waiter.settled = true;
-                            waiter.cleanupSignal();
-                            if (waiter.kind === "prefetch") {
-                                waiter.resolve(false);
-                            } else if (waiter.kind === "bind") {
-                                waiter.resolve({ info: result, status: "unsupported" });
-                            } else {
-                                waiter.resolve(null);
-                            }
-                        }
-                        return;
-                    }
-
-                    const existing = cache.get(task.key);
-                    if (existing && existing.refCount === 0) {
-                        cache.delete(task.key);
-                        releaseCacheEntry(existing);
-                    }
-                    const entry = {
-                        key: task.key,
-                        refCount: 0,
-                        released: false,
-                        result,
-                    };
-                    cache.set(task.key, entry);
-
-                    const deliveries = [];
-                    for (const waiter of [...task.waiters]) {
-                        task.waiters.delete(waiter);
-                        if (waiter.settled) {
-                            continue;
-                        }
-                        waiter.settled = true;
-                        waiter.cleanupSignal();
-                        if (waiter.kind === "prefetch") {
-                            deliveries.push(() => waiter.resolve(true));
-                        } else if (waiter.kind === "bind") {
-                            const handle = createPinHandle(entry);
-                            deliveries.push(() => waiter.resolve({ handle, status: "ready" }));
-                        } else {
-                            const handle = createPinHandle(entry);
-                            deliveries.push(() => waiter.resolve(handle));
-                        }
-                    }
-                    evictUnpinnedOverflow();
-                    for (const deliver of deliveries) {
-                        deliver();
-                    }
-                } catch (error) {
-                    for (const waiter of [...task.waiters]) {
-                        task.waiters.delete(waiter);
-                        if (waiter.settled) {
-                            continue;
-                        }
-                        waiter.settled = true;
-                        waiter.cleanupSignal();
-                        if (waiter.kind === "prefetch") {
-                            waiter.resolve(false);
-                        } else {
-                            waiter.reject(error);
-                        }
-                    }
-                } finally {
-                    activeCount = Math.max(0, activeCount - 1);
-                    if (inflightByKey.get(task.key) === task) {
-                        inflightByKey.delete(task.key);
-                    }
-                    pumpQueue();
-                }
-            })();
-        };
-
-        const pumpQueue = () => {
-            if (poolDisposed || runtime.disposed || lifecycleSignal?.aborted) {
-                return;
-            }
-            while (activeCount < maxConcurrent) {
-                const nextTask = dequeueNextTask();
-                if (nextTask === null) {
-                    break;
-                }
-                startTask(nextTask);
-            }
-        };
-
-        const enqueueOrJoin = (rawRequest, priority, kind, callerSignal) => {
-            if (poolDisposed || runtime.disposed || lifecycleSignal?.aborted) {
-                if (kind === "prefetch") {
-                    return Promise.resolve(false);
-                }
-                if (kind === "bind") {
-                    return Promise.resolve({ status: "disposed" });
-                }
-                return Promise.resolve(null);
-            }
-            if (callerSignal?.aborted) {
-                return kind === "prefetch"
-                    ? Promise.resolve(false)
-                    : Promise.reject(
-                          makeSandboxThumbnailError("aborted", "Thumbnail request was aborted.")
-                      );
-            }
-            let normalized;
-            try {
-                normalized = normalizeSandboxPoolRequest(rawRequest);
-            } catch (error) {
-                return kind === "prefetch" ? Promise.resolve(false) : Promise.reject(error);
-            }
-
-            const cached = cache.get(normalized.key);
-            if (cached && !cached.released) {
-                cache.delete(normalized.key);
-                cache.set(normalized.key, cached);
-                if (kind === "prefetch") {
-                    return Promise.resolve(true);
-                }
-                const handle = createPinHandle(cached);
-                return kind === "bind"
-                    ? Promise.resolve({ handle, status: "ready" })
-                    : Promise.resolve(handle);
-            }
-
-            let task = inflightByKey.get(normalized.key) ?? null;
-            if (task !== null) {
-                if (priority === "high" && task.priority === "low") {
-                    task.priority = "high";
-                    if (!task.started && lowQueue.delete(task)) {
-                        highQueue.add(task);
-                    }
-                }
-            } else {
-                task = {
-                    abortController: new AbortController(),
-                    key: normalized.key,
-                    priority,
-                    request: normalized,
-                    started: false,
-                    waiters: new Set(),
-                };
-                inflightByKey.set(normalized.key, task);
-                if (priority === "high") {
-                    highQueue.add(task);
-                } else {
-                    lowQueue.add(task);
-                }
-            }
-
-            const activeTask = task;
-            return new Promise((resolve, reject) => {
-                const waiter = {
-                    cleanupSignal() {},
-                    kind,
-                    priority,
-                    reject,
-                    resolve,
-                    settled: false,
-                };
-                if (callerSignal && typeof callerSignal.addEventListener === "function") {
-                    const onCallerAbort = () => {
-                        activeTask.waiters.delete(waiter);
-                        settleWaiterAborted(waiter);
-                        if (activeTask.waiters.size === 0) {
-                            if (inflightByKey.get(activeTask.key) === activeTask) {
-                                inflightByKey.delete(activeTask.key);
-                            }
-                            if (!activeTask.started) {
-                                highQueue.delete(activeTask);
-                                lowQueue.delete(activeTask);
-                            }
-                            try {
-                                activeTask.abortController.abort();
-                            } catch {
-                                // Ignore abort listener failures.
-                            }
-                        } else if (!activeTask.started && activeTask.priority === "high") {
-                            let hasHighWaiter = false;
-                            for (const remaining of activeTask.waiters) {
-                                if (remaining.priority === "high") {
-                                    hasHighWaiter = true;
-                                    break;
-                                }
-                            }
-                            if (!hasHighWaiter && highQueue.delete(activeTask)) {
-                                activeTask.priority = "low";
-                                lowQueue.add(activeTask);
-                            }
-                        }
-                    };
-                    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-                    waiter.cleanupSignal = () => {
-                        callerSignal.removeEventListener("abort", onCallerAbort);
-                    };
-                }
-                activeTask.waiters.add(waiter);
-                pumpQueue();
-            });
-        };
-
-        const acquire = (requestOptions, acquireOptions = {}) => {
-            const priority = acquireOptions?.priority === "low" ? "low" : "high";
-            const signal = acquireOptions?.signal ?? requestOptions?.signal ?? null;
-            return enqueueOrJoin(requestOptions, priority, "acquire", signal);
-        };
-
-        const prefetch = (requestOptions, prefetchOptions = {}) => {
-            const signal = prefetchOptions?.signal ?? requestOptions?.signal ?? null;
-            return enqueueOrJoin(requestOptions, "low", "prefetch", signal);
-        };
-
-        const bindImage = (imageElement, initialRequest, initialBindOptions = {}) => {
-            if (poolDisposed || runtime.disposed || lifecycleSignal?.aborted) {
-                return {
-                    dispose() {},
-                    reload() {},
-                    restoreIfTrimmed() {},
-                    trimMemory() {},
-                };
-            }
-            let currentOptions = {
-                ...(initialRequest ?? {}),
-                ...(initialBindOptions ?? {}),
-            };
-            let bindingDisposed = false;
-            let generation = 0;
-            let loadScheduled = false;
-            let trimmed = false;
-            /** @type {AbortController | null} */
-            let inFlightController = null;
-            /** @type {any} */
-            let activeHandle = null;
-            /** @type {IntersectionObserver | null} */
-            let observer = null;
-            /** @type {(() => void) | null} */
-            let externalSignalCleanup = null;
-
-            const clearExternalSignal = () => {
-                if (externalSignalCleanup !== null) {
-                    const cleanup = externalSignalCleanup;
-                    externalSignalCleanup = null;
+            },
+            requestThumbnail: requestSandboxThumbnail,
+            unregisterBinding: unregisterSandboxThumbnailBinding,
+            unregisterPool: (poolEntry) => {
+                activeSandboxThumbnailPools.delete(poolEntry);
+                if (abortCleanup !== null) {
+                    const cleanup = abortCleanup;
+                    abortCleanup = null;
                     cleanup();
                 }
-            };
-
-            const releaseActiveHandle = () => {
-                if (activeHandle !== null) {
-                    const handle = activeHandle;
-                    activeHandle = null;
-                    handle.release();
-                }
-            };
-
-            const disconnectObserver = () => {
-                if (observer !== null) {
-                    try {
-                        observer.disconnect();
-                    } catch {
-                        // Ignore observer teardown errors.
-                    }
-                    observer = null;
-                }
-            };
-
-            const abortInFlight = () => {
-                if (inFlightController !== null) {
-                    try {
-                        inFlightController.abort();
-                    } catch {
-                        // Ignore abort errors.
-                    }
-                    inFlightController = null;
-                }
-            };
-
-            const clearImage = () => {
-                releaseActiveHandle();
-                imageElement.removeAttribute("src");
-            };
-
-            const runLoad = async (loadGeneration) => {
-                if (
-                    bindingDisposed ||
-                    trimmed ||
-                    poolDisposed ||
-                    runtime.disposed ||
-                    loadGeneration !== generation
-                ) {
-                    return;
-                }
-                abortInFlight();
-                const controller = new AbortController();
-                inFlightController = controller;
-                imageElement.setAttribute("data-thumbnail-state", "loading");
-                imageElement.removeAttribute("data-thumbnail-error-code");
-                const priority = currentOptions.priority === "low" ? "low" : "high";
-                try {
-                    const outcome = await enqueueOrJoin(
-                        currentOptions,
-                        priority,
-                        "bind",
-                        controller.signal
-                    );
-                    if (
-                        bindingDisposed ||
-                        trimmed ||
-                        poolDisposed ||
-                        runtime.disposed ||
-                        loadGeneration !== generation
-                    ) {
-                        if (outcome?.status === "ready") {
-                            outcome.handle.release();
-                        }
-                        return;
-                    }
-                    if (!outcome || outcome.status === "disposed") {
-                        return;
-                    }
-                    if (outcome.status === "unsupported") {
-                        clearImage();
-                        imageElement.setAttribute("data-thumbnail-state", "unsupported");
-                        imageElement.setAttribute(
-                            "data-thumbnail-animated",
-                            outcome.info.animated ? "true" : "false"
-                        );
-                        currentOptions.onUnsupported?.(outcome.info);
-                        return;
-                    }
-                    releaseActiveHandle();
-                    activeHandle = outcome.handle;
-                    const meta = outcome.handle.result;
-                    imageElement.setAttribute("data-thumbnail-state", "ready");
-                    imageElement.setAttribute(
-                        "data-thumbnail-animated",
-                        meta.animated ? "true" : "false"
-                    );
-                    imageElement.setAttribute("data-thumbnail-provider", meta.providerId);
-                    imageElement.src = outcome.handle.url;
-                    currentOptions.onLoaded?.(meta);
-                } catch (error) {
-                    if (
-                        bindingDisposed ||
-                        trimmed ||
-                        poolDisposed ||
-                        runtime.disposed ||
-                        loadGeneration !== generation ||
-                        controller.signal.aborted
-                    ) {
-                        return;
-                    }
-                    clearImage();
-                    const code =
-                        typeof error?.code === "string" ? error.code : "thumbnail_load_failed";
-                    imageElement.setAttribute("data-thumbnail-state", "error");
-                    imageElement.setAttribute("data-thumbnail-error-code", code);
-                    currentOptions.onError?.(error);
-                } finally {
-                    if (inFlightController === controller) {
-                        inFlightController = null;
-                    }
-                }
-            };
-
-            const schedule = () => {
-                if (
-                    bindingDisposed ||
-                    trimmed ||
-                    poolDisposed ||
-                    runtime.disposed ||
-                    !currentOptions?.target
-                ) {
-                    return;
-                }
-                const loadGeneration = ++generation;
-                disconnectObserver();
-                loadScheduled = true;
-                const ObserverCtor = windowObject?.IntersectionObserver;
-                if (currentOptions.lazy !== false && typeof ObserverCtor === "function") {
-                    const nextObserver = new ObserverCtor(
-                        (entries) => {
-                            if (bindingDisposed || trimmed || poolDisposed || runtime.disposed) {
-                                return;
-                            }
-                            if (entries.some((entry) => entry.isIntersecting)) {
-                                if (activeHandle === null && inFlightController === null) {
-                                    const visibleGen = ++generation;
-                                    void runLoad(visibleGen);
-                                }
-                            } else {
-                                generation += 1;
-                                abortInFlight();
-                                clearImage();
-                            }
-                        },
-                        { rootMargin: "200px" }
-                    );
-                    observer = nextObserver;
-                    nextObserver.observe(imageElement);
-                    return;
-                }
-                void runLoad(loadGeneration);
-            };
-
-            const attachExternalSignal = () => {
-                clearExternalSignal();
-                const extSignal = currentOptions?.signal ?? null;
-                if (!extSignal) {
-                    return;
-                }
-                if (extSignal.aborted) {
-                    disposeBinding();
-                    return;
-                }
-                if (typeof extSignal.addEventListener === "function") {
-                    const onAbort = () => disposeBinding();
-                    extSignal.addEventListener("abort", onAbort, { once: true });
-                    externalSignalCleanup = () => extSignal.removeEventListener("abort", onAbort);
-                }
-            };
-
-            const restoreIfTrimmed = () => {
-                if (!bindingDisposed && !poolDisposed && trimmed) {
-                    trimmed = false;
-                    if (loadScheduled) {
-                        schedule();
-                    }
-                }
-            };
-
-            const trimBindingMemory = () => {
-                if (bindingDisposed || trimmed) {
-                    return;
-                }
-                trimmed = true;
-                generation += 1;
-                disconnectObserver();
-                abortInFlight();
-                clearImage();
-            };
-
-            const disposeBinding = () => {
-                if (bindingDisposed) {
-                    return;
-                }
-                bindingDisposed = true;
-                generation += 1;
-                clearExternalSignal();
-                disconnectObserver();
-                abortInFlight();
-                clearImage();
-                poolBindings.delete(registryEntry);
-                activeSandboxThumbnailBindings.delete(registryEntry);
-                releaseSandboxVisibilityListenerIfUnused();
-            };
-
-            /** @type {{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }} */
-            const registryEntry = {
-                dispose: disposeBinding,
-                isRestorableOnVisibility() {
-                    return !poolDisposed && isSandboxThumbnailVisibleForRestore(imageElement);
-                },
-                restoreIfTrimmed,
-                trimMemory: trimBindingMemory,
-            };
-
-            poolBindings.add(registryEntry);
-            activeSandboxThumbnailBindings.add(registryEntry);
-            ensureSandboxVisibilityListener();
-            attachExternalSignal();
-            if (!bindingDisposed) {
-                schedule();
-            }
-
-            return {
-                dispose: disposeBinding,
-                reload(nextRequestOrOptions, nextOptions) {
-                    if (bindingDisposed || poolDisposed) {
-                        return;
-                    }
-                    if (nextRequestOrOptions && typeof nextRequestOrOptions === "object") {
-                        currentOptions = {
-                            ...currentOptions,
-                            ...nextRequestOrOptions,
-                            ...(nextOptions && typeof nextOptions === "object" ? nextOptions : {}),
-                        };
-                    }
-                    trimmed = false;
-                    attachExternalSignal();
-                    if (!bindingDisposed) {
-                        abortInFlight();
-                        releaseActiveHandle();
-                        schedule();
-                    }
-                },
-                restoreIfTrimmed,
-                trimMemory: trimBindingMemory,
-            };
-        };
-
-        const trimPoolMemory = () => {
-            if (poolDisposed) {
-                return;
-            }
-            for (const bindingEntry of [...poolBindings]) {
-                try {
-                    bindingEntry.trimMemory();
-                } catch {
-                    // Isolate individual sandbox pool binding trim errors.
-                }
-            }
-            for (const task of [...lowQueue]) {
-                lowQueue.delete(task);
-                if (inflightByKey.get(task.key) === task) {
-                    inflightByKey.delete(task.key);
-                }
-                for (const waiter of [...task.waiters]) {
-                    task.waiters.delete(waiter);
-                    settleWaiterAborted(waiter);
-                }
-            }
-            for (const [key, entry] of [...cache.entries()]) {
-                if (entry.refCount === 0) {
-                    cache.delete(key);
-                    releaseCacheEntry(entry);
-                }
-            }
-        };
-
-        const getStats = () => {
-            let pinnedCount = 0;
-            for (const entry of cache.values()) {
-                if (entry.refCount > 0) {
-                    pinnedCount += 1;
-                }
-            }
-            return Object.freeze({
-                activeCount,
-                cacheSize: cache.size,
-                maxConcurrent,
-                maxEntries,
-                pinnedCount,
-                queuedCount: highQueue.size + lowQueue.size,
-            });
-        };
-
-        const disposePool = () => {
-            if (poolDisposed) {
-                return;
-            }
-            poolDisposed = true;
-            activeSandboxThumbnailPools.delete(poolRegistryEntry);
-            if (lifecycleSignal && typeof lifecycleSignal.removeEventListener === "function") {
-                lifecycleSignal.removeEventListener("abort", disposePool);
-            }
-            for (const bindingEntry of [...poolBindings]) {
-                try {
-                    bindingEntry.dispose();
-                } catch {
-                    // Isolate individual sandbox pool binding disposal errors.
-                }
-            }
-            poolBindings.clear();
-            for (const queue of [highQueue, lowQueue]) {
-                for (const task of [...queue]) {
-                    queue.delete(task);
-                    if (inflightByKey.get(task.key) === task) {
-                        inflightByKey.delete(task.key);
-                    }
-                    for (const waiter of [...task.waiters]) {
-                        task.waiters.delete(waiter);
-                        settleWaiterAborted(waiter);
-                    }
-                }
-            }
-            for (const task of [...inflightByKey.values()]) {
-                inflightByKey.delete(task.key);
-                try {
-                    task.abortController.abort();
-                } catch {
-                    // Ignore abort failures on pool dispose.
-                }
-                for (const waiter of [...task.waiters]) {
-                    task.waiters.delete(waiter);
-                    settleWaiterAborted(waiter);
-                }
-            }
-            for (const [key, entry] of [...cache.entries()]) {
-                cache.delete(key);
-                releaseCacheEntry(entry);
-            }
-        };
-
-        const poolRegistryEntry = {
-            dispose: disposePool,
-            getCacheSize: () => cache.size,
-            trimMemory: trimPoolMemory,
-        };
-        if (!poolDisposed) {
-            activeSandboxThumbnailPools.add(poolRegistryEntry);
-            if (lifecycleSignal && typeof lifecycleSignal.addEventListener === "function") {
-                lifecycleSignal.addEventListener("abort", disposePool, { once: true });
-            }
-        }
-
-        return Object.freeze({
-            acquire,
-            bindImage,
-            dispose: disposePool,
-            getStats,
-            prefetch,
-            trimMemory: trimPoolMemory,
+            },
         });
     };
 
