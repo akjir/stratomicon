@@ -5,10 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 use stratomicon_core::{
-    CopiedFolder, DeletedFolder, FileDispatchResult, FileHandlerPluginOption,
-    FileHandlerPreferenceEntry, FileHandlerSpec, LinkHandlerPluginOption,
-    LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
-    ResolvedSyncRules, VaultBinaryFile, VaultFileEntry, VaultFileFilter, VaultFilePage,
+    BatchFileTagFailure, BatchUpdateVaultFileTagsResult, CopiedFolder, DeletedFolder,
+    FileDispatchResult, FileHandlerPluginOption, FileHandlerPreferenceEntry, FileHandlerSpec,
+    LinkHandlerPluginOption, LinkHandlerPreferenceEntry, MovedVaultFile, OpenedVaultFile,
+    RawTextFileDetail, RenamedFolder, ResolvedSyncRules, VaultBinaryFile, VaultFileEntry,
+    VaultFileFilter, VaultFilePage, VaultFileTagDetail, VaultFileTagFilter, VaultFileTagSummary,
+    VaultFileTagsListing, VaultTagCount,
 };
 
 use crate::entities::{EntityDetailDto, NomDiagnosticDto};
@@ -567,6 +569,8 @@ pub struct VaultFileEntryDto {
     pub is_hidden: bool,
     /// True when the file ends with `.nom`.
     pub is_nom: bool,
+    /// True when this `.xmp` file pairs as a companion metadata sidecar for a sibling vault image.
+    pub is_sidecar: bool,
     /// Inferred MIME content type.
     pub mime_type: String,
     /// Optional last modification timestamp in Unix epoch milliseconds.
@@ -586,6 +590,7 @@ impl From<VaultFileEntry> for VaultFileEntryDto {
             file_name: entry.file_name,
             is_hidden: entry.is_hidden,
             is_nom: entry.is_nom,
+            is_sidecar: entry.is_sidecar,
             mime_type: entry.mime_type,
             modified_at_ms: entry.modified_at_ms,
             relative_path: entry.relative_path,
@@ -623,6 +628,182 @@ impl From<VaultFileFilterDto> for VaultFileFilter {
             limit: dto.limit,
             offset: dto.offset,
             recursive: dto.recursive,
+        }
+    }
+}
+
+/// Serializable per-file failure item returned inside [`BatchUpdateVaultFileTagsResultDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFileTagFailureDto {
+    /// Stable machine-readable error code.
+    pub code: String,
+    /// Sanitized single-line diagnostic message.
+    pub message: String,
+    /// Vault-relative path that failed to update.
+    pub relative_path: String,
+}
+
+impl From<BatchFileTagFailure> for BatchFileTagFailureDto {
+    fn from(failure: BatchFileTagFailure) -> Self {
+        Self {
+            code: failure.code,
+            message: failure.message,
+            relative_path: failure.relative_path,
+        }
+    }
+}
+
+/// Serializable detailed hierarchical tag snapshot for one vault image file.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileTagDetailDto {
+    /// Normalized forward-slash vault-relative path of the image.
+    pub relative_path: String,
+    /// Active `.xmp` sidecar relative path when `source == "sidecar"`.
+    pub sidecar_path: Option<String>,
+    /// On-disk metadata source (`"sidecar"`, `"embedded"`, or `"none"`).
+    pub source: &'static str,
+    /// Canonically sorted hierarchical tags (`tag/subtag/...`).
+    pub tags: Vec<String>,
+}
+
+impl From<VaultFileTagDetail> for VaultFileTagDetailDto {
+    fn from(detail: VaultFileTagDetail) -> Self {
+        Self {
+            relative_path: detail.relative_path,
+            sidecar_path: detail.sidecar_path,
+            source: detail.source.as_str(),
+            tags: detail.tags,
+        }
+    }
+}
+
+/// Serializable result returned after batch-updating tags across multiple vault images.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchUpdateVaultFileTagsResultDto {
+    /// Per-file failures recorded without aborting valid siblings.
+    pub failed: Vec<BatchFileTagFailureDto>,
+    /// Successfully updated image tag snapshots.
+    pub updated: Vec<VaultFileTagDetailDto>,
+}
+
+impl From<BatchUpdateVaultFileTagsResult> for BatchUpdateVaultFileTagsResultDto {
+    fn from(result: BatchUpdateVaultFileTagsResult) -> Self {
+        Self {
+            failed: result
+                .failed
+                .into_iter()
+                .map(BatchFileTagFailureDto::from)
+                .collect(),
+            updated: result
+                .updated
+                .into_iter()
+                .map(VaultFileTagDetailDto::from)
+                .collect(),
+        }
+    }
+}
+
+/// Filter request DTO for `list_vault_file_tags` and `plugin_list_vault_file_tags`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileTagFilterDto {
+    /// Optional relative folder prefix scoping returned images.
+    #[serde(default)]
+    pub folder_prefix: Option<String>,
+    /// When `true`, also returns indexed images that carry zero tags.
+    #[serde(default)]
+    pub include_untagged: bool,
+    /// Optional hierarchical tag prefix (`"Travel"` matches `"Travel"` and `"Travel/Europe"`).
+    #[serde(default)]
+    pub tag_prefix: Option<String>,
+}
+
+impl From<&VaultFileTagFilterDto> for VaultFileTagFilter {
+    fn from(dto: &VaultFileTagFilterDto) -> Self {
+        Self {
+            folder_prefix: dto.folder_prefix.clone(),
+            include_untagged: dto.include_untagged,
+            tag_prefix: dto.tag_prefix.clone(),
+        }
+    }
+}
+
+/// Serializable image tag summary row inside [`VaultFileTagsListingDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileTagSummaryDto {
+    /// Normalized forward-slash vault-relative path of the image.
+    pub relative_path: String,
+    /// Active `.xmp` sidecar path when present.
+    pub sidecar_path: Option<String>,
+    /// On-disk metadata source (`"sidecar"`, `"embedded"`, or `"none"`).
+    pub source: &'static str,
+    /// Canonically sorted hierarchical tags attached to this image.
+    pub tags: Vec<String>,
+}
+
+impl From<VaultFileTagSummary> for VaultFileTagSummaryDto {
+    fn from(summary: VaultFileTagSummary) -> Self {
+        Self {
+            relative_path: summary.relative_path,
+            sidecar_path: summary.sidecar_path,
+            source: summary.source.as_str(),
+            tags: summary.tags,
+        }
+    }
+}
+
+/// Serializable rolled-up hierarchical tag count entry inside [`VaultFileTagsListingDto`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultTagCountDto {
+    /// Number of unique matching images carrying this tag or any descendant subtag.
+    pub count: usize,
+    /// Canonical lowercase lookup key.
+    pub key: String,
+    /// Representative display casing.
+    pub tag: String,
+}
+
+impl From<VaultTagCount> for VaultTagCountDto {
+    fn from(entry: VaultTagCount) -> Self {
+        Self {
+            count: entry.count,
+            key: entry.key,
+            tag: entry.tag,
+        }
+    }
+}
+
+/// Serializable indexed vault image tags listing and rolled-up hierarchical counts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultFileTagsListingDto {
+    /// Matching vault image tag summaries ordered deterministically by relative path.
+    pub files: Vec<VaultFileTagSummaryDto>,
+    /// Consistency status of the disposable `SQLite` index (`current`, `dirty`, `rebuilding`, `degraded`).
+    pub index_status: &'static str,
+    /// Rolled-up deduplicated hierarchical tag counts ordered by lowercase key.
+    pub tag_counts: Vec<VaultTagCountDto>,
+}
+
+impl From<VaultFileTagsListing> for VaultFileTagsListingDto {
+    fn from(listing: VaultFileTagsListing) -> Self {
+        Self {
+            files: listing
+                .files
+                .into_iter()
+                .map(VaultFileTagSummaryDto::from)
+                .collect(),
+            index_status: listing.index_status.as_str(),
+            tag_counts: listing
+                .tag_counts
+                .into_iter()
+                .map(VaultTagCountDto::from)
+                .collect(),
         }
     }
 }

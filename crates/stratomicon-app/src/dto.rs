@@ -17,7 +17,8 @@ pub use stratomicon_protocol::{
     ServerStatusDto, SetEntityFieldRequestDto, SettingsGetRequestDto, SettingsRemoveRequestDto,
     SettingsResetScopeRequestDto, SettingsScopeDto, SettingsSetBatchRequestDto,
     SettingsSetRequestDto, TestWebDavConnectionRequestDto, UpdateBlockRequestDto,
-    VaultFileFilterDto, VaultQueryDto, VaultSnapshotDto, WorkspaceStateBatchUpdateDto,
+    VaultFileFilterDto, VaultFileTagFilterDto, VaultQueryDto, VaultSnapshotDto,
+    WorkspaceStateBatchUpdateDto,
 };
 
 pub use crate::system_fs::dto::{

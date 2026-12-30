@@ -18,6 +18,24 @@ import {
 } from "./norm_nom.js";
 
 /**
+ * Validates a batch file tag update payload returned by `batchUpdateVaultFileTags` or
+ * `pluginBatchUpdateVaultFileTags`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {BatchUpdateVaultFileTagsResult}
+ */
+export function normalizeBatchUpdateVaultFileTagsResult(payload, transportKind) {
+    const message = "Backend returned an invalid batch file tag update payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const rawUpdated = requireArray(record.updated, message, transportKind);
+    const rawFailed = requireArray(record.failed, message, transportKind);
+    return {
+        failed: rawFailed.map((item) => normalizeBatchFileTagFailure(item, transportKind)),
+        updated: rawUpdated.map((item) => normalizeVaultFileTagDetail(item, transportKind)),
+    };
+}
+
+/**
  * Validates a copied folder payload returned by `copyFolder` or `pluginCopyFolder`.
  * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
@@ -317,6 +335,7 @@ export function normalizeVaultFileEntry(payload, transportKind) {
         fileName: record.fileName,
         isHidden: Boolean(record.isHidden),
         isNom: record.isNom,
+        isSidecar: Boolean(record.isSidecar),
         mimeType: typeof record.mimeType === "string" ? record.mimeType : "",
         modifiedAtMs: Number.isFinite(record.modifiedAtMs)
             ? /** @type {number} */ (record.modifiedAtMs)
@@ -375,6 +394,50 @@ export function normalizeVaultFilePage(payload, transportKind) {
                 : /** @type {number} */ (record.nextOffset),
         offset: /** @type {number} */ (record.offset),
         totalCount: /** @type {number} */ (record.totalCount),
+    };
+}
+
+/**
+ * Validates a single vault image tag detail payload returned by `getVaultFileTags` or
+ * `setVaultFileTags` (and their `plugin*` counterparts).
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {VaultFileTagDetail}
+ */
+export function normalizeVaultFileTagDetail(payload, transportKind) {
+    const message = "Backend returned an invalid vault file tag detail payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const hasValidSidecar =
+        record.sidecarPath === null ||
+        record.sidecarPath === undefined ||
+        typeof record.sidecarPath === "string";
+    if (typeof record.relativePath !== "string" || !hasValidSidecar) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        relativePath: record.relativePath,
+        sidecarPath: /** @type {string | null} */ (record.sidecarPath ?? null),
+        source: normalizeFileTagSource(record.source, transportKind),
+        tags: normalizeTagStringArray(record.tags, message, transportKind),
+    };
+}
+
+/**
+ * Validates an indexed vault image tags listing returned by `listVaultFileTags` or
+ * `pluginListVaultFileTags`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {VaultFileTagsListing}
+ */
+export function normalizeVaultFileTagsListing(payload, transportKind) {
+    const message = "Backend returned an invalid vault file tags listing payload.";
+    const record = requireRecord(payload, message, transportKind);
+    const rawFiles = requireArray(record.files, message, transportKind);
+    const rawTagCounts = requireArray(record.tagCounts, message, transportKind);
+    return {
+        files: rawFiles.map((item) => normalizeVaultFileTagDetail(item, transportKind)),
+        indexStatus: normalizeIndexStatus(record.indexStatus, transportKind),
+        tagCounts: rawTagCounts.map((item) => normalizeVaultTagCount(item, transportKind)),
     };
 }
 
@@ -465,6 +528,29 @@ export function normalizeVaultSnapshot(payload, transportKind) {
 }
 
 /**
+ * Validates one per-file failure item inside a batch file tag update payload.
+ * @param {unknown} payload Raw failure entry.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {BatchFileTagFailure}
+ */
+function normalizeBatchFileTagFailure(payload, transportKind) {
+    const message = "Backend returned an invalid batch file tag failure entry.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.code !== "string" ||
+        typeof record.message !== "string" ||
+        typeof record.relativePath !== "string"
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        code: record.code,
+        message: record.message,
+        relativePath: record.relativePath,
+    };
+}
+
+/**
  * Validates one local file handling preference entry returned by `listFileHandlers` or `setFileHandler`.
  * @param {unknown} payload Raw deserialized preference row.
  * @param {string} transportKind Origin transport identifier.
@@ -526,6 +612,23 @@ function normalizeFileHandlerOption(payload, transportKind) {
         pluginId: record.pluginId,
         pluginName: record.pluginName,
     };
+}
+
+/**
+ * Validates an image tag metadata source discriminator (`"sidecar"`, `"embedded"`, or `"none"`).
+ * @param {unknown} rawSource Candidate source value.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {FileTagSource}
+ */
+function normalizeFileTagSource(rawSource, transportKind) {
+    if (rawSource === "sidecar" || rawSource === "embedded" || rawSource === "none") {
+        return rawSource;
+    }
+    throw new TransportError(
+        "invalid_response",
+        "Backend returned an unrecognized image tag source.",
+        transportKind
+    );
 }
 
 /**
@@ -741,6 +844,21 @@ function normalizeOpenedRawText(record, transportKind) {
 }
 
 /**
+ * Validates an array of hierarchical tag strings.
+ * @param {unknown} payload Candidate tags list.
+ * @param {string} message Error message on validation failure.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<string>}
+ */
+function normalizeTagStringArray(payload, message, transportKind) {
+    const entries = requireArray(payload, message, transportKind);
+    if (!entries.every((entry) => typeof entry === "string")) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return /** @type {Array<string>} */ (entries);
+}
+
+/**
  * Validates one registered vault entry returned by vault management endpoints.
  * @param {unknown} payload Raw deserialized vault entry.
  * @param {string} transportKind Origin transport identifier.
@@ -762,5 +880,29 @@ function normalizeVaultEntry(payload, transportKind) {
         name: record.name,
         parentPath: record.parentPath,
         path: record.path,
+    };
+}
+
+/**
+ * Validates one rolled-up hierarchical tag count entry inside a vault file tags listing.
+ * @param {unknown} payload Raw tag count entry.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {VaultTagCount}
+ */
+function normalizeVaultTagCount(payload, transportKind) {
+    const message = "Backend returned an invalid vault tag count entry.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.key !== "string" ||
+        typeof record.tag !== "string" ||
+        !Number.isFinite(record.count) ||
+        /** @type {number} */ (record.count) < 0
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        count: /** @type {number} */ (record.count),
+        key: record.key,
+        tag: record.tag,
     };
 }

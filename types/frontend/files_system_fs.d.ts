@@ -14,10 +14,64 @@ interface VaultFileEntry {
     fileName: string;
     isHidden?: boolean;
     isNom: boolean;
+    isSidecar?: boolean;
     mimeType?: string;
     modifiedAtMs?: number | null;
     relativePath: string;
     sizeBytes: number;
+}
+
+/** On-disk metadata source for vault image hierarchical tags. */
+type FileTagSource = "embedded" | "none" | "sidecar";
+
+/** Detailed hierarchical tag snapshot for one vault image file. */
+interface VaultFileTagDetail {
+    relativePath: string;
+    sidecarPath: string | null;
+    source: FileTagSource;
+    tags: string[];
+}
+
+/** Filter parameters accepted by `listVaultFileTags` and `context.files.listVaultFileTags`. */
+interface VaultFileTagFilter {
+    folderPrefix?: string | null;
+    includeUntagged?: boolean;
+    tagPrefix?: string | null;
+}
+
+/** Indexed image tag summary row inside `VaultFileTagsListing`. */
+interface VaultFileTagSummary {
+    relativePath: string;
+    sidecarPath: string | null;
+    source: FileTagSource;
+    tags: string[];
+}
+
+/** Rolled-up hierarchical tag count entry inside `VaultFileTagsListing`. */
+interface VaultTagCount {
+    count: number;
+    key: string;
+    tag: string;
+}
+
+/** Indexed vault image tags listing and rolled-up hierarchical counts. */
+interface VaultFileTagsListing {
+    files: VaultFileTagSummary[];
+    indexStatus: IndexHealthStatus;
+    tagCounts: VaultTagCount[];
+}
+
+/** Per-file failure item returned inside `BatchUpdateVaultFileTagsResult`. */
+interface BatchFileTagFailure {
+    code: string;
+    message: string;
+    relativePath: string;
+}
+
+/** Outcome returned after batch-updating tags across multiple vault images. */
+interface BatchUpdateVaultFileTagsResult {
+    failed: BatchFileTagFailure[];
+    updated: VaultFileTagDetail[];
 }
 
 /** Filter and pagination parameters accepted by `listVaultFilesPage`. */

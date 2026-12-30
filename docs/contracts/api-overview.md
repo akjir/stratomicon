@@ -12,10 +12,10 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `201` |
-| Tauri IPC commands (`tauri.enabled`) | `201` |
-| HTTP RPC commands (`http.enabled`) | `136` |
-| MCP tools (`mcp.enabled`, strict opt-in) | `44` |
+| Total public RPC commands | `209` |
+| Tauri IPC commands (`tauri.enabled`) | `209` |
+| HTTP RPC commands (`http.enabled`) | `144` |
+| MCP tools (`mcp.enabled`, strict opt-in) | `47` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
 | Registered wire error codes | `210` |
@@ -36,6 +36,7 @@
 | Command | Category | Mode | OCC | Tauri | HTTP | MCP | Frontend | Response DTO | Boundary |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `append_block` | `entities` | `write` | `required` | `append_block` | `POST /api/entities/blocks/append` | `append_block` | `appendBlock` | `EntityMutationResultDto` | `core_write` |
+| `batch_update_vault_file_tags` | `files` | `write` | `none` | `batch_update_vault_file_tags` | `POST /api/files/tags/batch-update` | off | `batchUpdateVaultFileTags` | `BatchUpdateVaultFileTagsResultDto` | `core_write` |
 | `begin_change_group` | `change_groups` | `write` | `none` | `begin_change_group` | `POST /api/change-groups/begin` | `begin_change_group` | `beginChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `cancel_change_group` | `change_groups` | `write` | `none` | `cancel_change_group` | `POST /api/change-groups/cancel` | `cancel_change_group` | `cancelChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `clear_logs` | `logging` | `write` | `none` | `clear_logs` | `POST /api/logs/clear` | off | `clearLogs` | `LogSnapshotDto` | `diagnostics_only` |
@@ -71,6 +72,7 @@
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_sync_status` | `sync` | `read` | `none` | `get_sync_status` | `GET /api/sync/status` | `get_sync_status` | `getSyncStatus` | `SyncStatusDto` | `core_read` |
 | `get_thumbnail_cache_stats` | `files` | `read` | `none` | `get_thumbnail_cache_stats` | `GET /api/thumbnails/stats` | off | `getThumbnailCacheStats` | `ThumbnailCacheStatsDto` | `core_read` |
+| `get_vault_file_tags` | `files` | `read` | `none` | `get_vault_file_tags` | `POST /api/files/tags/get` | `get_vault_file_tags` | `getVaultFileTags` | `VaultFileTagDetailDto` | `core_read` |
 | `get_vault_snapshot` | `vault` | `read` | `none` | `get_vault_snapshot` | `GET /api/vault/snapshot` | off | `getVaultSnapshot` | `VaultSnapshotDto` | `core_read` |
 | `get_vault_thumbnail` | `files` | `read` | `none` | `get_vault_thumbnail` | `POST /api/thumbnails/vault` | off | `getVaultThumbnail` | `ThumbnailResolutionDto` | `core_read` |
 | `get_webdav_sync_config` | `sync` | `read` | `none` | `get_webdav_sync_config` | `GET /api/sync/webdav/config` | off | `getWebdavSyncConfig` | `WebDavSyncConfigDto` | `core_read` |
@@ -86,6 +88,7 @@
 | `list_link_handlers` | `files` | `read` | `none` | `list_link_handlers` | `GET /api/link-handlers` | off | `listLinkHandlers` | `Vec<LinkHandlerPreferenceDto>` | `core_read` |
 | `list_plugins` | `plugins` | `read` | `none` | `list_plugins` | `GET /api/plugins` | `list_plugins` | `listPlugins` | `Vec<PluginDescriptorDto>` | `core_read` |
 | `list_sync_conflicts` | `sync` | `read` | `none` | `list_sync_conflicts` | `GET /api/sync/conflicts` | `list_sync_conflicts` | `listSyncConflicts` | `Vec<SyncConflictReportDto>` | `core_read` |
+| `list_vault_file_tags` | `files` | `read` | `none` | `list_vault_file_tags` | `POST /api/files/tags/list` | `list_vault_file_tags` | `listVaultFileTags` | `VaultFileTagsListingDto` | `core_read` |
 | `list_vault_files` | `files` | `read` | `none` | `list_vault_files` | `GET /api/files` | `list_vault_files` | `listVaultFiles` | `Vec<VaultFileEntryDto>` | `core_read` |
 | `list_vault_files_page` | `files` | `read` | `none` | `list_vault_files_page` | `POST /api/files/page` | off | `listVaultFilesPage` | `VaultFilePageDto` | `core_read` |
 | `list_vaults` | `vault` | `read` | `none` | `list_vaults` | `GET /api/vaults` | off | `listVaults` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
@@ -103,6 +106,7 @@
 | `pick_file` | `platform` | `read` | `none` | `pick_file` | off | off | `pickFile` | `Option<String>` | `native_platform_ui` |
 | `pick_files` | `platform` | `read` | `none` | `pick_files` | off | off | `pickFiles` | `Vec<String>` | `native_platform_ui` |
 | `pick_folder` | `platform` | `read` | `none` | `pick_folder` | off | off | `pickFolder` | `Option<String>` | `native_platform_ui` |
+| `plugin_batch_update_vault_file_tags` | `files` | `write` | `none` | `plugin_batch_update_vault_file_tags` | `POST /api/plugins/files/tags/batch-update` | off | `pluginBatchUpdateVaultFileTags` | `BatchUpdateVaultFileTagsResultDto` | `plugin_capability_gated` |
 | `plugin_clear_logs` | `logging` | `write` | `none` | `plugin_clear_logs` | `POST /api/plugins/logs/clear` | off | `pluginClearLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_clear_workspace_state` | `workspace` | `write` | `none` | `plugin_clear_workspace_state` | `POST /api/plugins/workspace-state/clear` | off | `pluginClearWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_copy_folder` | `folders` | `write` | `none` | `plugin_copy_folder` | `POST /api/plugins/folders/copy` | off | `pluginCopyFolder` | `CopiedFolderDto` | `plugin_capability_gated` |
@@ -118,6 +122,7 @@
 | `plugin_get_secret` | `plugins` | `read` | `none` | `plugin_get_secret` | off | off | `pluginGetSecret` | `Option<String>` | `plugin_capability_gated` |
 | `plugin_get_sync_rules_for` | `files` | `read` | `none` | `plugin_get_sync_rules_for` | `POST /api/plugins/sync-rules` | off | `pluginGetSyncRulesFor` | `ResolvedSyncRules` | `plugin_capability_gated` |
 | `plugin_get_system_thumbnail` | `system_fs` | `read` | `none` | `plugin_get_system_thumbnail` | off | off | `pluginGetSystemThumbnail` | `ThumbnailResolutionDto` | `desktop_host_only` |
+| `plugin_get_vault_file_tags` | `files` | `read` | `none` | `plugin_get_vault_file_tags` | `POST /api/plugins/files/tags/get` | off | `pluginGetVaultFileTags` | `VaultFileTagDetailDto` | `plugin_capability_gated` |
 | `plugin_get_vault_thumbnail` | `files` | `read` | `none` | `plugin_get_vault_thumbnail` | `POST /api/plugins/thumbnails/vault` | off | `pluginGetVaultThumbnail` | `ThumbnailResolutionDto` | `plugin_capability_gated` |
 | `plugin_get_workspace_state` | `workspace` | `read` | `none` | `plugin_get_workspace_state` | `POST /api/plugins/workspace-state/get` | off | `pluginGetWorkspaceState` | `Option<WorkspaceStateEntryDto>` | `workspace_session_only` |
 | `plugin_has_secret` | `plugins` | `read` | `none` | `plugin_has_secret` | off | off | `pluginHasSecret` | `bool` | `plugin_capability_gated` |
@@ -125,6 +130,7 @@
 | `plugin_inspect_system_file_preview` | `system_fs` | `read` | `none` | `plugin_inspect_system_file_preview` | off | off | `pluginInspectSystemFilePreview` | `FilePreviewDto` | `desktop_host_only` |
 | `plugin_inspect_vault_file_preview` | `files` | `read` | `none` | `plugin_inspect_vault_file_preview` | `POST /api/plugins/previews/vault` | off | `pluginInspectVaultFilePreview` | `FilePreviewDto` | `plugin_capability_gated` |
 | `plugin_list_log_files` | `logging` | `read` | `none` | `plugin_list_log_files` | `POST /api/plugins/logs/files` | off | `pluginListLogFiles` | `Vec<LogFileSummaryDto>` | `plugin_capability_gated` |
+| `plugin_list_vault_file_tags` | `files` | `read` | `none` | `plugin_list_vault_file_tags` | `POST /api/plugins/files/tags/list` | off | `pluginListVaultFileTags` | `VaultFileTagsListingDto` | `plugin_capability_gated` |
 | `plugin_log_batch` | `logging` | `write` | `none` | `plugin_log_batch` | `POST /api/plugins/logs/batch` | off | `pluginLogBatch` | `LogBatchRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_log_event` | `logging` | `write` | `none` | `plugin_log_event` | `POST /api/plugins/logs/emit` | off | `pluginLogEvent` | `LogRecordResponseDto` | `plugin_capability_gated` |
 | `plugin_move_folder` | `folders` | `write` | `none` | `plugin_move_folder` | `POST /api/plugins/folders/move` | off | `pluginMoveFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
@@ -140,6 +146,7 @@
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_secret_storage_status` | `plugins` | `read` | `none` | `plugin_secret_storage_status` | off | off | `pluginSecretStorageStatus` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
 | `plugin_set_secret` | `plugins` | `write` | `none` | `plugin_set_secret` | off | off | `pluginSetSecret` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
+| `plugin_set_vault_file_tags` | `files` | `write` | `none` | `plugin_set_vault_file_tags` | `POST /api/plugins/files/tags/set` | off | `pluginSetVaultFileTags` | `VaultFileTagDetailDto` | `plugin_capability_gated` |
 | `plugin_settings_get` | `settings` | `read` | `none` | `plugin_settings_get` | `POST /api/plugins/settings/get` | off | `pluginSettingsGet` | `SettingsReadResultDto` | `plugin_capability_gated` |
 | `plugin_settings_remove` | `settings` | `write` | `none` | `plugin_settings_remove` | `POST /api/plugins/settings/remove` | off | `pluginSettingsRemove` | `SettingsScopeSnapshotDto` | `plugin_capability_gated` |
 | `plugin_settings_set` | `settings` | `write` | `none` | `plugin_settings_set` | `POST /api/plugins/settings/set` | off | `pluginSettingsSet` | `SettingsScopeSnapshotDto` | `plugin_capability_gated` |
@@ -215,6 +222,7 @@
 | `set_plugin_enabled` | `plugins` | `write` | `none` | `set_plugin_enabled` | `POST /api/plugins/enabled` | off | `setPluginEnabled` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_plugin_host_permissions` | `plugins` | `write` | `none` | `set_plugin_host_permissions` | `POST /api/plugins/host-permissions` | off | `setPluginHostPermissions` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_plugin_wasm_approval` | `plugins` | `write` | `none` | `set_plugin_wasm_approval` | `POST /api/plugins/wasm-approval` | off | `setPluginWasmApproval` | `PluginDescriptorDto` | `privileged_trust_mutation` |
+| `set_vault_file_tags` | `files` | `write` | `none` | `set_vault_file_tags` | `POST /api/files/tags/set` | `set_vault_file_tags` | `setVaultFileTags` | `VaultFileTagDetailDto` | `core_write` |
 | `set_vault_path` | `vault` | `write` | `none` | `set_vault_path` | `POST /api/runtime/vault-path` | off | `setVaultPath` | `RuntimeStatusDto` | `vault_lifecycle` |
 | `settings_get` | `settings` | `read` | `none` | `settings_get` | `POST /api/settings/get` | off | `settingsGet` | `SettingsReadResultDto` | `core_read` |
 | `settings_remove` | `settings` | `write` | `none` | `settings_remove` | `POST /api/settings/remove` | off | `settingsRemove` | `SettingsScopeSnapshotDto` | `privileged_config_mutation` |

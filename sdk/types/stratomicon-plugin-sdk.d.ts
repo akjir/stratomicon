@@ -759,10 +759,64 @@ interface VaultFileEntry {
     fileName: string;
     isHidden?: boolean;
     isNom: boolean;
+    isSidecar?: boolean;
     mimeType?: string;
     modifiedAtMs?: number | null;
     relativePath: string;
     sizeBytes: number;
+}
+
+/** On-disk metadata source for vault image hierarchical tags. */
+type FileTagSource = "embedded" | "none" | "sidecar";
+
+/** Detailed hierarchical tag snapshot for one vault image file. */
+interface VaultFileTagDetail {
+    relativePath: string;
+    sidecarPath: string | null;
+    source: FileTagSource;
+    tags: string[];
+}
+
+/** Filter parameters accepted by `listVaultFileTags` and `context.files.listVaultFileTags`. */
+interface VaultFileTagFilter {
+    folderPrefix?: string | null;
+    includeUntagged?: boolean;
+    tagPrefix?: string | null;
+}
+
+/** Indexed image tag summary row inside `VaultFileTagsListing`. */
+interface VaultFileTagSummary {
+    relativePath: string;
+    sidecarPath: string | null;
+    source: FileTagSource;
+    tags: string[];
+}
+
+/** Rolled-up hierarchical tag count entry inside `VaultFileTagsListing`. */
+interface VaultTagCount {
+    count: number;
+    key: string;
+    tag: string;
+}
+
+/** Indexed vault image tags listing and rolled-up hierarchical counts. */
+interface VaultFileTagsListing {
+    files: VaultFileTagSummary[];
+    indexStatus: IndexHealthStatus;
+    tagCounts: VaultTagCount[];
+}
+
+/** Per-file failure item returned inside `BatchUpdateVaultFileTagsResult`. */
+interface BatchFileTagFailure {
+    code: string;
+    message: string;
+    relativePath: string;
+}
+
+/** Outcome returned after batch-updating tags across multiple vault images. */
+interface BatchUpdateVaultFileTagsResult {
+    failed: BatchFileTagFailure[];
+    updated: VaultFileTagDetail[];
 }
 
 /** Filter and pagination parameters accepted by `listVaultFilesPage`. */
@@ -2910,6 +2964,12 @@ interface ScopedPluginTransport {
     ) => Promise<EntityDetail>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
+    pluginBatchUpdateVaultFileTags: (
+        pluginId: string,
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginClearWorkspaceState?: (
         pluginId: string,
@@ -2955,6 +3015,10 @@ interface ScopedPluginTransport {
         size?: ThumbnailSizeBucket,
         preserveAnimation?: boolean
     ) => Promise<ThumbnailResolution>;
+    pluginGetVaultFileTags: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<VaultFileTagDetail>;
     pluginGetVaultThumbnail?: (
         pluginId: string,
         relativePath: string,
@@ -2972,6 +3036,10 @@ interface ScopedPluginTransport {
         relativePath: string
     ) => Promise<FilePreview>;
     pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
+    pluginListVaultFileTags: (
+        pluginId: string,
+        filter?: VaultFileTagFilter
+    ) => Promise<VaultFileTagsListing>;
     pluginLogBatch?: (
         pluginId: string,
         entries: PluginLogBatchEntry[]
@@ -3028,6 +3096,11 @@ interface ScopedPluginTransport {
         expectedVaultEpoch?: number | null,
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
+    pluginSetVaultFileTags: (
+        pluginId: string,
+        relativePath: string,
+        tags: string[]
+    ) => Promise<VaultFileTagDetail>;
     pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
     pluginSettingsRemove: (
         request: PluginSettingsRemoveRequest
@@ -4240,6 +4313,11 @@ interface PluginVaultWatchBatch {
 type PluginVaultWatchCallback = (batch: Readonly<PluginVaultWatchBatch>) => void;
 
 interface PluginFilesApi {
+    batchUpdateVaultFileTags: (
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     copyFolder: (
         sourceRelativePath: string,
         targetRelativePath: string
@@ -4259,7 +4337,9 @@ interface PluginFilesApi {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
+    getVaultFileTags: (relativePath: string) => Promise<VaultFileTagDetail>;
     importVaultFile?: (sourcePath: string, targetRelativePath: string) => Promise<VaultFileEntry>;
+    listVaultFileTags: (filter?: VaultFileTagFilter) => Promise<VaultFileTagsListing>;
     moveFolder: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVaultFile: (
         oldRelativePath: string,
@@ -4267,6 +4347,7 @@ interface PluginFilesApi {
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
+    setVaultFileTags: (relativePath: string, tags: string[]) => Promise<VaultFileTagDetail>;
 }
 
 /** Plugin-attributed diagnostic logging helper attached to `pluginContext.log`. */

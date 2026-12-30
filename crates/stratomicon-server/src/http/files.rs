@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use stratomicon_protocol::VaultFileFilterDto;
+use stratomicon_protocol::{VaultFileFilterDto, VaultFileTagFilterDto};
 
 use crate::error::ServerError;
 use crate::security;
@@ -175,6 +175,71 @@ struct SetLinkHandlerBody {
     target: String,
 }
 
+/// Request wrapper for `POST /api/files/tags/batch-update`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchUpdateVaultFileTagsBody {
+    #[serde(default)]
+    add_tags: Vec<String>,
+    relative_paths: Vec<String>,
+    #[serde(default)]
+    remove_tags: Vec<String>,
+}
+
+/// Request wrapper for `POST /api/files/tags/list`.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListVaultFileTagsBody {
+    #[serde(default)]
+    filter: Option<VaultFileTagFilterDto>,
+}
+
+/// Request wrapper for `POST /api/files/tags/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetVaultFileTagsBody {
+    relative_path: String,
+    tags: Vec<String>,
+}
+
+/// Request wrapper for `POST /api/plugins/files/tags/batch-update`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginBatchUpdateVaultFileTagsBody {
+    #[serde(default)]
+    add_tags: Vec<String>,
+    plugin_id: String,
+    relative_paths: Vec<String>,
+    #[serde(default)]
+    remove_tags: Vec<String>,
+}
+
+/// Request wrapper for `POST /api/plugins/files/tags/get`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginGetVaultFileTagsBody {
+    plugin_id: String,
+    relative_path: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/tags/list`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginListVaultFileTagsBody {
+    #[serde(default)]
+    filter: Option<VaultFileTagFilterDto>,
+    plugin_id: String,
+}
+
+/// Request wrapper for `POST /api/plugins/files/tags/set`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginSetVaultFileTagsBody {
+    plugin_id: String,
+    relative_path: String,
+    tags: Vec<String>,
+}
+
 /// Request wrapper for `POST /api/plugins/sync-rules`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -215,6 +280,13 @@ pub(super) fn router() -> Router<ServerState> {
             "/api/files/raw/{*relative_path}",
             get(handle_raw_vault_file),
         )
+        .route("/api/files/tags/get", post(handle_get_vault_file_tags))
+        .route("/api/files/tags/list", post(handle_list_vault_file_tags))
+        .route("/api/files/tags/set", post(handle_set_vault_file_tags))
+        .route(
+            "/api/files/tags/batch-update",
+            post(handle_batch_update_vault_file_tags),
+        )
         .route(
             "/api/plugins/files/copy",
             post(handle_plugin_copy_vault_file),
@@ -243,7 +315,146 @@ pub(super) fn router() -> Router<ServerState> {
             "/api/plugins/files/save-raw-text",
             post(handle_plugin_save_raw_text),
         )
+        .route(
+            "/api/plugins/files/tags/get",
+            post(handle_plugin_get_vault_file_tags),
+        )
+        .route(
+            "/api/plugins/files/tags/list",
+            post(handle_plugin_list_vault_file_tags),
+        )
+        .route(
+            "/api/plugins/files/tags/set",
+            post(handle_plugin_set_vault_file_tags),
+        )
+        .route(
+            "/api/plugins/files/tags/batch-update",
+            post(handle_plugin_batch_update_vault_file_tags),
+        )
         .route("/api/plugins/sync-rules", post(handle_get_sync_rules))
+}
+
+/// Handles `POST /api/files/tags/batch-update`.
+async fn handle_batch_update_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<BatchUpdateVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let result = run_blocking(move || {
+        Ok(state.core().batch_update_vault_file_tags(
+            &payload.relative_paths,
+            &payload.add_tags,
+            &payload.remove_tags,
+        )?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/files/tags/batch-update.");
+    Ok(Json(result).into_response())
+}
+
+/// Handles `POST /api/files/tags/get`.
+async fn handle_get_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<RelativePathBody>,
+) -> Result<Response, ServerError> {
+    let detail =
+        run_blocking(move || Ok(state.core().get_vault_file_tags(&payload.relative_path)?)).await?;
+    middleware::log_debug("transport", "Handled POST /api/files/tags/get.");
+    Ok(Json(detail).into_response())
+}
+
+/// Handles `POST /api/files/tags/list`.
+async fn handle_list_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(payload): BoundedOptionalJson<ListVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let filter = payload.filter.unwrap_or_default();
+    let listing = run_blocking(move || Ok(state.core().list_vault_file_tags(&filter)?)).await?;
+    middleware::log_debug("transport", "Handled POST /api/files/tags/list.");
+    Ok(Json(listing).into_response())
+}
+
+/// Handles `POST /api/files/tags/set`.
+async fn handle_set_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<SetVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let detail = run_blocking(move || {
+        Ok(state
+            .core()
+            .set_vault_file_tags(&payload.relative_path, &payload.tags)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/files/tags/set.");
+    Ok(Json(detail).into_response())
+}
+
+/// Handles `POST /api/plugins/files/tags/batch-update`.
+async fn handle_plugin_batch_update_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginBatchUpdateVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let result = run_blocking(move || {
+        Ok(state.core().plugin_batch_update_vault_file_tags(
+            &payload.plugin_id,
+            &payload.relative_paths,
+            &payload.add_tags,
+            &payload.remove_tags,
+        )?)
+    })
+    .await?;
+    middleware::log_debug(
+        "transport",
+        "Handled POST /api/plugins/files/tags/batch-update.",
+    );
+    Ok(Json(result).into_response())
+}
+
+/// Handles `POST /api/plugins/files/tags/get`.
+async fn handle_plugin_get_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginGetVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let detail = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_get_vault_file_tags(&payload.plugin_id, &payload.relative_path)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/get.");
+    Ok(Json(detail).into_response())
+}
+
+/// Handles `POST /api/plugins/files/tags/list`.
+async fn handle_plugin_list_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginListVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let filter = payload.filter.unwrap_or_default();
+    let listing = run_blocking(move || {
+        Ok(state
+            .core()
+            .plugin_list_vault_file_tags(&payload.plugin_id, &filter)?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/list.");
+    Ok(Json(listing).into_response())
+}
+
+/// Handles `POST /api/plugins/files/tags/set`.
+async fn handle_plugin_set_vault_file_tags(
+    State(state): State<ServerState>,
+    BoundedJson(payload): BoundedJson<PluginSetVaultFileTagsBody>,
+) -> Result<Response, ServerError> {
+    let detail = run_blocking(move || {
+        Ok(state.core().plugin_set_vault_file_tags(
+            &payload.plugin_id,
+            &payload.relative_path,
+            &payload.tags,
+        )?)
+    })
+    .await?;
+    middleware::log_debug("transport", "Handled POST /api/plugins/files/tags/set.");
+    Ok(Json(detail).into_response())
 }
 
 /// Handles `POST /api/files/copy`.

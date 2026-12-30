@@ -249,6 +249,7 @@ export function createHttpTransport(configuration) {
 function createHttpCoreExecutors(sendJson) {
     return {
         appendBlock: (args) => sendJson("POST", "/api/entities/blocks/append", args),
+        batchUpdateVaultFileTags: (args) => sendJson("POST", "/api/files/tags/batch-update", args),
         beginChangeGroup: (args) => sendJson("POST", "/api/change-groups/begin", args),
         cancelChangeGroup: (args) => sendJson("POST", "/api/change-groups/cancel", args),
         clearLogs: () => sendJson("POST", "/api/logs/clear", {}),
@@ -287,6 +288,7 @@ function createHttpCoreExecutors(sendJson) {
         getSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
         getSyncStatus: () => sendJson("GET", "/api/sync/status"),
         getThumbnailCacheStats: () => sendJson("GET", "/api/thumbnails/stats"),
+        getVaultFileTags: (args) => sendJson("POST", "/api/files/tags/get", args),
         getVaultSnapshot: () => sendJson("GET", "/api/vault/snapshot"),
         getVaultThumbnail: (args) => sendJson("POST", "/api/thumbnails/vault", args),
         getWebdavSyncConfig: () => sendJson("GET", "/api/sync/webdav/config"),
@@ -302,6 +304,7 @@ function createHttpCoreExecutors(sendJson) {
         listLinkHandlers: () => sendJson("GET", "/api/link-handlers"),
         listPlugins: () => sendJson("GET", "/api/plugins"),
         listSyncConflicts: () => sendJson("GET", "/api/sync/conflicts"),
+        listVaultFileTags: (args) => sendJson("POST", "/api/files/tags/list", args),
         listVaultFiles: () => sendJson("GET", "/api/files"),
         listVaultFilesPage: (args) => sendJson("POST", "/api/files/page", args),
         listVaults: () => sendJson("GET", "/api/vaults"),
@@ -314,6 +317,8 @@ function createHttpCoreExecutors(sendJson) {
         openFileExternally: (args) => sendJson("POST", "/api/files/open-externally", args),
         openVault: (args) => sendJson("POST", "/api/vault/open", args),
         openVaultFile: (args) => sendJson("POST", "/api/files/open", args),
+        pluginBatchUpdateVaultFileTags: (args) =>
+            sendJson("POST", "/api/plugins/files/tags/batch-update", args),
         pluginClearLogs: (args) => sendJson("POST", "/api/plugins/logs/clear", args),
         pluginClearWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/clear", args),
@@ -332,12 +337,14 @@ function createHttpCoreExecutors(sendJson) {
         pluginGetLogs: (args) => sendJson("POST", "/api/plugins/logs/get", args),
         pluginGetLogsSince: (args) => sendJson("POST", "/api/plugins/logs/since", args),
         pluginGetSyncRulesFor: (args) => sendJson("POST", "/api/plugins/sync-rules", args),
+        pluginGetVaultFileTags: (args) => sendJson("POST", "/api/plugins/files/tags/get", args),
         pluginGetVaultThumbnail: (args) => sendJson("POST", "/api/plugins/thumbnails/vault", args),
         pluginGetWorkspaceState: (args) =>
             sendJson("POST", "/api/plugins/workspace-state/get", args),
         pluginInspectVaultFilePreview: (args) =>
             sendJson("POST", "/api/plugins/previews/vault", args),
         pluginListLogFiles: (args) => sendJson("POST", "/api/plugins/logs/files", args),
+        pluginListVaultFileTags: (args) => sendJson("POST", "/api/plugins/files/tags/list", args),
         pluginLogBatch: (args) => sendJson("POST", "/api/plugins/logs/batch", args),
         pluginLogEvent: (args) => sendJson("POST", "/api/plugins/logs/emit", args),
         pluginMoveFolder: (args) => sendJson("POST", "/api/plugins/folders/move", args),
@@ -353,6 +360,7 @@ function createHttpCoreExecutors(sendJson) {
             sendJson("POST", "/api/plugins/files/save-raw-text", args),
         pluginSaveWorkspaceState: (args, requestOptions) =>
             sendJson("POST", "/api/plugins/workspace-state/save", args, requestOptions),
+        pluginSetVaultFileTags: (args) => sendJson("POST", "/api/plugins/files/tags/set", args),
         pluginSettingsGet: (args) => sendJson("POST", "/api/plugins/settings/get", args),
         pluginSettingsRemove: (args) => sendJson("POST", "/api/plugins/settings/remove", args),
         pluginSettingsSet: (args) => sendJson("POST", "/api/plugins/settings/set", args),
@@ -389,6 +397,7 @@ function createHttpCoreExecutors(sendJson) {
         setPluginEnabled: (args) => sendJson("POST", "/api/plugins/enabled", args),
         setPluginHostPermissions: (args) => sendJson("POST", "/api/plugins/host-permissions", args),
         setPluginWasmApproval: (args) => sendJson("POST", "/api/plugins/wasm-approval", args),
+        setVaultFileTags: (args) => sendJson("POST", "/api/files/tags/set", args),
         setVaultPath: (args) => sendJson("POST", "/api/runtime/vault-path", args),
         settingsGet: (args) => sendJson("POST", "/api/settings/get", args),
         settingsRemove: (args) => sendJson("POST", "/api/settings/remove", args),

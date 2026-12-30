@@ -442,6 +442,32 @@ impl DesktopVaultWatcher {
                     now,
                 ));
             }
+            CoreEvent::VaultFileTagsUpdated {
+                relative_path,
+                sidecar_path,
+                ..
+            } => {
+                records.push(SelfEchoRecord::file(
+                    vault_epoch,
+                    relative_path,
+                    false,
+                    None,
+                    now,
+                ));
+                if let Some(sidecar) = sidecar_path {
+                    records.push(SelfEchoRecord::file(vault_epoch, sidecar, false, None, now));
+                } else {
+                    // Suppress watcher self-echo when clearing the last tag removes `<image>.<ext>.xmp`.
+                    let candidate_sidecar = format!("{relative_path}.xmp");
+                    records.push(SelfEchoRecord::file(
+                        vault_epoch,
+                        &candidate_sidecar,
+                        false,
+                        None,
+                        now,
+                    ));
+                }
+            }
             CoreEvent::FolderCreated { relative_path } => {
                 records.push(SelfEchoRecord::folder(
                     vault_epoch,

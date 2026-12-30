@@ -19,8 +19,8 @@
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
 | `context.ui` namespaces / symbols | `7` / `60` |
-| `plugin-bridge/1` RPC allowlist | `173` methods |
-| Host-to-sandbox events | `20` topics |
+| `plugin-bridge/1` RPC allowlist | `177` methods |
+| Host-to-sandbox events | `21` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
 | Command / menu / header caps | `32` cmds / `32` items (depth `4`) / `6` header actions |
@@ -56,7 +56,7 @@ Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plu
 | Namespace | Methods and Properties |
 | :--- | :--- |
 | `context.bridge` | `on`, `protocol`, `request` |
-| `context.files` | `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `moveFolder`, `moveVaultFile`, `renameFolder` |
+| `context.files` | `batchUpdateVaultFileTags`, `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `getVaultFileTags`, `listVaultFileTags`, `moveFolder`, `moveVaultFile`, `renameFolder`, `setVaultFileTags` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
 | `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
@@ -89,7 +89,7 @@ Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plu
 | Prefix | Count | Methods |
 | :--- | :--- | :--- |
 | `file.*` | `1` | `file.openExternally` |
-| `files.*` | `9` | `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.moveFolder`, `files.moveVaultFile`, `files.renameFolder` |
+| `files.*` | `13` | `files.batchUpdateVaultFileTags`, `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.getVaultFileTags`, `files.listVaultFileTags`, `files.moveFolder`, `files.moveVaultFile`, `files.renameFolder`, `files.setVaultFileTags` |
 | `log.*` | `2` | `log.batch`, `log.event` |
 | `nom.*` | `13` | `nom.cancelInline`, `nom.commitInline`, `nom.dirtyChange`, `nom.inputBlock`, `nom.inputFile`, `nom.mutateBlock`, `nom.mutateFile`, `nom.navigateEntity`, `nom.openExternalLink`, `nom.registerCardChrome`, `nom.registerCommitMode`, `nom.reportHeight`, `nom.startEdit` |
 | `plugin.*` | `1` | `plugin.loadModuleGraph` |
@@ -106,4 +106,4 @@ Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plu
 
 ## 7. Host Events
 
-`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:devices:changed`, `core:event`, `core:fs:changed`, `core:settings:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`
+`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:devices:changed`, `core:event`, `core:file-tags:updated`, `core:fs:changed`, `core:settings:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`

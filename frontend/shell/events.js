@@ -40,6 +40,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["vault_closing", "core:vault:closing"],
     ["vault_file_changed", "core:file:changed"],
     ["vault_file_moved", "core:file:moved"],
+    ["vault_file_tags_updated", "core:file-tags:updated"],
     ["vault_opened", "core:vault:opened"],
     ["vault_registry_changed", "core:vault:registry_changed"],
 ]);

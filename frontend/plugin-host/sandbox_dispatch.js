@@ -119,6 +119,16 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                 transportKind
             ),
     ],
+    [
+        "plugin_batch_update_vault_file_tags",
+        (scoped, parameters) =>
+            scoped.pluginBatchUpdateVaultFileTags(
+                null,
+                Array.isArray(parameters.relativePaths) ? parameters.relativePaths : [],
+                Array.isArray(parameters.addTags) ? parameters.addTags : [],
+                Array.isArray(parameters.removeTags) ? parameters.removeTags : []
+            ),
+    ],
     ["plugin_clear_logs", (scoped) => scoped.pluginClearLogs()],
     [
         "plugin_clear_workspace_state",
@@ -181,8 +191,16 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
         "plugin_get_sync_rules_for",
         (scoped, parameters) => scoped.pluginGetSyncRulesFor(null, parameters.relativePath),
     ],
+    [
+        "plugin_get_vault_file_tags",
+        (scoped, parameters) => scoped.pluginGetVaultFileTags(null, parameters.relativePath),
+    ],
     ["plugin_get_workspace_state", (scoped) => scoped.pluginGetWorkspaceState()],
     ["plugin_list_log_files", (scoped) => scoped.pluginListLogFiles()],
+    [
+        "plugin_list_vault_file_tags",
+        (scoped, parameters) => scoped.pluginListVaultFileTags(null, parameters.filter ?? {}),
+    ],
     [
         "plugin_log_batch",
         (scoped, parameters) =>
@@ -251,6 +269,15 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                 parameters.version,
                 parameters.data,
                 parameters.expectedVaultEpoch ?? null
+            ),
+    ],
+    [
+        "plugin_set_vault_file_tags",
+        (scoped, parameters) =>
+            scoped.pluginSetVaultFileTags(
+                null,
+                parameters.relativePath,
+                Array.isArray(parameters.tags) ? parameters.tags : []
             ),
     ],
     [

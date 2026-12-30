@@ -35,6 +35,7 @@ const CORE_EVENT_TOPIC_BY_TYPE = new Map([
     ["vault_closing", "core:vault:closing"],
     ["vault_file_changed", "core:file:changed"],
     ["vault_file_moved", "core:file:moved"],
+    ["vault_file_tags_updated", "core:file-tags:updated"],
     ["vault_opened", "core:vault:opened"],
 ]);
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
@@ -49,6 +50,7 @@ const FILE_READ_CORE_EVENTS = new Set([
     "folder_renamed",
     "vault_file_changed",
     "vault_file_moved",
+    "vault_file_tags_updated",
 ]);
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const INTERACTIVE_MODAL_RPC_METHODS = new Set(["shell.showConfirm", "shell.showPrompt"]);

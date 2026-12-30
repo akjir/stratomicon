@@ -92,6 +92,19 @@ const TRANSPORT_CALL_HANDLERS = new Map([
         (adapter, parameters) =>
             adapter.openVaultFile(parameters.relativePath, parameters.mimeType ?? null),
     ],
+    [
+        "plugin_batch_update_vault_file_tags",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginBatchUpdateVaultFileTags?.(
+                    parameters.pluginId,
+                    Array.isArray(parameters.relativePaths) ? parameters.relativePaths : [],
+                    Array.isArray(parameters.addTags) ? parameters.addTags : [],
+                    Array.isArray(parameters.removeTags) ? parameters.removeTags : []
+                ),
+                adapter.kind
+            ),
+    ],
     ["plugin_clear_logs", (adapter, parameters) => adapter.pluginClearLogs(parameters.pluginId)],
     [
         "plugin_clear_workspace_state",
@@ -199,6 +212,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             adapter.pluginGetSyncRulesFor(parameters.pluginId, parameters.relativePath),
     ],
     [
+        "plugin_get_vault_file_tags",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginGetVaultFileTags?.(parameters.pluginId, parameters.relativePath),
+                adapter.kind
+            ),
+    ],
+    [
         "plugin_get_workspace_state",
         (adapter, parameters) =>
             resolveOptionalTransportCall(
@@ -211,6 +232,14 @@ const TRANSPORT_CALL_HANDLERS = new Map([
         (adapter, parameters) =>
             resolveOptionalTransportCall(
                 adapter.pluginListLogFiles?.(parameters.pluginId),
+                adapter.kind
+            ),
+    ],
+    [
+        "plugin_list_vault_file_tags",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginListVaultFileTags?.(parameters.pluginId, parameters.filter ?? {}),
                 adapter.kind
             ),
     ],
@@ -315,6 +344,18 @@ const TRANSPORT_CALL_HANDLERS = new Map([
                     parameters.version,
                     parameters.data,
                     parameters.expectedVaultEpoch ?? null
+                ),
+                adapter.kind
+            ),
+    ],
+    [
+        "plugin_set_vault_file_tags",
+        (adapter, parameters) =>
+            resolveOptionalTransportCall(
+                adapter.pluginSetVaultFileTags?.(
+                    parameters.pluginId,
+                    parameters.relativePath,
+                    Array.isArray(parameters.tags) ? parameters.tags : []
                 ),
                 adapter.kind
             ),

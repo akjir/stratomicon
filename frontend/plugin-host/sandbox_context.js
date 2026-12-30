@@ -291,6 +291,12 @@ export function createSandboxPluginContext(runtimeDeps) {
     });
 
     const files = Object.freeze({
+        batchUpdateVaultFileTags: (relativePaths, addTags = [], removeTags = []) =>
+            sendRpcRequest("files.batchUpdateVaultFileTags", {
+                addTags: Array.isArray(addTags) ? addTags : [],
+                relativePaths: Array.isArray(relativePaths) ? relativePaths : [],
+                removeTags: Array.isArray(removeTags) ? removeTags : [],
+            }),
         copyFolder: (sourceRelativePath, targetRelativePath) =>
             sendRpcRequest("files.copyFolder", { sourceRelativePath, targetRelativePath }),
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
@@ -326,6 +332,10 @@ export function createSandboxPluginContext(runtimeDeps) {
             }),
         deleteVaultFile: (relativePath, expectedRevision = null) =>
             sendRpcRequest("files.deleteVaultFile", { expectedRevision, relativePath }),
+        getVaultFileTags: (relativePath) =>
+            sendRpcRequest("files.getVaultFileTags", { relativePath }),
+        listVaultFileTags: (filter = {}) =>
+            sendRpcRequest("files.listVaultFileTags", { filter }),
         moveFolder: (oldRelativePath, newRelativePath) =>
             sendRpcRequest("files.moveFolder", { newRelativePath, oldRelativePath }),
         moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
@@ -336,6 +346,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             }),
         renameFolder: (oldRelativePath, newName) =>
             sendRpcRequest("files.renameFolder", { newName, oldRelativePath }),
+        setVaultFileTags: (relativePath, tags = []) =>
+            sendRpcRequest("files.setVaultFileTags", {
+                relativePath,
+                tags: Array.isArray(tags) ? tags : [],
+            }),
     });
 
     /**

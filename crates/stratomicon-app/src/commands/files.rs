@@ -17,7 +17,7 @@ use tauri::ipc::Response;
 use tauri::State;
 
 use crate::commands;
-use crate::dto::VaultFileFilterDto;
+use crate::dto::{VaultFileFilterDto, VaultFileTagFilterDto};
 use crate::fs_open_flags::{
     apply_nofollow_nonblock_open_flags, is_symlink_open_error, is_symlink_or_reparse_point,
 };
@@ -117,6 +117,161 @@ pub(crate) async fn get_sync_rules_for(
         "sync",
         "Handled get_sync_rules_for IPC request.",
         move |app_state| app_state.core().get_sync_rules_for(&relative_path),
+    )
+    .await
+}
+
+/// Handles the `batch_update_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn batch_update_vault_file_tags(
+    relative_paths: Vec<String>,
+    add_tags: Vec<String>,
+    remove_tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled batch_update_vault_file_tags IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .batch_update_vault_file_tags(&relative_paths, &add_tags, &remove_tags)
+        },
+    )
+    .await
+}
+
+/// Handles the `get_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn get_vault_file_tags(
+    relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled get_vault_file_tags IPC request.",
+        move |app_state| app_state.core().get_vault_file_tags(&relative_path),
+    )
+    .await
+}
+
+/// Handles the `list_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn list_vault_file_tags(
+    filter: Option<VaultFileTagFilterDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved = filter.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled list_vault_file_tags IPC request.",
+        move |app_state| app_state.core().list_vault_file_tags(&resolved),
+    )
+    .await
+}
+
+/// Handles the `set_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn set_vault_file_tags(
+    relative_path: String,
+    tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "vault",
+        "Handled set_vault_file_tags IPC request.",
+        move |app_state| app_state.core().set_vault_file_tags(&relative_path, &tags),
+    )
+    .await
+}
+
+/// Handles the `plugin_batch_update_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn plugin_batch_update_vault_file_tags(
+    plugin_id: String,
+    relative_paths: Vec<String>,
+    add_tags: Vec<String>,
+    remove_tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_batch_update_vault_file_tags IPC request.",
+        move |app_state| {
+            app_state.core().plugin_batch_update_vault_file_tags(
+                &plugin_id,
+                &relative_paths,
+                &add_tags,
+                &remove_tags,
+            )
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_get_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn plugin_get_vault_file_tags(
+    plugin_id: String,
+    relative_path: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_get_vault_file_tags IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_get_vault_file_tags(&plugin_id, &relative_path)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_list_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn plugin_list_vault_file_tags(
+    plugin_id: String,
+    filter: Option<VaultFileTagFilterDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let resolved = filter.unwrap_or_default();
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_list_vault_file_tags IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_list_vault_file_tags(&plugin_id, &resolved)
+        },
+    )
+    .await
+}
+
+/// Handles the `plugin_set_vault_file_tags` IPC command.
+#[tauri::command]
+pub(crate) async fn plugin_set_vault_file_tags(
+    plugin_id: String,
+    relative_path: String,
+    tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_set_vault_file_tags IPC request.",
+        move |app_state| {
+            app_state
+                .core()
+                .plugin_set_vault_file_tags(&plugin_id, &relative_path, &tags)
+        },
     )
     .await
 }

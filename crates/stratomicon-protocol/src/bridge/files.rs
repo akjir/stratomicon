@@ -8,15 +8,16 @@ use std::path::{Path, PathBuf};
 use stratomicon_core::{
     if_none_match_matches, parse_single_byte_range, ByteRangeResult, ConditionalFileRead, CoreApi,
     CoreReadSession, ResolvedSyncRules, SystemFileDispatch, VaultContainmentCheck, VaultFileFilter,
-    MAX_HTTP_RANGE_CHUNK_BYTES,
+    VaultFileTagFilter, MAX_HTTP_RANGE_CHUNK_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
 use crate::entities::IndexStatsDto;
 use crate::files::{
-    ConditionalBinaryResponse, FileHandlerPreferenceDto, LinkHandlerPreferenceDto,
-    MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto, VaultBinaryFileDto,
-    VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
+    BatchUpdateVaultFileTagsResultDto, ConditionalBinaryResponse, FileHandlerPreferenceDto,
+    LinkHandlerPreferenceDto, MovedVaultFileDto, OpenedVaultFileDto, RawTextFileDetailDto,
+    VaultBinaryFileDto, VaultFileEntryDto, VaultFileFilterDto, VaultFilePageDto,
+    VaultFileTagDetailDto, VaultFileTagFilterDto, VaultFileTagsListingDto,
 };
 
 impl CoreBridge {
@@ -646,6 +647,148 @@ impl CoreBridge {
             .into_iter()
             .map(LinkHandlerPreferenceDto::from)
             .collect())
+    }
+
+    /// Reads hierarchical XMP tags for one vault image off the writer mutex via WAL parallel reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, the path is invalid/excluded/missing, or I/O fails.
+    pub fn get_vault_file_tags(
+        &self,
+        relative_path: &str,
+    ) -> Result<VaultFileTagDetailDto, CoreBridgeError> {
+        self.read_parallel(
+            "get_vault_file_tags",
+            |read| read.get_vault_file_tags(relative_path),
+            |core| core.get_vault_file_tags(relative_path),
+        )
+        .map(VaultFileTagDetailDto::from)
+    }
+
+    /// Lists indexed image tag summaries and rolled-up counts off the writer mutex via WAL parallel reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, `filter` is invalid, or the index is degraded.
+    pub fn list_vault_file_tags(
+        &self,
+        filter: &VaultFileTagFilterDto,
+    ) -> Result<VaultFileTagsListingDto, CoreBridgeError> {
+        let core_filter = VaultFileTagFilter::from(filter);
+        self.read_parallel(
+            "list_vault_file_tags",
+            |read| read.list_vault_file_tags(&core_filter),
+            |core| core.list_vault_file_tags(&core_filter),
+        )
+        .map(VaultFileTagsListingDto::from)
+    }
+
+    /// Replaces hierarchical XMP tags on one vault image through `MutationCoordinator`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, path/tags are invalid, or persistence fails.
+    pub fn set_vault_file_tags(
+        &self,
+        relative_path: &str,
+        tags: &[String],
+    ) -> Result<VaultFileTagDetailDto, CoreBridgeError> {
+        self.mutate_core("set_vault_file_tags", |api| {
+            api.set_vault_file_tags(relative_path, tags)
+        })
+        .map(VaultFileTagDetailDto::from)
+    }
+
+    /// Applies bounded tag additions and removals across multiple vault images.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open, batch limits are exceeded, or tags fail validation.
+    pub fn batch_update_vault_file_tags(
+        &self,
+        relative_paths: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<BatchUpdateVaultFileTagsResultDto, CoreBridgeError> {
+        self.mutate_core("batch_update_vault_file_tags", |api| {
+            api.batch_update_vault_file_tags(relative_paths, add_tags, remove_tags)
+        })
+        .map(BatchUpdateVaultFileTagsResultDto::from)
+    }
+
+    /// Reads hierarchical XMP tags for one vault image on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:read` or reading fails.
+    pub fn plugin_get_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<VaultFileTagDetailDto, CoreBridgeError> {
+        self.read_core("plugin_get_vault_file_tags", |api| {
+            api.plugin_get_vault_file_tags(plugin_id, relative_path)
+        })
+        .map(VaultFileTagDetailDto::from)
+    }
+
+    /// Lists indexed image tags and rolled-up counts on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:read` or querying fails.
+    pub fn plugin_list_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        filter: &VaultFileTagFilterDto,
+    ) -> Result<VaultFileTagsListingDto, CoreBridgeError> {
+        let core_filter = VaultFileTagFilter::from(filter);
+        self.read_core("plugin_list_vault_file_tags", |api| {
+            api.plugin_list_vault_file_tags(plugin_id, &core_filter)
+        })
+        .map(VaultFileTagsListingDto::from)
+    }
+
+    /// Replaces hierarchical XMP tags for one vault image on behalf of `plugin_id` (`file:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write` or persistence fails.
+    pub fn plugin_set_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+        tags: &[String],
+    ) -> Result<VaultFileTagDetailDto, CoreBridgeError> {
+        self.mutate_core("plugin_set_vault_file_tags", |api| {
+            api.plugin_set_vault_file_tags(plugin_id, relative_path, tags)
+        })
+        .map(VaultFileTagDetailDto::from)
+    }
+
+    /// Applies bounded tag additions and removals across multiple vault images on behalf of
+    /// `plugin_id` (`file:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks `file:write`, batch limits fail, or tags are invalid.
+    pub fn plugin_batch_update_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        relative_paths: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<BatchUpdateVaultFileTagsResultDto, CoreBridgeError> {
+        self.mutate_core("plugin_batch_update_vault_file_tags", |api| {
+            api.plugin_batch_update_vault_file_tags(
+                plugin_id,
+                relative_paths,
+                add_tags,
+                remove_tags,
+            )
+        })
+        .map(BatchUpdateVaultFileTagsResultDto::from)
     }
 }
 

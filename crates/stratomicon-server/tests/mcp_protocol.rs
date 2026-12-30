@@ -227,11 +227,14 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(tool_names.len(), 44);
+        assert_eq!(tool_names.len(), 47);
         assert!(tool_names.contains(&"get_file_preview"));
         assert!(tool_names.contains(&"get_link_graph"));
         assert!(tool_names.contains(&"get_settings"));
+        assert!(tool_names.contains(&"get_vault_file_tags"));
+        assert!(tool_names.contains(&"list_vault_file_tags"));
         assert!(tool_names.contains(&"query_vault"));
+        assert!(tool_names.contains(&"set_vault_file_tags"));
         assert!(tool_names.contains(&"list_sync_conflicts"));
         assert!(tool_names.contains(&"get_sync_conflict"));
         assert!(tool_names.contains(&"get_sync_status"));

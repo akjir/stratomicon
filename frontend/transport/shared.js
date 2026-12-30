@@ -69,6 +69,7 @@ import {
     normalizeThumbnailResolution,
 } from "./norm_thumbnails.js";
 import {
+    normalizeBatchUpdateVaultFileTagsResult,
     normalizeCopiedFolder,
     normalizeDeletedFolder,
     normalizeFileHandlerList,
@@ -83,6 +84,8 @@ import {
     normalizeVaultFileEntry,
     normalizeVaultFileList,
     normalizeVaultFilePage,
+    normalizeVaultFileTagDetail,
+    normalizeVaultFileTagsListing,
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
     normalizeVaultSnapshot,
@@ -105,6 +108,14 @@ const SHARED_RPC_SPECS = Object.freeze({
     appendBlock: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeEntityMutationResult,
+    },
+    batchUpdateVaultFileTags: {
+        buildArgs: (relativePaths, addTags = [], removeTags = []) => ({
+            addTags: Array.isArray(addTags) ? addTags : [],
+            relativePaths: Array.isArray(relativePaths) ? relativePaths : [],
+            removeTags: Array.isArray(removeTags) ? removeTags : [],
+        }),
+        normalize: normalizeBatchUpdateVaultFileTagsResult,
     },
     beginChangeGroup: {
         buildArgs: (request) => ({ request }),
@@ -219,6 +230,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     },
     getSyncStatus: { normalize: normalizeSyncStatus },
     getThumbnailCacheStats: { normalize: normalizeThumbnailCacheStats },
+    getVaultFileTags: {
+        buildArgs: (relativePath) => ({ relativePath }),
+        normalize: normalizeVaultFileTagDetail,
+    },
     getVaultSnapshot: { normalize: normalizeVaultSnapshot },
     getVaultThumbnail: {
         buildArgs: (relativePath, size) => ({ relativePath, size }),
@@ -254,6 +269,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     listLinkHandlers: { normalize: normalizeLinkHandlerList },
     listPlugins: { normalize: normalizePluginList },
     listSyncConflicts: { normalize: normalizeSyncConflictList },
+    listVaultFileTags: {
+        buildArgs: (filter = {}) => ({ filter }),
+        normalize: normalizeVaultFileTagsListing,
+    },
     listVaultFiles: { normalize: normalizeVaultFileList },
     listVaultFilesPage: {
         buildArgs: (filter = {}) => ({ filter }),
@@ -313,6 +332,15 @@ const SHARED_RPC_SPECS = Object.freeze({
     openVaultFile: {
         buildArgs: (relativePath, mimeType = null) => ({ mimeType, relativePath }),
         normalize: normalizeOpenedVaultFile,
+    },
+    pluginBatchUpdateVaultFileTags: {
+        buildArgs: (pluginId, relativePaths, addTags = [], removeTags = []) => ({
+            addTags: Array.isArray(addTags) ? addTags : [],
+            pluginId,
+            relativePaths: Array.isArray(relativePaths) ? relativePaths : [],
+            removeTags: Array.isArray(removeTags) ? removeTags : [],
+        }),
+        normalize: normalizeBatchUpdateVaultFileTagsResult,
     },
     pluginClearLogs: {
         buildArgs: (pluginId) => ({ pluginId }),
@@ -389,6 +417,10 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
         normalize: normalizeSyncRules,
     },
+    pluginGetVaultFileTags: {
+        buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
+        normalize: normalizeVaultFileTagDetail,
+    },
     pluginGetVaultThumbnail: {
         buildArgs: (pluginId, relativePath, size) => ({ pluginId, relativePath, size }),
         normalize: normalizeThumbnailResolution,
@@ -404,6 +436,10 @@ const SHARED_RPC_SPECS = Object.freeze({
     pluginListLogFiles: {
         buildArgs: (pluginId) => ({ pluginId }),
         normalize: normalizeLogFileList,
+    },
+    pluginListVaultFileTags: {
+        buildArgs: (pluginId, filter = {}) => ({ filter, pluginId }),
+        normalize: normalizeVaultFileTagsListing,
     },
     pluginLogBatch: {
         buildArgs: (pluginId, entries = []) => ({
@@ -487,6 +523,14 @@ const SHARED_RPC_SPECS = Object.freeze({
             requestOptions = null
         ) => requestOptions,
         normalize: normalizeWorkspaceStateMutation,
+    },
+    pluginSetVaultFileTags: {
+        buildArgs: (pluginId, relativePath, tags = []) => ({
+            pluginId,
+            relativePath,
+            tags: Array.isArray(tags) ? tags : [],
+        }),
+        normalize: normalizeVaultFileTagDetail,
     },
     pluginSettingsGet: {
         buildArgs: PASS_PLAIN_REQUEST,
@@ -636,6 +680,13 @@ const SHARED_RPC_SPECS = Object.freeze({
     setPluginWasmApproval: {
         buildArgs: (pluginId, approved) => ({ approved: Boolean(approved), pluginId }),
         normalize: normalizePluginDescriptor,
+    },
+    setVaultFileTags: {
+        buildArgs: (relativePath, tags = []) => ({
+            relativePath,
+            tags: Array.isArray(tags) ? tags : [],
+        }),
+        normalize: normalizeVaultFileTagDetail,
     },
     setVaultPath: {
         buildArgs: (rawPath) => ({ rawPath }),

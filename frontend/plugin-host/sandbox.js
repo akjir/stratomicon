@@ -374,6 +374,13 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
         );
     /** @type {PluginFilesApi} */
     const filesApi = {
+        batchUpdateVaultFileTags: (relativePaths, addTags = [], removeTags = []) =>
+            scopedTransport.pluginBatchUpdateVaultFileTags(
+                pluginId,
+                relativePaths,
+                addTags,
+                removeTags
+            ),
         copyFolder: (sourceRelativePath, targetRelativePath) =>
             scopedTransport.pluginCopyFolder(pluginId, sourceRelativePath, targetRelativePath),
         copyVaultFile: (sourceRelativePath, targetRelativePath) =>
@@ -411,10 +418,14 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
             ),
         deleteVaultFile: (relativePath, expectedRevision = null) =>
             scopedTransport.pluginDeleteVaultFile(pluginId, relativePath, expectedRevision),
+        getVaultFileTags: (relativePath) =>
+            scopedTransport.pluginGetVaultFileTags(pluginId, relativePath),
         importVaultFile: (sourcePath, targetRelativePath) =>
             typeof scopedTransport.pluginImportVaultFile === "function"
                 ? scopedTransport.pluginImportVaultFile(pluginId, sourcePath, targetRelativePath)
                 : missingMethodError("pluginImportVaultFile"),
+        listVaultFileTags: (filter = {}) =>
+            scopedTransport.pluginListVaultFileTags(pluginId, filter),
         moveFolder: (oldRelativePath, newRelativePath) =>
             scopedTransport.pluginMoveFolder(pluginId, oldRelativePath, newRelativePath),
         moveVaultFile: (oldRelativePath, newRelativePath, expectedRevision = null) =>
@@ -426,6 +437,8 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
             ),
         renameFolder: (oldRelativePath, newName) =>
             scopedTransport.pluginRenameFolder(pluginId, oldRelativePath, newName),
+        setVaultFileTags: (relativePath, tags = []) =>
+            scopedTransport.pluginSetVaultFileTags(pluginId, relativePath, tags),
     };
     return Object.freeze(filesApi);
 }
@@ -675,6 +688,28 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 { command, payload, pluginId }
             );
         },
+        async pluginBatchUpdateVaultFileTags(
+            _ignoredPluginId,
+            relativePaths,
+            addTags = [],
+            removeTags = []
+        ) {
+            requirePermission("file:write");
+            const safePaths = Array.isArray(relativePaths) ? relativePaths : [];
+            const safeAddTags = Array.isArray(addTags) ? addTags : [];
+            const safeRemoveTags = Array.isArray(removeTags) ? removeTags : [];
+            return invokeOptionalRaw(
+                "pluginBatchUpdateVaultFileTags",
+                [pluginId, safePaths, safeAddTags, safeRemoveTags],
+                "plugin_batch_update_vault_file_tags",
+                {
+                    addTags: safeAddTags,
+                    pluginId,
+                    relativePaths: safePaths,
+                    removeTags: safeRemoveTags,
+                }
+            );
+        },
         async pluginClearLogs() {
             requireCorePermission("log:manage");
             return invokeOptionalRaw("pluginClearLogs", [pluginId], "plugin_clear_logs", {
@@ -785,6 +820,15 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 relativePath,
             });
         },
+        async pluginGetVaultFileTags(_ignoredPluginId, relativePath) {
+            requirePermission("file:read");
+            return invokeOptionalRaw(
+                "pluginGetVaultFileTags",
+                [pluginId, relativePath],
+                "plugin_get_vault_file_tags",
+                { pluginId, relativePath }
+            );
+        },
         async pluginGetVaultThumbnail(_ignoredPluginId, relativePath, size = "md") {
             requirePermission("file:read");
             const bucket = /** @type {ThumbnailSizeBucket} */ (size);
@@ -833,6 +877,15 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 [pluginId],
                 "plugin_list_log_files",
                 { pluginId }
+            );
+        },
+        async pluginListVaultFileTags(_ignoredPluginId, filter = {}) {
+            requirePermission("file:read");
+            return invokeOptionalRaw(
+                "pluginListVaultFileTags",
+                [pluginId, filter],
+                "plugin_list_vault_file_tags",
+                { filter, pluginId }
             );
         },
         async pluginLogBatch(_ignoredPluginId, entries = []) {
@@ -952,6 +1005,16 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 [pluginId, version, data, expectedVaultEpoch],
                 "plugin_save_workspace_state",
                 { data, expectedVaultEpoch, pluginId, version }
+            );
+        },
+        async pluginSetVaultFileTags(_ignoredPluginId, relativePath, tags = []) {
+            requirePermission("file:write");
+            const safeTags = Array.isArray(tags) ? tags : [];
+            return invokeOptionalRaw(
+                "pluginSetVaultFileTags",
+                [pluginId, relativePath, safeTags],
+                "plugin_set_vault_file_tags",
+                { pluginId, relativePath, tags: safeTags }
             );
         },
         async pluginSettingsGet(request = {}) {

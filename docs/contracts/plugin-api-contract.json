@@ -242,6 +242,7 @@
         "request"
       ],
       "files": [
+        "batchUpdateVaultFileTags",
         "copyFolder",
         "copyVaultFile",
         "createBinaryVaultFile",
@@ -249,9 +250,12 @@
         "createRawTextFile",
         "deleteFolder",
         "deleteVaultFile",
+        "getVaultFileTags",
+        "listVaultFileTags",
         "moveFolder",
         "moveVaultFile",
-        "renameFolder"
+        "renameFolder",
+        "setVaultFileTags"
       ],
       "log": [
         "batch",
@@ -538,15 +542,19 @@
   },
   "bridgeRpcMethods": [
     "file.openExternally",
+    "files.batchUpdateVaultFileTags",
     "files.copyFolder",
     "files.copyVaultFile",
     "files.createBinaryVaultFile",
     "files.createRawTextFile",
     "files.deleteFolder",
     "files.deleteVaultFile",
+    "files.getVaultFileTags",
+    "files.listVaultFileTags",
     "files.moveFolder",
     "files.moveVaultFile",
     "files.renameFolder",
+    "files.setVaultFileTags",
     "log.batch",
     "log.event",
     "nom.cancelInline",
@@ -717,6 +725,7 @@
     "clipboard:cut-changed",
     "core:devices:changed",
     "core:event",
+    "core:file-tags:updated",
     "core:fs:changed",
     "core:settings:changed",
     "memory:trim",

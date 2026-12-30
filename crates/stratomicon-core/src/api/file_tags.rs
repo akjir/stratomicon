@@ -4,9 +4,10 @@
 //! Thin [`CoreApi`] facade exposing hierarchical vault image XMP tag queries, single-file updates,
 //! and bounded multi-file batch add/remove mutations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::{normalize_tag_key, normalize_tag_list, MAX_TAGS_PER_FILE};
+use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
@@ -30,6 +31,18 @@ impl CoreApi {
         add_tags: &[String],
         remove_tags: &[String],
     ) -> Result<BatchUpdateVaultFileTagsResult, CoreError> {
+        let origin = MutationOrigin::from_active_source(self.active_source);
+        self.batch_update_vault_file_tags_with_origin(relative_paths, add_tags, remove_tags, origin)
+    }
+
+    /// Applies bounded tag additions and removals with explicit [`MutationOrigin`] attribution.
+    fn batch_update_vault_file_tags_with_origin(
+        &mut self,
+        relative_paths: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+        origin: MutationOrigin,
+    ) -> Result<BatchUpdateVaultFileTagsResult, CoreError> {
         if relative_paths.len() > MAX_BATCH_FILE_TAG_PATHS {
             return Err(CoreError::InvalidQuery {
                 detail: format!(
@@ -45,13 +58,14 @@ impl CoreApi {
             normalize_tag_list(remove_tags).map_err(|error| CoreError::InvalidQuery {
                 detail: error.to_string(),
             })?;
-        let remove_keys: Vec<String> = normalized_remove
+        let remove_keys: BTreeSet<String> = normalized_remove
             .iter()
             .map(|tag| normalize_tag_key(tag))
             .collect();
 
         // Ensure a vault is open before iterating.
         let _ = self.read_handle.get_index_health()?;
+        let storage_mode = self.settings.image_tag_storage_mode();
 
         let mut updated = Vec::new();
         let mut failed = Vec::new();
@@ -72,7 +86,7 @@ impl CoreApi {
             let mut merged: BTreeMap<String, String> = BTreeMap::new();
             for existing in current.tags {
                 let key = normalize_tag_key(&existing);
-                if !remove_keys.iter().any(|removed| removed == &key) {
+                if !remove_keys.contains(&key) {
                     merged.insert(key, existing);
                 }
             }
@@ -99,7 +113,15 @@ impl CoreApi {
                 continue;
             }
             let next_tags: Vec<String> = merged.into_values().collect();
-            match self.set_vault_file_tags(&current.relative_path, &next_tags) {
+            let outcome = match self.mutation_coordinator(origin) {
+                Ok(mut coordinator) => coordinator.set_vault_file_tags(
+                    &current.relative_path,
+                    &next_tags,
+                    storage_mode,
+                ),
+                Err(error) => Err(error),
+            };
+            match outcome {
                 Ok(detail) => updated.push(detail),
                 Err(error) => failed.push(BatchFileTagFailure {
                     code: error.code().to_owned(),
@@ -152,6 +174,77 @@ impl CoreApi {
     ) -> Result<VaultFileTagDetail, CoreError> {
         let storage_mode = self.settings.image_tag_storage_mode();
         let origin = MutationOrigin::from_active_source(self.active_source);
+        let mut coordinator = self.mutation_coordinator(origin)?;
+        coordinator.set_vault_file_tags(relative_path, tags, storage_mode)
+    }
+
+    /// Applies bounded tag additions and removals across vault images on behalf of `plugin_id`
+    /// after enforcing `file:write`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin lacks `file:write`, no vault is open, the batch cap
+    /// is exceeded, or any tag is invalid.
+    pub fn plugin_batch_update_vault_file_tags(
+        &mut self,
+        plugin_id: &str,
+        relative_paths: &[String],
+        add_tags: &[String],
+        remove_tags: &[String],
+    ) -> Result<BatchUpdateVaultFileTagsResult, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let origin = MutationOrigin::plugin(self.active_source);
+        self.batch_update_vault_file_tags_with_origin(relative_paths, add_tags, remove_tags, origin)
+    }
+
+    /// Reads hierarchical XMP tags for one vault image on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin lacks `file:read`, no vault is open, or the target
+    /// path is invalid, excluded, non-image, or missing.
+    pub fn plugin_get_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        relative_path: &str,
+    ) -> Result<VaultFileTagDetail, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileRead)?;
+        self.get_vault_file_tags(relative_path)
+    }
+
+    /// Lists indexed image tag summaries and rolled-up counts on behalf of `plugin_id` (`file:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin lacks `file:read`, no vault is open, or `filter` fails.
+    pub fn plugin_list_vault_file_tags(
+        &self,
+        plugin_id: &str,
+        filter: &VaultFileTagFilter,
+    ) -> Result<VaultFileTagsListing, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileRead)?;
+        self.list_vault_file_tags(filter)
+    }
+
+    /// Replaces hierarchical XMP tags for one vault image on behalf of `plugin_id` (`file:write`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the plugin lacks `file:write`, no vault is open, the target path
+    /// is invalid/excluded/non-image/missing, or persistence fails.
+    pub fn plugin_set_vault_file_tags(
+        &mut self,
+        plugin_id: &str,
+        relative_path: &str,
+        tags: &[String],
+    ) -> Result<VaultFileTagDetail, CoreError> {
+        self.plugins
+            .require_permission(plugin_id, PluginPermission::FileWrite)?;
+        let storage_mode = self.settings.image_tag_storage_mode();
+        let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         coordinator.set_vault_file_tags(relative_path, tags, storage_mode)
     }

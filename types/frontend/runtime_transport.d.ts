@@ -271,6 +271,11 @@ interface CoreEventSubscriptionDispose {
 interface StratomiconTransport {
     call: (command: string, argumentsObject?: Record<string, unknown>) => Promise<unknown>;
     appendBlock?: (request: AppendBlockRequest) => Promise<EntityMutationResult>;
+    batchUpdateVaultFileTags?: (
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     beginChangeGroup?: (request: BeginChangeGroupRequest) => Promise<ChangeGroupSummary>;
     cancelChangeGroup?: (
         changeGroupId: string,
@@ -323,6 +328,7 @@ interface StratomiconTransport {
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
     getThumbnailCacheStats?: () => Promise<ThumbnailCacheStats>;
+    getVaultFileTags?: (relativePath: string) => Promise<VaultFileTagDetail>;
     getVaultSnapshot?: () => Promise<VaultSnapshot>;
     getVaultThumbnail?: (
         relativePath: string,
@@ -347,6 +353,7 @@ interface StratomiconTransport {
     listLinkHandlers?: () => Promise<LinkHandlerPreference[]>;
     listPlugins: () => Promise<PluginDescriptor[]>;
     listSyncConflicts?: () => Promise<SyncConflictReport[]>;
+    listVaultFileTags?: (filter?: VaultFileTagFilter) => Promise<VaultFileTagsListing>;
     listVaultFiles: () => Promise<VaultFileEntry[]>;
     listVaultFilesPage?: (filter?: VaultFileFilter) => Promise<VaultFilePage>;
     listVaults: () => Promise<VaultRegistrySnapshot>;
@@ -383,6 +390,12 @@ interface StratomiconTransport {
     pickFile: (options?: FilePickerOptions) => Promise<string | null>;
     pickFiles: (options?: FilePickerOptions) => Promise<string[]>;
     pickFolder: (initialPath?: string | null, title?: string | null) => Promise<string | null>;
+    pluginBatchUpdateVaultFileTags?: (
+        pluginId: string,
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginClearWorkspaceState?: (
         pluginId: string,
@@ -438,6 +451,10 @@ interface StratomiconTransport {
         size?: ThumbnailSizeBucket,
         preserveAnimation?: boolean
     ) => Promise<ThumbnailResolution>;
+    pluginGetVaultFileTags?: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<VaultFileTagDetail>;
     pluginGetVaultThumbnail?: (
         pluginId: string,
         relativePath: string,
@@ -460,6 +477,10 @@ interface StratomiconTransport {
         relativePath: string
     ) => Promise<FilePreview>;
     pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
+    pluginListVaultFileTags?: (
+        pluginId: string,
+        filter?: VaultFileTagFilter
+    ) => Promise<VaultFileTagsListing>;
     pluginLogBatch?: (
         pluginId: string,
         entries: PluginLogBatchEntry[]
@@ -526,6 +547,11 @@ interface StratomiconTransport {
         value: string,
         scope?: PluginSecretScope | null
     ) => Promise<CredentialStorageStatus>;
+    pluginSetVaultFileTags?: (
+        pluginId: string,
+        relativePath: string,
+        tags: string[]
+    ) => Promise<VaultFileTagDetail>;
     pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
     pluginSettingsRemove: (
         request: PluginSettingsRemoveRequest
@@ -722,6 +748,7 @@ interface StratomiconTransport {
         permissions: string[]
     ) => Promise<PluginDescriptor>;
     setPluginWasmApproval: (pluginId: string, approved: boolean) => Promise<PluginDescriptor>;
+    setVaultFileTags?: (relativePath: string, tags: string[]) => Promise<VaultFileTagDetail>;
     setVaultPath: (rawPath: string) => Promise<RuntimeStatus>;
     settingsGet: (request: SettingsGetRequest) => Promise<SettingsReadResult>;
     settingsRemove: (request: SettingsRemoveRequest) => Promise<SettingsScopeSnapshot>;
@@ -815,6 +842,12 @@ interface ScopedPluginTransport {
     ) => Promise<EntityDetail>;
     openFileExternally?: (relativePath: string) => Promise<null>;
     openVaultFile?: (relativePath: string, mimeType?: string | null) => Promise<OpenedVaultFile>;
+    pluginBatchUpdateVaultFileTags: (
+        pluginId: string,
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     pluginClearLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginClearWorkspaceState?: (
         pluginId: string,
@@ -860,6 +893,10 @@ interface ScopedPluginTransport {
         size?: ThumbnailSizeBucket,
         preserveAnimation?: boolean
     ) => Promise<ThumbnailResolution>;
+    pluginGetVaultFileTags: (
+        pluginId: string,
+        relativePath: string
+    ) => Promise<VaultFileTagDetail>;
     pluginGetVaultThumbnail?: (
         pluginId: string,
         relativePath: string,
@@ -877,6 +914,10 @@ interface ScopedPluginTransport {
         relativePath: string
     ) => Promise<FilePreview>;
     pluginListLogFiles?: (pluginId: string) => Promise<LogFileSummary[]>;
+    pluginListVaultFileTags: (
+        pluginId: string,
+        filter?: VaultFileTagFilter
+    ) => Promise<VaultFileTagsListing>;
     pluginLogBatch?: (
         pluginId: string,
         entries: PluginLogBatchEntry[]
@@ -933,6 +974,11 @@ interface ScopedPluginTransport {
         expectedVaultEpoch?: number | null,
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
+    pluginSetVaultFileTags: (
+        pluginId: string,
+        relativePath: string,
+        tags: string[]
+    ) => Promise<VaultFileTagDetail>;
     pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
     pluginSettingsRemove: (
         request: PluginSettingsRemoveRequest

@@ -2386,6 +2386,11 @@ interface PluginVaultWatchBatch {
 type PluginVaultWatchCallback = (batch: Readonly<PluginVaultWatchBatch>) => void;
 
 interface PluginFilesApi {
+    batchUpdateVaultFileTags: (
+        relativePaths: string[],
+        addTags?: string[],
+        removeTags?: string[]
+    ) => Promise<BatchUpdateVaultFileTagsResult>;
     copyFolder: (
         sourceRelativePath: string,
         targetRelativePath: string
@@ -2405,7 +2410,9 @@ interface PluginFilesApi {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
+    getVaultFileTags: (relativePath: string) => Promise<VaultFileTagDetail>;
     importVaultFile?: (sourcePath: string, targetRelativePath: string) => Promise<VaultFileEntry>;
+    listVaultFileTags: (filter?: VaultFileTagFilter) => Promise<VaultFileTagsListing>;
     moveFolder: (oldRelativePath: string, newRelativePath: string) => Promise<RenamedFolder>;
     moveVaultFile: (
         oldRelativePath: string,
@@ -2413,6 +2420,7 @@ interface PluginFilesApi {
         expectedRevision?: string | null
     ) => Promise<MovedVaultFile>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
+    setVaultFileTags: (relativePath: string, tags: string[]) => Promise<VaultFileTagDetail>;
 }
 
 /** Plugin-attributed diagnostic logging helper attached to `pluginContext.log`. */

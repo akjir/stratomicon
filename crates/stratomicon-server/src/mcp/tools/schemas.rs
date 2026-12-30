@@ -16,9 +16,9 @@ pub(crate) fn list_tool_definitions() -> &'static [JsonValue] {
     TOOL_DEFINITIONS.get_or_init(build_tool_definitions)
 }
 
-/// Builds the complete static list of 44 MCP tool schema definitions sorted ascending by `name`.
+/// Builds the complete static list of 47 MCP tool schema definitions sorted ascending by `name`.
 fn build_tool_definitions() -> Vec<JsonValue> {
-    let mut definitions = Vec::with_capacity(44);
+    let mut definitions = Vec::with_capacity(47);
     definitions.extend(change_group_tool_definitions());
     definitions.extend(entity_mutation_tool_definitions());
     definitions.extend(entity_patch_tool_definitions());
@@ -720,6 +720,51 @@ fn vault_file_tool_definitions() -> Vec<JsonValue> {
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
+            "name": "get_vault_file_tags",
+            "description": "Read hierarchical XMP image tags (sidecar or embedded) for one vault image file.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["relativePath"],
+                "properties": {
+                    "relativePath": { "type": "string" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "list_vault_file_tags",
+            "description": "List indexed hierarchical XMP image tags and rolled-up tag counts in the open vault with optional folderPrefix, tagPrefix, and includeUntagged.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "folderPrefix": { "type": "string" },
+                    "includeUntagged": { "type": "boolean" },
+                    "tagPrefix": { "type": "string" }
+                }
+            },
+            "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "set_vault_file_tags",
+            "description": "Replace hierarchical XMP tags on a vault image file (writes Immich-compatible .xmp sidecar or embedded XMP per core.image_tag_storage).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["relativePath", "tags"],
+                "properties": {
+                    "relativePath": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 128
+                    }
+                }
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
             "name": "list_vault_files",
             "description": "List non-hidden files in the open vault with optional folderPrefix, recursive, limit, offset, and cursor.",
             "inputSchema": {
@@ -787,9 +832,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_catalog_is_sorted_has_44_entries_and_declares_strict_zero_param_schemas() {
+    fn tool_catalog_is_sorted_has_47_entries_and_declares_strict_zero_param_schemas() {
         let definitions = list_tool_definitions();
-        assert_eq!(definitions.len(), 44);
+        assert_eq!(definitions.len(), 47);
         let names: Vec<&str> = definitions
             .iter()
             .filter_map(|tool| tool.get("name").and_then(JsonValue::as_str))

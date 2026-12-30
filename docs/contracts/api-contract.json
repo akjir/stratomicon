@@ -108,6 +108,52 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "batch_update_vault_file_tags"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "batchUpdateVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "batch_update_vault_file_tags",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePaths: Vec<String>, addTags?: Vec<String>, removeTags?: Vec<String> }",
+      "responseType": "BatchUpdateVaultFileTagsResultDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/tags/batch-update"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "batch_update_vault_file_tags",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "change_groups",
       "coreBridge": {
         "exposed": true,
@@ -1570,6 +1616,53 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_vault_file_tags"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "path_excluded",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "getVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_vault_file_tags",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string }",
+      "responseType": "VaultFileTagDetailDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/tags/get"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "relativePath"
+          ],
+          "toolName": "get_vault_file_tags"
+        },
+        "tauri": {
+          "command": "get_vault_file_tags",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "vault",
       "coreBridge": {
         "exposed": true,
@@ -2198,6 +2291,50 @@
         },
         "tauri": {
           "command": "list_sync_conflicts",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "list_vault_file_tags"
+      },
+      "errorCodes": [
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_folder_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "path_excluded",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "listVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "list_vault_file_tags",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ filter?: VaultFileTagFilterDto }",
+      "responseType": "VaultFileTagsListingDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/tags/list"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "list_vault_file_tags"
+        },
+        "tauri": {
+          "command": "list_vault_file_tags",
           "enabled": true
         }
       }
@@ -2923,6 +3060,55 @@
       }
     },
     {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_batch_update_vault_file_tags"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginBatchUpdateVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_batch_update_vault_file_tags",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePaths: Vec<String>, addTags?: Vec<String>, removeTags?: Vec<String> }",
+      "responseType": "BatchUpdateVaultFileTagsResultDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/tags/batch-update"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_batch_update_vault_file_tags",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "logging",
       "coreBridge": {
         "exposed": true,
@@ -3587,6 +3773,52 @@
       "category": "files",
       "coreBridge": {
         "exposed": true,
+        "method": "plugin_get_vault_file_tags"
+      },
+      "errorCodes": [
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginGetVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_get_vault_file_tags",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string }",
+      "responseType": "VaultFileTagDetailDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/tags/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_get_vault_file_tags",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
         "method": "plugin_get_vault_thumbnail"
       },
       "errorCodes": [
@@ -3893,6 +4125,52 @@
         },
         "tauri": {
           "command": "plugin_list_log_files",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_list_vault_file_tags"
+      },
+      "errorCodes": [
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_folder_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginListVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_list_vault_file_tags",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, filter?: VaultFileTagFilterDto }",
+      "responseType": "VaultFileTagsListingDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/tags/list"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_list_vault_file_tags",
           "enabled": true
         }
       }
@@ -4555,6 +4833,55 @@
         },
         "tauri": {
           "command": "plugin_set_secret",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_set_vault_file_tags"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_vault_path",
+        "io_error",
+        "path_excluded",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "pluginSetVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_set_vault_file_tags",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, relativePath: string, tags: Vec<String> }",
+      "responseType": "VaultFileTagDetailDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/files/tags/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_set_vault_file_tags",
           "enabled": true
         }
       }
@@ -7880,6 +8207,57 @@
         },
         "tauri": {
           "command": "set_plugin_wasm_approval",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "files",
+      "coreBridge": {
+        "exposed": true,
+        "method": "set_vault_file_tags"
+      },
+      "errorCodes": [
+        "binary_file_too_large",
+        "file_not_found",
+        "index_degraded",
+        "index_failure",
+        "invalid_query",
+        "invalid_relative_vault_path",
+        "invalid_tool_arguments",
+        "io_error",
+        "path_excluded",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_not_open"
+      ],
+      "frontend": {
+        "method": "setVaultFileTags",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "set_vault_file_tags",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ relativePath: string, tags: Vec<String> }",
+      "responseType": "VaultFileTagDetailDto",
+      "securityBoundary": "core_write",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/files/tags/set"
+        },
+        "mcp": {
+          "enabled": true,
+          "requiredArgs": [
+            "relativePath",
+            "tags"
+          ],
+          "toolName": "set_vault_file_tags"
+        },
+        "tauri": {
+          "command": "set_vault_file_tags",
           "enabled": true
         }
       }

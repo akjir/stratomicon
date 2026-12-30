@@ -632,15 +632,29 @@ function attachFilesRpcMethods(table, scopedFiles) {
     if (scopedFiles === null) {
         return;
     }
+    table.set("files.batchUpdateVaultFileTags", (params) =>
+        scopedFiles.batchUpdateVaultFileTags(
+            Array.isArray(params.relativePaths) ? params.relativePaths : [],
+            Array.isArray(params.addTags) ? params.addTags : [],
+            Array.isArray(params.removeTags) ? params.removeTags : []
+        )
+    );
     table.set("files.copyFolder", (params) => scopedFiles.copyFolder(params.sourceRelativePath, params.targetRelativePath));
     table.set("files.copyVaultFile", (params) => scopedFiles.copyVaultFile(params.sourceRelativePath, params.targetRelativePath));
     table.set("files.createBinaryVaultFile", (params) => scopedFiles.createBinaryVaultFile(params.relativePath, params.bytesBase64 ?? ""));
     table.set("files.createRawTextFile", (params) => scopedFiles.createRawTextFile(params.relativePath, params.content ?? ""));
     table.set("files.deleteFolder", (params) => scopedFiles.deleteFolder(params.relativePath, { recursive: Boolean(params.recursive) }));
     table.set("files.deleteVaultFile", (params) => scopedFiles.deleteVaultFile(params.relativePath, params.expectedRevision ?? null));
+    table.set("files.getVaultFileTags", (params) => scopedFiles.getVaultFileTags(params.relativePath));
+    table.set("files.listVaultFileTags", (params) =>
+        scopedFiles.listVaultFileTags(isPlainObject(params.filter) ? params.filter : {})
+    );
     table.set("files.moveFolder", (params) => scopedFiles.moveFolder(params.oldRelativePath, params.newRelativePath));
     table.set("files.moveVaultFile", (params) => scopedFiles.moveVaultFile(params.oldRelativePath, params.newRelativePath, params.expectedRevision ?? null));
     table.set("files.renameFolder", (params) => scopedFiles.renameFolder(params.oldRelativePath, params.newName));
+    table.set("files.setVaultFileTags", (params) =>
+        scopedFiles.setVaultFileTags(params.relativePath, Array.isArray(params.tags) ? params.tags : [])
+    );
 }
 
 function attachShellRpcMethods(

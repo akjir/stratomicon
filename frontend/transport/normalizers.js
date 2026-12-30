@@ -65,6 +65,7 @@ export {
     normalizeWindowState,
 } from "./norm_platform.js";
 export {
+    normalizeBatchUpdateVaultFileTagsResult,
     normalizeCopiedFolder,
     normalizeDeletedFolder,
     normalizeFileHandlerList,
@@ -77,6 +78,8 @@ export {
     normalizeVaultBinaryFile,
     normalizeVaultFileEntry,
     normalizeVaultFileList,
+    normalizeVaultFileTagDetail,
+    normalizeVaultFileTagsListing,
     normalizeVaultMutationResult,
     normalizeVaultRegistrySnapshot,
     normalizeVaultSnapshot,

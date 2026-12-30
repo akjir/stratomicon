@@ -9,6 +9,7 @@ mod api_contract_parity;
 mod concurrency_conflicts;
 mod history_transport;
 mod http_api;
+mod image_tags_transport;
 mod mcp_block_ops_and_change_groups;
 mod mcp_conformance_2026_07_28;
 mod mcp_efficiency_and_hardening;

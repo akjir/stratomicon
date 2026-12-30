@@ -12,7 +12,7 @@ use stratomicon_protocol::{
     DeleteBlockRequestDto, EntityFilterDto, ErrorEnvelopeDto, InsertBlockAfterRequestDto,
     LinkGraphRequestDto, ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto,
     RemoveEntityFieldRequestDto, RestoreDocumentVersionRequestDto, SetEntityFieldRequestDto,
-    UpdateBlockRequestDto, VaultFileFilterDto, VaultQueryDto,
+    UpdateBlockRequestDto, VaultFileFilterDto, VaultFileTagFilterDto, VaultQueryDto,
 };
 
 use crate::error::ServerError;
@@ -114,6 +114,26 @@ struct OpenVaultFileArguments {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RelativePathArguments {
     relative_path: String,
+}
+
+/// Arguments for `list_vault_file_tags`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ListVaultFileTagsArguments {
+    #[serde(default)]
+    folder_prefix: Option<String>,
+    #[serde(default)]
+    include_untagged: bool,
+    #[serde(default)]
+    tag_prefix: Option<String>,
+}
+
+/// Arguments for `set_vault_file_tags`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetVaultFileTagsArguments {
+    relative_path: String,
+    tags: Vec<String>,
 }
 
 /// Arguments for `rename_folder`.
@@ -327,6 +347,43 @@ pub(super) fn execute_get_file_preview(
         .core()
         .inspect_vault_file_preview(&parsed.relative_path)?;
     to_compact_json_value(preview)
+}
+
+/// Executes `get_vault_file_tags` (read-only hierarchical XMP image tags for one vault image).
+pub(super) fn execute_get_vault_file_tags(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: RelativePathArguments = decode_tool_arguments(arguments)?;
+    let detail = state.core().get_vault_file_tags(&parsed.relative_path)?;
+    to_compact_json_value(detail)
+}
+
+/// Executes `list_vault_file_tags` (read-only indexed vault image tags and rolled-up counts).
+pub(super) fn execute_list_vault_file_tags(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: ListVaultFileTagsArguments = decode_tool_arguments(arguments)?;
+    let filter = VaultFileTagFilterDto {
+        folder_prefix: parsed.folder_prefix,
+        include_untagged: parsed.include_untagged,
+        tag_prefix: parsed.tag_prefix,
+    };
+    let listing = state.core().list_vault_file_tags(&filter)?;
+    to_compact_json_value(listing)
+}
+
+/// Executes `set_vault_file_tags` (replaces hierarchical XMP tags on one vault image).
+pub(super) fn execute_set_vault_file_tags(
+    state: &ServerState,
+    arguments: JsonValue,
+) -> Result<JsonValue, ServerError> {
+    let parsed: SetVaultFileTagsArguments = decode_tool_arguments(arguments)?;
+    let detail = state
+        .core()
+        .set_vault_file_tags(&parsed.relative_path, &parsed.tags)?;
+    to_compact_json_value(detail)
 }
 
 /// Executes `get_history_snapshot`, omitting redundant `bytesBase64` when `isUtf8` is true.
