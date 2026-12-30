@@ -37,7 +37,8 @@ use super::os_linux::LinuxOsThumbnailBackend;
 use super::os_windows::WindowsOsThumbnailBackend;
 use super::types::{
     OsThumbnailOutcome, OsThumbnailRequest, PreparedThumbnailJob, ThumbnailArtifact,
-    ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailResolution,
+    ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailHeadMetadata,
+    ThumbnailHeadResolution, ThumbnailResolution,
 };
 
 /// Maximum leading bytes read from a source file to inspect natural image dimensions and animation (`64 KiB`).
@@ -139,6 +140,99 @@ impl ThumbnailRuntime {
         cache::clear_vault_cache(&self.cache_root(), vault_id, &self.cache_quota)
     }
 
+    /// Executes a prepared vault or system thumbnail `HEAD` probe completely off the
+    /// [`crate::CoreApi`] mutex, validating only the cached PNG's 33-byte header and 12-byte
+    /// `IEND` trailer on disk cache hits without allocating or reading full PNG bytes into RAM.
+    ///
+    /// On a cache miss, generates and caches the thumbnail so an immediate `GET` hits disk cache,
+    /// then projects the sanitized artifact into bodyless [`ThumbnailHeadMetadata`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on source-size violations, symlink/I/O failures, plugin WASM failure,
+    /// OS backend unavailability/failure/timeout, or invalid PNG output.
+    pub fn execute_head_job(
+        &self,
+        job: &PreparedThumbnailJob,
+    ) -> Result<ThumbnailHeadResolution, CoreError> {
+        let context = self.prepare_job_context(job)?;
+        if let Some(cached) = cache::read_cached_png_header(
+            &context.cache_root,
+            &job.domain,
+            job.bucket,
+            &context.cache_key,
+        ) {
+            return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
+                HeadMetadataBuildParams {
+                    animated: context.source_meta.animated,
+                    cache_hit: true,
+                    cache_key: context.cache_key,
+                    content_length: cached.byte_len,
+                    height: cached.height,
+                    provider_id: context.provider_tag,
+                    source_height: context.source_meta.height,
+                    source_width: context.source_meta.width,
+                    width: cached.width,
+                },
+            )));
+        }
+
+        match self.singleflight.enter(&context.cache_key)? {
+            SingleflightRole::Follower(slot) => match slot.wait_until_done() {
+                SingleflightOutcome::Unsupported {
+                    animated,
+                    mime_type,
+                } => Ok(ThumbnailHeadResolution::Unsupported {
+                    animated,
+                    mime_type,
+                }),
+                SingleflightOutcome::Cached | SingleflightOutcome::Failed => {
+                    if let Some(cached) = cache::read_cached_png_header(
+                        &context.cache_root,
+                        &job.domain,
+                        job.bucket,
+                        &context.cache_key,
+                    ) {
+                        return Ok(ThumbnailHeadResolution::Ready(build_head_metadata(
+                            HeadMetadataBuildParams {
+                                animated: context.source_meta.animated,
+                                cache_hit: true,
+                                cache_key: context.cache_key,
+                                content_length: cached.byte_len,
+                                height: cached.height,
+                                provider_id: context.provider_tag,
+                                source_height: context.source_meta.height,
+                                source_width: context.source_meta.width,
+                                width: cached.width,
+                            },
+                        )));
+                    }
+                    self.generate_and_cache(
+                        job,
+                        &context.source_meta,
+                        &context.os_backend,
+                        &context.cache_root,
+                        context.cache_key,
+                        &context.provider_tag,
+                    )
+                    .map(ThumbnailHeadResolution::from)
+                }
+            },
+            SingleflightRole::Leader(guard) => {
+                let result = self.generate_and_cache(
+                    job,
+                    &context.source_meta,
+                    &context.os_backend,
+                    &context.cache_root,
+                    context.cache_key,
+                    &context.provider_tag,
+                );
+                record_singleflight_outcome(&guard, &result);
+                result.map(ThumbnailHeadResolution::from)
+            }
+        }
+    }
+
     /// Executes a prepared vault or system thumbnail job completely off the [`crate::CoreApi`] mutex.
     ///
     /// Enforces source file size bounds, non-symlink verification, disk-cache hit fast path,
@@ -153,57 +247,30 @@ impl ThumbnailRuntime {
         &self,
         job: &PreparedThumbnailJob,
     ) -> Result<ThumbnailResolution, CoreError> {
-        let source_meta =
-            inspect_source_regular_file(&job.canonical_path, job.canonical_root.as_deref())?;
-        if source_meta.size_bytes > job.config.max_source_bytes {
-            return Err(CoreError::ThumbnailTooLarge {
-                length: usize::try_from(source_meta.size_bytes).unwrap_or(usize::MAX),
-                max_length: usize::try_from(job.config.max_source_bytes).unwrap_or(usize::MAX),
-            });
-        }
+        let context = self.prepare_job_context(job)?;
 
-        let os_backend = self.os_backend();
-        let (provider_tag, provider_version) = match &job.plugin_provider {
-            Some((resolved, _)) => (
-                format!("plugin:{}", resolved.plugin_id),
-                resolved
-                    .package_sha256
-                    .clone()
-                    .unwrap_or_else(|| resolved.version.clone()),
-            ),
-            None => (os_backend.backend_name().to_owned(), "1".to_owned()),
-        };
-
-        let cache_key = compute_thumbnail_cache_key(
-            &job.domain.key_tag(),
-            &job.canonical_target,
-            source_meta.size_bytes,
-            source_meta.mtime_ns,
-            &provider_tag,
-            &provider_version,
+        if let Some(cached) = cache::read_cached_png(
+            &context.cache_root,
+            &job.domain,
             job.bucket,
-        );
-        let cache_root = self.cache_root();
-
-        if let Some(cached) =
-            cache::read_cached_png(&cache_root, &job.domain, job.bucket, &cache_key)
-        {
+            &context.cache_key,
+        ) {
             return Ok(ThumbnailResolution::Ready(build_artifact(
                 ArtifactBuildParams {
-                    animated: source_meta.animated,
+                    animated: context.source_meta.animated,
                     bytes: cached.bytes,
                     cache_hit: true,
-                    cache_key,
+                    cache_key: context.cache_key,
                     height: cached.height,
-                    provider_id: provider_tag,
-                    source_height: source_meta.height,
-                    source_width: source_meta.width,
+                    provider_id: context.provider_tag,
+                    source_height: context.source_meta.height,
+                    source_width: context.source_meta.width,
                     width: cached.width,
                 },
             )));
         }
 
-        match self.singleflight.enter(&cache_key)? {
+        match self.singleflight.enter(&context.cache_key)? {
             SingleflightRole::Follower(slot) => match slot.wait_until_done() {
                 SingleflightOutcome::Unsupported {
                     animated,
@@ -213,59 +280,46 @@ impl ThumbnailRuntime {
                     mime_type,
                 }),
                 SingleflightOutcome::Cached | SingleflightOutcome::Failed => {
-                    if let Some(cached) =
-                        cache::read_cached_png(&cache_root, &job.domain, job.bucket, &cache_key)
-                    {
+                    if let Some(cached) = cache::read_cached_png(
+                        &context.cache_root,
+                        &job.domain,
+                        job.bucket,
+                        &context.cache_key,
+                    ) {
                         return Ok(ThumbnailResolution::Ready(build_artifact(
                             ArtifactBuildParams {
-                                animated: source_meta.animated,
+                                animated: context.source_meta.animated,
                                 bytes: cached.bytes,
                                 cache_hit: true,
-                                cache_key,
+                                cache_key: context.cache_key,
                                 height: cached.height,
-                                provider_id: provider_tag,
-                                source_height: source_meta.height,
-                                source_width: source_meta.width,
+                                provider_id: context.provider_tag,
+                                source_height: context.source_meta.height,
+                                source_width: context.source_meta.width,
                                 width: cached.width,
                             },
                         )));
                     }
                     self.generate_and_cache(
                         job,
-                        &source_meta,
-                        &os_backend,
-                        &cache_root,
-                        cache_key,
-                        &provider_tag,
+                        &context.source_meta,
+                        &context.os_backend,
+                        &context.cache_root,
+                        context.cache_key,
+                        &context.provider_tag,
                     )
                 }
             },
             SingleflightRole::Leader(guard) => {
                 let result = self.generate_and_cache(
                     job,
-                    &source_meta,
-                    &os_backend,
-                    &cache_root,
-                    cache_key,
-                    &provider_tag,
+                    &context.source_meta,
+                    &context.os_backend,
+                    &context.cache_root,
+                    context.cache_key,
+                    &context.provider_tag,
                 );
-                match &result {
-                    Ok(ThumbnailResolution::Ready(_)) => {
-                        guard.record_outcome(SingleflightOutcome::Cached);
-                    }
-                    Ok(ThumbnailResolution::Unsupported {
-                        animated,
-                        mime_type,
-                    }) => {
-                        guard.record_outcome(SingleflightOutcome::Unsupported {
-                            animated: *animated,
-                            mime_type: mime_type.clone(),
-                        });
-                    }
-                    Err(_) => {
-                        guard.record_outcome(SingleflightOutcome::Failed);
-                    }
-                }
+                record_singleflight_outcome(&guard, &result);
                 result
             }
         }
@@ -377,6 +431,49 @@ impl ThumbnailRuntime {
             },
         )))
     }
+
+    /// Inspects the source file, enforces size bounds, and computes the deterministic disk cache key.
+    fn prepare_job_context(
+        &self,
+        job: &PreparedThumbnailJob,
+    ) -> Result<PreparedJobExecutionContext, CoreError> {
+        let source_meta =
+            inspect_source_regular_file(&job.canonical_path, job.canonical_root.as_deref())?;
+        if source_meta.size_bytes > job.config.max_source_bytes {
+            return Err(CoreError::ThumbnailTooLarge {
+                length: usize::try_from(source_meta.size_bytes).unwrap_or(usize::MAX),
+                max_length: usize::try_from(job.config.max_source_bytes).unwrap_or(usize::MAX),
+            });
+        }
+        let os_backend = self.os_backend();
+        let (provider_tag, provider_version) = match &job.plugin_provider {
+            Some((resolved, _)) => (
+                format!("plugin:{}", resolved.plugin_id),
+                resolved
+                    .package_sha256
+                    .clone()
+                    .unwrap_or_else(|| resolved.version.clone()),
+            ),
+            None => (os_backend.backend_name().to_owned(), "1".to_owned()),
+        };
+        let cache_key = compute_thumbnail_cache_key(
+            &job.domain.key_tag(),
+            &job.canonical_target,
+            source_meta.size_bytes,
+            source_meta.mtime_ns,
+            &provider_tag,
+            &provider_version,
+            job.bucket,
+        );
+        let cache_root = self.cache_root();
+        Ok(PreparedJobExecutionContext {
+            cache_key,
+            cache_root,
+            os_backend,
+            provider_tag,
+            source_meta,
+        })
+    }
 }
 
 impl Default for ThumbnailRuntime {
@@ -396,6 +493,28 @@ struct ArtifactBuildParams {
     source_height: Option<u32>,
     source_width: Option<u32>,
     width: u32,
+}
+
+/// Parameters bundled to assemble a bodyless [`ThumbnailHeadMetadata`].
+struct HeadMetadataBuildParams {
+    animated: bool,
+    cache_hit: bool,
+    cache_key: String,
+    content_length: u64,
+    height: u32,
+    provider_id: String,
+    source_height: Option<u32>,
+    source_width: Option<u32>,
+    width: u32,
+}
+
+/// Verified source metadata, resolved provider tag, and cache coordinates shared by `GET` and `HEAD`.
+struct PreparedJobExecutionContext {
+    cache_key: String,
+    cache_root: PathBuf,
+    os_backend: Arc<dyn OsThumbnailBackend>,
+    provider_tag: String,
+    source_meta: SourceFileHeaderMeta,
 }
 
 /// Verified source file metadata and leading raster header inspection results.
@@ -424,6 +543,24 @@ fn build_artifact(params: ArtifactBuildParams) -> ThumbnailArtifact {
         bytes: params.bytes,
         cache_hit: params.cache_hit,
         cache_key: params.cache_key,
+        content_type: "image/png",
+        etag,
+        height: params.height,
+        provider_id: params.provider_id,
+        source_height: params.source_height,
+        source_width: params.source_width,
+        width: params.width,
+    }
+}
+
+/// Constructs bodyless [`ThumbnailHeadMetadata`] with a strong RFC 9110 `ETag`.
+fn build_head_metadata(params: HeadMetadataBuildParams) -> ThumbnailHeadMetadata {
+    let etag = format!("\"{}\"", params.cache_key);
+    ThumbnailHeadMetadata {
+        animated: params.animated,
+        cache_hit: params.cache_hit,
+        cache_key: params.cache_key,
+        content_length: params.content_length,
         content_type: "image/png",
         etag,
         height: params.height,
@@ -466,6 +603,30 @@ fn inspect_source_regular_file(
         size_bytes,
         width: header_info.map(|info| info.width),
     })
+}
+
+/// Records the leader's outcome onto its singleflight guard so waiting followers reuse cached results.
+fn record_singleflight_outcome(
+    guard: &cache::SingleflightLeaderGuard<'_>,
+    result: &Result<ThumbnailResolution, CoreError>,
+) {
+    match result {
+        Ok(ThumbnailResolution::Ready(_)) => {
+            guard.record_outcome(SingleflightOutcome::Cached);
+        }
+        Ok(ThumbnailResolution::Unsupported {
+            animated,
+            mime_type,
+        }) => {
+            guard.record_outcome(SingleflightOutcome::Unsupported {
+                animated: *animated,
+                mime_type: mime_type.clone(),
+            });
+        }
+        Err(_) => {
+            guard.record_outcome(SingleflightOutcome::Failed);
+        }
+    }
 }
 
 /// Runs the platform [`OsThumbnailBackend`] into a private staging file and reads bounded bytes.

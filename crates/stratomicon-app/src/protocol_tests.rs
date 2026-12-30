@@ -2453,3 +2453,151 @@ fn protocol_downgrades_javascript_mimes_on_untrusted_routes_while_preserving_plu
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn protocol_head_vault_thumbnail_serves_metadata_empty_body_and_304_parity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use stratomicon_core::{OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest};
+    use stratomicon_plugin::encode_rgba_to_png;
+
+    struct CountingTestBackend {
+        calls: AtomicUsize,
+        png: Vec<u8>,
+    }
+
+    impl OsThumbnailBackend for CountingTestBackend {
+        fn backend_name(&self) -> &'static str {
+            "os:test:protocol-head"
+        }
+
+        fn generate_thumbnail(
+            &self,
+            request: &OsThumbnailRequest,
+        ) -> Result<OsThumbnailOutcome, stratomicon_core::CoreError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(&request.output_path, &self.png)?;
+            Ok(OsThumbnailOutcome::Generated {
+                provider_id: "os:test:protocol-head".to_owned(),
+                source_height: Some(24),
+                source_width: Some(32),
+            })
+        }
+    }
+
+    let root = unique_temp_dir("vault-thumb-head-protocol");
+    let vault_dir = root.join("vault");
+    let cache_dir = root.join("thumb-cache");
+    std::fs::create_dir_all(vault_dir.join("assets")).expect("create assets");
+    let png_bytes = encode_rgba_to_png(2, 2, &[255_u8; 16]).expect("encode sample png");
+    std::fs::write(vault_dir.join("assets/photo.png"), &png_bytes).expect("write photo.png");
+
+    let backend = Arc::new(CountingTestBackend {
+        calls: AtomicUsize::new(0),
+        png: png_bytes,
+    });
+    let state = AppState::new(RuntimeMode::LocalVault);
+    {
+        let mut core = state.core().lock_core().expect("lock core");
+        core.set_thumbnail_cache_dir(cache_dir);
+        core.set_os_thumbnail_backend(backend.clone());
+        core.open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+            .expect("open vault");
+    }
+
+    // 1. Cold HEAD populates cache and returns metadata with empty body.
+    let cold_head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/thumb/vault/md/assets/photo.png",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(cold_head.status().as_u16(), 200);
+    assert_eq!(cold_head.body().as_slice(), b"");
+    let expected_len = cold_head
+        .headers()
+        .get("Content-Length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .expect("cold HEAD Content-Length");
+    assert!(expected_len > 0);
+    assert_eq!(
+        cold_head
+            .headers()
+            .get("X-Stratomicon-Thumbnail-Cache-Hit")
+            .and_then(|value| value.to_str().ok()),
+        Some("false")
+    );
+    let etag = cold_head
+        .headers()
+        .get("ETag")
+        .and_then(|value| value.to_str().ok())
+        .expect("cold HEAD ETag")
+        .to_owned();
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Warm HEAD uses header-only fast path with matching metadata and empty body.
+    let warm_head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/thumb/vault/md/assets/photo.png",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(warm_head.status().as_u16(), 200);
+    assert_eq!(warm_head.body().as_slice(), b"");
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("X-Stratomicon-Thumbnail-Cache-Hit")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(expected_len)
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("X-Stratomicon-Thumbnail-Width")
+            .and_then(|value| value.to_str().ok()),
+        Some("2")
+    );
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+    // 3. GET matches exact Content-Length and body byte length from cache.
+    let get_resp = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/thumb/vault/md/assets/photo.png",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(get_resp.status().as_u16(), 200);
+    assert_eq!(get_resp.body().len(), expected_len);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+
+    // 4. Conditional HEAD with matching If-None-Match returns 304 Not Modified.
+    let not_modified = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/thumb/vault/md/assets/photo.png",
+        Some("tauri://localhost"),
+        Some(&etag),
+        None,
+    );
+    assert_eq!(not_modified.status().as_u16(), 304);
+    assert_eq!(not_modified.body().as_slice(), b"");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

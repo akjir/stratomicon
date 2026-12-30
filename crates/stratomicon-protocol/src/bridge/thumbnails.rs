@@ -12,7 +12,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use stratomicon_core::{
     if_none_match_matches, CoreError, LogLevel, LogSubsystem, PreparedThumbnailJob, Revision,
-    ThumbnailResolution, ThumbnailRuntime, CONTENT_REVISION_PREFIX,
+    ThumbnailHeadResolution, ThumbnailResolution, ThumbnailRuntime, CONTENT_REVISION_PREFIX,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -85,6 +85,32 @@ impl CoreBridge {
     ) -> Result<ThumbnailResolutionDto, CoreBridgeError> {
         self.execute_vault_thumbnail_resolution(relative_path, bucket_name, None)
             .map(ThumbnailResolutionDto::from)
+    }
+
+    /// Resolves bodyless vault thumbnail `HEAD` metadata off-lock with conditional `If-None-Match`
+    /// (`304`) handling, validating only cached PNG header/trailer bytes on disk cache hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on invalid bucket, exclusion, missing file, stale vault epoch,
+    /// or strict thumbnail generation failure.
+    pub fn head_vault_thumbnail_conditional(
+        &self,
+        relative_path: &str,
+        bucket_name: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalThumbnailResponse, CoreBridgeError> {
+        let started = Instant::now();
+        let outcome = self.resolve_vault_thumbnail_conditional_inner(
+            relative_path,
+            bucket_name,
+            if_none_match,
+            true,
+        );
+        if let Err(ref error) = outcome {
+            self.log_vault_thumbnail_failure(bucket_name, None, error, started);
+        }
+        outcome
     }
 
     /// Builds a pure-data Tier B [`FilePreviewDto`] for a vault file, `.nom` entity, or vault folder.
@@ -179,6 +205,7 @@ impl CoreBridge {
             relative_path,
             bucket_name,
             if_none_match,
+            false,
         );
         if let Err(ref error) = outcome {
             self.log_vault_thumbnail_failure(bucket_name, None, error, started);
@@ -254,6 +281,7 @@ impl CoreBridge {
         relative_path: &str,
         bucket_name: &str,
         if_none_match: Option<&str>,
+        is_head: bool,
     ) -> Result<ConditionalThumbnailResponse, CoreBridgeError> {
         let bucket = parse_thumbnail_bucket(bucket_name)?;
         let (job, runtime) = self.read_core("prepare_vault_thumbnail", |core| {
@@ -263,6 +291,37 @@ impl CoreBridge {
         if let Some(etag) = try_match_conditional_thumbnail_etag(&job, &runtime, if_none_match) {
             self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
             return Ok(ConditionalThumbnailResponse::NotModified { etag });
+        }
+        if is_head {
+            let resolution = runtime.execute_head_job(&job)?;
+            self.verify_thumbnail_vault_epoch(job.vault_epoch)?;
+            return Ok(match resolution {
+                ThumbnailHeadResolution::Ready(meta) => {
+                    if if_none_match_matches(if_none_match, &meta.etag) {
+                        ConditionalThumbnailResponse::NotModified { etag: meta.etag }
+                    } else {
+                        ConditionalThumbnailResponse::Head {
+                            animated: meta.animated,
+                            cache_hit: meta.cache_hit,
+                            content_length: meta.content_length,
+                            content_type: meta.content_type,
+                            etag: meta.etag,
+                            height: meta.height,
+                            provider_id: meta.provider_id,
+                            source_height: meta.source_height,
+                            source_width: meta.source_width,
+                            width: meta.width,
+                        }
+                    }
+                }
+                ThumbnailHeadResolution::Unsupported {
+                    animated,
+                    mime_type,
+                } => ConditionalThumbnailResponse::Unsupported {
+                    animated,
+                    mime_type,
+                },
+            });
         }
         let resolution = runtime.execute_job(&job)?;
         self.verify_thumbnail_vault_epoch(job.vault_epoch)?;

@@ -618,3 +618,148 @@ async fn http_thumbnail_cors_preserves_error_code_and_all_thumbnail_expose_heade
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn http_head_vault_thumbnail_returns_exact_metadata_headers_empty_body_and_304(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_guard = TempDirGuard::create("head-vault")?;
+    let cache_guard = TempDirGuard::create("head-cache")?;
+    let vault_dir = vault_guard.path();
+    fs::create_dir_all(vault_dir.join("media"))?;
+    fs::write(vault_dir.join("media/anim.gif"), minimal_animated_gif())?;
+
+    let state = ServerState::new(RuntimeMode::LocalVault);
+    {
+        let mut core = state.core().lock_core()?;
+        core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
+        core.set_os_thumbnail_backend(Arc::new(FakeOsBackend {
+            behavior: FakeBackendBehavior::ValidPng(minimal_valid_png_1x1()),
+        }));
+        core.open_vault(&vault_dir.to_string_lossy(), false)?;
+    }
+
+    let router = build_router(state);
+
+    // 1. Cold HEAD generates and caches thumbnail, returning empty body and exact Content-Length.
+    let cold_head = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(cold_head.status(), StatusCode::OK);
+    let cold_length = cold_head
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or("missing Content-Length on cold HEAD")?;
+    assert!(cold_length > 0);
+    assert_eq!(
+        cold_head
+            .headers()
+            .get("x-stratomicon-thumbnail-cache-hit")
+            .and_then(|value| value.to_str().ok()),
+        Some("false")
+    );
+    let etag = cold_head
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing ETag on cold HEAD")?
+        .to_owned();
+    assert_eq!(
+        cold_head.into_body().collect().await?.to_bytes().as_ref(),
+        b""
+    );
+
+    // 2. Warm HEAD uses header-only cache hit with matching Content-Length and empty body.
+    let warm_head = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(warm_head.status(), StatusCode::OK);
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("x-stratomicon-thumbnail-cache-hit")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(cold_length)
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("x-stratomicon-thumbnail-animated")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("x-stratomicon-thumbnail-width")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        warm_head
+            .headers()
+            .get("x-stratomicon-thumbnail-height")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        warm_head.into_body().collect().await?.to_bytes().as_ref(),
+        b""
+    );
+
+    // 3. GET matches exact Content-Length and body byte length.
+    let full_get = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(full_get.status(), StatusCode::OK);
+    let body_bytes = full_get.into_body().collect().await?.to_bytes();
+    assert_eq!(body_bytes.len(), cold_length);
+
+    // 4. Conditional HEAD with matching If-None-Match returns 304 Not Modified.
+    let head_304 = router
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/thumbnails/vault/md/media/anim.gif")
+                .header(header::HOST, "127.0.0.1:3847")
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(head_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        head_304.into_body().collect().await?.to_bytes().as_ref(),
+        b""
+    );
+    Ok(())
+}

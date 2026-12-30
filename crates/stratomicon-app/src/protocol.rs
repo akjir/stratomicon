@@ -412,14 +412,20 @@ pub(crate) fn build_plugin_protocol_http_response_from_headers(
             bucket,
             relative_path,
         } => {
-            let thumb_result = state
-                .core()
-                .resolve_vault_thumbnail_conditional(
+            let thumb_result = if is_head {
+                state.core().head_vault_thumbnail_conditional(
                     &relative_path,
                     &bucket,
                     if_none_match.as_deref(),
                 )
-                .map_err(IpcError::from);
+            } else {
+                state.core().resolve_vault_thumbnail_conditional(
+                    &relative_path,
+                    &bucket,
+                    if_none_match.as_deref(),
+                )
+            }
+            .map_err(IpcError::from);
             return build_thumbnail_protocol_response(
                 thumb_result,
                 allowed_origin,
@@ -1003,6 +1009,34 @@ fn build_thumbnail_protocol_response(
     is_head: bool,
 ) -> HttpResponse<Vec<u8>> {
     match result {
+        Ok(ConditionalThumbnailResponse::Head {
+            animated,
+            cache_hit,
+            content_length,
+            content_type,
+            etag,
+            height,
+            provider_id,
+            source_height,
+            source_width,
+            width,
+        }) => build_thumbnail_ok_http_response(
+            &ThumbnailResponseHeaders {
+                animated,
+                cache_control,
+                cache_hit,
+                content_length,
+                content_type,
+                etag: &etag,
+                height,
+                provider_id: &provider_id,
+                source_height,
+                source_width,
+                width,
+            },
+            allowed_origin,
+            Vec::new(),
+        ),
         Ok(ConditionalThumbnailResponse::NotModified { etag }) => {
             build_thumbnail_not_modified_http_response(&etag, allowed_origin, cache_control)
         }

@@ -81,6 +81,20 @@ struct PluginVaultThumbnailBody {
     size: String,
 }
 
+/// Header metadata shared between bodyless `HEAD` and full `GET` thumbnail HTTP responses.
+struct ThumbnailHttpHeaders<'a> {
+    animated: bool,
+    cache_hit: bool,
+    content_length: u64,
+    content_type: &'static str,
+    etag: &'a str,
+    height: u32,
+    provider_id: &'a str,
+    source_height: Option<u32>,
+    source_width: Option<u32>,
+    width: u32,
+}
+
 /// Request wrapper for `POST /api/thumbnails/vault`.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,11 +231,19 @@ async fn handle_raw_vault_thumbnail(
     let is_head = method == Method::HEAD;
 
     let outcome = match run_blocking(move || {
-        Ok(state.core().resolve_vault_thumbnail_conditional(
-            &relative_path,
-            &bucket_name,
-            if_none_match.as_deref(),
-        )?)
+        if is_head {
+            Ok(state.core().head_vault_thumbnail_conditional(
+                &relative_path,
+                &bucket_name,
+                if_none_match.as_deref(),
+            )?)
+        } else {
+            Ok(state.core().resolve_vault_thumbnail_conditional(
+                &relative_path,
+                &bucket_name,
+                if_none_match.as_deref(),
+            )?)
+        }
     })
     .await
     {
@@ -231,6 +253,32 @@ async fn handle_raw_vault_thumbnail(
     middleware::log_debug("transport", "Handled GET /api/thumbnails/vault.");
 
     match outcome {
+        ConditionalThumbnailResponse::Head {
+            animated,
+            cache_hit,
+            content_length,
+            content_type,
+            etag,
+            height,
+            provider_id,
+            source_height,
+            source_width,
+            width,
+        } => Ok(build_thumbnail_metadata_response(
+            &ThumbnailHttpHeaders {
+                animated,
+                cache_hit,
+                content_length,
+                content_type,
+                etag: &etag,
+                height,
+                provider_id: &provider_id,
+                source_height,
+                source_width,
+                width,
+            },
+            None,
+        )),
         ConditionalThumbnailResponse::NotModified { etag } => {
             let mut not_modified = StatusCode::NOT_MODIFIED.into_response();
             let response_headers = not_modified.headers_mut();
@@ -281,11 +329,32 @@ fn build_thumbnail_error_response(error: ServerError, animated: Option<bool>) ->
 
 /// Builds a `200 OK` sanitized PNG thumbnail response carrying structured thumbnail metadata headers.
 fn build_thumbnail_png_response(artifact: ThumbnailArtifact, is_head: bool) -> Response {
-    let body_length = artifact.bytes.len().to_string();
-    let mut response = if is_head {
-        StatusCode::OK.into_response()
-    } else {
-        (StatusCode::OK, Body::from(artifact.bytes)).into_response()
+    let content_length = u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX);
+    let headers = ThumbnailHttpHeaders {
+        animated: artifact.animated,
+        cache_hit: artifact.cache_hit,
+        content_length,
+        content_type: artifact.content_type,
+        etag: &artifact.etag,
+        height: artifact.height,
+        provider_id: &artifact.provider_id,
+        source_height: artifact.source_height,
+        source_width: artifact.source_width,
+        width: artifact.width,
+    };
+    let body = if is_head { None } else { Some(artifact.bytes) };
+    build_thumbnail_metadata_response(&headers, body)
+}
+
+/// Projects validated thumbnail metadata and an optional PNG body into an `axum` `200 OK` response.
+fn build_thumbnail_metadata_response(
+    metadata: &ThumbnailHttpHeaders<'_>,
+    body: Option<Vec<u8>>,
+) -> Response {
+    let body_length = metadata.content_length.to_string();
+    let mut response = match body {
+        Some(bytes) => (StatusCode::OK, Body::from(bytes)).into_response(),
+        None => StatusCode::OK.into_response(),
     };
     let headers = response.headers_mut();
     headers.insert(
@@ -294,41 +363,41 @@ fn build_thumbnail_png_response(artifact: ThumbnailArtifact, is_head: bool) -> R
     );
     headers.insert(
         CONTENT_TYPE,
-        HeaderValue::from_static(artifact.content_type),
+        HeaderValue::from_static(metadata.content_type),
     );
     headers.insert(NOSNIFF_HEADER, HeaderValue::from_static("nosniff"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if let Ok(length_value) = HeaderValue::from_str(&body_length) {
         headers.insert(CONTENT_LENGTH, length_value);
     }
-    if let Ok(etag_value) = HeaderValue::from_str(&artifact.etag) {
+    if let Ok(etag_value) = HeaderValue::from_str(metadata.etag) {
         headers.insert(ETAG, etag_value);
     }
     headers.insert(
         THUMB_ANIMATED_HEADER,
-        HeaderValue::from_static(if artifact.animated { "true" } else { "false" }),
+        HeaderValue::from_static(if metadata.animated { "true" } else { "false" }),
     );
     headers.insert(
         THUMB_CACHE_HIT_HEADER,
-        HeaderValue::from_static(if artifact.cache_hit { "true" } else { "false" }),
+        HeaderValue::from_static(if metadata.cache_hit { "true" } else { "false" }),
     );
-    if let Ok(width_value) = HeaderValue::from_str(&artifact.width.to_string()) {
+    if let Ok(width_value) = HeaderValue::from_str(&metadata.width.to_string()) {
         headers.insert(THUMB_WIDTH_HEADER, width_value);
     }
-    if let Ok(height_value) = HeaderValue::from_str(&artifact.height.to_string()) {
+    if let Ok(height_value) = HeaderValue::from_str(&metadata.height.to_string()) {
         headers.insert(THUMB_HEIGHT_HEADER, height_value);
     }
-    if let Some(source_width) = artifact.source_width {
+    if let Some(source_width) = metadata.source_width {
         if let Ok(value) = HeaderValue::from_str(&source_width.to_string()) {
             headers.insert(THUMB_SOURCE_WIDTH_HEADER, value);
         }
     }
-    if let Some(source_height) = artifact.source_height {
+    if let Some(source_height) = metadata.source_height {
         if let Ok(value) = HeaderValue::from_str(&source_height.to_string()) {
             headers.insert(THUMB_SOURCE_HEIGHT_HEADER, value);
         }
     }
-    if let Ok(provider_value) = HeaderValue::from_str(&artifact.provider_id) {
+    if let Ok(provider_value) = HeaderValue::from_str(metadata.provider_id) {
         headers.insert(THUMB_PROVIDER_HEADER, provider_value);
     }
     response

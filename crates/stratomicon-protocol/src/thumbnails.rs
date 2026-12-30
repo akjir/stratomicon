@@ -26,9 +26,33 @@ pub struct SystemThumbnailContext {
 }
 
 /// Outcome of an off-lock conditional vault thumbnail read supporting `304 Not Modified`,
-/// `200 OK` sanitized PNG delivery, and clean `Unsupported` status without silent fallback.
+/// bodyless `200 OK` `HEAD` metadata, `200 OK` sanitized PNG delivery, and clean `Unsupported`
+/// status without silent fallback.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConditionalThumbnailResponse {
+    /// Bodyless `200 OK` metadata response for `HEAD` probes without buffering cached PNG bytes.
+    Head {
+        /// True when the underlying source raster container is animated (`GIF`/`APNG`/`WebP`).
+        animated: bool,
+        /// True when satisfied directly from the disposable disk cache.
+        cache_hit: bool,
+        /// Exact byte length of the cached or generated PNG body for `Content-Length`.
+        content_length: u64,
+        /// Static HTTP content type (`"image/png"`).
+        content_type: &'static str,
+        /// Strong quoted RFC 9110 `ETag` validator.
+        etag: String,
+        /// Verified thumbnail height in pixels.
+        height: u32,
+        /// Winning provider identifier (`plugin:<id>` or `os:<platform>:<name>`).
+        provider_id: String,
+        /// Optional natural source image height in pixels.
+        source_height: Option<u32>,
+        /// Optional natural source image width in pixels.
+        source_width: Option<u32>,
+        /// Verified thumbnail width in pixels.
+        width: u32,
+    },
     /// Client `If-None-Match` validator matched the cached or generated strong `ETag` (`304`).
     NotModified {
         /// Matching strong quoted RFC 9110 `ETag`.

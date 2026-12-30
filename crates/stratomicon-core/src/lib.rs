@@ -249,11 +249,12 @@ pub use crate::thumbnails::{
     default_os_thumbnail_backend, FilePreview, LinuxOsThumbnailBackend, OsThumbnailBackend,
     OsThumbnailOutcome, OsThumbnailRequest, PreparedThumbnailJob, PreviewKind, PreviewMetadataItem,
     ThumbnailArtifact, ThumbnailCacheStats, ThumbnailClearReport, ThumbnailConfig, ThumbnailDomain,
-    ThumbnailResolution, ThumbnailRuntime, DEFAULT_THUMBNAIL_CACHE_MAX_MB,
-    DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_PREVIEW_EXCERPT_LINES, MAX_PREVIEW_FOLDER_SCAN_ENTRIES,
-    MAX_PREVIEW_METADATA_ITEMS, MAX_PREVIEW_SAMPLE_ITEMS, MAX_PREVIEW_TEXT_BYTES,
-    MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB, MIN_THUMBNAIL_CACHE_MAX_MB,
-    MIN_THUMBNAIL_MAX_SOURCE_MB, THUMBNAIL_JOB_TIMEOUT_SECS, THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
+    ThumbnailHeadMetadata, ThumbnailHeadResolution, ThumbnailResolution, ThumbnailRuntime,
+    DEFAULT_THUMBNAIL_CACHE_MAX_MB, DEFAULT_THUMBNAIL_MAX_SOURCE_MB, MAX_PREVIEW_EXCERPT_LINES,
+    MAX_PREVIEW_FOLDER_SCAN_ENTRIES, MAX_PREVIEW_METADATA_ITEMS, MAX_PREVIEW_SAMPLE_ITEMS,
+    MAX_PREVIEW_TEXT_BYTES, MAX_THUMBNAIL_CACHE_MAX_MB, MAX_THUMBNAIL_MAX_SOURCE_MB,
+    MIN_THUMBNAIL_CACHE_MAX_MB, MIN_THUMBNAIL_MAX_SOURCE_MB, THUMBNAIL_JOB_TIMEOUT_SECS,
+    THUMBNAIL_WINDOWS_COLD_TIMEOUT_SECS,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdate, WorkspaceStateEntry, WorkspaceStatePayload, WorkspaceStateSnapshot,

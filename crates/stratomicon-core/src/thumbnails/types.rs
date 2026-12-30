@@ -266,6 +266,82 @@ impl ThumbnailDomain {
     }
 }
 
+/// Validated PNG thumbnail metadata returned for bodyless `HEAD` probes without buffering body bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ThumbnailHeadMetadata {
+    /// True when the original source file is a multi-frame animated raster image (`GIF`/`APNG`/`WebP`).
+    pub animated: bool,
+    /// True when satisfied directly from the disposable disk cache without invoking a provider.
+    pub cache_hit: bool,
+    /// 64-character lowercase SHA-256 disk cache key.
+    pub cache_key: String,
+    /// Exact byte length of the cached or generated PNG body for `Content-Length`.
+    pub content_length: u64,
+    /// Static HTTP content type (`"image/png"`).
+    pub content_type: &'static str,
+    /// Strong quoted RFC 9110 `ETag` validator derived from `cache_key`.
+    pub etag: String,
+    /// Verified thumbnail height in pixels.
+    pub height: u32,
+    /// Identifier of the winning provider (`plugin:<id>` or `os:<platform>:<name>`).
+    pub provider_id: String,
+    /// Optional natural source image height in pixels (when known from header or provider).
+    pub source_height: Option<u32>,
+    /// Optional natural source image width in pixels (when known from header or provider).
+    pub source_width: Option<u32>,
+    /// Verified thumbnail width in pixels.
+    pub width: u32,
+}
+
+impl From<ThumbnailArtifact> for ThumbnailHeadMetadata {
+    fn from(artifact: ThumbnailArtifact) -> Self {
+        Self {
+            animated: artifact.animated,
+            cache_hit: artifact.cache_hit,
+            cache_key: artifact.cache_key,
+            content_length: u64::try_from(artifact.bytes.len()).unwrap_or(u64::MAX),
+            content_type: artifact.content_type,
+            etag: artifact.etag,
+            height: artifact.height,
+            provider_id: artifact.provider_id,
+            source_height: artifact.source_height,
+            source_width: artifact.source_width,
+            width: artifact.width,
+        }
+    }
+}
+
+/// Non-error outcome returned when resolving bodyless `HEAD` thumbnail metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ThumbnailHeadResolution {
+    /// Validated PNG thumbnail metadata ready for a bodyless `200 OK` response.
+    Ready(ThumbnailHeadMetadata),
+    /// No plugin or OS thumbnail provider claims this file type (expected for non-visual files).
+    Unsupported {
+        /// True when the source file was identified as animated despite having no thumbnailer.
+        animated: bool,
+        /// Bare lowercase MIME essence of the target file.
+        mime_type: String,
+    },
+}
+
+impl From<ThumbnailResolution> for ThumbnailHeadResolution {
+    fn from(resolution: ThumbnailResolution) -> Self {
+        match resolution {
+            ThumbnailResolution::Ready(artifact) => {
+                Self::Ready(ThumbnailHeadMetadata::from(artifact))
+            }
+            ThumbnailResolution::Unsupported {
+                animated,
+                mime_type,
+            } => Self::Unsupported {
+                animated,
+                mime_type,
+            },
+        }
+    }
+}
+
 /// Non-error outcome returned when resolving a thumbnail for one target file and bucket.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ThumbnailResolution {

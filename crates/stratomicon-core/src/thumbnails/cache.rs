@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -21,7 +21,8 @@ use stratomicon_library::{
 use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
-    read_regular_file_bounded_bytes, strip_path_prefix_with_case, write_bytes_atomically,
+    open_regular_file_nofollow, read_regular_file_bounded_bytes, strip_path_prefix_with_case,
+    write_bytes_atomically,
 };
 
 use super::types::{ThumbnailCacheStats, ThumbnailClearReport, ThumbnailDomain};
@@ -39,6 +40,9 @@ const MAX_CONCURRENT_THUMBNAIL_JOBS: usize = 4;
 
 /// Minimum byte length of a valid PNG containing signature, 13-byte `IHDR`, and 0-byte `IEND`.
 const MIN_CACHED_PNG_BYTES: usize = 8 + 25 + 12;
+
+/// Leading bytes spanning the 8-byte PNG signature and complete 25-byte `IHDR` chunk.
+const PNG_HEADER_LEAD_BYTES: usize = 33;
 
 /// Canonical 12-byte terminating PNG `IEND` chunk (length `0`, type `IEND`, IEEE CRC32).
 const PNG_IEND_CHUNK: [u8; 12] = [
@@ -176,6 +180,14 @@ impl CacheQuotaTracker {
     fn eviction_walk_count(&self) -> u64 {
         self.eviction_walks.load(Ordering::Relaxed)
     }
+}
+
+/// Validated metadata extracted from a cached PNG thumbnail without reading its full pixel body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CachedPngHeader {
+    pub(crate) byte_len: u64,
+    pub(crate) height: u32,
+    pub(crate) width: u32,
 }
 
 /// RAII staging file path under `<cache_root>/.tmp/` that deletes itself on drop.
@@ -510,6 +522,73 @@ pub(crate) fn read_cached_png(
     }
 }
 
+/// Validates a cached PNG thumbnail's file size, leading 33-byte signature/`IHDR`, and trailing
+/// 12-byte `IEND` chunk without reading or allocating the full PNG body into RAM.
+#[must_use]
+pub(crate) fn read_cached_png_header(
+    cache_root: &Path,
+    domain: &ThumbnailDomain,
+    bucket: ThumbnailBucket,
+    cache_key: &str,
+) -> Option<CachedPngHeader> {
+    let path = resolve_cache_file_path(cache_root, domain, bucket, cache_key)?;
+    if !verify_safe_cache_ancestors(cache_root, &path) {
+        return None;
+    }
+    let (mut file, metadata) = open_regular_file_nofollow(&path).ok()?;
+    let effective_limit =
+        u64::try_from(bucket.max_output_bytes().min(MAX_THUMBNAIL_BYTES)).unwrap_or(u64::MAX);
+    let min_bytes = u64::try_from(MIN_CACHED_PNG_BYTES).unwrap_or(45);
+    let byte_len = metadata.len();
+    if byte_len < min_bytes || byte_len > effective_limit {
+        if verify_safe_cache_ancestors(cache_root, &path) {
+            remove_regular_cache_file(&path);
+        }
+        return None;
+    }
+    let mut header = [0_u8; PNG_HEADER_LEAD_BYTES];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            if verify_safe_cache_ancestors(cache_root, &path) {
+                remove_regular_cache_file(&path);
+            }
+            return None;
+        }
+        Err(_) => return None,
+    }
+    let iend_len = u64::try_from(PNG_IEND_CHUNK.len()).ok()?;
+    let rewind_bytes = i64::try_from(PNG_IEND_CHUNK.len()).ok()?;
+    let tail_offset = file.seek(SeekFrom::End(-rewind_bytes)).ok()?;
+    let final_len = tail_offset.checked_add(iend_len)?;
+    if final_len != byte_len || final_len < min_bytes || final_len > effective_limit {
+        return None;
+    }
+    let mut tail = [0_u8; PNG_IEND_CHUNK.len()];
+    match file.read_exact(&mut tail) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {
+            if verify_safe_cache_ancestors(cache_root, &path) {
+                remove_regular_cache_file(&path);
+            }
+            return None;
+        }
+        Err(_) => return None,
+    }
+    if let Some((width, height)) = validate_png_header_and_tail(&header, &tail) {
+        Some(CachedPngHeader {
+            byte_len: final_len,
+            height,
+            width,
+        })
+    } else {
+        if verify_safe_cache_ancestors(cache_root, &path) {
+            remove_regular_cache_file(&path);
+        }
+        None
+    }
+}
+
 /// Atomically writes validated PNG bytes into the segregated disk cache and triggers bounded LRU
 /// eviction via `quota_tracker` only when crossing `max_cache_bytes` or reconcile cadence.
 ///
@@ -739,24 +818,30 @@ fn validate_cached_png_header(bytes: &[u8], max_bytes: usize) -> Option<(u32, u3
     if bytes.len() < MIN_CACHED_PNG_BYTES || bytes.len() > effective_limit {
         return None;
     }
-    if bytes.get(..8)? != PNG_SIGNATURE {
+    let header: &[u8; PNG_HEADER_LEAD_BYTES] =
+        bytes.get(..PNG_HEADER_LEAD_BYTES)?.try_into().ok()?;
+    let tail_start = bytes.len().checked_sub(PNG_IEND_CHUNK.len())?;
+    let tail: &[u8; PNG_IEND_CHUNK.len()] = bytes.get(tail_start..)?.try_into().ok()?;
+    validate_png_header_and_tail(header, tail)
+}
+
+/// Validates the leading 33-byte PNG signature/`IHDR` header and trailing 12-byte `IEND` chunk.
+fn validate_png_header_and_tail(
+    header: &[u8; PNG_HEADER_LEAD_BYTES],
+    tail: &[u8; PNG_IEND_CHUNK.len()],
+) -> Option<(u32, u32)> {
+    if header.get(..8)? != PNG_SIGNATURE {
         return None;
     }
-    if bytes.get(8..16)? != PNG_IHDR_PREFIX {
+    if header.get(8..16)? != PNG_IHDR_PREFIX {
         return None;
     }
-    let ihdr_crc_slice = bytes.get(29..33)?;
-    let expected_crc = u32::from_be_bytes([
-        ihdr_crc_slice[0],
-        ihdr_crc_slice[1],
-        ihdr_crc_slice[2],
-        ihdr_crc_slice[3],
-    ]);
-    if crc32_ieee(bytes.get(12..29)?) != expected_crc {
+    let expected_crc = u32::from_be_bytes([header[29], header[30], header[31], header[32]]);
+    if crc32_ieee(header.get(12..29)?) != expected_crc {
         return None;
     }
-    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let width = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let height = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
     if width == 0
         || height == 0
         || width > MAX_THUMBNAIL_OUTPUT_EDGE_PX
@@ -764,11 +849,11 @@ fn validate_cached_png_header(bytes: &[u8], max_bytes: usize) -> Option<(u32, u3
     {
         return None;
     }
-    let bit_depth = bytes[24];
-    let color_type = bytes[25];
-    let compression = bytes[26];
-    let filter = bytes[27];
-    let interlace = bytes[28];
+    let bit_depth = header[24];
+    let color_type = header[25];
+    let compression = header[26];
+    let filter = header[27];
+    let interlace = header[28];
     if compression != 0 || filter != 0 || !matches!(interlace, 0 | 1) {
         return None;
     }
@@ -778,11 +863,7 @@ fn validate_cached_png_header(bytes: &[u8], max_bytes: usize) -> Option<(u32, u3
         3 => matches!(bit_depth, 1 | 2 | 4 | 8),
         _ => false,
     };
-    if !valid_depth {
-        return None;
-    }
-    let tail_start = bytes.len().checked_sub(PNG_IEND_CHUNK.len())?;
-    if bytes.get(tail_start..)? != PNG_IEND_CHUNK {
+    if !valid_depth || tail != &PNG_IEND_CHUNK {
         return None;
     }
     Some((width, height))
@@ -1156,5 +1237,96 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(cache_root.as_path());
+    }
+
+    #[test]
+    fn read_cached_png_header_reads_exact_length_and_dimensions_and_prunes_corrupt_entries() {
+        let cache_root = unique_cache_dir("head-fastpath");
+        let tracker = CacheQuotaTracker::new();
+        let png = valid_png_bytes();
+        let domain = ThumbnailDomain::Vault {
+            vault_id: "head-vault".to_owned(),
+        };
+        let valid_key = "1".repeat(64);
+        write_cached_png(
+            &cache_root,
+            &domain,
+            ThumbnailBucket::Md,
+            &valid_key,
+            &png,
+            10_000,
+            &tracker,
+        )
+        .expect("write cached png");
+
+        let header = read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &valid_key)
+            .expect("header fast-path must match valid cached png");
+        assert_eq!(header.byte_len, u64::try_from(png.len()).unwrap_or(0));
+        assert_eq!((header.width, header.height), (2, 2));
+
+        // Corrupt trailing IEND chunk must fail validation and delete the corrupt regular file.
+        let bad_tail_key = "2".repeat(64);
+        let mut bad_tail_png = png.clone();
+        if let Some(last) = bad_tail_png.last_mut() {
+            *last ^= 0xFF;
+        }
+        let bad_tail_path =
+            resolve_cache_file_path(&cache_root, &domain, ThumbnailBucket::Md, &bad_tail_key)
+                .expect("resolve bad tail path");
+        fs::write(&bad_tail_path, &bad_tail_png).expect("write bad tail png");
+        assert!(
+            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &bad_tail_key)
+                .is_none(),
+            "corrupt IEND trailer must be rejected by header fast path"
+        );
+        assert!(
+            !bad_tail_path.exists(),
+            "corrupt regular cache entry must be purged on header miss"
+        );
+
+        // Truncated file below MIN_CACHED_PNG_BYTES must fail validation and be removed.
+        let short_key = "3".repeat(64);
+        let short_path =
+            resolve_cache_file_path(&cache_root, &domain, ThumbnailBucket::Md, &short_key)
+                .expect("resolve short path");
+        fs::write(&short_path, b"\x89PNG\r\n\x1a\nshort").expect("write short file");
+        assert!(
+            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Md, &short_key).is_none()
+        );
+        assert!(!short_path.exists());
+
+        let _ = fs::remove_dir_all(cache_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_cached_png_header_rejects_symlinks_without_unlinking_external_files() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_cache_dir("head-symlink");
+        let cache_root = base.join("cache");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        let outside_file = outside.join("external.png");
+        fs::write(&outside_file, b"not-a-png").expect("write outside file");
+
+        let domain = ThumbnailDomain::Vault {
+            vault_id: "sym-vault".to_owned(),
+        };
+        let key = "4".repeat(64);
+        let linked = resolve_cache_file_path(&cache_root, &domain, ThumbnailBucket::Sm, &key)
+            .expect("resolve linked path");
+        fs::create_dir_all(linked.parent().expect("parent")).expect("create bucket dir");
+        symlink(&outside_file, &linked).expect("create symlink");
+
+        assert!(
+            read_cached_png_header(&cache_root, &domain, ThumbnailBucket::Sm, &key).is_none(),
+            "symlinked cache entry must be rejected by read_cached_png_header"
+        );
+        assert!(
+            outside_file.exists(),
+            "external symlink target must never be unlinked"
+        );
+        let _ = fs::remove_dir_all(base);
     }
 }

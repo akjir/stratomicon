@@ -14,7 +14,8 @@ use std::time::Duration;
 use stratomicon_core::{
     CoreApi, CoreError, LinuxOsThumbnailBackend, OsThumbnailBackend, OsThumbnailOutcome,
     OsThumbnailRequest, PreviewKind, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue,
-    SettingsWriteOptions, ThumbnailBucket, ThumbnailResolution, LOCAL_SETTINGS_FILE_NAME,
+    SettingsWriteOptions, ThumbnailBucket, ThumbnailHeadResolution, ThumbnailResolution,
+    LOCAL_SETTINGS_FILE_NAME,
 };
 use stratomicon_library::{encode_base64, sha256_bytes};
 use stratomicon_plugin::{
@@ -716,5 +717,81 @@ fn prepared_vault_thumbnail_rejects_ancestor_swapped_to_external_symlink_before_
         0,
         "OS thumbnail backend must never be invoked when ancestor containment fails"
     );
+    Ok(())
+}
+
+#[test]
+fn execute_head_job_serves_metadata_on_cache_miss_hit_and_unsupported(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let vault_guard = TempDirGuard::create("thumb-head-vault")?;
+    let vault_dir = vault_guard.path();
+    let cache_guard = TempDirGuard::create("thumb-head-cache")?;
+    let cache_dir = cache_guard.path();
+    let assets_dir = vault_dir.join("assets");
+    fs::create_dir_all(&assets_dir)?;
+    fs::write(assets_dir.join("anim.gif"), sample_animated_gif())?;
+    fs::write(assets_dir.join("notes.txt"), b"plain text")?;
+
+    let expected_png = sample_valid_png_2x2()?;
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    core.set_thumbnail_cache_dir(cache_dir.join("thumbs"));
+    let fake_backend = Arc::new(FakeOsThumbnailBackend::new(
+        FakeBackendMode::ValidPngWithMetadata(expected_png.clone()),
+    ));
+    core.set_os_thumbnail_backend(fake_backend.clone());
+    core.open_vault(&vault_dir.to_string_lossy(), false)?;
+
+    let job = core.prepare_vault_thumbnail("assets/anim.gif", ThumbnailBucket::Md, None)?;
+    let runtime = core.thumbnail_runtime();
+
+    // First HEAD populates disk cache and projects exact metadata.
+    let first = runtime.execute_head_job(&job)?;
+    let ThumbnailHeadResolution::Ready(first_meta) = first else {
+        return Err("expected Ready HEAD metadata on cold cache".into());
+    };
+    assert!(!first_meta.cache_hit);
+    assert!(first_meta.animated);
+    assert_eq!((first_meta.width, first_meta.height), (2, 2));
+    assert!(first_meta.content_length > 0);
+    assert_eq!(fake_backend.call_count(), 1);
+
+    // Second HEAD hits header-only disk cache fast path without invoking OS backend.
+    let second = runtime.execute_head_job(&job)?;
+    let ThumbnailHeadResolution::Ready(second_meta) = second else {
+        return Err("expected Ready HEAD metadata on warm cache".into());
+    };
+    assert!(second_meta.cache_hit);
+    assert_eq!(second_meta.etag, first_meta.etag);
+    assert_eq!(second_meta.content_length, first_meta.content_length);
+    assert_eq!((second_meta.width, second_meta.height), (2, 2));
+    assert_eq!(fake_backend.call_count(), 1);
+
+    // Full GET returns identical byte length and ETag from the same cache entry.
+    let full = runtime.execute_job(&job)?;
+    let ThumbnailResolution::Ready(artifact) = full else {
+        return Err("expected Ready artifact after HEAD cache warm".into());
+    };
+    assert!(artifact.cache_hit);
+    assert_eq!(
+        u64::try_from(artifact.bytes.len()).unwrap_or(0),
+        second_meta.content_length
+    );
+    assert_eq!(artifact.etag, second_meta.etag);
+    assert_eq!(fake_backend.call_count(), 1);
+
+    // Unsupported type returns ThumbnailHeadResolution::Unsupported cleanly.
+    core.set_os_thumbnail_backend(Arc::new(FakeOsThumbnailBackend::new(
+        FakeBackendMode::Unsupported,
+    )));
+    let unsupported_job =
+        core.prepare_vault_thumbnail("assets/notes.txt", ThumbnailBucket::Md, None)?;
+    let unsupported = runtime.execute_head_job(&unsupported_job)?;
+    assert!(matches!(
+        unsupported,
+        ThumbnailHeadResolution::Unsupported {
+            animated: false,
+            ..
+        }
+    ));
     Ok(())
 }
