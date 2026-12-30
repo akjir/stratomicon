@@ -60,10 +60,10 @@ sequenceDiagram
    - Declare `window_mode multi` (default) when users benefit from opening multiple independent side-by-side instances (editors, boards, browsers, inspectors).
    - Declare `window_mode single` when the plugin represents one global singleton tool (diagnostic log stream, media controller, global monitor). The Shell enforces at most 1 live instance across workspaces `1..9`.
 2. **Use Per-Window Drawers Instead of Global Sidebars:** Register side or bottom panels dynamically on each window instance with `windowContext.windowShell.registerDrawerView("left" | "right" | "bottom", spec)`. The Shell automatically renders toggle buttons only for sides you use and switches between inline docked panes (`>= 520px`) and window-scoped slide-over overlays (`< 520px`).
-3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui` (all 7 safe-DOM namespaces in both Core and External iframes), `context.transport`, `context.config`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval; `cancelJob` enabled for any `system_fs:*`), `context.thumbnails` (central OS-docked + WASM `thumbnail_provider` visual thumbnails with animated raster support and strict error propagation), `context.previews` (pure-data Tier B file/folder metadata previews), and `context.signal`. Interactive host actions (`notify`, `openEntity`, `openVaultFile`, `openSettings`, `showConfirm`, `showPrompt`, `copyText`, non-Core `focusWindow`/`spawnWindow`) require active focus without modal occlusion, and external `openFileExternally` requires declared+approved `os:launch` plus user activation.
+3. **Zero Direct I/O & Strict Capability Proxies:** Never call `fetch()`, `EventSource`, or `window.__TAURI__`. Use the frozen injected namespaces: `context.shell`, `windowContext.windowShell`, `context.ui` (all 7 safe-DOM namespaces in both Core and External iframes), `context.transport`, `context.settings`, `context.files`, `context.state`, `context.log` (rate-limited at `128/s`, stamped `PLUGIN:<id>`), `context.systemFs` (desktop Tauri IPC only, hash-pinned user approval; `cancelJob` enabled for any `system_fs:*`), `context.thumbnails` (central OS-docked + WASM `thumbnail_provider` visual thumbnails with animated raster support and strict error propagation), `context.previews` (pure-data Tier B file/folder metadata previews), and `context.signal`. Interactive host actions (`notify`, `openEntity`, `openVaultFile`, `openSettings`, `showConfirm`, `showPrompt`, `copyText`, non-Core `focusWindow`/`spawnWindow`) require active focus without modal occlusion, and external `openFileExternally` requires declared+approved `os:launch` plus user activation.
 4. **Safe DOM & Tier 2 Design Tokens Only:** Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or `new Function`. Build UI with `context.ui` or `createElement`/`textContent`/`replaceChildren`, style strictly with `STRAT-UI` Tier 2 CSS custom properties (no hardcoded UI colors), prefix plugin selectors with `<plugin_id>-*`, and request icons via `shell.createIcon(name, extraClass)` or `context.ui.dom.createSvgIcon`.
 5. **Entity-Blind Collaboration & Authoritative File/Link Routing:** To open a `.nom` document, vault file, or external link from any plugin or declarative view, call `shell.openEntity(entityId, blockId)`, `await shell.openVaultFile(relativePath, { newWindow?, siblings? })`, or `await shell.openExternalLink(kind, target, options?)`. Never assume `"app-docs"` or hardcode another plugin's ID; `openVaultFile` follows `CoreApi::open_vault_file` (`Settings -> File handling`, `file_handler.window_slot`, `external_open`, and `vault_file_host` fallback), and `openExternalLink` honors `link-handling` overrides and `link_handler.window_slot` targets.
-6. **Deterministic Per-Window & Plugin Teardown:** Use `context.ui.dom.createDisposableScope(signal)` (with `scope.add`, `scope.on`, `scope.timeout`, `scope.debounce`, `scope.guardAsync`) and `context.ui.dom.observeTileVisibility(container, { trimDelayMs, onTrim, onRestore, signal })` for hidden-tile memory trimming; use `context.shell.watchVault(...)` and `context.config.watch(...)` for coalesced reactive updates; and return cleanup disposers from both `mount()` and `activate()`. For zero-code plugin settings, declare `auto_form true` on `config_section` in `plugin.nom` to render a native schema-driven `createConfigForm` section inside Host Settings without loading plugin JS or spawning an iframe.
+6. **Deterministic Per-Window & Plugin Teardown:** Use `context.ui.dom.createDisposableScope(signal)` (with `scope.add`, `scope.on`, `scope.timeout`, `scope.debounce`, `scope.guardAsync`) and `context.ui.dom.observeTileVisibility(container, { trimDelayMs, onTrim, onRestore, signal })` for hidden-tile memory trimming; use `context.shell.watchVault(...)` and `context.settings.watch(...)` for coalesced reactive updates; and return cleanup disposers from both `mount()` and `activate()`. For zero-code plugin settings, declare `auto_form true` and `storage_bucket device | vault_local | vault_shared` on `config_section` in `plugin.nom` to render a native schema-driven `createConfigForm` section inside Host Settings without loading plugin JS or spawning an iframe.
 
 ## 3. Authoring Workflow with `strat-plugin` CLI
 
@@ -91,7 +91,7 @@ strat-plugin pack ./board-view --out ./dist/board-view-0.1.0.nomp
 
 ### Live Development Mode, State-Preserving Hot-Reload, and Bridge Inspector
 
-- **In-memory `DEV` mode (`devMode` / `devTrustActive`):** Unpacked external development plugins loaded in dev mode display a **`DEV`** badge in **Settings -> Plugins** along with a notice explaining that dev session trust is held in memory only and survives live code edits without writing to `config.nom`.
+- **In-memory `DEV` mode (`devMode` / `devTrustActive`):** Unpacked external development plugins loaded in dev mode display a **`DEV`** badge in **Settings -> Plugins** along with a notice explaining that dev session trust is held in memory only and survives live code edits without writing to `settings.json`.
 - **State-preserving live hot-reload (`Reload plugins`):** Clicking **Reload plugins** invokes `reloadExternalPlugins()` (`reload_external_plugins` IPC / `POST /api/plugins/reload`) to re-scan external plugins and recompute `packageSha256`. When an already-active external plugin changes its `packageSha256`, the Tile App Shell flushes live `windowShell.registerStateProvider` / `context.state` values, snapshots open tiled window geometry (`windowId`, BSP split ratios, workspace assignment, and drawer state), swaps the sandboxed iframe cleanly, and restores every open window and its saved state in place. Disabling a plugin (`active === false`) still closes and unregisters its windows completely.
 - **Debugging live RPCs and denials in `app-log`:** Enable diagnostic logging and open the **Diagnostic logs** window, then switch the central toolbar toggle from **Logs** to **Bridge inspector** (or open the Right **Diagnostics** drawer's **Plugin bridge** card) to inspect active sandbox iframe counts, live `req/s` vs `120/s` limits, `context.state` byte usage vs `64 KiB` quota, open `blob:` object URL handles, registered commands/clipboard/drop targets, and every RPC error or silent capability denial (`permission_denied`, `not_interactive`, `missing_user_activation`, `rate_limit_exceeded`).
 
@@ -117,7 +117,7 @@ plugin 9bRdVw3kLm 2026-12-24T00:00:00Z {
     version 0.1.0
     description "Displays vault tasks as tiled multi-window boards with per-window filter and inspector drawers."
     origin external
-    permissions config:read config:write file:read
+    permissions settings:read settings:write file:read
 
     ui ui-main 2026-12-24T00:00:00Z {
         entry "ui/board-view.js"
@@ -155,7 +155,7 @@ plugin 9bRdVw3kLm 2026-12-24T00:00:00Z {
 
     config_section cfg-ui 2026-12-24T00:00:00Z {
         section ui
-        tier_policy device_only
+        storage_bucket device
         description "Device-local board view drawer defaults."
     }
 }
@@ -172,7 +172,7 @@ Notice that the exact same code works both for verified Core plugins and for san
 const WINDOW_TYPE_ID = "board-view:board-main";
 
 export async function activate(context) {
-    const { config, documentObject, log, shell, signal, ui } = context;
+    const { documentObject, log, settings, shell, signal, ui } = context;
     if (signal?.aborted) {
         return { dispose() {} };
     }
@@ -268,7 +268,8 @@ export async function activate(context) {
             mount(container) {
                 const info = documentObject.createElement("p");
                 info.className = "muted-note";
-                info.textContent = "Options persist in board-view::config inside config.nom.";
+                info.textContent =
+                    "Options persist in this plugin's isolated settings space (local settings.json or synced .stratomicon/config.nom).";
                 container.replaceChildren(info);
                 return () => container.replaceChildren();
             },
@@ -280,7 +281,7 @@ export async function activate(context) {
         })
     );
 
-    const savedOption = await config.get({ kind: "plugin", name: context.plugin.id }, "showBadges");
+    const savedOption = await settings.get("showBadges");
     if (!signal?.aborted) {
         void log.info("board.activated", { showBadges: String(Boolean(savedOption)) });
     }
@@ -348,27 +349,27 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 
 ### Mandatory Core Multi-Window Documents Workspace: `app-docs` (`plugins/core/app-docs/`)
 
-- **100% pure plugin:** Declares `version 0.11.0`, `required true`, `region window` (`id documents`, `window_mode multi`, `capabilities nom_entity_host vault_file_host`, `default true`), `config_modules editor history`, and `region settings` (`editor`). Zero hardcoded references in `frontend/`.
-- **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, and `SaveQueue` once per activation. Each tiled `app-docs` window hosts one active document or vault file view with Back/Forward history (no internal document tabs), Left drawers (`Files` with full `PluginFilesApi` CRUD, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`, `History` with diff/source preview and OCC restore). Editing uses granular block/field patching and Core ChangeGroups for multi-action Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and opening the same `.nom` file in two tiled `app-docs` windows stays synchronized live through `DocumentStore.retain(windowId)`.
+- **100% pure plugin:** Declares `required true`, `permissions clipboard:read clipboard:write file:read file:write settings:read settings:write`, `global_read_domains core editor global history`, `global_write_domains editor history`, `region window` (`id documents`, `window_mode multi`, `capabilities nom_entity_host vault_file_host`, `default true`), and `region settings` (`editor`), storing `Record` bookmarks in `vault_shared` alongside synced `editor.*` and `vault_local` `history.*`. Zero hardcoded references in `frontend/`.
+- **Shared vault services + independent window instances:** Maintains shared `CatalogStore`, `DocumentStore`, and `SaveQueue` once per activation. Each tiled `app-docs` window hosts one active document or vault file view with Back/Forward history (no internal document tabs), Left drawers (`Files` with full `PluginFilesApi` CRUD, `Bookmarks`, `Tags`, `Search`), and Right drawers (`Backlinks`, `Outgoing links`, `Outline`, `History` with diff/source preview and OCC restore). Editing uses granular block/field patching and Core ChangeGroups for multi-action Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`), and opening the same `.nom` file in two tiled `app-docs` windows stays synchronized live through `DocumentStore.retain(windowId)`.
 
 ### Optional Core Multi-Window Image Viewer & `.nom` Block: `app-images` (`plugins/core/app-images/`)
 
-- Declares `version 0.11.0`, `required false`, read-only `permissions config:read config:write file:read`, zero WASM, `region window` (`id viewer`, `window_mode multi`, `placement none`, no Ribbon icon), `region settings` (`id images-settings`, title `"Images"`), `file_handler fh-images` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg` with `window_slot viewer`), `ruleset_file` (`rulesets/image.nom` under `namespace app-images`), `block_handler bh-image` (directive `app-images::image`, `applies_to *`), `config_section` (`config`, `device_only`), and `sync` (`binary_atomic`).
+- Declares `required false`, `permissions clipboard:read clipboard:write file:read settings:read settings:write`, zero WASM, `region window` (`id viewer`, `window_mode multi`, `placement none`, no Ribbon icon), `region settings` (`id images-settings`, title `"Images"`), `file_handler fh-images` (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.avif`, `.ico`, `.svg` with `window_slot viewer`), `ruleset_file` (`rulesets/image.nom` under `namespace app-images`), `block_handler bh-image` (directive `app-images::image`, `applies_to *`), `config_section` (`config`, `storage_bucket device`), and `sync` (`binary_atomic`).
 - Provides the multi-window **Image viewer** Tile Window opened automatically by Shell file routing (zoom `10%..1600%`, fit/width/100%, cursor wheel zoom, drag pan, rotate, flip, reset, 4 backdrops, pixelated toggle, metadata info bar, Prev/Next sibling navigation, external open, keyboard shortcuts, `trimPluginMemory`), the embedded `<stratomicon-image-viewer>` fallback with `"Open in window"`, viewer-only `Settings -> Images`, and the `.nom` `<stratomicon-image-block>` Framed Block Card handler (existing vault image picker only; resting `Open` invokes `shell.openVaultFile`; disabling `app-images` turns existing `app-images::image` blocks read-only in Display mode).
 
 ### Optional Core Single-Window Vault Image Gallery & Import: `app-gallery` (`plugins/core/app-gallery/`)
 
-- Declares `version 0.1.0`, `required false`, `requires app-images`, `permissions config:read config:write file:read file:write`, zero WASM, `region window` (`id gallery`, `window_mode single`, `placement top`, `icon gallery`), `region settings` (`id gallery-settings`, title `"Gallery"`), and `config_section` (`config`, `device_only`).
+- Declares `required false`, `requires app-images`, `permissions clipboard:read clipboard:write file:read file:write settings:read settings:write`, zero WASM, `region window` (`id gallery`, `window_mode single`, `placement top`, `icon gallery`), `region settings` (`id gallery-settings`, title `"Gallery"`), and `config_section` (`config`, `storage_bucket device`, persisting `gallery_grid_size` in `device` and `import_folder` in `vault_shared`).
 - Provides the single-window **Gallery** vault image overview (lazy thumbnail grid, Left `Folders & filters` drawer, Right `Details` drawer with metadata, `Copy .nom block` emitting `app-images::image`, and file CRUD) and owns all vault image imports (file picker, HTML5 drag-and-drop, clipboard paste, and Tauri OS external drops). Opening any image routes through `shell.openVaultFile(relativePath, { newWindow, siblings })`. Disabling `app-images` automatically transitions `app-gallery` to `DisabledByDependency`.
 
 ### Mandatory Core Sync & Conflict Center: `app-sync` (`plugins/core/app-sync/`)
 
-- Declares `version 0.1.0`, `required true`, `permissions config:read config:write sync:manage`, `config_modules sync`, `region top_bar` (`id sync-status`), and `region settings` (`id sync`).
-- Owns WebDAV connection configuration and probing (`Settings -> Sync`), the Top Bar live sync/conflict status pill, and the multi-device Conflict Center (inspecting block diffs and resolving conflicts).
+- Declares `required true`, `permissions settings:read settings:write sync:manage`, `global_read_domains global sync`, `global_write_domains sync`, `region top_bar` (`id sync-status`), and `region settings` (`id sync`).
+- Owns WebDAV connection configuration and probing (`Settings -> Sync`, storing `tombstone_retention_days` in `vault_shared` and `webdav_*` in `vault_local`), the Top Bar live sync/conflict status pill, and the multi-device Conflict Center (inspecting block diffs and resolving conflicts).
 
 ### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
 
-- Declares `version 0.10.0`, `required true`, `config_modules logging`, `config_section cfg-config` (`tier_policy device_only`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
+- Declares `required true`, `permissions clipboard:write log:manage log:read settings:read settings:write`, `global_read_domains global logging`, `global_write_domains logging`, `config_section cfg-config` (`storage_bucket device`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
 - Mounts a central segmented view switcher (**Logs** | **Bridge inspector**) pairing the virtualized diagnostic console (incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export) with the live **Plugin bridge** inspector (per-plugin `DEV` badges, iframe counts, `req/s`, `context.state` quotas, open `blob:` handles, registrations, and a filterable RPC/denial event stream), plus a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, compact **Plugin bridge** summary metrics, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
 
 ### Optional Core Multi-Window PDF Viewer + WASM Toolkit: `app-pdf` (`plugins/core/app-pdf/`)
@@ -386,7 +387,7 @@ rustup target add wasm32-unknown-unknown
 ### Reference External Sandboxed Tile Window Plugin: `mock-external` (`plugins/examples/mock-external/`)
 
 - Pure vanilla JS external plugin (`plugin_spec 0.5.0`, `origin external`, `rulesets/config.nom`) declaring a `window_mode multi` Tile Window (`mock-panel`) mounted via `shell.mountWindowSlot` with an opt-in Left drawer (`Sandbox info`), `windowShell.setTitle`, `context.ui` components, and a `settings` section (`mock-external-settings`).
-- Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `config.nom` persistence, and `PLUGIN:mock-external` logging.
+- Install into `<vault>/.stratomicon/plugins/` (unpacked or via `./scripts/pack-plugin.sh plugins/examples/mock-external`) and enable **Allow external plugins** in Settings to test sandboxed `<iframe sandbox="allow-scripts">` execution, zero-reparent tiling across splits and workspaces, `vault_shared` settings persistence (`.stratomicon/config.nom`), and `PLUGIN:mock-external` logging.
 
 ### Reference Zero-Code Declarative Views: `task-tracker` (`plugins/examples/task-tracker/`)
 

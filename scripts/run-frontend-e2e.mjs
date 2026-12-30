@@ -557,7 +557,7 @@ async function main() {
     try {
         tempRoot = mkdtempSync(path.join(os.tmpdir(), "stratomicon-e2e-"));
         const vaultDir = path.join(tempRoot, "vault");
-        const configPath = path.join(tempRoot, "config.nom");
+        const settingsPath = path.join(tempRoot, "settings.json");
         const chromeUserData = path.join(tempRoot, "chrome-profile");
         const externalPluginsDir = path.join(vaultDir, ".stratomicon", "plugins");
         mkdirSync(externalPluginsDir, { recursive: true });
@@ -595,7 +595,7 @@ async function main() {
                 "--vault",
                 vaultDir,
                 "--config",
-                configPath,
+                settingsPath,
                 "--frontend-dir",
                 path.join(REPO_ROOT, "frontend"),
             ],
@@ -982,11 +982,18 @@ async function main() {
             const backClosedPalette = window.__stratomiconHandleBack?.() === true;
             const paletteClosedAfterBack = Boolean(document.querySelector(".tile-fast-switcher-backdrop")?.hidden);
 
-            // Open Settings, verify removed density select is absent, switch motion to reduce.
+            // Open Settings, verify removed density select is absent, check scope badges, switch motion to reduce.
             document.getElementById("ribbon-settings-button")?.click();
             const settingsOpen = !document.getElementById("settings-modal").hidden;
             const inertWhileSettingsOpen = document.getElementById("app-shell").inert === true;
             const densitySelectPresent = document.getElementById("settings-ui-density-select") !== null;
+            const appearancePane = document.getElementById("settings-pane-appearance");
+            const deviceBadgeEn =
+                appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
+                null;
+            const vaultLocalBadgeEn =
+                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                null;
             const motionSelect = document.getElementById("settings-reduced-motion-select");
             motionSelect.value = "reduce";
             motionSelect.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1003,8 +1010,21 @@ async function main() {
             langSelect.dispatchEvent(new Event("change", { bubbles: true }));
             const langAfterDe = document.documentElement.lang;
             const settingsNavDe = document.getElementById("settings-tab-appearance")?.textContent?.trim();
+            const deviceBadgeDe =
+                appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
+                null;
+            const vaultLocalBadgeDe =
+                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                null;
             langSelect.value = "en";
             langSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            const langAfterEn = document.documentElement.lang;
+            const deviceBadgeRestoredEn =
+                appearancePane?.querySelector('[data-settings-scope-badge="device"]')?.textContent?.trim() ??
+                null;
+            const vaultLocalBadgeRestoredEn =
+                appearancePane?.querySelector('[data-settings-scope-badge="vault_local"]')?.textContent?.trim() ??
+                null;
             const backClosedVault = window.__stratomiconHandleBack?.() === true;
 
             return {
@@ -1014,13 +1034,20 @@ async function main() {
                 commandRows,
                 densityAttr,
                 densitySelectPresent,
+                deviceBadgeDe,
+                deviceBadgeEn,
+                deviceBadgeRestoredEn,
                 inertWhileSettingsOpen,
                 langAfterDe,
+                langAfterEn,
                 motionAttr,
                 paletteClosedAfterBack,
                 settingsNavDe,
                 settingsOpen,
                 switcherOpen,
+                vaultLocalBadgeDe,
+                vaultLocalBadgeEn,
+                vaultLocalBadgeRestoredEn,
             };
         })()`);
         assert.equal(uiFlowCheck.switcherOpen, true, "Alt+Shift+P must open Command Palette");
@@ -1030,13 +1057,144 @@ async function main() {
         assert.equal(uiFlowCheck.settingsOpen, true);
         assert.equal(uiFlowCheck.inertWhileSettingsOpen, true, "app-shell must be inert behind Settings");
         assert.equal(uiFlowCheck.densitySelectPresent, false, "Settings must omit removed Interface density select");
+        assert.equal(
+            uiFlowCheck.deviceBadgeEn,
+            "This device",
+            "Appearance pane must render English device scope badge"
+        );
+        assert.equal(
+            uiFlowCheck.vaultLocalBadgeEn,
+            "This vault (local)",
+            "Appearance pane must render English vault_local scope badge"
+        );
         assert.equal(uiFlowCheck.densityAttr, null, "documentElement must not set data-density");
         assert.equal(uiFlowCheck.motionAttr, "reduce", "Reduced motion must apply data-motion=reduce");
         assert.equal(uiFlowCheck.backClosedSettings, true, "Android Back must dismiss Settings");
         assert.equal(uiFlowCheck.langAfterDe, "de", "Language selector must switch document lang to de");
         assert.equal(uiFlowCheck.settingsNavDe, "Erscheinungsbild", "German i18n must translate shell UI live");
+        assert.equal(
+            uiFlowCheck.deviceBadgeDe,
+            "Dieses Gerät",
+            "German i18n must translate device scope badge live"
+        );
+        assert.equal(
+            uiFlowCheck.vaultLocalBadgeDe,
+            "Dieser Vault (lokal)",
+            "German i18n must translate vault_local scope badge live"
+        );
+        assert.equal(uiFlowCheck.langAfterEn, "en", "Language selector must switch document lang back to en");
+        assert.equal(
+            uiFlowCheck.deviceBadgeRestoredEn,
+            "This device",
+            "Switching back to English must restore device scope badge"
+        );
+        assert.equal(
+            uiFlowCheck.vaultLocalBadgeRestoredEn,
+            "This vault (local)",
+            "Switching back to English must restore vault_local scope badge"
+        );
         assert.equal(uiFlowCheck.backClosedVault, true, "Android Back must dismiss Vault Manager");
-        logLine("[e2e] 5. Command Palette, motion, live i18n (de), inert modals, and Android Back verified.");
+
+        // Verify unified Settings Store persistence on disk across vault_shared and device buckets.
+        const editorSettingsChange = await cdp.evaluate(`(() => {
+            document.getElementById("ribbon-settings-button")?.click();
+            const editorTab = document.getElementById("settings-tab-editor");
+            editorTab?.click();
+            const tabWidthSelect = document.getElementById("settings-editor-tab-width");
+            const hasEditorTab = Boolean(editorTab);
+            const hasTabWidthSelect = Boolean(tabWidthSelect);
+            if (tabWidthSelect) {
+                tabWidthSelect.value = "2";
+                tabWidthSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            document.getElementById("settings-tab-appearance")?.click();
+            const closedAfterEditor = window.__stratomiconHandleBack?.() === true;
+            return { closedAfterEditor, hasEditorTab, hasTabWidthSelect };
+        })()`);
+        assert.equal(editorSettingsChange.hasEditorTab, true, "Settings modal must expose Core Editor tab");
+        assert.equal(
+            editorSettingsChange.hasTabWidthSelect,
+            true,
+            "Editor tab must render #settings-editor-tab-width"
+        );
+        assert.equal(
+            editorSettingsChange.closedAfterEditor,
+            true,
+            "Android Back must dismiss Settings after editing Editor options"
+        );
+
+        const sharedConfigPath = path.join(vaultDir, ".stratomicon", "config.nom");
+        let sharedConfigContent = "";
+        const sharedConfigDeadline = Date.now() + DEFAULT_COMMAND_TIMEOUT_MS;
+        while (Date.now() < sharedConfigDeadline) {
+            if (existsSync(sharedConfigPath)) {
+                try {
+                    const candidate = readFileSync(sharedConfigPath, "utf8");
+                    if (candidate.includes("tab_width 2")) {
+                        sharedConfigContent = candidate;
+                        break;
+                    }
+                } catch {
+                    // Retry if atomic rename is momentarily in progress.
+                }
+            }
+            await delayMs(50, runAbortController.signal);
+        }
+        assert.equal(
+            existsSync(sharedConfigPath),
+            true,
+            `vault_shared config.nom must exist on disk at ${sharedConfigPath}`
+        );
+        assert.equal(
+            sharedConfigContent.includes("VaultCfg01"),
+            true,
+            "vault_shared config.nom must contain deterministic root entity ID VaultCfg01"
+        );
+        assert.equal(
+            sharedConfigContent.includes("config_spec 1.0.0"),
+            true,
+            "vault_shared config.nom must declare config_spec 1.0.0"
+        );
+        assert.equal(
+            sharedConfigContent.includes("tier vault_shared"),
+            true,
+            "vault_shared config.nom must declare tier vault_shared"
+        );
+        assert.equal(
+            sharedConfigContent.includes("tab_width 2"),
+            true,
+            "vault_shared config.nom must persist edited tab_width 2"
+        );
+
+        let deviceSettingsRaw = "";
+        const deviceSettingsDeadline = Date.now() + DEFAULT_COMMAND_TIMEOUT_MS;
+        while (Date.now() < deviceSettingsDeadline) {
+            if (existsSync(settingsPath)) {
+                try {
+                    deviceSettingsRaw = readFileSync(settingsPath, "utf8");
+                    if (deviceSettingsRaw.trim().length > 0) {
+                        break;
+                    }
+                } catch {
+                    // Retry if atomic rename is momentarily in progress.
+                }
+            }
+            await delayMs(50, runAbortController.signal);
+        }
+        assert.equal(
+            existsSync(settingsPath),
+            true,
+            `device settings.json must exist on disk at ${settingsPath}`
+        );
+        const parsedDeviceSettings = JSON.parse(deviceSettingsRaw);
+        assert.equal(
+            typeof parsedDeviceSettings === "object" &&
+                parsedDeviceSettings !== null &&
+                !Array.isArray(parsedDeviceSettings),
+            true,
+            "device settings.json must parse as a valid JSON object"
+        );
+        logLine("[e2e] 5. Command Palette, motion, scope badges, live i18n (de), unified settings persistence, inert modals, and Android Back verified.");
 
         // 6. Real 360x800 mobile viewport verification (zero horizontal overflow on Shell + ribbon controls + Settings + Vault).
         await cdp.send("Emulation.setDeviceMetricsOverride", {

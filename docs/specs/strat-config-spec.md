@@ -1,64 +1,58 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.16.0
-**Status:** Active (Layer 2 Entity Specification on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
+**Version:** 0.17.0
+**Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
-**Entity Directive:** `config`
+**Entity Directive:** `config` (`vault_shared` synced tier, `config_spec 1.0.0`)
 
-This specification defines the **Stratomicon Configuration (`STRAT-CONFIG`)** Layer 2 entity format, three-tier storage and precedence model (`device`, `vault_shared`, `vault_local`), Core module sections (including `global.theme` values `dark`, `light`, and `system`; per-vault `core.excluded_paths` vault exclusion rules; per-vault `local_only` `app.restore_workspace_state` and `app.vault_watch_enabled`; `device_only` `app.context_menu_mode`, `app.radial_marking_mode`, `app.radial_menu_trigger`, `app.reduced_motion`, `app.ribbon_order`, `app.window_frame`, `app.window_header_mode`, `app.window_hover_focus`, `link-handling`, and `thumbnails`), plugin configuration ownership (including optional explicit `vault_local` plugin config tier targeting subject to manifest `tier_policy`) and `STRAT-RULESET` schema integration, manifest-declared Core module writers (`config_modules`), least-privilege capability-gated plugin access control, resource bounds and anti-DoS quotas, secret hygiene, atomic sparse persistence, and a deterministic `NOM Sync 1.0.0` block-internal merge extension. This revision is purely additive over `STRAT-CONFIG 0.9.0`: on-disk files remain backward-compatible with `config_spec 0.8.0` and default omitted `core.excluded_paths` to empty, `editor.word_wrap` to `false`, `global.theme` to `dark`, `app.context_menu_mode` to `classic`, `app.radial_marking_mode` to `true`, `app.radial_menu_trigger` to `"ctrl+right-click"`, `app.reduced_motion` to `system`, `app.restore_workspace_state` to `true`, `app.ribbon_order` to empty, `app.vault_watch_enabled` to `true`, `app.window_header_mode` to `pinned`, and `app.window_hover_focus` to `false`.
+This specification defines **Stratomicon Configuration (`STRAT-CONFIG`)**, Stratomicon's unified, domain-scoped Key-Value Settings Store (`SettingsStore` / `SettingsService` / `context.settings`). It establishes the strict 2x2 Ownership by Synchronization model (isolated `plugin:<id>` spaces vs ACL-governed `global:<domain>` domains), the three physical storage buckets (`device` JSON, `vault_shared` synced `NOM Base 1.0.0`, `vault_local` JSON) and effective precedence cascade, the lossless bijective `SettingsValue` model (`Bool`, `Int`, `FiniteFloat`, `String`, `StringList`, recursive `Record`, plus local-only JSON `Array`), deterministic singleton synced identity (`VaultCfg01`, `g-<domain>`, `p-<plugin_id>`), all 14 Global Store domains and bucket policies, zero-cross-plugin access control across Core and External plugins, resource bounds and secret hygiene, `expected_vault_epoch` freshness guards, corrupt-file handling split, and Phase 0 `NOM Sync 1.0.0` key-wise reconciliation (`SettingsBlockMerger`).
 
-Base lexical syntax, four-level structural framing, identifier generation, canonical addressing, base bounds, and canonical byte serialization are defined in [NOM Base 1.0.0](nom-base-spec.md). Synchronization revision rules and six-step reconciliation are defined in [NOM Sync 1.0.0](nom-sync-spec.md). Declarative schema compilation and read-only validation are defined in [STRAT-RULESET](strat-ruleset-spec.md). Plugin packaging, manifest delivery, OS keychain credential storage, WebDAV transport engine options beyond `NOM Sync` tombstone retention, and UI widget layouts are outside this specification and belong to companion specifications.
+Base lexical syntax, structural framing, Base62 identifiers, canonical addressing, base bounds, and canonical byte serialization are defined in [NOM Base 1.0.0](nom-base-spec.md). Synchronization revision rules and six-step reconciliation are defined in [NOM Sync 1.0.0](nom-sync-spec.md). Declarative schema compilation and validation are defined in [STRAT-RULESET](strat-ruleset-spec.md). Plugin packaging, manifest delivery, OS keychain credential storage, and UI widget layouts belong to companion specifications.
 
 ## Table of Contents
 
-- [1. Scope, Conformance, and Tiered Configuration Model](#1-scope-conformance-and-tiered-configuration-model)
+- [1. Scope, Conformance, 2x2 Ownership Model, and Storage Buckets](#1-scope-conformance-2x2-ownership-model-and-storage-buckets)
   - [1.1 Design Principles](#11-design-principles)
   - [1.2 Normative Conventions, Dependencies, and Rule Identifiers (`STRAT-CONFIG-001`)](#12-normative-conventions-dependencies-and-rule-identifiers-strat-config-001)
   - [1.3 Conformance Roles (`STRAT-CONFIG-002`)](#13-conformance-roles-strat-config-002)
-  - [1.4 Three-Tier Configuration Model, Locations, and Precedence (`STRAT-CONFIG-003`)](#14-three-tier-configuration-model-locations-and-precedence-strat-config-003)
-- [2. `config` Entity Format (`NOM Base 1.0.0`)](#2-config-entity-format-nom-base-100)
-  - [2.1 Entity Framing and Direct Header Fields (`STRAT-CONFIG-004`)](#21-entity-framing-and-direct-header-fields-strat-config-004)
-  - [2.2 Top-Level Scope Blocks: Core Modules and Plugin Sections (`STRAT-CONFIG-005`)](#22-top-level-scope-blocks-core-modules-and-plugin-sections-strat-config-005)
-  - [2.3 Fields, Typed Lists, Nested Sub-Blocks, and Empty-Omission Rules (`STRAT-CONFIG-006`)](#23-fields-typed-lists-nested-sub-blocks-and-empty-omission-rules-strat-config-006)
-- [3. Built-In Core Module Sections](#3-built-in-core-module-sections)
-  - [3.1 Core Tier Policy Matrix and Platform Scope (`STRAT-CONFIG-007`)](#31-core-tier-policy-matrix-and-platform-scope-strat-config-007)
-  - [3.2 Built-In Core Section Contracts (`STRAT-CONFIG-008`)](#32-built-in-core-section-contracts-strat-config-008)
-- [4. Plugin Extensibility, Schemas, and Access Control](#4-plugin-extensibility-schemas-and-access-control)
-  - [4.1 Plugin Scope Naming, Multi-Block Ownership, and Ruleset Integration (`STRAT-CONFIG-009`)](#41-plugin-scope-naming-multi-block-ownership-and-ruleset-integration-strat-config-009)
-  - [4.2 Capability-Gated Plugin Access Control and Least-Privilege Read Policy (`STRAT-CONFIG-010`)](#42-capability-gated-plugin-access-control-and-least-privilege-read-policy-strat-config-010)
-  - [4.3 Plugin Config Versioning, Graceful Degradation, and Orphan Cleanup (`STRAT-CONFIG-011`)](#43-plugin-config-versioning-graceful-degradation-and-orphan-cleanup-strat-config-011)
-- [5. Bounds, Security, Resolution, Transactions, and Sync](#5-bounds-security-resolution-transactions-and-sync)
-  - [5.1 Resource Bounds and Per-Plugin Anti-DoS Quotas (`STRAT-CONFIG-012`)](#51-resource-bounds-and-per-plugin-anti-dos-quotas-strat-config-012)
+  - [1.4 2x2 Ownership Model, Three Physical Buckets, and Effective Precedence (`STRAT-CONFIG-003`)](#14-2x2-ownership-model-three-physical-buckets-and-effective-precedence-strat-config-003)
+- [2. Synced `.nom` Contract (`vault_shared`) and Bijective Value Model](#2-synced-nom-contract-vault_shared-and-bijective-value-model)
+  - [2.1 Synced Entity Framing and Singleton Identity (`STRAT-CONFIG-004`)](#21-synced-entity-framing-and-singleton-identity-strat-config-004)
+  - [2.2 Deterministic Top-Level Scope Blocks and Empty-Scope Preservation (`STRAT-CONFIG-005`)](#22-deterministic-top-level-scope-blocks-and-empty-scope-preservation-strat-config-005)
+  - [2.3 Bijective Value Model (`SettingsValue`), Key Grammar, and Encoding (`STRAT-CONFIG-006`)](#23-bijective-value-model-settingsvalue-key-grammar-and-encoding-strat-config-006)
+- [3. Global Store Domains and Policy Matrix](#3-global-store-domains-and-policy-matrix)
+  - [3.1 Global Domain Policy Matrix (`STRAT-CONFIG-007`)](#31-global-domain-policy-matrix-strat-config-007)
+  - [3.2 Built-In Global Domain Contracts (`STRAT-CONFIG-008`)](#32-built-in-global-domain-contracts-strat-config-008)
+- [4. Plugin Own Spaces, Access Control, and Lifecycle](#4-plugin-own-spaces-access-control-and-lifecycle)
+  - [4.1 Own Plugin Space Allocation, Per-Key Bucket Choice, and Manifest Metadata (`STRAT-CONFIG-009`)](#41-own-plugin-space-allocation-per-key-bucket-choice-and-manifest-metadata-strat-config-009)
+  - [4.2 Zero-Cross-Plugin Isolation and Capability-Gated ACLs (`STRAT-CONFIG-010`)](#42-zero-cross-plugin-isolation-and-capability-gated-acls-strat-config-010)
+  - [4.3 Graceful Degradation and Vault Lifecycle Cleanup (`STRAT-CONFIG-011`)](#43-graceful-degradation-and-vault-lifecycle-cleanup-strat-config-011)
+- [5. Bounds, Security, Resolution, Atomic Transactions, and Synchronization](#5-bounds-security-resolution-atomic-transactions-and-synchronization)
+  - [5.1 Resource Bounds and Per-Scope Anti-DoS Quotas (`STRAT-CONFIG-012`)](#51-resource-bounds-and-per-scope-anti-dos-quotas-strat-config-012)
   - [5.2 Secret Hygiene and Security Invariants (`STRAT-CONFIG-013`)](#52-secret-hygiene-and-security-invariants-strat-config-013)
-  - [5.3 Multi-Tier Resolution, Sparse Persistence, Atomic Transactions, and Canonical Ordering (`STRAT-CONFIG-014`)](#53-multi-tier-resolution-sparse-persistence-atomic-transactions-and-canonical-ordering-strat-config-014)
-  - [5.4 NOM Sync Integration and Key-Wise Block Merge Extension (`STRAT-CONFIG-015`)](#54-nom-sync-integration-and-key-wise-block-merge-extension-strat-config-015)
+  - [5.3 Multi-Tier Resolution, Atomic Transactions, `expected_vault_epoch`, and Canonical Ordering (`STRAT-CONFIG-014`)](#53-multi-tier-resolution-atomic-transactions-expected_vault_epoch-and-canonical-ordering-strat-config-014)
+  - [5.4 Phase 0 Synchronization, `SettingsBlockMerger`, and Desktop Watcher Reload (`STRAT-CONFIG-015`)](#54-phase-0-synchronization-settingsblockmerger-and-desktop-watcher-reload-strat-config-015)
 - [Appendix A: Error Codes and Normative Rule ID Index](#appendix-a-error-codes-and-normative-rule-id-index)
-  - [A.1 Config Error Codes (`STRAT-CONFIG-ERR-001`)](#a1-config-error-codes-strat-config-err-001)
+  - [A.1 Settings Error Codes (`STRAT-CONFIG-ERR-001`)](#a1-settings-error-codes-strat-config-err-001)
   - [A.2 Normative Rule ID Index (`STRAT-CONFIG-TRACE-001`)](#a2-normative-rule-id-index-strat-config-trace-001)
 - [Appendix B: Canonical Worked Examples *(Informative)*](#appendix-b-canonical-worked-examples-informative)
-  - [B.1 Device Configuration (`tier device`)](#b1-device-configuration-tier-device)
-  - [B.2 Vault Shared Configuration (`tier vault_shared`)](#b2-vault-shared-configuration-tier-vault_shared)
-  - [B.3 Vault Local Override Configuration (`tier vault_local`)](#b3-vault-local-override-configuration-tier-vault_local)
-  - [B.4 Core `config` Ruleset and External Plugin Config Ruleset (`STRAT-RULESET 0.5.0`)](#b4-core-config-ruleset-and-external-plugin-config-ruleset-strat-ruleset-050)
-- [Appendix C: Compatibility and Migration Notes *(Informative)*](#appendix-c-compatibility-and-migration-notes-informative)
-  - [C.1 Backward Compatibility and Migration From `STRAT-CONFIG 0.9.0` to `0.10.0`](#c1-backward-compatibility-and-migration-from-strat-config-090-to-0100)
-  - [C.2 Migration Mapping From Pre-1.0 `config.nom`](#c2-migration-mapping-from-pre-10-confignom)
+  - [B.1 Local Device Settings (`settings.json`, `tier: "device"`)](#b1-local-device-settings-settingsjson-tier-device)
+  - [B.2 Local Per-Vault Settings (`settings.json`, `tier: "vault_local"`)](#b2-local-per-vault-settings-settingsjson-tier-vault_local)
+  - [B.3 Synced Vault Shared Settings (`<vault>/.stratomicon/config.nom`, `tier vault_shared`)](#b3-synced-vault-shared-settings-vaultstratomiconconfignom-tier-vault_shared)
+- [Appendix C: Pre-1.0 Clean-Cut Policy *(Informative)*](#appendix-c-pre-10-clean-cut-policy-informative)
 
-## 1. Scope, Conformance, and Tiered Configuration Model
+## 1. Scope, Conformance, 2x2 Ownership Model, and Storage Buckets
 
-`STRAT-CONFIG` specifies how Stratomicon stores, validates, resolves, mediates, and synchronizes application, vault, and plugin configuration using standard `NOM 1.0.0` files rather than a bespoke syntax.
-
-> [!NOTE]
-> **Implementation Scope and Ongoing Roadmap:** `stratomicon-core` implements the `device` and `vault_local` tiers (including `global.theme = system`, per-vault `core.excluded_paths` with `device` default and standalone `vault_shared` support, `device_only` `app.context_menu_mode`, `device_only` `app.radial_marking_mode`, `device_only` `app.radial_menu_trigger`, `device_only` `app.reduced_motion`, `device_only` `app.ribbon_order` with atomic disable pruning, per-vault `app.restore_workspace_state`, per-vault `app.vault_watch_enabled`, `app.window_header_mode`, `device_only` `app.window_hover_focus`, `device_only` `link-handling`, `history.*`, `sync.webdav_*`, `vault_local` `plugins` policy overrides, and optional explicit `tier: "device" | "vault_local"` targeting on `plugin_get_config` / `plugin_set_config_option` / `plugin_remove_config_option`), Core module option and raw-save validation (`core.excluded_paths`, `editor.tab_width`, `global.language`, `global.theme`, `app.context_menu_mode`, `app.radial_marking_mode`, `app.radial_menu_trigger`, `app.reduced_motion`, `app.ribbon_order`, `app.vault_watch_enabled`, `app.window_hover_focus`, loopback `server.bind_address` port `1..=65535`, `file-handling` numeric-leading extensions and removals, `link-handling` `url`/`local_path` targets, hash-pinned `plugin <id>` invariants), manifest-declared Core `config_modules` write authorization (`app-docs` -> `editor` and `history`, `app-log` -> `logging`, `app-sync` -> `sync`), and primary `<plugin_id>::config` reads/writes (including per-vault `vault_local` plugin slices such as `app-docs` bookmarks). Full multi-device `vault_shared` editing, multi-section `<plugin_id>::<section>` sub-block APIs, `STRAT-RULESET` write validation on config blocks, fine-grained Appendix A.1 error variant splits, and key-wise `STRAT-CONFIG-015` merge remain forward-compatible roadmap extensions.
+`STRAT-CONFIG` defines Stratomicon's single domain-scoped Key-Value Settings Store (`SettingsStore` and `SettingsService` inside `stratomicon-core::settings`) with zero pre-1.0 legacy codecs or raw configuration file edit endpoints.
 
 ### 1.1 Design Principles
 
-1. **First-Class `NOM Base 1.0.0` Citizens:** Every configuration file is a strictly conformant `NOM 1.0.0` file (`NOM 1.0.0` header, single `config` Entity with Base62 `<entity_id>` and UTC `<modified_utc>`, Top-Level Scope Blocks with standard `NOM Base` `<block_id>` and `<modified_utc>`, direct Fields, Nested Sub-Blocks, and optional trailing `deleted` tombstones). One lexer, parser, serializer, and sync engine serves documents, rulesets, and configuration alike.
-2. **Namespace-Partitioned Directives:** Core module blocks use unprefixed directives (`[a-z][a-z0-9-]{0,31}`, zero `::` or `_`), while every plugin config block (Core or External) uses `<plugin_id>::<section>` (primary `<plugin_id>::config`). Because `<plugin_id>` forbids `_` and `:` (`STRAT-RULESET-010`), Core modules and plugins can never collide, and every scope maps directly to a `STRAT-RULESET` `block_rule` targeting `applies_to config`.
-3. **Security-Isolated Three-Tier Cascade:** Local device preferences and security trust decisions (`device` and `vault_local`) are strictly isolated from sync-eligible vault settings (`vault_shared`). A synced file can never escalate plugin trust, WASM approval, server exposure, OS file handlers, or local filesystem paths.
-4. **Dual-Mode Plugin Extensibility:** Plugins MAY ship a `STRAT-RULESET 0.5.0` `block_rule` for automatic write-time validation, typed defaults, generic Settings UI fallback, and MCP schema discovery, OR persist schemaless settings directly inside `<plugin_id>::config` with graceful degradation when disabled or uninstalled.
-5. **Sparse Override Persistence and Read-Only Load Neutrality:** Loading configuration never mutates files on disk or injects defaults (`NOM-MODEL-001`). Effective values resolve dynamically from explicit overrides over schema and built-in defaults.
-6. **Least-Privilege Mediation and Zero Secrets:** Plugins never touch config files directly on disk. External plugins read only their own config plus an explicit safe public host slice (`global`, `editor`) and write only to their own bounded byte quota. Secrets are strictly forbidden in all configuration tiers.
+1. **Single Gateway, Zero Direct File I/O:** Every Rust crate, Host Shell view, Core plugin, External sandboxed iframe plugin, WASM guest, declarative `auto_form`, Tauri IPC command, HTTP `/api/settings/*` route, and read-only MCP endpoint reads and mutates settings exclusively through `SettingsService`.
+2. **Strict 2x2 Ownership by Synchronization Model:** Every setting belongs to either an isolated **Own Plugin Space (`plugin:<id>`)** or a registered **Global Store (`global:<domain>`)** domain. **No plugin (neither Core nor External) may ever read or write another plugin's `plugin:<other>` space.** Any setting shared across components MUST live in a Global Store domain governed by explicit Read/Write ACLs.
+3. **Explicit Synced vs Non-Synced Persistence:** Synced settings (`vault_shared`) persist strictly in `NOM Base 1.0.0` at `<vault>/.stratomicon/config.nom` (`config_spec 1.0.0`) and reconcile across Linux, Windows, and Android through `NOM Sync 1.0.0` and `SettingsBlockMerger`. Non-synced local settings (`device` and `vault_local`) persist strictly in bounded JSON under `<app_local_data_dir>/`.
+4. **Free Per-Key Bucket Selection for Plugins, Hard Security Tiers for Global Domains:** Every plugin chooses per key whether to write to `vault_shared`, `vault_local`, or `device` inside its own isolated `plugin:<id>` namespace. Hard bucket restrictions apply strictly to Global Store domains so a remote synced file can never escalate plugin trust, approve WASM/host permissions, expose the local HTTP/MCP server, or modify OS launchers.
+5. **Bijective Value Representation:** Every synced-eligible `SettingsValue` (`Bool`, `Int`, `FiniteFloat`, `String`, `StringList`, recursive `Record`) round-trips unambiguously between JSON and `NOM Base 1.0.0` with zero type ambiguity (`Float` vs `Int`, empty or 1-element `StringList` vs `String`, flat or nested `Record`).
+6. **Zero Secrets and Split Corrupt-File Safety:** Secret-like key substrings and prototype keys are rejected unconditionally across all scopes and buckets. Corrupt regular local JSON files reset cleanly to empty per the pre-1.0 policy, while corrupt synced `<vault>/.stratomicon/config.nom` files fail closed read-only without deleting user data or propagating deletions over `WebDAV`.
 
 ### 1.2 Normative Conventions, Dependencies, and Rule Identifiers (`STRAT-CONFIG-001`)
 
@@ -66,499 +60,350 @@ Normative keywords (`MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHALL NOT`, `SHOUL
 
 This specification depends normatively on:
 
-- **[NOM Base 1.0.0](nom-base-spec.md):** `NOM-COMPAT-001`, `NOM-MODEL-001` to `NOM-MODEL-003`, `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-GRAM-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-ADDR-001`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`, `NOM-SER-001`, `NOM-SER-002`, `NOM-EXT-001`, and `NOM-ERR-001`.
-- **[NOM Sync 1.0.0](nom-sync-spec.md):** `NOM-SYNC-003` to `NOM-SYNC-008`, `NOM-SYNC-013`, `NOM-SYNC-015`, and `NOM-SYNC-017` (for revision isolation, tombstone recording on `vault_shared`, and the optional key-wise block-internal merge extension).
-- **[STRAT-RULESET 0.5.0](strat-ruleset-spec.md):** `STRAT-RULESET-003`, `STRAT-RULESET-005`, `STRAT-RULESET-008` to `STRAT-RULESET-010`, and `STRAT-RULESET-013` to `STRAT-RULESET-016` (for primitive value types, namespace syntax, compiled schema validation, and read-only default introspection).
+- **[NOM Base 1.0.0](nom-base-spec.md):** `NOM-COMPAT-001`, `NOM-MODEL-001` to `NOM-MODEL-003`, `NOM-LEX-001` to `NOM-LEX-003`, `NOM-GRAM-001`, `NOM-GRAM-002`, `NOM-ID-001`, `NOM-ID-002`, `NOM-TYPE-001`, `NOM-VAL-001`, `NOM-VAL-002`, `NOM-SER-001`, `NOM-SER-002`, `NOM-EXT-001`, and `NOM-ERR-001`.
+- **[NOM Sync 1.0.0](nom-sync-spec.md):** `NOM-SYNC-003` to `NOM-SYNC-008`, `NOM-SYNC-013`, `NOM-SYNC-015`, and `NOM-SYNC-017` (for revision isolation, deterministic reconciliation, and the `SettingsBlockMerger` block-internal merge extension).
+- **[STRAT-RULESET](strat-ruleset-spec.md):** `STRAT-RULESET-008` to `STRAT-RULESET-010` (for optional plugin `config_section` schema descriptors powering `createConfigForm` / `auto_form`).
 
 Cohesive normative rules carry chapter-independent identifiers of the form `STRAT-CONFIG-*`, indexed in [Appendix A.2](#a2-normative-rule-id-index-strat-config-trace-001). Moving or renumbering sections MUST NOT alter locked Rule IDs, and Rule IDs MUST NOT be reassigned to unrelated semantics.
 
 ### 1.3 Conformance Roles (`STRAT-CONFIG-002`)
 
-An implementation conforms to one or more roles below and MUST satisfy every normative section assigned to each claimed role without weakening mandatory checks, error codes, security filters, or bounds:
+An implementation conforms to one or more roles below and MUST satisfy every normative section assigned to each claimed role without weakening security filters, ACLs, error codes, or bounds:
 
 | Role | Responsibility | Required Normative Sections |
 | :--- | :--- | :--- |
-| **Config Reader** | Decode a single `config` `NOM 1.0.0` file, verify `config_spec`, `tier`, scope framing, and `STRAT-CONFIG-012` bounds in a read-only pass without mutating storage. | `NOM Base` **Base Reader** (`NOM-CONF-001`); Sections 1.2 to 1.4, 2, 5.1, 5.2; Appendix A.1 |
-| **Config Resolver** | Combine `device`, `vault_shared` (security-filtered), and `vault_local` layers with CLI flags, environment variables, and schema/built-in defaults into an immutable `EffectiveConfig` with non-blocking Layer 2 diagnostics. | **Config Reader**; `STRAT-RULESET` **Schema Validator** (`STRAT-RULESET-002`); Sections 1.4, 3, 4.1, 4.3, 5.3; Appendix A.1 |
-| **Config Writer** | Execute atomic single-field, sub-block, whole-block, reset, and host raw-save transactions with schema validation, per-plugin quotas, `NOM Sync` revision updates, and canonical serialization. | **Config Reader**; `NOM Base` **Canonical Serializer** (`NOM-CONF-001`); `NOM Sync` **Sync-Aware Writer** (`NOM-SYNC-002`); Sections 2, 3, 4.1, 4.3, 5.1 to 5.3; Appendix A.1 |
-| **Plugin Config Mediator** | Enforce `config:read` and `config:write` manifest permissions, least-privilege read filtering, write scope isolation, and WASM snapshot/mutation mediation. | **Config Resolver**; **Config Writer**; Sections 4, 5.1, 5.2; Appendix A.1 |
-| **Config Block Merge Extension *(Optional)*** | Provide the deterministic, commutative, clock-free key-wise `NOM-SYNC-017` block-internal merge rule for `vault_shared` config blocks during `NOM Sync` Step 4. | `NOM Sync` **Layer 2 Merge Extension** (`NOM-SYNC-002`); Section 5.4 |
+| **Settings Reader** | Decode local JSON (`device`, `vault_local`) and synced `NOM Base 1.0.0` (`vault_shared`) backing files, verify framing/version/tier headers, secret/prototype hygiene, and `STRAT-CONFIG-012` bounds without mutating storage. | `NOM Base` **Base Reader** (`NOM-CONF-001`); Sections 1.2 to 1.4, 2, 5.1, 5.2; Appendix A.1 |
+| **Settings Resolver** | Combine built-in defaults, `device`, security-filtered `vault_shared`, `vault_local`, and process environment / CLI flags into an immutable effective `SettingsDocument`. | **Settings Reader**; Sections 1.4, 3, 5.3; Appendix A.1 |
+| **Settings Writer** | Execute atomic `set`, `set_batch`, `remove`, and `reset_scope` transactions with `expected_vault_epoch` checks, bucket enforcement, per-scope quotas, canonical serialization, and post-commit subsystem hooks. | **Settings Reader**; `NOM Base` **Canonical Serializer** (`NOM-CONF-001`); `NOM Sync` **Sync-Aware Writer** (`NOM-SYNC-002`); Sections 2, 3, 5.1 to 5.3; Appendix A.1 |
+| **Plugin Settings Mediator** | Enforce `settings:read` / `settings:write`, strict zero-cross-plugin isolation, Core-declared `global_read_domains` / `global_write_domains`, `context.settings` scoping, and WASM ABI v2 `"settings"` / `"settingsMutations"`. | **Settings Resolver**; **Settings Writer**; Sections 4, 5.1, 5.2; Appendix A.1 |
+| **Settings Block Merge Extension** | Provide the deterministic, commutative, clock-free `NOM-SYNC-017` `SettingsBlockMerger` and Phase 0 shared settings sync channel for `<vault>/.stratomicon/config.nom`. | `NOM Sync` **Layer 2 Merge Extension** (`NOM-SYNC-002`); Section 5.4 |
 
-### 1.4 Three-Tier Configuration Model, Locations, and Precedence (`STRAT-CONFIG-003`)
+### 1.4 2x2 Ownership Model, Three Physical Buckets, and Effective Precedence (`STRAT-CONFIG-003`)
 
-Stratomicon partitions persisted configuration into three distinct tiers sharing one identical `NOM 1.0.0` `config` entity format:
+#### 1. Two Ownership Scopes (`SettingsScope`)
 
-| Tier (`tier` Field) | Canonical Storage Path | Sync Participation | Purpose and Security Boundary |
-| :--- | :--- | :--- | :--- |
-| **`device`** | Desktop/Mobile app: `<app_local_data_dir>/config.nom` (override via `--config <PATH>` or `STRATOMICON_CONFIG_PATH`). Standalone server: explicit `--config <PATH>` or `STRATOMICON_CONFIG_PATH`. | **Never synced** | Device-wide app layout, vault registry, OS file handlers, embedded server, diagnostic logging, global WASM kill-switch, default plugin trust policy, and device defaults for portable settings. |
-| **`vault_shared`** | `<vault>/.stratomicon/config.nom` *(Optional file)* | **Sync-eligible** (`NOM Sync 1.0.0`) | Portable, non-secret, non-privilege vault settings shared across devices (for example vault-specific `editor` conventions, `sync.tombstone_retention_days`, and portable plugin domain settings). |
-| **`vault_local`** | `<app_local_data_dir>/vaults/<vault_id>/config.nom` *(Optional file; active only when a vault is open)* | **Never synced** | Device-specific per-vault overrides (for example per-vault `plugins.allow_external`, per-vault hash-pinned external WASM approvals, per-vault plugin enable/disable overrides, local WebDAV sync endpoint settings, and device-local overrides of portable vault settings). |
+Every settings key lives inside exactly one validated scope:
 
-#### Effective Precedence Order
+- **Own Plugin Space (`SettingsScope::Plugin(plugin_id)`, wire `{ "kind": "plugin", "name": "<plugin_id>" }`):** Strictly private to `<plugin_id>` (matching `[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`). Each plugin freely picks `device`, `vault_local`, or `vault_shared` per key. No plugin may read or write another plugin's space.
+- **Global Store (`SettingsScope::Global(domain)`, wire `{ "kind": "global", "name": "<domain>" }`):** Central shared domains (matching `[a-z][a-z0-9-]{0,31}`, zero `_` or `:`, not reserved `"NOM"`, `"deleted"`, `"ruleset"`, `"config"`). Access is governed by explicit per-domain Read/Write ACLs and per-domain/per-key bucket policies (`STRAT-CONFIG-007`).
 
-When resolving the effective value of any configuration key, a conforming **Config Resolver** MUST apply this strict precedence chain from highest to lowest:
+#### 2. Three Physical Storage Buckets (`SettingsBucket`)
+
+| Bucket (`SettingsBucket`) | Canonical Storage Path | Format | Sync Participation | Purpose and Security Boundary |
+| :--- | :--- | :--- | :--- | :--- |
+| **`device`** | `<app_local_data_dir>/settings.json` (override via `--config <PATH>` or `STRATOMICON_CONFIG_PATH`) | JSON (`schemaVersion: 1`) | **Never synced** | Device-wide shell preferences, vault registry, OS file/link handlers, radial context menus, embedded server, diagnostic logging, thumbnail cache caps, global WASM kill-switch, default plugin policies, and device-local plugin settings. |
+| **`vault_shared`** | `<vault>/.stratomicon/config.nom` *(Optional; created lazily on first write)* | `NOM Base 1.0.0` (`config_spec 1.0.0`) | **Synced** (`NOM Sync 1.0.0`, Phase 0) | Portable, non-secret, non-privilege vault settings (`global`, `editor`, `core.excluded_paths`, `sync.tombstone_retention_days`) and synced plugin data (such as `app-docs` bookmarks, `app-gallery` import folder, `app-graph` presets, and external plugin synced keys). Always security-filtered on load and sync. |
+| **`vault_local`** | `<app_local_data_dir>/vaults/<vault_id>/settings.json` *(Optional; active only when a vault is open)* | JSON (`schemaVersion: 1`) | **Never synced** | Per-vault device-local settings (`sync.webdav_*`, `history.*`, `app.restore_workspace_state`, `app.vault_watch_enabled`, per-vault `plugins` policy overrides, local overrides of portable keys, and per-vault local plugin data). |
+
+#### 3. Local JSON Envelope (`device` and `vault_local`)
+
+Both local JSON buckets (`settings.json`) use one closed UTF-8 JSON object envelope rejecting unknown top-level keys (`ConfigInvalidKey`):
+
+| Top-Level Key | Requirement | Normative Rule |
+| :--- | :--- | :--- |
+| `schemaVersion` | Required | MUST equal integer `1` (`SETTINGS_JSON_SCHEMA_VERSION`). |
+| `tier` | Required | MUST equal exact `"device"` or `"vault_local"` matching the attached bucket slot. |
+| `vaultId` | Conditional | MUST be omitted when `tier == "device"`. MUST be a valid 10-character Base62 identifier matching the target vault when `tier == "vault_local"`. |
+| `updatedUtc` | Required | Non-empty NUL-free UTC timestamp string (`<= 64` bytes). |
+| `global` | Required | JSON object mapping validated `<domain>` names to `{ <key>: <SettingsValue> }` objects. |
+| `plugins` | Required | JSON object mapping validated `<plugin_id>` names to `{ <key>: <SettingsValue> }` objects. |
+
+#### 4. Effective Precedence Cascade
+
+When resolving any key under `SettingsReadView::Effective`, a conforming **Settings Resolver** MUST apply this strict ascending precedence order (highest precedence wins):
 
 ```text
-CLI flags  >  Environment variables  >  vault_local  >  vault_shared (tier-filtered)  >  device  >  Schema / Built-in defaults
+Built-in / Ruleset Default  <  device (settings.json)  <  vault_shared (.stratomicon/config.nom, Security-Filtered)  <  vault_local (vaults/<vault_id>/settings.json)  <  Process Env / CLI Flags
 ```
 
-1. **Process-Only Overrides:** CLI flags and environment variables apply in memory for the current process only and MUST NOT be written back to any `config.nom` file automatically.
-2. **Optional Vault Tiers:** Both `vault_shared` and `vault_local` are optional. When no vault is open, or when either file is absent on disk, resolution omits that tier without creating empty files.
-3. **Standalone Headless Server Fallback:** When a standalone headless server launches without `--config` and without `STRATOMICON_CONFIG_PATH`, opening `<vault>` MAY load `<vault>/.stratomicon/config.nom` strictly as `tier vault_shared` (applying full `vault_shared` security filtering so synced vault files can never configure `server`, `logging`, `vaults`, `file-handling`, or `plugins` trust policy). Host-level server or plugin policy in standalone mode MUST come from CLI flags, environment variables, or an explicit `tier device` file supplied via `--config` / `STRATOMICON_CONFIG_PATH`.
-4. **Tier Verification Gate:** Every loaded config file MUST declare a `tier` direct Entity Field matching the expected slot being loaded. Loading a file whose `tier` mismatches the slot (for example copying a `tier device` file into `<vault>/.stratomicon/config.nom`, or pointing `--config` at a `tier vault_shared` file) MUST fail with `ConfigTierMismatch` without applying its contents.
-5. **Path Security:** All configured filesystem paths MUST reject empty strings, null bytes (`\0`), and parent-directory traversal (`..`) segments (`InvalidConfigPath`).
+1. **Process-Only Overrides:** CLI flags and environment variables override effective values in memory for the current process only and MUST NOT be written back automatically to any settings file.
+2. **Recursive `Record` Overlay:** When a higher tier provides a `SettingsValue::Record` for a key whose lower tier also holds a `SettingsValue::Record`, resolution overlays keys recursively so overriding one nested entry preserves sibling entries from lower tiers. Non-`Record` values (including `StringList` and `Array`) replace lower-tier values atomically.
+3. **Single-Bucket Inspection (`SettingsReadView::Bucket(bucket)`):** Callers MAY query one isolated bucket without cross-tier merging or built-in defaults so Settings UIs can display explicit Synced vs Local ownership accurately.
+4. **Corrupt-File Policy Split:**
+   - **Local JSON (`device` and `vault_local`):** Per the pre-1.0 compatibility policy, if a regular non-symlink `settings.json` fails strict parse, schema version, tier, `vaultId`, or size validation (`> 1 MiB`), the store MUST delete and replace it cleanly (empty canonical file for `device`; deleted empty overlay for `vault_local`), refusing symlinks and directories (`InvalidVaultPathSegment`).
+   - **Synced `.nom` (`vault_shared`):** If `<vault>/.stratomicon/config.nom` fails strict parse, framing, tier verification, or size validation (`> 256 KiB`), the store MUST **fail closed read-only WITHOUT deleting the user's file**, detach the `vault_shared` overlay in memory, record a non-fatal diagnostic reason code in `SettingsSnapshot.vault_shared_warning` (`"invalid_vault_shared_settings"`, `"vault_shared_too_large"`, or `"vault_shared_read_failed"`), emit a `Warn` log, and skip Phase 0 sync until repaired or overwritten cleanly.
+5. **Path Security:** Attached settings file paths MUST reject empty strings, NUL bytes (`\0`), parent-directory traversal (`..`), and symlinks/reparse points on both target files and immediate parent directories (`.stratomicon`, `vaults`, `<vault_id>`).
 
-## 2. `config` Entity Format (`NOM Base 1.0.0`)
+## 2. Synced `.nom` Contract (`vault_shared`) and Bijective Value Model
 
-Every configuration file across all three tiers is a valid `NOM 1.0.0` file whose root Entity directive is `config`.
+Every synced `<vault>/.stratomicon/config.nom` file is a strictly conformant `NOM Base 1.0.0` `FileNode`.
 
-### 2.1 Entity Framing and Direct Header Fields (`STRAT-CONFIG-004`)
+### 2.1 Synced Entity Framing and Singleton Identity (`STRAT-CONFIG-004`)
 
-A conforming `config` `FileNode` MUST satisfy all `NOM Base 1.0.0` rules plus the following entity framing constraints:
+A conforming `vault_shared` `config.nom` file MUST satisfy all `NOM Base 1.0.0` rules plus the following framing invariants:
 
 1. **Base Version Header (`NOM-COMPAT-001`):** Statement 1 MUST be exact `NOM 1.0.0`.
-2. **Root Entity Header:** `file_node.entity.directive` MUST equal `"config"`. Any other root directive MUST fail with `InvalidConfigEntity`. `<entity_id>` MUST be a valid 10-char Base62 identifier (`NOM-ID-001`), preserved immutably across saves and sync (`NOM-SYNC-003`). `<modified_utc>` MUST be a valid UTC timestamp (`NOM-TYPE-001`). Neither the root `config` entity nor any Top-Level Scope Block MAY declare `NOM Base 1.0.0` header attributes (`ConfigInvalidValue`).
-3. **Optional `deleted` Tombstones:** A **Config Reader** MUST accept and preserve any Layer-1-valid trailing `deleted { ... }` block (`NOM-MODEL-001`, `NOM-SYNC-008`). `vault_shared` writers maintain `deleted` tombstones per `NOM-SYNC-007` and `NOM-SYNC-008`; `device` and `vault_local` writers MAY omit `deleted` since local-only files never participate in remote reconciliation.
-4. **Direct Entity Fields (`depth == 1`):** All direct Entity Fields precede Top-Level Blocks (`NOM-GRAM-001`). Duplicate known direct Entity Fields MUST fail with `DuplicateConfigField`:
+2. **Fixed Singleton Root Identity:** `file_node.entity.directive` MUST equal exact `"config"`. When created by a **Settings Writer**, `file_node.entity.id` MUST be the fixed canonical 10-character Base62 identifier `VaultCfg01` (`VAULT_SHARED_ROOT_ENTITY_ID`), eliminating `EntityMismatch` conflicts when two offline devices write their first synced setting independently. `<modified_utc>` MUST be a valid UTC timestamp (`NOM-TYPE-001`). Neither the root `config` entity nor any block MAY carry `NOM Base 1.0.0` header attributes (`ConfigInvalidValue`).
+3. **Direct Entity Header Fields (`depth == 1`):**
+   - `config_spec`: Required (`1..=1`), 1 `BareWord`, MUST equal exact `1.0.0` (`SETTINGS_NOM_SPEC_VERSION`).
+   - `tier`: Required (`1..=1`), 1 `BareWord`, MUST equal exact `vault_shared`. Any other tier token (for example a forged `device` or `vault_local`) MUST fail parse immediately (`ConfigInvalidValue`).
+   - `vault_id`: Forbidden in `vault_shared` (`ConfigInvalidValue`).
+4. **Optional `deleted` Tombstones:** A **Settings Reader** accepts and preserves Layer-1-valid trailing `deleted { ... }` records up to `MAX_SYNCED_DELETED_RECORDS` (`256`).
 
-| Field Name | Cardinality | Argument Form | Normative Rule |
-| :--- | :--- | :--- | :--- |
-| `config_spec` | `1..=1` (Required) | 1 `BareWord` | MUST equal exact `"0.8.0"`. Missing or any other value/token form MUST fail with `UnsupportedConfigSpec`. |
-| `tier` | `1..=1` (Required) | 1 `BareWord` | MUST equal exact `device`, `vault_shared`, or `vault_local`. Missing or invalid value/token form MUST fail with `InvalidConfigTier`. |
-| `vault_id` | `0..=1` (Optional) | 1 `BareWord` (`entity_id`) | Stable 10-character Base62 vault identifier matching `[0-9A-Za-z]{10}` (for example `8pQr2mK4nV`, `NOM-ID-001`). Permitted ONLY when `tier == vault_local`; presence on `device` or `vault_shared`, or mismatch against the target vault when loading `vault_local`, MUST fail with `InvalidConfigField`. |
+### 2.2 Deterministic Top-Level Scope Blocks and Empty-Scope Preservation (`STRAT-CONFIG-005`)
 
-5. **Forward Compatibility for Direct Entity Fields:** Unrecognized direct Entity Fields at `depth == 1` MUST be preserved losslessly by Base Readers and Config Readers (`NOM-EXT-001`) and emit an `UnknownField` (`Warning`) when validated against the Core `config` ruleset.
-
-### 2.2 Top-Level Scope Blocks: Core Modules and Plugin Sections (`STRAT-CONFIG-005`)
-
-Every configuration option MUST reside inside a Top-Level Scope Block (`depth == 1` header, `depth == 2` body) inside `config`:
+Every synced setting resides inside a Top-Level Scope Block (`depth == 1` header, `depth == 2` body) inside `config VaultCfg01`:
 
 ```text
-<scope_directive> <block_id> <modified_utc> {
+<scope_directive> <deterministic_block_id> <modified_utc> {
     ...
 }
 ```
 
-Unscoped options at `depth == 1` are never resolved as configuration keys. Every Top-Level Block MUST satisfy all five invariants:
+1. **Deterministic `<block_id>` Mapping:**
+   - **Global Store Domain (`SettingsScope::Global(domain)`):** `<scope_directive>` is `<domain>` (`[a-z][a-z0-9-]{0,31}`, zero `_` or `:`); deterministic `<block_id>` is `g-<domain>` (for example `core g-core`, `editor g-editor`, `sync g-sync`).
+   - **Own Plugin Space (`SettingsScope::Plugin(plugin_id)`):** `<scope_directive>` is `<plugin_id>::config` (`<plugin_id>` matching `[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`); deterministic `<block_id>` is `p-<plugin_id>` (for example `app-docs::config p-app-docs`, `app-graph::config p-app-graph`).
+   - Deterministic IDs guarantee that two offline devices creating the same scope for the first time produce the exact same `<block_id>`, enabling direct 3-way key-wise reconciliation via `SettingsBlockMerger` without duplicate scope blocks.
+2. **Duplicate Scope Folding Resilience:** If a hand-edited or legacy file contains multiple Top-Level Blocks sharing one `<scope_directive>`, readers fold them deterministically in ascending `(block.modified, canonical_block_bytes)` order and the next write to that scope consolidates them into the single deterministic block.
+3. **Empty-Scope Preservation (Zero `DeletionConflict`):** Once a deterministic scope block exists in `vault_shared`, removing its final key or calling `reset_scope` MUST preserve the Top-Level Scope Block with an empty body (`<scope_directive> <block_id> <modified_utc> { }`) rather than deleting it and emitting a `deleted` tombstone. This guarantees that re-populating a previously cleared scope on another device never triggers `NOM-SYNC-011` `DeletionConflict`.
+4. **Revision Isolation (`NOM-SYNC-005`):** Updating keys inside an existing scope block advances ONLY that Top-Level Block's `<modified_utc>` (monotonically when multiple writes occur within the same UTC second). Inserting a new scope block advances `entity.modified`.
 
-1. **Standard `NOM Base` Block Identifier (`<block_id>`):**
-   - `<block_id>` is any valid `NOM Base 1.0.0` safe-ASCII identifier (`[0-9A-Za-z_-]{1,64}`, unique among live sibling Top-Level Blocks and disjoint from `deleted` per `NOM-ID-002`).
-   - When a **Config Writer** creates a new Top-Level Scope Block, it MUST generate a fresh random `6`-character Base62 `<block_id>` using a cryptographically secure random number generator, avoiding collisions with existing live sibling `<block_id>`s and active `deleted` tombstones (obeying `NOM-ID-001` and `NOM-SYNC-008` active tombstone protection without reusing tombstoned IDs).
-   - Existing `<block_id>` values MUST be preserved verbatim across edits, reloads, and sync (`NOM-ID-001`). Hand-authored config files MAY use any valid `[0-9A-Za-z_-]{1,64}` `<block_id>`.
-2. **Disjoint Directive Namespace Partition:**
-   Every Top-Level Block is identified by its `<scope_directive>`, which MUST be `1..=64` lowercase ASCII bytes (`InvalidConfigScope` otherwise) and falls into one of exactly two mutually exclusive ownership classes determined solely by presence of `::` (underscores `_` are forbidden in both classes):
-   - **Core Module Scope (Zero `::` or `_`):** Matches `[a-z][a-z0-9-]{0,31}` (`1..=32` lowercase ASCII bytes; digits and hyphens `-` allowed; underscores `_` and colons `:` forbidden). Examples: `app`, `global`, `core`, `editor`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`.
-   - **Plugin Scope (Contains `::`):** Matches `<plugin_id>::<section>` where:
-     - `<plugin_id>` (prefix before `::`) matches `[a-z][a-z0-9-]{0,31}` (`1..=32` bytes, zero `_` or `:`) and MUST NOT equal `"core"` (`InvalidConfigScope`);
-     - `<section>` (suffix after `::`) matches `[a-z][a-z0-9-]{0,29}` (`1..=30` bytes, zero `_` or `:`; total `<scope_directive>` length `<= 64` bytes).
-     - The canonical primary section for every plugin is `<plugin_id>::config` (for example `app-pdf::config`, `app-docs::config`, `sample::config`).
-3. **Singleton Scope Uniqueness:**
-   - Each `<scope_directive>` SHOULD appear at most once per config file.
-   - Host raw saves (`save_raw_config`) MUST reject duplicate Top-Level Blocks sharing the same `<scope_directive>` with `DuplicateConfigScope`.
-   - Read-only resolution (`Config Resolver`) MUST tolerate duplicate `<scope_directive>` blocks (which can arise when two offline devices independently create the same new scope in `vault_shared` with different random `<block_id>`s and reconcile via `NOM Sync`), emitting `DuplicateConfigScope` (`Warning`) and consolidating deterministically per `STRAT-CONFIG-014`.
-4. **Mandatory Header Timestamp (`NOM-MODEL-002`):** Each Top-Level Scope Block carries its own `<modified_utc>` maintained strictly per `NOM-SYNC-005` so editing options inside one scope advances ONLY that scope's timestamp.
-5. **Reserved Directives:** No Top-Level Scope Block MAY use `"NOM"`, `"deleted"`, `"ruleset"`, or `"config"` (`InvalidConfigScope`).
+### 2.3 Bijective Value Model (`SettingsValue`), Key Grammar, and Encoding (`STRAT-CONFIG-006`)
 
-### 2.3 Fields, Typed Lists, Nested Sub-Blocks, and Empty-Omission Rules (`STRAT-CONFIG-006`)
+Every value in `SettingsStore` is a validated `SettingsValue` with deterministic, unambiguous round-trip encoding:
 
-Inside any Top-Level Scope Block (`depth == 2`) or Nested Sub-Block (`depth` `3..=6`), configuration data uses standard `NOM Base 1.0.0` statements directly without wrapper `option` or `option_list` keywords:
+| `SettingsValue` Variant | Local JSON (`device` / `vault_local`) | Synced `.nom` (`vault_shared`) | 3-Way Merge Rule (`SettingsBlockMerger`) |
+| :--- | :--- | :--- | :--- |
+| `Bool(bool)` | `true` / `false` | `<key> true` / `<key> false` (`BareWord`) | 3-way per key |
+| `Int(i64)` | `4` | `<key> 4` (`BareWord`, signed 64-bit integer) | 3-way per key |
+| `Float(FiniteFloat)` | `1.5` (finite, `-0.0 -> 0.0`, rejects `NaN`/`Inf`) | `<key> 1.5` / `<key> 1.0` (`BareWord` with mandatory `.` or exponent) | 3-way per key |
+| `String(String)` | `"assets/images"` | `<key> "assets/images"` (`QuotedString`) | 3-way per key |
+| `StringList(Vec<String>)` | `["a", "b"]` / `[]` (`0..=64` strings) | `list <key> { values "a" "b" }` / `list <key> { }` | Atomic 3-way per `list` sub-block |
+| `Record(BTreeMap<String, SettingsValue>)` | `{ "id1": { ... } }` / `{}` | `record <key> { record id1 { ... } }` | Recursive 3-way per child key / entry ID |
+| `Array(Vec<SettingsValue>)` | `[ ... ]` (`0..=128` elements, local JSON only) | **Forbidden in `vault_shared`** (`ConfigInvalidValue`) | Not synced |
 
-1. **Option Keys (`<field_name>`):** Every direct Field represents a configuration option keyed by `<field_name>` matching lowercase `[a-z][a-z0-9_-]{0,63}` (`InvalidConfigKey` on write; non-conforming keys in hand-edited files emit Layer 2 diagnostics or `InvalidConfigKey` when addressed).
-2. **Primitive Value Types:** All typed scalar and list values follow the token-form-aware primitive type system defined in [`STRAT-RULESET-008`](strat-ruleset-spec.md#31-token-form-aware-primitive-type-system-strat-ruleset-008):
-   - `bool` (`BareWord`: `true` | `false`)
-   - `int` (`BareWord`: signed 64-bit decimal integer, no leading zeros or `+`)
-   - `float` (`BareWord`: finite IEEE-754 `f64`, rejecting `NaN`/`inf`)
-   - `string` (`QuotedString`: valid UTF-8 string, subject to `MAX_CONFIG_STRING_BYTES`)
-   - `ident` (`BareWord`: valid `<directive_name>`, `1..=64` ASCII bytes)
-   - `enum` (`BareWord`: case-sensitive member of declared `values`)
-   - `utc_timestamp` (`BareWord`: `YYYY-MM-DDTHH:MM:SSZ`)
-   - `date` (`BareWord`: `YYYY-MM-DD`)
-   - `semver` (`BareWord`: strict SemVer 2.0.0)
-   - `entity_id` (`BareWord`: 10-char Base62)
-   - `node_address` (`BareWord`: `<entity_id>[:<block_id>]*`)
-   - `url` (`QuotedString`: `http://` or `https://` without userinfo `@`, `<= 2_048` bytes)
-   - `any_scalar` (`BareWord` or `QuotedString`, for schemaless plugin entries)
-3. **Typed Lists and Empty-Omission Rule (`NOM-GRAM-001`):**
-   - Multi-element lists are encoded as multi-argument Field statements (`1..=64` arguments per `MAX_CONFIG_LIST_ITEMS`, for example `recent_tags "core" "guide"`).
-   - Because `NOM Base 1.0.0` forbids zero-argument Field statements (`MissingDirectiveArgument`), an empty list (`0` elements) MUST be represented by **omitting the Field**. Setting a list option to empty via a write API removes the Field from the target tier file.
-   - Where cross-tier explicit disablement or override to a negative/empty state is required (such as per-vault plugin enablement or file-handler overrides), schemas MUST model per-item state with explicit Nested Sub-Blocks carrying boolean/enum fields (for example `plugin app-pdf { enabled true }` or `handler zip { action none }`) rather than relying on empty list omission.
-4. **Structured Nested Sub-Blocks (`depth` `3..=6`):**
-   - Scope blocks MAY contain Nested Sub-Blocks `<sub_directive> <sub_block_id> { ... }` (without base timestamps, per `NOM-MODEL-002`) up to `MAX_CONFIG_DEPTH` (`6`).
-   - `<sub_directive>` MUST match lowercase `[a-z][a-z0-9_-]{0,63}`; `<sub_block_id>` follows `NOM-ID-001` (`[0-9A-Za-z_-]{1,64}`, permitting leading digits such as file extensions `7z` or `3gp`) and is automatically unique among direct sibling sub-blocks (`NOM-ID-002`).
-5. **Single-Key Uniqueness Default:** Within any Core module block (and any plugin block unless its active `STRAT-RULESET` `block_rule` explicitly declares `cardinality` with `max > 1` on a named repeatable field), sibling direct Fields SHOULD have unique `<field_name>`s so key-wise merge (`STRAT-CONFIG-015`) and key-based `CoreApi` option queries remain unambiguous.
+#### Normative Value and Key Rules
 
-## 3. Built-In Core Module Sections
+1. **Key Grammar:**
+   - Top-level option keys inside any scope MUST match `[a-z][a-z0-9_-]{0,63}` (`1..=64` bytes; `ConfigInvalidKey` otherwise).
+   - Nested `Record` keys MUST match `[0-9A-Za-z_-]{1,64}` (permitting Base62 entry IDs and numeric-leading extensions such as `7z` or `3gp`; `ConfigInvalidKey` otherwise).
+   - Prototype-pollution keys (`__proto__`, `constructor`, `prototype`) MUST be rejected unconditionally at every level in both JSON and `.nom` (`ConfigInvalidKey`).
+2. **Sibling Key Uniqueness Across Fields and Sub-Blocks:** Inside every scope block and `record` sub-block, direct scalar fields (`FieldNode`), `list <key>` sub-blocks, and `record <key>` sub-blocks share one flat unique key namespace (`NOM-ID-002`, `ConfigInvalidKey` on duplicate).
+3. **`FiniteFloat` Bijectivity:** `FiniteFloat::new` rejects `NaN` and infinities, normalizes `-0.0` to `0.0`, defines canonical bit equality and hashing, and formats integral floats in `.nom` with `.0` (for example `1.0`) so `Float(1.0)` never round-trips as `Int(1)`.
+4. **`StringList` vs Local `Array` Classification in JSON:** When decoding JSON arrays into `SettingsValue`, an array of `0..=64` strings decodes as `SettingsValue::StringList` (compatible with all three buckets). Heterogeneous, nested, or `> 64`-item arrays (up to `MAX_SETTINGS_ARRAY_ITEMS = 128`) decode as `SettingsValue::Array`, permitted strictly in `device` and `vault_local` JSON and rejected in `vault_shared`.
+5. **Explicit Empty Override:** Because `list <key> { }` encodes `[]` cleanly under `NOM Base 1.0.0`, a higher tier setting `StringList([])` (for example clearing `core.excluded_paths` for one vault) explicitly overrides a non-empty lower tier without inheriting lower-tier items.
+6. **String Safety:** Every string value MUST fit within `MAX_SETTINGS_STRING_BYTES` (`4_096` UTF-8 bytes) and contain zero NUL, C0/DEL/C1 control characters, or Unicode BiDi override/isolate controls (`is_forbidden_nom_scalar`).
 
-### 3.1 Core Tier Policy Matrix and Platform Scope (`STRAT-CONFIG-007`)
+## 3. Global Store Domains and Policy Matrix
 
-Every Core module scope (and, where specified, individual security-critical fields) carries an immutable **Tier Policy** enforced strictly by the **Config Resolver** and **Config Writer**:
+### 3.1 Global Domain Policy Matrix (`STRAT-CONFIG-007`)
 
-- **`device_only`:** Permitted ONLY in `tier device`. Attempting to write to `vault_shared` or `vault_local` MUST fail with `ConfigTierForbidden`. If encountered while loading `vault_shared` or `vault_local` (for example from a remote sync or manual edit), the Config Resolver MUST ignore the disallowed block/field completely and emit a `DisallowedConfigTier` (`Warning`) diagnostic without applying its value.
-- **`local_only`:** Permitted in `tier device` and `tier vault_local`, and strictly forbidden in `tier vault_shared` (`ConfigTierForbidden` on write; ignored with `DisallowedConfigTier` diagnostic on `vault_shared` load).
-- **`portable`:** Permitted across all three tiers (`device` < `vault_shared` < `vault_local`).
+Hard security tier enforcement applies to every Global Store domain. Attempting to write a Global Store domain or key into a disallowed bucket fails with `CoreError::ConfigScopeForbidden`. Any disallowed Global Store domain or key encountered inside an external or synced `<vault>/.stratomicon/config.nom` is ignored during resolution and stripped before local persistence (`strip_disallowed_scopes`). Unknown future Global Store domains fail closed against `vault_shared` (`device` and `vault_local` only).
 
-| Core Scope Directive | Tier Policy | Authorized Core Plugin Writer *(With `config:write`)* | External Plugin `config:read` | Platform Scope |
-| :--- | :--- | :--- | :--- | :--- |
-| `app` | `device_only` (`context_menu_mode`, `radial_marking_mode`, `radial_menu_trigger`, `reduced_motion`, `ribbon_order`, `window_frame`, `window_header_mode`, `window_hover_focus`); `local_only` (`restore_workspace_state`, `vault_watch_enabled`) | None (host Shell only) | Forbidden | Windows, Linux, Android (`context_menu_mode`, `radial_marking_mode`, `radial_menu_trigger`, `reduced_motion`, and `ribbon_order` apply across all platforms; desktop chrome, header, hover-focus, and `vault_watch_enabled` options ignored on Android) |
-| `global` | `portable` | None (host Shell only) | **Allowed (public)** | All platforms |
-| `core` | `portable` | None (host Core only) | Forbidden | All platforms |
-| `editor` | `portable` | `app-docs` (via `config_modules`) | **Allowed (public)** | All platforms |
-| `file-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
-| `link-handling` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
-| `history` | `local_only` | `app-docs` (via `config_modules`) | Forbidden | All platforms |
-| `logging` | `device_only` | `app-log` (via `config_modules`) | Forbidden | All platforms |
-| `plugins` | `local_only` *(except `wasm_enabled`: `device_only`)* | None (host Shell/Core only) | Forbidden | All platforms |
-| `server` | `device_only` | None (host Shell/Core only) | Forbidden | Desktop (Windows, Linux) and Standalone CLI; unavailable on Android |
-| `sync` | `portable` for `tombstone_retention_days`; `local_only` for `webdav_*` transport fields | `app-sync` (via `config_modules` / `sync:manage`) | Forbidden | All platforms |
-| `thumbnails` | `device_only` | None (host Shell/Core only) | Forbidden | Windows, Linux, Android |
-| `vaults` | `device_only` | None (host Core only) | Forbidden | All platforms |
+| Global Domain | Allowed Buckets | Default Write Bucket | Write ACL | Privileged / Locked Policy | Platform Scope |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `global` | `device`, `vault_shared`, `vault_local` | `device` | Host | Standard | All platforms |
+| `editor` | `device`, `vault_shared`, `vault_local` | `vault_shared` (vault open) else `device` | Host, `app-docs` | Standard | All platforms |
+| `core` | `excluded_paths`: `device`, `vault_shared`, `vault_local`; `seed_starter_vault`: `device` | `excluded_paths` -> `vault_shared` (vault open) else `device`; `seed_starter_vault` -> `device` | Host | Embedded HTTP `409` (`vault_exclusions_locked_by_app`) on `excluded_paths` or `reset-scope(core)` | All platforms |
+| `sync` | `tombstone_retention_days`: `device`, `vault_shared`, `vault_local`; `webdav_*`: `device`, `vault_local` | `tombstone_retention_days` -> `vault_shared` (vault open) else `device`; `webdav_*` -> `vault_local` (vault open) else `device` | Host, `app-sync` | Credentials stored exclusively outside Settings Store (OS keychain / runtime provider) | All platforms |
+| `history` | `device`, `vault_local` | `vault_local` (vault open) else `device` | Host, `app-docs` | Never synced | All platforms |
+| `app` | `restore_workspace_state`, `vault_watch_enabled`: `device`, `vault_local`; all others: `device` | `vault_local` (vault open) for the 2 per-vault flags; `device` for all others | Host | Never synced | All platforms (desktop chrome/header/hover/watcher ignored on Android) |
+| `logging` | `device` | `device` | Host, `app-log` | Never synced; live-syncs `LogStore` | All platforms |
+| `thumbnails` | `device` | `device` | Host | Never synced | All platforms |
+| `file-handling` | `device` | `device` | Host | Never synced; validated via `set_file_handler` / handler allowlist | All platforms |
+| `link-handling` | `device` | `device` | Host | Never synced; validated against `url` and `local_path` | All platforms |
+| `context-menus` | `device` | `device` | Host | Never synced; radial profiles stored in `device` `settings.json` | All platforms |
+| `server` | `device` | `device` | Host | Never synced; Embedded HTTP `409` (`vault_switch_locked_by_app`) on `allow_remote_vault_switch` or `reset-scope(server)` | Desktop (Windows, Linux) and Standalone CLI; unavailable on Android |
+| `plugins` | `wasm_enabled`: `device`; `allow_external`, `policies`: `device`, `vault_local` | `device` (with `vault_local` overlays) | **Host Privileged Actions Only** | Raw KV writes forbidden (`ConfigScopeForbidden`) so SHA-256 package pinning cannot be bypassed | All platforms |
+| `vaults` | `device` | `device` | **Host Vault Lifecycle Only** | Raw KV writes forbidden (`ConfigScopeForbidden`) | All platforms |
 
-### 3.2 Built-In Core Section Contracts (`STRAT-CONFIG-008`)
+### 3.2 Built-In Global Domain Contracts (`STRAT-CONFIG-008`)
 
-Every built-in Core module section below defines its canonical fields, types, constraints, defaults, and runtime semantics. Future Core modules MAY add new unprefixed directives matching `[a-z][a-z0-9-]{0,31}` without breaking existing config files.
+Every built-in Global Store domain defines canonical defaults and domain validation enforced on every write:
 
-#### 1. `app` (`device_only`, with `local_only` `restore_workspace_state` and `vault_watch_enabled`)
+1. **`global`:**
+   - `language` (`String`, BCP-47-like ASCII tag `2..=35` chars, default `"en"`): Active UI locale.
+   - `theme` (`String` enum `"dark" | "light" | "system"`, default `"dark"`): Active App Shell theme polarity.
+2. **`editor`:**
+   - `auto_format` (`Bool`, default `true`): Canonicalizes indentation on valid Raw Edit `.nom` saves using `tab_width`.
+   - `auto_indent` (`Bool`, default `true`): Enables brace-aware `Enter` indentation and `}` outdent in Raw Edit mode.
+   - `tab_width` (`Int`, range `1..=8`, default `4`): Space indentation width.
+   - `word_wrap` (`Bool`, default `false`): Soft word wrapping in Raw `.nom` view and edit modes.
+3. **`core`:**
+   - `excluded_paths` (`StringList`, `0..=64` validated relative path/glob patterns, default `[]`): Vault-level exclusion rules enforced across `FileStore`, `SQLite` indexing (`exclusion_fingerprint`), external reconciliation, history, `WebDAV` Phase 1 content sync, HTTP `/api/*`, and MCP `2026-07-28`. Rejects empty strings, leading `/`, drive prefixes, `.`/`..` traversal, control characters, and BiDi controls. `<vault>/.stratomicon/config.nom` itself can NEVER be excluded by `core.excluded_paths`.
+   - `seed_starter_vault` (`Bool`, default `true`, `device` only): Controls starter `.nom` seeding when creating a new empty vault.
+4. **`sync`:**
+   - `tombstone_retention_days` (`Int`, range `1..=3650`, default `30`, sync-eligible): Retention window passed to `NOM-SYNC-007` and `SyncEngine`.
+   - `webdav_enabled` (`Bool`, default `false`), `webdav_url` (`String`, validated `https://` or private/loopback `http://` when opted in, zero userinfo, default `""`), `webdav_base_path` (`String`, normalized relative prefix, default `""`), `webdav_username` (`String`, non-secret Basic Auth username, default `""`), `webdav_sync_mode` (`String` enum `"manual" | "interval"`, default `"manual"`), `webdav_sync_interval_seconds` (`Int`, range `30..=86400`, default `300`), `webdav_allow_insecure_local_http` (`Bool`, default `false`). All `webdav_*` keys are strictly local (`device` or `vault_local`) and never synced.
+5. **`history` (`device` / `vault_local`):**
+   - `enabled` (`Bool`, default `true`), `max_entries_per_document` (`Int`, `1..=1000`, default `50`), `max_age_days` (`Int`, `1..=3650`, default `30`), `max_total_bytes` (`Int`, `1..=10737418240`, default `67108864`), `excluded_paths` (`StringList`, `0..=64` patterns, default `[]`).
+6. **`app`:**
+   - Device-only keys (`device`): `context_menu_mode` (`"classic" | "radial_default" | "radial_trigger"`, default `"classic"`), `radial_marking_mode` (`Bool`, default `true`), `radial_menu_trigger` (`String`, validated lowercase pointer/keyboard trigger `2..=32` chars, default `"ctrl+right-click"`), `reduced_motion` (`"system" | "reduce" | "no-preference"`, default `"system"`), `ribbon_order` (`StringList`, `0..=64` unique `<window|action>:<plugin_id>:<item_id>` entries `<= 192` bytes, default `[]`; atomically pruned when plugins disable), `window_frame` (`"custom" | "native"`, default `"custom"`), `window_header_mode` (`"auto" | "pinned"`, default `"pinned"`), `window_hover_focus` (`Bool`, default `false`).
+   - Per-vault local keys (`device` / `vault_local`): `restore_workspace_state` (`Bool`, default `true`; setting `false` immediately deletes `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`), `vault_watch_enabled` (`Bool`, default `true`; controls desktop `vault_watcher` attachment).
+7. **`logging` (`device`):**
+   - `enabled` (`Bool`, default `false`; setting `false` clears the in-memory buffer and deletes stored local log files), `include_plugins` (`Bool`, default `true`), `level` (`"debug" | "info" | "warn" | "error"`, default `"info"`).
+8. **`thumbnails` (`device`):**
+   - `max_cache_mb` (`Int`, `8..=2048`, default `128`), `max_source_file_mb` (`Int`, `1..=512`, default `50`).
+9. **`file-handling` (`device`):**
+   - Maps normalized lowercase non-`.nom` extension keys (`[a-z0-9][a-z0-9_-]{0,31}`, such as `pdf`, `7z`, `zip`) to `"external"`, `"none"`, or `"plugin:<plugin_id>"`. Removing a key restores automatic priority routing. Rejects `nom` and unknown extensions (`UnsupportedFileHandlerExtension`).
+10. **`link-handling` (`device`):**
+    - Closed allowlist of keys `url` and `local_path` mapped to `"external"`, `"none"`, or `"plugin:<plugin_id>"`. Removing a key restores automatic active `link_handler` precedence (defaulting to `"external"`). Rejects other keys (`UnsupportedLinkHandlerTarget`).
+11. **`context-menus` (`device`):**
+    - Persisted inside `device` `settings.json`: `version` (`Int`, exact `1`) and `profiles` (`Record` mapping up to `16` validated profile keys to radial menu definitions, `<= 8` slices per ring, `<= 128` total nodes per profile, submenu depth `<= 4`, pinned angles `0..=359`, labels `<= 64` bytes, short labels `<= 32` bytes, icons `<= 32` bytes, total serialized size `<= 128 KiB`). Violations fail with `ContextMenusInvalidPayload` or `ContextMenusTooLarge`.
+12. **`server` (`device`):**
+    - `allow_remote_vault_switch` (`Bool`, default `false`), `auto_start` (`Bool`, default `false`), `bind_address` (`String`, loopback `127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, port `1..=65535`, default `"127.0.0.1:3847"`), `mcp_enabled` (`Bool`, default `true`, mirrored live to lock-free `McpEnabledGate`).
+13. **`plugins` (Host Privileged Actions Only; `device` + `vault_local` overlays):**
+    - `wasm_enabled` (`Bool`, default `true`, `device` only), `allow_external` (`Bool`, default `false`, `device` / `vault_local`), and `policies` (`Record` keyed by `<plugin_id>`, `device` / `vault_local`, containing optional `enabled`, hash-pinned `wasm_approved` + `wasm_sha256` + `wasm_approved_at`, and hash-pinned `approved_permissions` + `permissions_sha256` + `permissions_approved_at`). Direct KV writes through `settings_set` / `settings_remove` / `settings_reset_scope` are forbidden so SHA-256 package pinning and `required` Core plugin locks cannot be bypassed; mutations occur exclusively through dedicated host trust actions (`set_allow_external_plugins`, `set_global_wasm_enabled`, `set_plugin_enabled`, `set_plugin_wasm_approval`, `set_plugin_host_permissions`).
+14. **`vaults` (Host Vault Lifecycle Only; `device`):**
+    - `active_id` (`String`, optional 10-character Base62 vault ID) and `entries` (ordered local-only `Array` of up to `64` `{ id, path }` `Record` objects preserving Vault switcher display order). Direct KV writes are forbidden; mutations occur exclusively through host vault lifecycle operations.
 
-- `context_menu_mode` (`enum`: `classic` | `radial_default` | `radial_trigger`, default `classic`, **`device_only`**): Selects the App Shell context menu presentation and activation policy on this device (`classic` renders standard cascading menus; `radial_default` replaces normal right-click with the Kando-style radial pie menu while preserving `Shift+Right-Click` as a classic list fallback; `radial_trigger` keeps normal right-click classic and activates the custom radial pie menu via `app.radial_menu_trigger`). Serialized as a canonical `BareWord` token (`context_menu_mode radial_default`). Permitted ONLY in `tier device`; attempts to write `app.context_menu_mode` in `vault_local` or `vault_shared` MUST fail with `ConfigTierForbidden`.
-- `radial_marking_mode` (`bool`, default `true`, **`device_only`**): Enables Kando-style Marking Mode gesture strokes on the radial pie menu (holding the pointer button and dragging through wedges and nested submenus via zig-zag turns or short dwell before releasing to execute; quick clicks inside the center deadzone remain in point-and-click mode). Permitted ONLY in `tier device`.
-- `radial_menu_trigger` (`string`, `length 2 32`, default `"ctrl+right-click"`, **`device_only`**): Configures the input shortcut that activates the custom radial pie menu when `app.context_menu_mode == "radial_trigger"`. Accepts lowercase pointer triggers (`ctrl+right-click`, `alt+right-click`, `shift+right-click`, `middle-click`) or lowercase keyboard chords (`f1..f12` with optional unique `ctrl`/`alt`/`shift`, or `space`/`tab`/`[a-z0-9]` requiring `ctrl` or `alt` plus optional `shift`, for example `"alt+space"` or `"ctrl+shift+k"`). Invalid, uppercase, or lone `shift+<key>` trigger tokens fail validation (`ConfigValidationFailed`). Permitted ONLY in `tier device`.
-- `reduced_motion` (`enum`: `system` | `reduce` | `no-preference`, default `system`, **`device_only`**): Controls App Shell and UI Kit animation and transition behavior on this device (`system` follows the operating system `prefers-reduced-motion` preference, `reduce` forces reduced motion, and `no-preference` enables standard motion transitions regardless of operating system preference). Serialized as a canonical `BareWord` token (`reduced_motion system`). Permitted ONLY in `tier device`; attempts to write `app.reduced_motion` in `vault_local` or `vault_shared` MUST fail with `ConfigTierForbidden`. Applies across Windows, Linux, and Android.
-- `restore_workspace_state` (`bool`, default `true`, **`local_only`**): Controls whether the App Shell and active UI plugins persist and restore per-vault workspace session state (workspaces `1..9`, flat BSP split trees, open tile windows, focus/MRU state, layout mode, per-window drawer state, and plugin-owned state slices such as per-window active views, history, scroll offsets, collapsed folders, and filters) inside disposable `<app_local_data_dir>/vaults/<vault_id>/workspace_state.json`. Stored per vault in `tier vault_local` (`<app_local_data_dir>/vaults/<vault_id>/config.nom`, never synced to `vault_shared`, defaulting to `true` when absent). Setting `app.restore_workspace_state` to `false` MUST immediately delete the active vault's `workspace_state.json` file on disk; re-enabling it resumes saving live session state. Reopening the last active vault on startup remains governed independently by `vaults.active_id` in `tier device` `config.nom` even when `app.restore_workspace_state` is `false`. Desktop OS window position, size, and startup state (`normal`, `maximized`, `minimized`) are never stored in `config.nom`; on desktop (Windows and Linux) they persist separately in disposable device-local `<app_local_data_dir>/window_state.json` ([UI Framework 0.2.0](strat-ui-framework-spec.md)).
-- `ribbon_order` (Optional list of `1..=64` unique `QuotedString` entries, default empty / omitted, **`device_only`**): Stores the user's drag-and-drop Ribbon icon order on this device independent of `app.restore_workspace_state` and vault switches. Each entry MUST match `<kind>:<plugin_id>:<item_id>` (`<= 192` UTF-8 bytes total, zero ASCII/C1/BOM/BiDi control characters) where `<kind>` is `window` or `action`, `<plugin_id>` is a valid non-`"core"` plugin namespace matching `[a-z][a-z0-9-]{0,31}`, and `<item_id>` is a non-empty trimmed identifier (`<= 128` UTF-8 bytes). Duplicate entries and non-string scalars fail validation (`ConfigValidationFailed`). Single-entry values serialize as one `QuotedString` argument and normalize to a 1-element `StringList` in resolved snapshots; setting the list to empty removes the field (`NOM-GRAM-001`). Permitted ONLY in `tier device`; writing `app.ribbon_order` to `vault_local` or `vault_shared` MUST fail with `ConfigTierForbidden`. Whenever a plugin is disabled directly (`set_plugin_enabled(id, false)`), cascade-disabled via `DisabledByDependency`, or deactivated by tightening `plugins.allow_external`, `plugins.wasm_enabled`, or external WASM approval, the Config Writer MUST atomically remove all `app.ribbon_order` entries owned by those disabled plugins in the same `device` `config.nom` transaction (and emit `ConfigChanged` for `app.ribbon_order` when modified); switching or closing vaults unloads external plugins without disabling them and preserves their saved entries. Applies across Windows, Linux, and Android.
-- `vault_watch_enabled` (`bool`, default `true`, **`local_only`**): Controls whether desktop `stratomicon-app` (Windows and Linux) runs the automatic live vault filesystem watcher over the active vault root to reconcile external disk edits, moves, deletions, and Git operations into `SQLite` and reactive `CoreEvent`s. Stored per vault in `tier vault_local` (`<app_local_data_dir>/vaults/<vault_id>/config.nom`) when a vault is attached, falling back to `tier device` as the device-wide default when no vault is open. Strictly forbidden in `tier vault_shared` (`ConfigTierForbidden`). Ignored on Android and standalone HTTP mode (`PlatformCapabilities.vaultWatcherSupported == false`), where the Settings toggle stays hidden. Re-enabling from `false` to `true` on an open desktop vault immediately attaches the OS watcher and runs a catch-up vault rescan.
-- `window_frame` (`enum`: `custom` | `native`, default `custom`, **`device_only`**): Selects desktop OS window chrome mode (`custom` for frameless Top Bar with OS drag and pinned controls, or `native` for OS decorations; ignored on Android and browser debug mode).
-- `window_header_mode` (`enum`: `auto` | `pinned`, default `pinned`, **`device_only`**): Selects desktop per-window header visibility inside tiled workspaces (`pinned` for always-visible `31px` headers, or `auto` for Hyprland-style border-only resting windows with a `14px` top hover sensor revealing the `31px` header on hover or focus; ignored on coarse-pointer and Android mobile devices, which always use `40px` `touch-bar` headers). Legacy `0.8.0` `left_panel_open` and `right_panel_open` keys, if present in an older user file on disk, are ignored harmlessly without failing config load.
-- `window_hover_focus` (`bool`, default `false`, **`device_only`**): Controls desktop hover-to-focus on tiled Window Shells (`true` transfers focus when moving the mouse pointer over a visible tiled window; `false` requires clicking or keyboard navigation). Permitted ONLY in `tier device`; attempts to write `app.window_hover_focus` in `vault_local` or `vault_shared` MUST fail with `ConfigTierForbidden`. Ignored in Maximum mode and on Android or coarse-pointer touch devices.
+## 4. Plugin Own Spaces, Access Control, and Lifecycle
 
-#### 2. `global` (`portable`)
+### 4.1 Own Plugin Space Allocation, Per-Key Bucket Choice, and Manifest Metadata (`STRAT-CONFIG-009`)
 
-- `language` (`string`, `length 2 35`, default `"en"`): Selected UI locale identifier (BCP-47 tag such as `"en"` or `"de-DE"`).
-- `theme` (`enum`: `dark` | `light` | `system`, default `dark`): Active App Shell color theme (`dark`, `light`, or `system` to follow the operating system color-scheme preference). Default remains `dark` for backward compatibility with `STRAT-CONFIG 0.9.0`. Serialized as a canonical `BareWord` token (`theme dark`, `theme light`, or `theme system`).
+1. **Free Per-Key Bucket Selection:** Every active plugin (`Core` or `External`) automatically owns `plugin:<plugin_id>` without manifest boilerplate and chooses `device`, `vault_local`, or `vault_shared` **per key** on every write. No plugin-level sync lockout is required because plugin namespaces store isolated inert data inaccessible to other plugins.
+2. **Core Plugin Own-Space Allocations:**
+   - `plugin:app-docs`: `bookmarks` (`Record` keyed by stable entry ID) in `vault_shared` (enabling lossless concurrent multi-device bookmark merges).
+   - `plugin:app-gallery`: `import_folder` in `vault_shared`; `gallery_grid_size` in `device`.
+   - `plugin:app-graph`: `presets` (`Record` keyed by preset ID) and `default_preset_id` in `vault_shared`; display and physics preferences in `device`.
+   - `plugin:app-images`: `default_fit_mode`, `default_backdrop`, `pixelated_rendering` in `device`.
+   - `plugin:app-log`: `timestamp_mode`, `wrap_lines`, `confirm_clear` in `device`.
+3. **Manifest `config_section` UI Metadata:** A plugin MAY declare optional `config_section` blocks in `plugin.nom` ([STRAT-PLUGIN](strat-plugin-spec.md)) specifying `storage_bucket` (`device` | `vault_local` | `vault_shared`, default `device`), `auto_form` (`bool`), `settings_title`, `settings_order`, and `description`. `storage_bucket` binds declarative `auto_form` (`STRATOMICON_UI.components.createConfigForm`) to its default storage bucket and displays `"Synced with vault"` or `"Local to this device"` indicators; it does NOT artificially prevent the plugin from writing other keys to other buckets via `context.settings`.
+4. **Open-Vault Requirement:** Writing to `vault_local` or `vault_shared` while no vault is open MUST fail with `CoreError::VaultNotOpen`.
 
-#### 3. `core` (`portable`)
+### 4.2 Zero-Cross-Plugin Isolation and Capability-Gated ACLs (`STRAT-CONFIG-010`)
 
-- `excluded_paths` (Optional list of `1..=64` `QuotedString` patterns, each `<= 512` UTF-8 bytes, default empty / omitted): Vault-level relative path and deterministic glob exclusion patterns (for example `"Agents/"`, `"AGENTS.md"`, `"Notizen/"`, `"**/secrets/"`) enforced uniformly across `FileStore` discovery and mutations, `SQLite` indexing and search (`exclusion_fingerprint`), external file reconciliation, local version history access, `WebDAV` synchronization (without deleting previously synced remote objects), HTTP `/api/*`, and stateless MCP `2026-07-28`. Rejects empty strings, slash-only patterns, leading `/` or drive prefixes, `.`/`..` traversal segments, control characters, and Unicode BiDi controls. Uses OS-native case sensitivity (case-sensitive on Linux; case-insensitive on Windows and Android) paired with canonical on-disk path re-checking across all platforms. Single-string values normalize to a 1-element `StringList` in resolved snapshots. When a vault is open, `set_config_option` / `remove_config_option` persist `core.excluded_paths` per vault in `tier vault_local` (`<app_local_data_dir>/vaults/<vault_id>/config.nom`), with `tier device` acting as global default and standalone `<vault>/.stratomicon/config.nom` (`tier vault_shared`) honored when loaded. In desktop `ServerHostMode::Embedded`, remote HTTP config mutations MUST NOT alter `core.excluded_paths` (`409 Conflict` / `vault_exclusions_locked_by_app`).
-- `seed_starter_vault` (`bool`, default `true`): Controls whether creating a brand new empty vault seeds starter `.nom` documents.
+Every settings read and write executes strictly through `SettingsService` enforcing caller identity (`SettingsCaller`) and active-plugin checks (`PluginNotFound` / `PluginDisabled` for inactive plugins):
 
-#### 4. `editor` (`portable`; writable by Core plugin `app-docs` via `config_modules`)
+| Caller Role | Own `plugin:<self>` (All 3 Buckets) | Other `plugin:<other>` (All 3 Buckets) | Public Global Domains (`global`, `editor`) | Other Non-Privileged Global Domains | Privileged Host-Only Global Domains (`plugins`, `vaults`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Host Shell / Rust Core** | Read / Write / Reset | Read / Write / Reset | Read / Write / Reset | Read / Write / Reset | Read / Dedicated Host Actions Only |
+| **Verified Core Plugin** | Read (`settings:read`) / Write (`settings:write`) | **FORBIDDEN** (`ConfigScopeForbidden`) | Read (`settings:read`); Write only if declared in `global_write_domains` | Read only declared `global_read_domains` (or `global_write_domains`); Write only declared `global_write_domains` | **FORBIDDEN** (`ConfigScopeForbidden`) |
+| **External Plugin (iframe / WASM)** | Read (`settings:read`) / Write (`settings:write`) | **FORBIDDEN** (`ConfigScopeForbidden`) | Read (`settings:read`) ONLY; Write **FORBIDDEN** | **FORBIDDEN** (`ConfigScopeForbidden`) | **FORBIDDEN** (`ConfigScopeForbidden`) |
+| **MCP Client** | Read-Only (`get_settings`) | Read-Only (`get_settings`) | Read-Only | Read-Only | Read-Only (zero mutations) |
 
-- `auto_format` (`bool`, default `true`): When `true`, saving valid `.nom` source in Raw Edit mode canonicalizes indentation using `tab_width` spaces while preserving `#` comments and quoted content. When `false`, valid raw `.nom` writes verbatim. Invalid raw `.nom` saves always write exact raw bytes.
-- `auto_indent` (`bool`, default `true`): Enables brace-aware `Enter` indentation and automatic `}` outdent in Raw Edit mode.
-- `tab_width` (`int`, `range 1 8`, default `4`): Number of spaces inserted by `Tab`, removed by `Shift+Tab`, and used by raw formatting. On write, values outside `1..=8` fail validation (`ConfigValidationFailed`). On hand-edited load, out-of-range values emit `ValueOutOfRange` (`Error`) in `ValidationReport` and fall back deterministically to default `4` per `STRAT-CONFIG-014`.
-- `word_wrap` (`bool`, default `false`): Enables soft word wrapping in Raw `.nom` view and edit modes with gutter continuation markers and full logical-line active highlight.
+1. **Manifest Permissions:**
+   - `settings:read` (`PluginPermission::SettingsRead`): Required for all plugin reads (`plugin_settings_get`, `context.settings.get` / `getAll` / `watch`, and WASM `"settings"` injection).
+   - `settings:write` (`PluginPermission::SettingsWrite`): Required for all plugin mutations (`plugin_settings_set`, `plugin_settings_set_batch`, `plugin_settings_remove`, `context.settings.set` / `setBatch` / `remove`, and WASM `"settingsMutations"`).
+   - **Core-Only Global Domain Grants:** Verified Core plugins explicitly declare non-public Global Store access in `plugin.nom` via `global_read_domains` (allowlist: `app`, `core`, `editor`, `global`, `history`, `logging`, `sync`, `thumbnails`; requires `settings:read`) and `global_write_domains` (allowlist: `editor`, `history`, `logging`, `sync`; requires `settings:write`). Declaring either field on `origin external` fails load immediately with `OriginMismatch`. Neither field can grant access to `plugins`, `vaults`, or another plugin's namespace.
+2. **Unified JavaScript Surface (`context.settings`):**
+   - Exposes `get(key?, options?)`, `getAll(options?)`, `set(key, value, options?)`, `setBatch(entries, options?)`, `remove(key, options?)`, and `watch(callback, options?) -> () => void` identically across Core plugins, `.nom`/file handlers, and sandboxed External iframes (`plugin-bridge/1` RPC methods `settings.get`, `settings.set`, `settings.setBatch`, `settings.remove`).
+   - By design, `context.settings` carries **no `pluginId` parameter**: omitting `options.global` addresses the caller's own `plugin:<self>` space, while passing `{ global: "<domain>" }` addresses a Global Store domain validated by both the frontend sandbox and `SettingsService`.
+   - `watch(callback, options?)` subscribes to `core:settings:changed` and `core:resync`, coalesces bursts via microtask, discards stale async responses across generation, `vaultEpoch`, unsubscribe, or disposal, delivers frozen `{ entries, meta: { bucket, keys, reason, scope, vaultEpoch } }`, and auto-disposes on `context.signal` abort or iframe unmount.
+3. **WASM ABI v2 Integration (`wasmi`):**
+   - When the guest plugin holds `settings:read`, `prepare_plugin_command` injects `"settings": { "own": { "effective": {...}, "buckets": { "device": {...}, "vault_local": {...}, "vault_shared": {...} } }, "global": { ... } }` scoped strictly by `ensure_can_read`.
+   - When the guest plugin holds `settings:write`, `commit_plugin_command` accepts optional `"settingsMutations"` (`<= 64` entries per call, each `{ "bucket"?: "device" | "vault_local" | "vault_shared", "key": string, "value"?: SettingsValue | null, "remove"?: bool }`), validates all entries against the guest's own `plugin:<id>` scope with `expected_vault_epoch`, commits atomically per bucket, and emits `CoreEvent::SettingsChanged`.
+4. **MCP Read-Only Boundary:** MCP exposes strictly read-only `get_settings` (zero parameters) and `stratomicon://settings` (`application/json`). All settings write and reset operations remain excluded from MCP.
 
-#### 5. `file-handling` (`device_only`)
+### 4.3 Graceful Degradation and Vault Lifecycle Cleanup (`STRAT-CONFIG-011`)
 
-Local per-device non-`.nom` file open overrides, strictly separate from vault WebDAV sync rules and never exposed to MCP mutations or untrusted plugins:
+1. **Non-Destructive Plugin Lifecycle:** Disabling, blocking (`DisabledByExternalPolicy`, `DisabledByWasm`, `DisabledByDependency`), or uninstalling a plugin MUST NOT delete its persisted `plugin:<id>` entries in any bucket. In `vault_shared`, inactive plugin blocks remain valid Layer 1 `NOM Base 1.0.0` blocks (`NOM-EXT-001`), round-trip losslessly across unrelated edits, and continue reconciling via `NOM Sync 1.0.0`.
+2. **Vault Rename, Move, and Removal:** Renaming or moving a vault updates `vaults` paths and remaps attached `vault_local` / `vault_shared` paths seamlessly via the immutable Base62 `<vault_id>`. Removing a vault via `remove_vault_from_list` cleans up `<app_local_data_dir>/vaults/<vault_id>/` (including `settings.json`, `workspace_state.json`, `index.sqlite3`, `history/`, and `sync/`), immediately for inactive vaults and on `close_vault` when the removed vault is active.
 
-- Direct Fields: None.
-- Nested Sub-Block `handler <extension_key> { ... }` (`0..=128`):
-  - `<extension_key>` (`<block_id>`): Lowercase non-`.nom` extension without leading dot matching `[a-z0-9][a-z0-9_-]{0,31}` (for example `pdf`, `zip`, `png`, `7z`, `3gp`) belonging to the built-in known extension table union extensions declared by active registered plugins. Native `nom`, unknown arbitrary extensions, and extensionless targets MUST fail writes with `UnsupportedFileHandlerExtension`.
-  - `action` (`enum`: `external` | `none` | `plugin`, Required):
-    - `external`: Route matching files to OS default external application launch even if an active plugin handles that extension.
-    - `none`: Bypass plugin dispatch and open with the built-in fallback (`RawText` or `BinaryUnsupported`).
-    - `plugin`: Route matching files to the plugin named by `plugin_id` (falling back to automatic routing at runtime if that plugin is later disabled or uninstalled).
-  - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`ConfigValidationFailed`).
-  - Removing `handler <extension_key>` restores automatic precedence routing (highest-priority active plugin handler, or built-in fallback).
+## 5. Bounds, Security, Resolution, Atomic Transactions, and Synchronization
 
-#### 5a. `link-handling` (`device_only`)
+### 5.1 Resource Bounds and Per-Scope Anti-DoS Quotas (`STRAT-CONFIG-012`)
 
-Local per-device overrides for inline external web URLs (`url`) and local OS paths (`local_path`), strictly separate from synced vault data and excluded from MCP mutations and untrusted plugins:
-
-- Direct Fields: None.
-- Nested Sub-Block `handler <target_kind> { ... }` (`0..=2`):
-  - `<target_kind>` (`<block_id>`): Closed allowlist `url` or `local_path`. Any other target key MUST fail writes with `UnsupportedLinkHandlerTarget` (`unsupported_link_handler_target`).
-  - `action` (`enum`: `external` | `none` | `plugin`, Required):
-    - `external`: Route `url` targets to the OS default browser, or reveal `local_path` targets in the OS file manager (reveal-only; never executing arbitrary files). When unconfigured and no active `link_handler` plugin matches, both `url` and `local_path` default to `external`.
-    - `none`: Disable activation for that link target category without invoking OS apps or plugins.
-    - `plugin`: Route matching links to the active plugin named by `plugin_id` that declares a matching `link_handler` block (`STRAT-PLUGIN`), falling back to automatic precedence routing at runtime if that plugin is later disabled or uninstalled.
-  - `plugin_id` (`ident`, `length 1 32`, matching `[a-z][a-z0-9-]{0,31}`): REQUIRED when `action == plugin` and FORBIDDEN when `action` is `external` or `none` (`InvalidLinkHandlerSelection` / `ConfigValidationFailed`).
-  - Removing `handler <target_kind>` restores automatic precedence routing (highest-priority active plugin `link_handler` for `<target_kind>`, defaulting to `external` when no active plugin matches).
-
-#### 6. `history` (`local_only`; writable by Core plugin `app-docs` via `config_modules`)
-
-Controls optional device-local document version history stored exclusively under `<vault_root>/.stratomicon/history/` (never synced, never indexed, never written inside `.nom` files; configurable per vault in `tier vault_local` with device defaults in `tier device`, forbidden in `tier vault_shared`):
-
-- `enabled` (`bool`, default `true`): Enables automatic pre-write snapshot capture inside `MutationCoordinator` before content overwrites and deletions. Setting `false` stops capturing new snapshots immediately without creating `.stratomicon/history/`.
-- `max_entries_per_document` (`int`, `range 1 1000`, default `50`): Maximum retained snapshot entries per individual document (`entity_id`, or `path` when non-`.nom`); oldest entries and unreferenced blobs are pruned deterministically on capture.
-- `max_age_days` (`int`, `range 1 3650`, default `30`): Maximum retention age in days before expired entries and unreferenced blobs are pruned deterministically on capture.
-- `max_total_bytes` (`int`, `range 1 10737418240`, default `67108864` / `64 MiB`): Maximum total unique snapshot blob bytes retained across the vault; oldest entries across all documents are evicted first until usage stays within budget.
-- `excluded_paths` (Optional list of `1..=64` `QuotedString` patterns, default empty / omitted): Exact relative paths, directory prefixes (`"private/"`), or deterministic globs (`*`, `**`, `?`) excluded from history capture to protect sensitive files. Rejects empty entries, NUL/newlines, and `.`/`..` traversal segments.
-
-#### 7. `logging` (`device_only`; writable by Core plugin `app-log` via `config_modules`)
-
-Controls unified diagnostic logging (see [`docs/specs/strat-logging-spec.md`](strat-logging-spec.md)); mutations synchronize the live logger immediately:
-
-- `enabled` (`bool`, default `false`): Enables structured diagnostic logging in memory and daily local log files, revealing the `app-log` Ribbon icon. Setting `false` immediately clears the in-memory log buffer and deletes stored local log files.
-- `include_plugins` (`bool`, default `true`): Captures rate-limited, secret-sanitized diagnostic events emitted by Core and External plugins under `PLUGIN:<plugin_id>` tags.
-- `level` (`enum`: `debug` | `info` | `warn` | `error`, default `info`): Minimum severity recorded (`[CRASH]` entries are always recorded when `enabled == true`).
-
-#### 8. `plugins` (`local_only`, with `device_only` global WASM kill-switch)
-
-Controls runtime plugin trust, external plugin opt-in, per-plugin enablement, and cryptographically pinned external WASM approval (never permitted in `vault_shared`):
-
-- `wasm_enabled` (`bool`, default `true`, **`device_only`**): Global kill-switch permitting sandboxed WASM execution across the entire device. When `false`, plugins declaring `wasm.mode == "optional"` run in `active_without_wasm` mode and plugins declaring `wasm.mode == "required"` disable automatically (`disabled_by_wasm`). A `vault_local` file MUST NOT contain `wasm_enabled` (`ConfigTierForbidden` on write; ignored with `DisallowedConfigTier` on load).
-- `allow_external` (`bool`, default `false`, `local_only`): Permits plugins discovered under `<vault>/.stratomicon/plugins/` to activate. When `false`, external plugins remain listed in `disabled_by_external_policy` and cannot execute or serve assets. May be set in `device` (global default) or overridden per vault in `vault_local`.
-- Nested Sub-Block `plugin <plugin_id> { ... }` (`0..=128`, `local_only`, `<plugin_id>` matching `[a-z][a-z0-9-]{0,31}`):
-  - `enabled` (`bool`, Optional, default `true`): Explicitly disables (`false`) or re-enables (`true`, for example overriding a `device` disable inside `vault_local`) a non-required plugin. Setting `enabled false` on a `required` Core plugin (such as `app-docs`, `app-log`, or `app-sync`) MUST fail writes with `RequiredPluginCannotBeDisabled` and MUST be ignored during load with a warning diagnostic.
-  - `wasm_approved` (`bool`, Optional, default `false`): Explicit user approval for an **External** plugin to execute its sandboxed `.wasm` binary. Setting `wasm_approved` on a `Core` plugin MUST fail with `OriginMismatch`.
-  - `wasm_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `wasm_approved == true` and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved external plugin package as specified by [`STRAT-PLUGIN 0.4.0`](strat-plugin-spec.md). If the external plugin on disk or after sync produces a different SHA-256 digest, effective WASM approval MUST evaluate to `false` (`PendingWasmApproval`) until the user explicitly approves the new digest.
-  - `wasm_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user granted `wasm_approved true`. Permitted ONLY when `wasm_approved == true` (`ConfigValidationFailed` otherwise).
-  - `approved_permissions` (Optional list of unique `BareWord` tokens drawn from `clipboard:read`, `clipboard:write`, `os:launch`, `system_devices:manage`, `system_devices:read`, `system_fs:read`, `system_fs:trash`, `system_fs:write`): Explicit user-approved host-privileged permissions for an External plugin. Approving `system_fs:write` implies `system_fs:read` when `system_fs:read` is declared, and approving `system_devices:manage` implies `system_devices:read` when `system_devices:read` is declared.
-  - `permissions_sha256` (`string`, `length 64 64`, lowercase ASCII hex `[0-9a-f]{64}`): REQUIRED whenever `approved_permissions` is non-empty and FORBIDDEN otherwise (`ConfigValidationFailed`). Pins the exact canonical `stratomicon-plugin-sha256-v1` digest of the approved plugin package. If the plugin package changes on disk or after sync, effective host permissions MUST evaluate to empty until the user explicitly re-approves the new package digest.
-  - `permissions_approved_at` (`utc_timestamp`, Optional): Records the UTC instant when the user approved `approved_permissions`. Permitted ONLY when `approved_permissions` is non-empty (`ConfigValidationFailed` otherwise).
-
-#### 9. `server` (`device_only`)
-
-Controls the local-first `axum` HTTP/SSE and MCP server (desktop Windows/Linux embedded mode and standalone CLI; excluded at compile time on Android mobile, where status reports `unavailable` and start/stop return `server_unavailable_on_mobile`):
-
-- `allow_remote_vault_switch` (`bool`, default `false`): Permits HTTP API and MCP callers to open, switch, create, move, rename, or close vaults while the embedded desktop app is running (otherwise blocked with `409 Conflict` / `vault_switch_locked_by_app`; always permitted in standalone mode). In `ServerHostMode::Embedded`, remote HTTP config write endpoints (`POST /api/config/{set,remove,save-raw}`, `POST /api/plugins/config/{set,remove}`) MUST NOT modify `server.allow_remote_vault_switch` (`409 Conflict` / `vault_switch_locked_by_app`).
-- `auto_start` (`bool`, default `false`): Automatically starts the embedded HTTP/MCP server when the desktop app launches.
-- `bind_address` (`string`, `length 3 256`, default `"127.0.0.1:3847"`): Loopback socket address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, valid port `1..=65535`). Non-loopback host addresses MUST be rejected (`InvalidConfigField`) because public internet hosting is out of scope.
-- `mcp_enabled` (`bool`, default `true`): Controls whether Streamable HTTP `/mcp` endpoints are active.
-
-#### 10. `sync` (`portable` for `tombstone_retention_days`; `local_only` for `webdav_*`; writable by Core plugin `app-sync`)
-
-- `tombstone_retention_days` (`int`, `range 1 3650`, default `30`, `portable`): Supplies the explicit `retention_days` parameter required by [`NOM-SYNC-007`](nom-sync-spec.md#31-retention-parameter-and-recording-top-level-block-deletions-nom-sync-007) for save-time `deleted` tombstone expiry pruning and reconciliation.
-- **Vault-Local WebDAV Transport Options (`local_only`, permitted in `tier device` and `tier vault_local`, strictly forbidden in `tier vault_shared`):**
-  - `webdav_enabled` (`bool`, default `false`, `local_only`): Enables WebDAV synchronization for the active vault.
-  - `webdav_url` (`string`, `length 0 2048`, default `""`, `local_only`): Validated WebDAV endpoint URL (`https://...` required by default; `http://...` permitted ONLY when `webdav_allow_insecure_local_http` is `true` AND the host resolves syntactically to loopback `localhost`/`127.0.0.1`/`[::1]` or a private RFC 1918/ULA LAN address). URL userinfo (`@`), query strings, fragments, and control characters MUST be rejected.
-  - `webdav_base_path` (`string`, `length 0 512`, default `""`, `local_only`): Normalized vault-relative WebDAV collection prefix beneath `webdav_url` (empty targets the endpoint root; rejects `.`, `..`, backslashes, colons, control bytes, and `.stratomicon`).
-  - `webdav_username` (`string`, `length 0 256`, default `""`, `local_only`): Optional non-secret WebDAV username for HTTP Basic authentication (rejects control bytes and `:`).
-  - `webdav_sync_mode` (`enum`: `manual` | `interval`, default `manual`, `local_only`): Selects manual trigger-only sync (`manual`) or periodic interval scheduling (`interval`).
-  - `webdav_sync_interval_seconds` (`int`, `range 30 86400`, default `300`, `local_only`): Periodic synchronization interval in seconds when `webdav_sync_mode == interval`.
-  - `webdav_allow_insecure_local_http` (`bool`, default `false`, `local_only`): Explicit opt-in allowing unencrypted `http://` exclusively for loopback or private LAN WebDAV servers in local testing or LAN environments; public remote `http://` endpoints remain unconditionally rejected.
-- **Strict Credential Separation (`STRAT-CONFIG-013`):** Passwords, Bearer tokens, API keys, and `Authorization` values MUST NEVER be stored in `config.nom` (any tier) or inside any vault directory. Any key inside `sync` whose ASCII-lowercased name contains `password`, `passwd`, `secret`, `token`, `credential`, `authorization`, `api_key`, `apikey`, `bearer`, or `private_key` MUST be rejected at validation and write time (`ConfigInvalidKey`). Secret credentials are stored exclusively outside the vault via `SyncCredentialProvider` (`OsKeyringCredentialProvider` backed by `HostSecretStore` on Windows Credential Manager, Linux Secret Service, and Android `AndroidKeyStore`, degrading explicitly to zero-disk RAM session storage plus process environment variables when unavailable or locked, or `DefaultSyncCredentialProvider` in standalone headless server mode) and registered with `LogStore` for redaction.
-
-#### 11. `vaults` (`device_only`)
-
-Managed automatically by host vault lifecycle operations (never writable by plugins or MCP):
-
-- `active_id` (`entity_id`, Optional, 10-character Base62 matching `[0-9A-Za-z]{10}`): Stable vault identifier (for example `8pQr2mK4nV`) of the most recently active vault reopened on desktop launch when still present on disk.
-- Nested Sub-Block `vault <vault_id> { ... }` (`0..=64`, `<vault_id>` is a 10-character Base62 identifier matching `[0-9A-Za-z]{10}`):
-  - Declared sub-block order IS user-significant (controls Vault switcher display order) and MUST be preserved verbatim across saves (`NOM-SER-002`).
-  - `path` (`string`, `length 1 4096`, Required): Normalized full filesystem directory path for `<vault_id>` on this device (updated in place on vault rename/move while keeping `<vault_id>` immutable).
-
-#### 12. `thumbnails` (`device_only`)
-
-Controls the disposable device-local thumbnail disk cache (`<app_local_data_dir>/thumbnails/{vault,system}/`) and source-file intake bounds across Windows, Linux, and Android. Strictly `device_only` (writing to `vault_local` or `vault_shared` MUST fail with `ConfigTierForbidden`; excluded from MCP mutations and external plugin reads):
-
-- `max_cache_mb` (`int`, `range 8 2048`, default `128`): Maximum total byte budget in mebibytes (`max_cache_mb * 1_048_576`) retained across both `vault` and `system` thumbnail cache partitions before deterministic `90%`-hysteresis LRU eviction removes oldest cache files. Values outside `8..=2048` fail validation (`ConfigValidationFailed`).
-- `max_source_file_mb` (`int`, `range 1 512`, default `50`): Maximum individual source file byte size in mebibytes (`max_source_file_mb * 1_048_576`) accepted for OS thumbnailer or WASM `thumbnail_provider` rendering. Oversized source files fail strictly with `thumbnail_too_large` (`413 Payload Too Large`). Values outside `1..=512` fail validation (`ConfigValidationFailed`).
-
-## 4. Plugin Extensibility, Schemas, and Access Control
-
-### 4.1 Plugin Scope Naming, Multi-Block Ownership, and Ruleset Integration (`STRAT-CONFIG-009`)
-
-Every active plugin (`Core` or `External`) with verified identifier `<plugin_id>` (`[a-z][a-z0-9-]{0,31}`, zero `_`) owns a collision-free slice of the `config` entity namespace:
-
-1. **Primary Config Block (`<plugin_id>::config`):**
-   - Every plugin automatically owns `<plugin_id>::config` without requiring any manifest or ruleset boilerplate.
-   - Default plugin API calls that omit a sub-section name target `<plugin_id>::config`.
-2. **Optional Additional Plugin Config Blocks (`<plugin_id>::<section>`):**
-   - A plugin MAY declare up to `MAX_BLOCKS_PER_PLUGIN` (`8`) total Top-Level Config Blocks named `<plugin_id>::<section>` (where `<section>` matches `[a-z][a-z0-9-]{0,29}`, total length `<= 64` bytes), for example `sample::config` for vault-shared domain settings and `sample::ui` for device-local UI state.
-   - Splitting any plugin `<scope_directive>` on `::` unambiguously determines its sole owning `<plugin_id>` and `<section>`.
-3. **Optional `STRAT-RULESET 0.5.0` Schema Integration:**
-   - A plugin MAY include one or more `block_rule` definitions with `applies_to config` (and accompanying plugin-private `sub_block_rule` definitions per `STRAT-RULESET-010`) inside its active plugin `ruleset` `.nom` file (see [Appendix B.4](#b4-core-config-ruleset-and-external-plugin-config-ruleset-strat-ruleset-050)):
-     - **Write-Time Enforcement:** When an active `block_rule` matches `<scope_directive>`, the **Config Writer** MUST validate the full candidate block against the compiled `CompiledRegistry` before committing; any `Error`-severity diagnostic rejects the write atomically with `ConfigValidationFailed`.
-     - **Default Resolution:** When resolving `EffectiveConfig`, omitted optional fields (`cardinality 0 1`) or omitted optional positional arguments expose their ruleset-declared `default` value via read-only Schema Introspection (`STRAT-RULESET-009`), without writing defaults into `config.nom`.
-     - **Generic Fallback UI and AI Introspection:** Downstream host Settings modals MAY render generic forms from compiled `block_rule` descriptors (`name`, `type`, `range`, `length`, `values`, `default`, `description`) when a plugin registers no custom `settings` UI slot, and read-only MCP schema endpoints MAY expose the same descriptors.
-   - **Schemaless Mode:** If a plugin ships no `block_rule` for `<plugin_id>::config`, the host permits arbitrary valid `NOM Base 1.0.0` Fields and Nested Sub-Blocks inside `<plugin_id>::config` (subject to `STRAT-CONFIG-006`, `STRAT-CONFIG-012`, and `STRAT-CONFIG-013`). Additional named blocks `<plugin_id>::<section>` beyond `<plugin_id>::config` SHOULD declare a matching `block_rule` (or a `config_section` block in `plugin.nom` per [`STRAT-PLUGIN 0.4.0`](strat-plugin-spec.md)) so host tooling can inspect their tier policy and schema.
-4. **Plugin Tier Policy:**
-   - By default, `<plugin_id>::*` blocks carry `portable` tier policy (writable in `device`, `vault_shared` when a vault is open, and `vault_local` when a vault is open).
-   - A plugin MAY restrict a specific `<plugin_id>::<section>` block to `device_only` or `local_only` via a `config_section` manifest declaration ([`STRAT-PLUGIN 0.4.0`](strat-plugin-spec.md)), causing the Config Resolver and Writer to reject that block in `vault_shared` identically to Core `device_only`/`local_only` sections.
-   - A plugin MUST specify (or default to) an explicit target tier on every write (`device` default when no vault is open, or explicit `device` | `vault_shared` | `vault_local`). Writing to `vault_shared` or `vault_local` while no vault is open MUST fail with `NoActiveVault`.
-
-### 4.2 Capability-Gated Plugin Access Control and Least-Privilege Read Policy (`STRAT-CONFIG-010`)
-
-Plugins MUST NEVER access `config.nom` files directly on disk. Every configuration read and write passes strictly through the **Plugin Config Mediator** (`CoreApi` on host, frozen capability-scoped `pluginContext.config` proxy for UI Web Components, and host-mediated payload injection + validated `configMutations` for sandboxed WASM guests):
-
-1. **Active Plugin Requirement:** Disabled, unapproved, or unloaded plugins MUST be rejected on all config operations (`PluginNotActive` / `PermissionDenied`).
-2. **Read Permission (`config:read`, `PluginPermission::ConfigRead`):**
-   - Required for any plugin to read configuration via `plugin_get_config_option`, `plugin_get_config_block`, or WASM guest `"config"` snapshot injection.
-   - **Least-Privilege External Read Scope:** An **External** plugin holding `config:read` MUST ONLY be permitted to read:
-     1. Its own `<plugin_id>::*` block(s) (resolved `EffectiveConfig` or explicit tier view);
-     2. The safe public host sections: `global` (`language`, `theme`) and `editor` (`auto_format`, `auto_indent`, `tab_width`, `word_wrap`).
-   - Attempts by an **External** plugin to read `app`, `core`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `thumbnails`, `vaults`, or any other plugin's `<other_id>::*` scope MUST fail with `ConfigScopeForbidden`.
-   - WASM guest payload injection (`"config"`) for External plugins MUST include ONLY that plugin's own resolved `<plugin_id>::*` scopes plus the read-only `global` and `editor` slices.
-   - **Verified Core Plugin Read Scope:** Verified first-party **Core** plugins (`origin == Core`, verified against the host Core SHA-256 whitelist) holding `config:read` MAY read Core module sections required by first-party UI surfaces (`app`, `global`, `core`, `editor`, `file-handling`, `history`, `link-handling`, `logging`, `plugins`, `server`, `sync`, `vaults`) and their own `<plugin_id>::*` scopes.
-3. **Write Permission (`config:write`, `PluginPermission::ConfigWrite`):**
-   - Required for any plugin to mutate configuration via `plugin_set_config_option`, `plugin_remove_config_option`, `plugin_upsert_config_sub_block`, `plugin_remove_config_sub_block`, `plugin_replace_config_block`, `plugin_reset_config_block`, or WASM guest-emitted `"configMutations"`.
-   - **External Plugins:** MAY mutate ONLY their own `<plugin_id>::*` scope(s), subject to tier policy (`STRAT-CONFIG-009`), active `STRAT-RULESET` validation, and per-plugin byte quotas (`STRAT-CONFIG-012`).
-   - **Verified Core Plugins:** MAY mutate their own `<plugin_id>::*` scope(s) AND any Core module section explicitly declared in their verified `plugin.nom` `config_modules` field (`app-docs` -> `editor` and `history`; `app-log` -> `logging`, which immediately synchronizes the live logger; `app-sync` -> `sync`). Core plugins without `config_modules` receive zero Core module write access.
-   - Any plugin write targeting an unauthorized Core module, another plugin's scope, or a forbidden tier MUST fail with `ConfigScopeForbidden` or `ConfigTierForbidden` (and UI sandboxes SHOULD additionally fail fast before IPC/HTTP dispatch).
-4. **MCP Read-Only Boundary:** MCP interfaces (`get_config`, `stratomicon://config`) are strictly read-only. All configuration writes, plugin trust policy toggles, and `file-handling` overrides MUST remain excluded from the MCP mutation surface.
-
-### 4.3 Plugin Config Versioning, Graceful Degradation, and Orphan Cleanup (`STRAT-CONFIG-011`)
-
-1. **Optional Plugin Schema Versioning (`schema_version`):**
-   - Any plugin config block MAY store a direct `schema_version <semver>` Field (`STRAT-RULESET-008` `semver`, for example `schema_version 1.0.0`).
-   - When an upgraded plugin detects an older `schema_version` (or legacy keys), it computes migrated state in memory and commits the upgraded block atomically via `plugin_replace_config_block` (requiring `config:write`). Hosts MUST NOT auto-migrate plugin data during read-only loading.
-2. **Non-Destructive Graceful Degradation (`NOM-EXT-001`):**
-   - Disabling, blocking (`DisabledByExternalPolicy`, `DisabledByWasm`), or uninstalling a plugin MUST NOT delete or alter its `<plugin_id>::*` blocks in any tier file.
-   - Because `config` uses `blocks open` and `unknown_blocks preserve`, inactive or uninstalled plugin blocks remain valid Layer 1 `NOM 1.0.0` blocks, round-trip losslessly across unrelated edits, and continue to reconcile under `NOM Sync 1.0.0`.
-3. **Explicit Host-Only Orphan Cleanup:**
-   - Hosts SHOULD expose a host-only maintenance operation (never callable by plugins or MCP) that identifies `<plugin_id>::*` blocks whose `<plugin_id>` matches no currently installed plugin and deletes selected orphan blocks ONLY after explicit user confirmation.
-   - Deleting an orphan block from `vault_shared` MUST record a `deleted` tombstone per `NOM-SYNC-007` so cleanup propagates cleanly across synced devices.
-
-## 5. Bounds, Security, Resolution, Transactions, and Sync
-
-### 5.1 Resource Bounds and Per-Plugin Anti-DoS Quotas (`STRAT-CONFIG-012`)
-
-Every **Config Reader** and **Config Writer** MUST enforce all bounds below before allocating element `N + 1` or committing output (`LimitExceeded` on violation). Every bound strictly tightens or matches `NOM Base 1.0.0` (`NOM-VAL-002`):
+Every **Settings Reader** and **Settings Writer** MUST enforce all bounds below before allocating element `N + 1` or committing output:
 
 | Bound Name | Limit | Scope and Counting Rule |
 | :--- | :--- | :--- |
-| `MAX_CONFIG_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum raw or canonical UTF-8 byte size of one config tier file (`<= 4 MiB` `NOM-VAL-002`). |
-| `MAX_CONFIG_DEPTH` | `6` | Maximum open-brace `depth` in a config file (`0` File, `1` `config`, `2` Top-Level Scope Block, `3..=6` Nested Sub-Blocks; `<= 8` `NOM-VAL-002`). |
-| `MAX_CONFIG_SCOPES` | `128` | Maximum Top-Level Scope Blocks inside one config tier file (`<= 4_096` `NOM-VAL-002`). |
-| `MAX_BLOCKS_PER_PLUGIN` | `8` | Maximum Top-Level `<plugin_id>::*` Scope Blocks owned by a single plugin inside one config tier file. |
-| `MAX_CONFIG_STMTS_PER_BLOCK` | `128` | Maximum direct statements (Fields plus direct Nested Sub-Blocks) inside one Top-Level Scope Block or Nested Sub-Block (`<= 2_048` `NOM-VAL-002`). |
-| `MAX_SUB_BLOCKS_PER_SCOPE` | `128` | Maximum total Nested Sub-Blocks (all depths `3..=6`) inside one Top-Level Scope Block. |
-| `MAX_CONFIG_BLOCKS_TOTAL` | `1_024` | Maximum total Block nodes (Top-Level plus Nested Sub-Blocks) inside one config tier file (`<= 4_096` `NOM-VAL-002`). |
-| `MAX_CONFIG_DELETED_RECORDS` | `256` | Maximum `block` tombstones inside `deleted` of one config tier file (`<= 4_096` `NOM-VAL-002`). |
-| `MAX_CONFIG_LIST_ITEMS` | `64` | Maximum argument tokens per Field statement (`== MAX_ARGS_PER_STMT` `NOM-VAL-002`). |
-| `MAX_CONFIG_STRING_BYTES` | `4_096` (`4 KiB`) | Maximum decoded UTF-8 byte length of any single string value (`QuotedString` content). (Layer 2 `STRAT-RULESET` `length` constraints measure decoded Unicode scalars per `NOM-TYPE-001`.) |
-| `MAX_PLUGIN_CONFIG_BYTES` | `16_384` (`16 KiB`) | Anti-DoS quota: maximum combined canonical UTF-8 byte length of all Top-Level `<plugin_id>::*` blocks owned by one **External** plugin inside one config tier file. Exceeding this cap on write MUST fail with `PluginConfigQuotaExceeded` so no plugin can exhaust `MAX_CONFIG_FILE_BYTES` and starve Core config writes. |
+| `MAX_SYNCED_SETTINGS_FILE_BYTES` | `262_144` (`256 KiB`) | Maximum UTF-8 byte size of synced `<vault>/.stratomicon/config.nom`. |
+| `MAX_CORE_SYNCED_SCOPE_BYTES` | `65_536` (`64 KiB`) | Maximum canonical `NOM` UTF-8 bytes owned by one Core/Global scope in `vault_shared`. |
+| `MAX_EXTERNAL_SYNCED_PLUGIN_BYTES` | `16_384` (`16 KiB`) | Anti-DoS quota: maximum canonical `NOM` UTF-8 bytes owned by one External plugin in `vault_shared`. |
+| `MAX_LOCAL_SETTINGS_FILE_BYTES` | `1_048_576` (`1 MiB`) | Maximum UTF-8 JSON byte size of one `device` or `vault_local` `settings.json` file. |
+| `MAX_EXTERNAL_LOCAL_PLUGIN_BYTES` | `65_536` (`64 KiB`) | Anti-DoS quota: maximum serialized JSON UTF-8 bytes owned by one External plugin in `device` or `vault_local`. |
+| `MAX_SETTINGS_SCOPES` | `128` | Maximum Top-Level scopes (Global + Plugin combined) inside one backing tier file. |
+| `MAX_SETTINGS_KEYS_PER_SCOPE` | `128` | Maximum direct statements per block (in `vault_shared`) or direct keys per scope (in JSON). |
+| `MAX_SYNCED_TOTAL_BLOCKS` | `1_024` | Maximum total Block nodes (Top-Level plus nested `list`/`record` sub-blocks) in `vault_shared`. |
+| `MAX_SYNCED_NOM_DEPTH` | `7` | Maximum open-brace nesting depth in `vault_shared` (`2` scope body + `4` `Record` levels + `1` leaf `list` sub-block `<= 8` `NOM-VAL-002`). |
+| `MAX_SYNCED_RECORD_DEPTH` | `4` | Maximum nested `SettingsValue::Record` levels inside a `vault_shared` scope block. |
+| `MAX_LOCAL_JSON_DEPTH` | `12` | Maximum container nesting depth inside local `device` / `vault_local` `settings.json`. |
+| `MAX_SETTINGS_STRING_BYTES` | `4_096` (`4 KiB`) | Maximum decoded UTF-8 byte length of any single scalar string value in any bucket. |
+| `MAX_SETTINGS_LIST_ITEMS` | `64` | Maximum string items in a `SettingsValue::StringList` (`== MAX_ARGS_PER_STMT` `NOM-VAL-002`). |
+| `MAX_SETTINGS_ARRAY_ITEMS` | `128` | Maximum items in a local-only `SettingsValue::Array` (`device` / `vault_local` JSON only). |
+| `MAX_SYNCED_DELETED_RECORDS` | `256` | Maximum `block` tombstones accepted inside `deleted` of `vault_shared` `config.nom`. |
+| `MAX_CONTEXT_MENUS_BYTES` | `131_072` (`128 KiB`) | Maximum serialized UTF-8 JSON bytes for `global:context-menus` (`16` profiles, `8` slices/ring, `128` nodes/profile, depth `4`). |
 
 ### 5.2 Secret Hygiene and Security Invariants (`STRAT-CONFIG-013`)
 
-1. **Zero Persisted Secrets:** No configuration file (`device`, `vault_shared`, or `vault_local`) MAY store credentials, bearer tokens (such as `STRATOMICON_API_TOKEN`), WebDAV passwords, API keys, session cookies, or private keys. Credentials belong strictly to OS secure credential storage or process environment variables.
-2. **URL Userinfo Prohibition:** Any `url`-typed config value MUST conform to `STRAT-RULESET-008` (`http://` or `https://` only, zero `@` userinfo, valid port `1..=65535`, zero control bytes). Synced `vault_shared` files MUST NOT bypass transport TLS or downgrade remote URLs to cleartext `http://`.
-3. **Sync-Boundary Privilege Isolation:** A `vault_shared` file MUST NEVER activate external plugins, approve WASM binaries, open or rebind the local HTTP/MCP server, enable remote vault switching, alter OS external file launchers, alter diagnostic log retention/deletion, or register local filesystem vault paths (`STRAT-CONFIG-007`).
-4. **Encoding and Injection Filtering:** All `NOM-LEX-001` filters apply unconditionally (valid UTF-8, zero BOM, zero NUL/C0/DEL/C1 controls, zero Unicode BiDi override/isolate controls `U+202A..=U+202E`, `U+2066..=U+2069`).
-5. **Log Redaction:** Diagnostic logs recording config mutations (`CORE`/`PLUGIN:<id>`) MUST log only `(tier, scope, keys)` metadata and MUST NOT log raw arbitrary string values that a user might mistakenly paste into a custom field.
+1. **Global Forbidden Secret Key Substrings:** Any top-level or nested `Record` key across ANY scope (`global:*` or `plugin:*`) or bucket (`device`, `vault_local`, `vault_shared`) whose ASCII-lowercased name contains any of the ten substrings below MUST be rejected unconditionally (`ConfigInvalidKey`):
+   `api_key`, `apikey`, `authorization`, `bearer`, `credential`, `passwd`, `password`, `private_key`, `secret`, `token`.
+   Secrets MUST reside exclusively in OS secure credential storage (`SyncCredentialProvider`, `context.secrets` under `STRAT-PLUGIN-027`) or process environment variables.
+2. **Prototype-Pollution Rejection:** Keys equal to `__proto__`, `constructor`, or `prototype` MUST be rejected at every depth in both JSON and `.nom` codecs (`ConfigInvalidKey`).
+3. **Sync-Boundary Privilege Isolation:** `<vault>/.stratomicon/config.nom` (`vault_shared`) MUST NEVER activate external plugins, approve WASM binaries or host permissions, modify `server.*`, alter `file-handling`/`link-handling`/`context-menus`, alter `logging.*` or `thumbnails.*`, configure `sync.webdav_*` transport URLs, or mutate `vaults`.
+4. **Symlink and Encoding Defense:** All reads, writes, and deletes verify non-symlink files and parent directories before touching disk. All strings reject NUL, C0/DEL/C1 control characters, and Unicode BiDi overrides/isolates (`NOM-LEX-001`).
+5. **Value-Free Diagnostic Logging:** Diagnostic logs recording settings mutations (`settings.changed`, `settings.reset_scope`) MUST log only `(scope, bucket, key_count, plugin_id?)` metadata and MUST NEVER log raw setting values.
 
-### 5.3 Multi-Tier Resolution, Sparse Persistence, Atomic Transactions, and Canonical Ordering (`STRAT-CONFIG-014`)
+### 5.3 Multi-Tier Resolution, Atomic Transactions, `expected_vault_epoch`, and Canonical Ordering (`STRAT-CONFIG-014`)
 
-#### 1. Read-Only Multi-Tier Resolution (`resolve(...)`)
+1. **Unified Core Operations (`CoreApi` / `SettingsService`):**
+   - Host operations: `settings_snapshot()`, `settings_get(scope, key?, view)`, `settings_set(scope, key, value, opts)`, `settings_set_batch(scope, entries, opts)`, `settings_remove(scope, key, opts)`, `settings_reset_scope(scope, opts)`.
+   - Plugin-mediated operations: `plugin_settings_get(plugin_id, scope, key?, view)`, `plugin_settings_set(...)`, `plugin_settings_set_batch(...)`, `plugin_settings_remove(...)`.
+2. **Mandatory `expected_vault_epoch` Freshness Guard:**
+   - Every vault-scoped mutation (`bucket == VaultLocal | VaultShared`) accepts `SettingsWriteOptions { bucket, expected_vault_epoch }`.
+   - Frontend transports, `context.settings`, and WASM command commits attach the caller's observed `vault_epoch`. Whenever `expected_vault_epoch` is `Some(expected)` and `expected != current_vault_epoch`, `SettingsService` MUST abort atomically with `CoreError::StaleVaultEpoch` (`stale_vault_epoch`, HTTP `409 Conflict`) before mutating disk or memory so in-flight writes from Vault 1 can never leak into Vault 2 or sync to remote devices.
+3. **Atomic Transaction Semantics:**
+   - All single-key, batch, remove, and reset-scope operations build and validate a full candidate bucket image (ACL, epoch, key grammar, secret/prototype filter, domain validator, bucket allowlist, and per-scope/file quotas) in memory before serializing.
+   - Disk writes use atomic sibling temp-file + `sync_all` + rename (`write_utf8_atomically`) with non-symlink target verification. In-memory state updates only after disk success; on any error, both memory and disk remain unchanged.
+   - Empty `vault_local` `settings.json` files are deleted cleanly when their final entry is removed; `vault_shared` scope blocks remain present with empty bodies (`STRAT-CONFIG-005`).
+   - Committed mutations execute post-commit hooks (`McpEnabledGate`, `LogStore` filter sync/clear, `PathExclusionSet` index/watcher refresh, `workspace_state.json` deletion when `app.restore_workspace_state` becomes `false`, and `app.ribbon_order` pruning on plugin disablement) and emit `CoreEvent::SettingsChanged { bucket, keys, scope }`.
+4. **Canonical Ordering in `vault_shared`:**
+   - Direct Entity Fields order `config_spec` then `tier`.
+   - Existing Top-Level Scope Blocks keep their position on intra-block edits (`NOM-SYNC-005`); newly inserted blocks place Global domains before Plugin blocks (`::`), sorted by ascending unsigned ASCII byte order of `<scope_directive>`.
+   - Inside every scope block and `record` sub-block, direct scalar fields appear first sorted by ascending ASCII byte order of `<field_name>`, followed by `list` and `record` sub-blocks sorted by ascending ASCII byte order of `(<directive>, <id>)`.
 
-Given optional loaded tier trees `(device?, vault_shared?, vault_local?)`, active `CompiledRegistry`, and process `(env, cli)` overrides, the **Config Resolver** computes an immutable `EffectiveConfig` and per-tier `ValidationReport`s without mutating storage:
+### 5.4 Phase 0 Synchronization, `SettingsBlockMerger`, and Desktop Watcher Reload (`STRAT-CONFIG-015`)
 
-1. **Tier Filtering:** Filter `vault_shared` by discarding any `device_only` or `local_only` scope/field, and filter `vault_local` by discarding any `device_only` scope/field (recording `DisallowedConfigTier` `Warning` diagnostics).
-2. **Intra-Tier Duplicate Scope Folding:** If a loaded tier file contains multiple Top-Level Blocks sharing the same `<scope_directive>` (for example after concurrent offline creation of a new scope on two devices reconciled via `NOM Sync`), emit a `DuplicateConfigScope` (`Warning`) diagnostic and fold those blocks in ascending `(block.modified, canonical_block_bytes)` order (matching `NOM-SYNC-013` Step 4 ordering) using the field and sub-block overlay rules below so non-conflicting options from all replicas survive.
-3. **Layer 2 Schema Validation:** Run `STRAT-RULESET` `validate(tier_file, registry)` read-only on each loaded tier. Layer 2 diagnostics never abort Layer 1 loading (`STRAT-RULESET-013`).
-4. **Recursive Scope Merge (`device` -> `vault_shared` -> `vault_local`):**
-   - For each surviving Top-Level Scope Block, overlay higher-tier blocks onto lower-tier blocks matching the same `<scope_directive>`:
-     - **Direct Fields:** A Field in a higher tier overrides the same `<field_name>` from lower tiers (if a field is schema-declared repeatable `max > 1`, the higher tier's sequence replaces the lower tier's sequence as a unit). If a field value in a schema-governed tier has an `Error`-severity type/constraint diagnostic (for example a hand-edited out-of-range integer), skip that invalid field entry during effective resolution so the next valid lower tier or schema/built-in default applies safely.
-     - **Nested Sub-Blocks:** Merge recursively by `<block_id>`: when a lower and higher tier share `<block_id>` and `<sub_directive>`, recursively overlay the higher sub-block's fields and children onto the lower sub-block (so `vault_local` overriding `plugin app-pdf { enabled true }` preserves sibling `plugin` sub-blocks and untouched fields from `device`). When `<sub_directive>` differs, the higher tier replaces the sub-block wholesale.
-5. **Defaults and Process Overrides:** Fill absent optional fields from active `CompiledRegistry` / built-in defaults (read-only), then apply environment variables and CLI flags on top.
+Synced vault settings (`<vault>/.stratomicon/config.nom`) reconcile across Linux, Windows, and Android through a dedicated **Phase 0** synchronization channel before regular vault content files:
 
-#### 2. Sparse Persistence Policy
-
-- **No Default Dumping:** Read-only loading and write transactions MUST NOT inject unchanged schema or built-in defaults into any tier file. Only explicitly configured overrides are persisted.
-- **First-Time Initialization:** When `device` `config.nom` does not yet exist on disk, a host MAY create a valid minimal file (`NOM 1.0.0`, `config <new_entity_id> <now_utc> { config_spec 0.8.0; tier device }`) with zero blocks until the user or host mutates an option. `vault_shared` and `vault_local` files are created lazily on first write to that tier.
-- **Empty Scope Pruning:** When a mutation removes the final Field and final Nested Sub-Block from a plugin scope block (`<plugin_id>::*`) or an optional Core scope block, the **Config Writer** removes the empty Top-Level Block from that tier file (advancing `Entity.modified` per `NOM-SYNC-005` and recording a `deleted` tombstone when `tier == vault_shared` per `NOM-SYNC-007`).
-
-#### 3. Atomic Write Transaction Model
-
-A conforming **Config Writer** exposes six atomic write operations (plus host-only `save_raw_config`), each executing against an explicit target `tier` and UTC instant `now_utc`:
-
-1. `set_option(tier, scope, sub_path?, key, value)`
-2. `remove_option(tier, scope, sub_path?, key)`
-3. `upsert_sub_block(tier, scope, parent_path?, sub_directive, sub_id, body)`
-4. `remove_sub_block(tier, scope, sub_path)`
-5. `replace_block(tier, scope, body)` *(atomic multi-field / sub-block update and plugin `schema_version` migration)*
-6. `reset_block(tier, scope)` *(deletes scope block from `tier`, falling back to lower tier or default)*
-7. `save_raw_config(tier, raw_nom_bytes)` *(host-only; never exposed to plugins or MCP)*
-
-Every write transaction MUST execute atomically:
-
-1. Enforce access control (`STRAT-CONFIG-010`), tier policy (`STRAT-CONFIG-007`, `STRAT-CONFIG-009`), and secret hygiene (`STRAT-CONFIG-013`).
-2. Assemble the complete candidate `FileNode`:
-   - If creating a new Top-Level Scope Block, generate a fresh random `6`-character Base62 `<block_id>` avoiding all live sibling `<block_id>`s and active `deleted` entries (`STRAT-CONFIG-005`, `NOM-SYNC-008`).
-   - If a scoped write targets a `<scope_directive>` that currently has duplicate Top-Level Blocks in the target tier file (from prior offline sync), consolidate the folded state into the single surviving winner `<block_id>` (greatest `(block.modified, canonical_block_bytes)`) before applying the mutation and remove redundant sibling `<block_id>`(s) (recording `deleted` tombstones on `vault_shared` per `NOM-SYNC-007`).
-   - For `save_raw_config`, reject any duplicate `<scope_directive>` blocks with `DuplicateConfigScope`.
-   - Advance `<modified_utc>` strictly per `NOM-SYNC-005` (updating ONLY the modified Top-Level Block's `modified` for intra-block edits, and `Entity.modified` only when adding or removing Top-Level Blocks). On `vault_shared`, apply tombstone recording and save-time expiry pruning (`NOM-SYNC-007`, `NOM-SYNC-008`) using effective `sync.tombstone_retention_days`.
-3. Validate the complete candidate against:
-   - All `NOM Base 1.0.0` rules (`NOM-SER-001`);
-   - All `STRAT-CONFIG-004` to `STRAT-CONFIG-006` and `STRAT-CONFIG-012` bounds (including `MAX_PLUGIN_CONFIG_BYTES`);
-   - Active `STRAT-RULESET` `CompiledRegistry` validation for every mutated block (the single target block for scoped writes, or all blocks for `save_raw_config`; any `Error`-severity diagnostic MUST abort with `ConfigValidationFailed`, while `Warning` diagnostics allow commit and are returned to the caller).
-4. Emit canonical `NOM 1.0.0` UTF-8 bytes (`NOM-SER-002`), persist atomically via sibling temp-file + rename, commit in-memory state only after disk success, trigger any live subsystem hooks (such as logger or plugin policy synchronization), and emit a `ConfigChanged` domain event. On any failure, leave memory and disk completely unchanged.
-
-#### 4. Layer 2 Canonical Ordering (Sync-Isolation Preserving)
-
-Config Writers MUST preserve Layer 1 formatting (`NOM-SER-002`) and apply deterministic Layer 2 ordering strictly without violating `NOM-SYNC-003` revision isolation:
-
-- **Direct Entity Fields (`depth == 1`):** Order `config_spec`, `tier`, optional `vault_id`, followed by any preserved unknown direct Entity Fields in their existing order.
-- **Top-Level Scope Blocks (`depth == 2`):**
-  - Modifying content inside an existing Top-Level Block MUST NOT reorder existing Top-Level Blocks (so `Entity.modified` stays unchanged per `NOM-SYNC-005`).
-  - When **inserting** a new Top-Level Block, place Core module blocks before Plugin blocks, each group sorted by ascending unsigned ASCII byte order of `<scope_directive>`.
-- **Inside a Modified Scope Block (and Its Nested Sub-Blocks):**
-  - Sort direct Fields by ascending unsigned ASCII byte order of `<field_name>` (preserving relative order among sibling statements sharing the same repeatable `<field_name>`).
-  - Follow direct Fields with Nested Sub-Blocks sorted by ascending unsigned ASCII byte order of `(<sub_directive>, <block_id>)`, **except** inside Core `vaults`, where `vault` sub-block declaration order is user-significant and MUST be preserved verbatim.
-
-### 5.4 NOM Sync Integration and Key-Wise Block Merge Extension (`STRAT-CONFIG-015`)
-
-`vault_shared` configuration files (`<vault>/.stratomicon/config.nom`) participate directly in [`NOM Sync 1.0.0`](nom-sync-spec.md) reconciliation with zero special-case Layer 1 rules.
-
-To prevent unnecessary last-writer-wins loss when two devices concurrently edit **different options** inside the same `vault_shared` scope block (such as `editor` or `sample::config`), an implementation claiming the optional **Config Block Merge Extension** role registers the following pure, clock-free `NOM-SYNC-017` block-internal merge rule for `entity.directive == "config"` across all Top-Level Scope Blocks where `L_block.directive == R_block.directive`:
-
-```text
-merge_block(B_block?, L_block, R_block) -> Merged(children) | Fallback
-```
-
-#### Deterministic Key-Wise Merge Algorithm
-
-1. **Idempotence Fast-Path (`NOM-SYNC-017` #3):** If `L_block.children == R_block.children` (by Layer 1 structural equality `NOM-MODEL-003`), return `Fallback` immediately.
-2. **Key-Map Eligibility Check (`NOM-SYNC-017` #7):** Inspect `L_block`, `R_block`, and (when present) `B_block` recursively across all direct children and Nested Sub-Blocks. If any block node in `{B_block?, L_block, R_block}` contains two sibling direct Fields with the same `<field_name>` (non-unique repeatable fields), return `Fallback` immediately (delegating safely to `NOM-SYNC-013` rule-blind winner `W`).
-3. **Deterministic Tie-Break Winner `W`:** Compute `W in {L, R}` using the exact `NOM-SYNC-013` Step 4 rule (later `block.modified` UTC timestamp, tie-breaking by greater Layer 1 canonical `NOM-SER-002` UTF-8 bytes of the Top-Level Block alone).
-4. **Recursive 3-Way Node Merge (`merge_children(B_children?, L_children, R_children, W)`):**
-   - **Direct Fields (keyed by `<field_name>`):** For every `k` in `keys(L) ∪ keys(R)`:
-     - Present in both `L` and `R`:
-       - If `L[k] == R[k]`: keep `L[k]`.
-       - Else if `B` has `k` and `L[k] == B[k]`: keep `R[k]`.
-       - Else if `B` has `k` and `R[k] == B[k]`: keep `L[k]`.
-       - Else (concurrent edit to `k`, or `B` lacks `k` with differing values): keep `W[k]`.
-     - Present in only `X in {L, R}` (absent in opposing side `Y`):
-       - If `B` lacks `k`: `X` added `k` -> keep `X[k]`.
-       - Else if `X[k] == B[k]`: `Y` deleted unchanged `k` -> omit `k`.
-       - Else (`X` edited `k` concurrently while `Y` deleted `k`): if `W == X`, keep `X[k]`; else omit `k`.
-   - **Nested Sub-Blocks (keyed by unique sibling `<block_id>`, `NOM-ID-002`):** For every `sid` in `sub_ids(L) ∪ sub_ids(R)`:
-     - Present in both `L` and `R`:
-       - If `L[sid] == R[sid]`: keep `L[sid]`.
-       - Else if `B` has `sid` and `L[sid] == B[sid]`: keep `R[sid]`.
-       - Else if `B` has `sid` and `R[sid] == B[sid]`: keep `L[sid]`.
-       - Else if `L[sid].directive == R[sid].directive`: recursively compute `merged_sub_children = merge_children(B_sub_children?, L[sid].children, R[sid].children, W)` (where `B_sub_children?` is `Some(B[sid].children)` iff `B` has `sid` with matching `<sub_directive>`) and emit `BlockNode(L[sid].directive, sid, None, merged_sub_children)`.
-       - Else (concurrent sub-block directive mismatch): keep `W[sid]`.
-     - Present in only `X in {L, R}`: apply the exact same add / delete / concurrent-edit-vs-delete rule as Direct Fields using `W`.
-   - **Canonical Output Order:** Emit merged direct Fields sorted by ascending unsigned ASCII byte order of `<field_name>`, followed by merged Nested Sub-Blocks sorted by ascending unsigned ASCII byte order of `(<sub_directive>, <block_id>)`.
-5. **Validity and Bounds Guard (`NOM-SYNC-017` #5):** Verify that every merged node satisfies `len(children) <= MAX_CONFIG_STMTS_PER_BLOCK` (`128`, strictly `<= MAX_STMTS_PER_BLOCK` `2_048`), `depth <= MAX_CONFIG_DEPTH` (`6`, strictly `<= MAX_NESTING_DEPTH` `8`), and total nested sub-blocks remain within `MAX_SUB_BLOCKS_PER_SCOPE` (`128`, strictly `<= MAX_BLOCKS_PER_FILE` `4_096`); if violated, return `Fallback`. Otherwise return `Merged(merged_children)`.
-
-Because Step 3 (`W`), Step 4 (symmetric 3-way clauses and canonical sorted output), and Step 5 depend strictly on `{B_block?, L_block, R_block}` without wall-clock time or argument-order bias, this extension satisfies all seven `NOM-SYNC-017` invariants (purity, commutativity, idempotence, identity preservation, Layer 1 validity, boundary preservation, and safe fallback). Without this extension loaded, `vault_shared` reconciliation degrades gracefully to `NOM-SYNC-013` rule-blind block reconciliation.
+1. **Phase 0 Ordering and Live Cycle Refresh:**
+   - At the start of `SyncEngine::sync_once`, Phase 0 reconciles `.stratomicon/config.nom` via `SyncCoreAccess` (completely bypassing `MutationCoordinator`, `FileStore`, `SQLite` indexing, `HistoryStore`, `core.excluded_paths`, and entity move planning).
+   - Once Phase 0 commits any pulled or merged `.stratomicon/config.nom`, `SettingsStore` reloads `vault_shared`, emits `CoreEvent::SettingsChanged` for every changed `(scope, keys)`, and updates the active sync cycle's `core.excluded_paths` and `sync.tombstone_retention_days` **immediately** before Phase 1 begins syncing regular vault files.
+2. **Exact WebDAV Allowlist (Zero `.stratomicon/` Recursion):**
+   - `SHARED_VAULT_CONFIG_REMOTE_PATH` (`".stratomicon/config.nom"`) is the sole allowed `.stratomicon/` remote path in `validate_remote_path` and `WebDavRemote`.
+   - Phase 0 probes `.stratomicon/config.nom` directly via lightweight `head_object` (fetching bytes via `get_object` only when changed or absent from baseline and publishing via CAS `put_object` with `If-None-Match: *` / `If-Match: <etag>`). `WebDavRemote::list_objects` NEVER recurses into `.stratomicon/`, keeping `.stratomicon/index.sqlite3`, `.stratomicon/history/`, `.stratomicon/sync/`, and plugins strictly isolated.
+3. **Deterministic 3-Way Key-Wise Block Merge (`SettingsBlockMerger`, `NOM-SYNC-017`):**
+   - `NomSyncHandler` attaches `SettingsBlockMerger` during Phase 0 reconciliation for `entity.directive == "config"` whenever `local_block.directive == remote_block.directive`:
+     - **Idempotence Fast-Path:** Returns `Fallback` immediately when `local_block.children == remote_block.children`.
+     - **Unique-Key Eligibility:** Verifies recursively across `baseline_block?`, `local_block`, and `remote_block` that no scope or `record` block contains duplicate sibling keys; otherwise returns `Fallback`.
+     - **Deterministic Winner `W`:** Selects `W in {Local, Remote}` using `NOM-SYNC-013` Step 4 (later `block.modified`, tie-breaking by greater canonical `NOM-SER-002` UTF-8 bytes of the Top-Level Block alone).
+     - **Recursive 3-Way Child Merge:**
+       - **Scalar Fields (`Bool`, `Int`, `FiniteFloat`, `String`):** 3-way merge per key against baseline `B` (unchanged side yields to edited side; concurrent differing edits resolve via `W`; one-sided add keeps added key; delete of unchanged key removes key; concurrent edit vs delete follows `W`).
+       - **`list <key>` Sub-Blocks (`StringList`):** 3-way merge atomically as a unit (concurrent differing edits to the same list resolve via `W`).
+       - **`record <key>` Sub-Blocks (`Record`):** Recurse 3-way per child key / entry ID when both sides hold a `record` sub-block for `<key>`, allowing concurrent offline additions of distinct bookmarks or graph presets to merge losslessly without conflict.
+       - **Canonical Output & Bounds Guard:** Emits direct fields sorted by `<name>` followed by sub-blocks sorted by `(<directive>, <id>)`, verifying `MAX_SETTINGS_KEYS_PER_SCOPE` (`128`), `MAX_SYNCED_NOM_DEPTH` (`7`), and `MAX_SYNCED_TOTAL_BLOCKS` (`1_024`) before returning `Merged` (falling back safely to `NOM-SYNC-013` on bound violation).
+4. **Inbound Security Stripping, OCC Deferral, and Rollback Protection:**
+   - Every pulled or merged `vault_shared` byte payload passes through `StoredNomSettings::parse_bytes` and `strip_disallowed_scopes()` before atomic write to `<vault>/.stratomicon/config.nom`, rejecting forged headers/tiers and stripping any disallowed Global scopes.
+   - Local disk updates verify live on-disk revision against the revision observed at Phase 0 start; concurrent local edits defer cleanly (`deferred_occ`) for the next sync cycle without losing local edits.
+   - Phase 0 participates in Layer A/B/C rollback detection (`sync_generation`, prior-`ETag` ring, and monotonic `.nom` timestamps). If the local `<vault>/.stratomicon/config.nom` is corrupt or oversized on disk, Phase 0 logs `sync.shared_settings.local_corrupt` (`Warn`) and skips without deleting or uploading corrupt bytes.
+5. **Desktop Hash-Verified `vault_watcher` Reload:**
+   - On desktop Windows and Linux, `stratomicon-app`'s `vault_watcher` probes exact `<vault>/.stratomicon/config.nom` (ignoring all other `.stratomicon/*` files, temp files, and symlinks), suppresses hash-verified self-echoes from Stratomicon's own writes, and calls `CoreBridge::reload_vault_shared_settings` on external creation, modification, or deletion. Reloads apply security filtering, update live `core.excluded_paths` and `SQLite` indexing, and emit `CoreEvent::SettingsChanged` tagged `source: "file_watcher"`.
 
 ## Appendix A: Error Codes and Normative Rule ID Index
 
-### A.1 Config Error Codes (`STRAT-CONFIG-ERR-001`)
+### A.1 Settings Error Codes (`STRAT-CONFIG-ERR-001`)
 
-Layer 1 parsing/serialization failures reuse [NOM Base Appendix A.1 (`NOM-ERR-001`)](nom-base-spec.md#a1-base-error-codes-nom-err-001), Layer 2 schema diagnostics reuse [STRAT-RULESET Appendix A.2 (`STRAT-RULESET-ERR-002`)](strat-ruleset-spec.md#a2-layer-2-validation-diagnostic-codes-strat-ruleset-err-002), and synchronization outcomes reuse [NOM Sync Appendix A.1 (`NOM-SYNC-ERR-001`)](nom-sync-spec.md#a1-synchronization-outcomes-and-reused-base-error-codes-nom-sync-err-001). Config-specific errors and diagnostics are defined below:
+Layer 1 parsing/serialization failures in `vault_shared` map to [NOM Base Appendix A.1 (`NOM-ERR-001`)](nom-base-spec.md#a1-base-error-codes-nom-err-001) or the config error variants below (`crates/stratomicon-core/src/error.rs`):
 
-| Code | Category | Summary Meaning | Authoritative Rules |
+| `CoreError` Variant | Wire Code | Summary Meaning | Authoritative Rules |
 | :--- | :--- | :--- | :--- |
-| `InvalidConfigPath` | Store Error | Attached config path is empty, contains `\0`, or includes parent-directory (`..`) traversal. | `STRAT-CONFIG-003` |
-| `InvalidConfigEntity` | Framing Error | Root Entity directive of a config file is not exact `"config"`. | `STRAT-CONFIG-004` |
-| `UnsupportedConfigSpec` | Framing Error | Missing or non-`0.8.0` `config_spec` direct Entity Field. | `STRAT-CONFIG-004` |
-| `InvalidConfigTier` | Framing Error | Missing or unrecognized `tier` direct Entity Field (outside `device`, `vault_shared`, `vault_local`). | `STRAT-CONFIG-004` |
-| `ConfigTierMismatch` | Load Error | Loaded file's declared `tier` does not match the tier slot being loaded. | `STRAT-CONFIG-003`, `STRAT-CONFIG-004` |
-| `DuplicateConfigField` | Framing Error | Duplicate known direct Entity Field (`config_spec`, `tier`, `vault_id`). | `STRAT-CONFIG-004` |
-| `InvalidConfigField` | Validation Error | Invalid or disallowed direct Entity Field (such as `vault_id` outside `vault_local` or mismatched `vault_id`), or invalid Core field constraint (such as non-loopback `server.bind_address`). | `STRAT-CONFIG-004`, `STRAT-CONFIG-008` |
-| `DuplicateConfigScope` | Resolver Diagnostic (`Warning`) / Write Error | Multiple Top-Level Scope Blocks share the same `<scope_directive>` within one config file (folded with warning on read; rejected on `save_raw_config`). | `STRAT-CONFIG-005`, `STRAT-CONFIG-014` |
-| `InvalidConfigScope` | Validation Error | Scope directive fails Core (`[a-z][a-z0-9-]{0,31}`) or Plugin (`<plugin_id>::<section>`) syntax, uses reserved directive, or uses `core` as plugin ID. | `STRAT-CONFIG-005`, `STRAT-CONFIG-009` |
-| `InvalidConfigKey` | Validation Error | Option key or sub-block directive does not match lowercase `[a-z][a-z0-9_-]{0,63}`. | `STRAT-CONFIG-006` |
-| `ConfigTierForbidden` | Write Error | Attempt to write a `device_only` or `local_only` scope/field into a disallowed tier. | `STRAT-CONFIG-007`, `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
-| `DisallowedConfigTier` | Resolver Diagnostic (`Warning`) | A `device_only` or `local_only` scope/field was encountered in a lower-trust tier file (`vault_shared` or `vault_local`) and ignored during resolution. | `STRAT-CONFIG-007`, `STRAT-CONFIG-014` |
-| `ConfigScopeForbidden` | Security Error | Plugin attempted to read or write an unauthorized Core module or another plugin's config scope. | `STRAT-CONFIG-010` |
-| `PluginNotActive` | Security Error | Disabled, unapproved, or unloaded plugin attempted a config operation. | `STRAT-CONFIG-010` |
-| `PermissionDenied` | Security Error | Active plugin lacks required `config:read` or `config:write` manifest permission. | `STRAT-CONFIG-010` |
-| `NoActiveVault` | Write Error | Attempt to write to `vault_shared` or `vault_local` while no vault is open. | `STRAT-CONFIG-009` |
-| `ConfigValidationFailed` | Write Error | Candidate config mutation failed active `STRAT-RULESET` validation or Core domain invariants (carries structured `ValidationDiagnostic` list). | `STRAT-CONFIG-008`, `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
-| `UnsupportedFileHandlerExtension` | Write Error | Attempt to configure a `file-handling` override for `nom`, an unknown arbitrary extension, or an extensionless target. | `STRAT-CONFIG-008` |
-| `InvalidLinkHandlerSelection` | Write Error | Attempt to configure `link-handling` with an invalid selection string or an inactive/non-matching `plugin:<id>`. | `STRAT-CONFIG-008` |
-| `UnsupportedLinkHandlerTarget` | Write Error | Attempt to configure a `link-handling` override for any target outside `url` and `local_path`. | `STRAT-CONFIG-008` |
-| `RequiredPluginCannotBeDisabled` | Write Error | Attempt to set `enabled false` on a `required` Core plugin inside `plugins`. | `STRAT-CONFIG-008` |
-| `OriginMismatch` | Security Error | Attempt to set `wasm_approved` on a `Core` plugin rather than an `External` plugin. | `STRAT-CONFIG-008` |
-| `PluginConfigQuotaExceeded` | Bound Error | External plugin write would exceed `MAX_PLUGIN_CONFIG_BYTES` (`16_384` bytes) in the target tier file. | `STRAT-CONFIG-012` |
-| `LimitExceeded` | Bound Error | Any `STRAT-CONFIG-012` (or `NOM-VAL-002`) resource bound exceeded on read or write. | `STRAT-CONFIG-012` |
+| `ConfigControlCharacter` | `config_control_character` | Unescaped control character in synced `.nom` settings string. | `STRAT-CONFIG-006`, `STRAT-CONFIG-013` |
+| `ConfigFileTooLarge` | `config_file_too_large` | Backing file exceeds `MAX_SYNCED_SETTINGS_FILE_BYTES` (`256 KiB`) or `MAX_LOCAL_SETTINGS_FILE_BYTES` (`1 MiB`). | `STRAT-CONFIG-012` |
+| `ConfigInvalidEscape` | `config_invalid_escape` | Unsupported escape sequence in synced `.nom` string. | `STRAT-CONFIG-004` |
+| `ConfigInvalidKey` | `config_invalid_key` | Option/record key fails syntax, duplicates a sibling key, uses a prototype key (`__proto__`/`constructor`/`prototype`), or contains a forbidden secret substring. | `STRAT-CONFIG-006`, `STRAT-CONFIG-013` |
+| `ConfigInvalidScope` | `config_invalid_scope` | Scope fails Global (`[a-z][a-z0-9-]{0,31}`) or Plugin (`<plugin_id>`) identifier rules or uses a reserved directive. | `STRAT-CONFIG-003`, `STRAT-CONFIG-005` |
+| `ConfigInvalidValue` | `config_invalid_value` | Value fails type, `FiniteFloat`, domain constraint, bucket value rule (`Array` in `vault_shared`), JSON envelope, or `.nom` framing (`config_spec 1.0.0`, `tier vault_shared`). | `STRAT-CONFIG-003`, `STRAT-CONFIG-004`, `STRAT-CONFIG-006`, `STRAT-CONFIG-008` |
+| `ConfigMaxOptionsExceeded` | `config_max_options_exceeded` | Scope exceeds `MAX_SETTINGS_KEYS_PER_SCOPE` (`128`) or WASM mutations exceed `64` per call. | `STRAT-CONFIG-010`, `STRAT-CONFIG-012` |
+| `ConfigMaxScopesExceeded` | `config_max_scopes_exceeded` | Backing tier file exceeds `MAX_SETTINGS_SCOPES` (`128`). | `STRAT-CONFIG-012` |
+| `ConfigScopeForbidden` | `config_scope_forbidden` | Cross-plugin access attempt, unauthorized Global domain read/write, raw write to privileged `plugins`/`vaults`, disallowed bucket for a Global domain/key, or MCP write attempt. | `STRAT-CONFIG-007`, `STRAT-CONFIG-010` |
+| `ConfigUnexpectedToken` | `config_unexpected_token` | Unexpected token or unclosed block in synced `.nom` settings. | `STRAT-CONFIG-004` |
+| `ConfigUnterminatedString` | `config_unterminated_string` | Unterminated quoted string in synced `.nom` settings. | `STRAT-CONFIG-004` |
+| `ConfigValueTooLarge` | `config_value_too_large` | String (`> 4 KiB`), list (`> 64`), array (`> 128`), nesting depth, total blocks (`> 1_024`), tombstones (`> 256`), or per-scope byte quota (`16 KiB` External synced / `64 KiB` Core synced or External local) exceeded. | `STRAT-CONFIG-012` |
+| `ContextMenusInvalidPayload` | `context_menus_invalid_payload` | `global:context-menus` schema, depth (`> 4`), angle, or UI text safety violation. | `STRAT-CONFIG-008` |
+| `ContextMenusTooLarge` | `context_menus_too_large` | `global:context-menus` exceeds `128 KiB`, `16` profiles, `8` slices/ring, or `128` nodes/profile. | `STRAT-CONFIG-008`, `STRAT-CONFIG-012` |
+| `InvalidFileHandlerSelection` | `invalid_file_handler_selection` | Invalid `file-handling` selection string or inactive/non-matching plugin target. | `STRAT-CONFIG-008` |
+| `UnsupportedFileHandlerExtension` | `unsupported_file_handler_extension` | `file-handling` targeted `.nom`, an unknown extension, or an invalid extension key. | `STRAT-CONFIG-008` |
+| `InvalidLinkHandlerSelection` | `invalid_link_handler_selection` | Invalid `link-handling` selection string or inactive/non-matching plugin target. | `STRAT-CONFIG-008` |
+| `UnsupportedLinkHandlerTarget` | `unsupported_link_handler_target` | `link-handling` targeted any key outside `url` and `local_path`. | `STRAT-CONFIG-008` |
+| `InvalidVaultPathSegment` | `invalid_vault_path_segment` | Settings file path failed traversal, NUL, or symlink/non-regular target containment checks. | `STRAT-CONFIG-003`, `STRAT-CONFIG-013` |
+| `StaleVaultEpoch` | `stale_vault_epoch` | `expected_vault_epoch` did not match active `vault_epoch` on a vault-scoped write. | `STRAT-CONFIG-014` |
+| `VaultNotOpen` | `vault_not_open` | Write or reset targeted `vault_local` or `vault_shared` while no vault is open. | `STRAT-CONFIG-009`, `STRAT-CONFIG-014` |
+| `RevisionConflict` | `revision_conflict` | Concurrent local edit changed `<vault>/.stratomicon/config.nom` during Phase 0 sync commit. | `STRAT-CONFIG-015` |
+| `Plugin(PermissionDenied)` | `plugin_permission_denied` | Active plugin lacks `settings:read` or `settings:write`. | `STRAT-CONFIG-010` |
+| `Plugin(PluginDisabled)` / `Plugin(PluginNotFound)` | `plugin_disabled` / `plugin_not_found` | Inactive or unregistered plugin attempted a settings operation. | `STRAT-CONFIG-010` |
+| `ServerError::VaultExclusionsLockedByApp` | `vault_exclusions_locked_by_app` | Embedded HTTP mutation attempted to modify `global:core.excluded_paths` or reset `global:core` (`409 Conflict`). | `STRAT-CONFIG-007` |
+| `ServerError::VaultSwitchLockedByApp` | `vault_switch_locked_by_app` | Embedded HTTP mutation attempted to modify `global:server.allow_remote_vault_switch` or reset `global:server` (`409 Conflict`). | `STRAT-CONFIG-007` |
 
 ### A.2 Normative Rule ID Index (`STRAT-CONFIG-TRACE-001`)
 
@@ -566,669 +411,183 @@ Layer 1 parsing/serialization failures reuse [NOM Base Appendix A.1 (`NOM-ERR-00
 | :--- | :--- | :--- |
 | `STRAT-CONFIG-001` | Normative Conventions, Dependencies, and Rule Identifiers | [Section 1.2](#12-normative-conventions-dependencies-and-rule-identifiers-strat-config-001) |
 | `STRAT-CONFIG-002` | Conformance Roles | [Section 1.3](#13-conformance-roles-strat-config-002) |
-| `STRAT-CONFIG-003` | Three-Tier Configuration Model, Locations, and Precedence | [Section 1.4](#14-three-tier-configuration-model-locations-and-precedence-strat-config-003) |
-| `STRAT-CONFIG-004` | Entity Framing and Direct Header Fields | [Section 2.1](#21-entity-framing-and-direct-header-fields-strat-config-004) |
-| `STRAT-CONFIG-005` | Top-Level Scope Blocks: Core Modules and Plugin Sections | [Section 2.2](#22-top-level-scope-blocks-core-modules-and-plugin-sections-strat-config-005) |
-| `STRAT-CONFIG-006` | Fields, Typed Lists, Nested Sub-Blocks, and Empty-Omission Rules | [Section 2.3](#23-fields-typed-lists-nested-sub-blocks-and-empty-omission-rules-strat-config-006) |
-| `STRAT-CONFIG-007` | Core Tier Policy Matrix and Platform Scope | [Section 3.1](#31-core-tier-policy-matrix-and-platform-scope-strat-config-007) |
-| `STRAT-CONFIG-008` | Built-In Core Section Contracts | [Section 3.2](#32-built-in-core-section-contracts-strat-config-008) |
-| `STRAT-CONFIG-009` | Plugin Scope Naming, Multi-Block Ownership, and Ruleset Integration | [Section 4.1](#41-plugin-scope-naming-multi-block-ownership-and-ruleset-integration-strat-config-009) |
-| `STRAT-CONFIG-010` | Capability-Gated Plugin Access Control and Least-Privilege Read Policy | [Section 4.2](#42-capability-gated-plugin-access-control-and-least-privilege-read-policy-strat-config-010) |
-| `STRAT-CONFIG-011` | Plugin Config Versioning, Graceful Degradation, and Orphan Cleanup | [Section 4.3](#43-plugin-config-versioning-graceful-degradation-and-orphan-cleanup-strat-config-011) |
-| `STRAT-CONFIG-012` | Resource Bounds and Per-Plugin Anti-DoS Quotas | [Section 5.1](#51-resource-bounds-and-per-plugin-anti-dos-quotas-strat-config-012) |
+| `STRAT-CONFIG-003` | 2x2 Ownership Model, Three Physical Buckets, and Effective Precedence | [Section 1.4](#14-2x2-ownership-model-three-physical-buckets-and-effective-precedence-strat-config-003) |
+| `STRAT-CONFIG-004` | Synced Entity Framing and Singleton Identity | [Section 2.1](#21-synced-entity-framing-and-singleton-identity-strat-config-004) |
+| `STRAT-CONFIG-005` | Deterministic Top-Level Scope Blocks and Empty-Scope Preservation | [Section 2.2](#22-deterministic-top-level-scope-blocks-and-empty-scope-preservation-strat-config-005) |
+| `STRAT-CONFIG-006` | Bijective Value Model (`SettingsValue`), Key Grammar, and Encoding | [Section 2.3](#23-bijective-value-model-settingsvalue-key-grammar-and-encoding-strat-config-006) |
+| `STRAT-CONFIG-007` | Global Domain Policy Matrix | [Section 3.1](#31-global-domain-policy-matrix-strat-config-007) |
+| `STRAT-CONFIG-008` | Built-In Global Domain Contracts | [Section 3.2](#32-built-in-global-domain-contracts-strat-config-008) |
+| `STRAT-CONFIG-009` | Own Plugin Space Allocation, Per-Key Bucket Choice, and Manifest Metadata | [Section 4.1](#41-own-plugin-space-allocation-per-key-bucket-choice-and-manifest-metadata-strat-config-009) |
+| `STRAT-CONFIG-010` | Zero-Cross-Plugin Isolation and Capability-Gated ACLs | [Section 4.2](#42-zero-cross-plugin-isolation-and-capability-gated-acls-strat-config-010) |
+| `STRAT-CONFIG-011` | Graceful Degradation and Vault Lifecycle Cleanup | [Section 4.3](#43-graceful-degradation-and-vault-lifecycle-cleanup-strat-config-011) |
+| `STRAT-CONFIG-012` | Resource Bounds and Per-Scope Anti-DoS Quotas | [Section 5.1](#51-resource-bounds-and-per-scope-anti-dos-quotas-strat-config-012) |
 | `STRAT-CONFIG-013` | Secret Hygiene and Security Invariants | [Section 5.2](#52-secret-hygiene-and-security-invariants-strat-config-013) |
-| `STRAT-CONFIG-014` | Multi-Tier Resolution, Sparse Persistence, Atomic Transactions, and Canonical Ordering | [Section 5.3](#53-multi-tier-resolution-sparse-persistence-atomic-transactions-and-canonical-ordering-strat-config-014) |
-| `STRAT-CONFIG-015` | NOM Sync Integration and Key-Wise Block Merge Extension | [Section 5.4](#54-nom-sync-integration-and-key-wise-block-merge-extension-strat-config-015) |
-| `STRAT-CONFIG-ERR-001` | Config Error Codes | [Appendix A.1](#a1-config-error-codes-strat-config-err-001) |
+| `STRAT-CONFIG-014` | Multi-Tier Resolution, Atomic Transactions, `expected_vault_epoch`, and Canonical Ordering | [Section 5.3](#53-multi-tier-resolution-atomic-transactions-expected_vault_epoch-and-canonical-ordering-strat-config-014) |
+| `STRAT-CONFIG-015` | Phase 0 Synchronization, `SettingsBlockMerger`, and Desktop Watcher Reload | [Section 5.4](#54-phase-0-synchronization-settingsblockmerger-and-desktop-watcher-reload-strat-config-015) |
+| `STRAT-CONFIG-ERR-001` | Settings Error Codes | [Appendix A.1](#a1-settings-error-codes-strat-config-err-001) |
 | `STRAT-CONFIG-TRACE-001` | Normative Rule ID Index | [Appendix A.2](#a2-normative-rule-id-index-strat-config-trace-001) |
 
 ## Appendix B: Canonical Worked Examples *(Informative)*
 
-All examples below conform byte-for-byte to `NOM Base 1.0.0` Canonical Serialization (`NOM-SER-002`).
+### B.1 Local Device Settings (`settings.json`, `tier: "device"`)
 
-### B.1 Device Configuration (`tier device`)
+Stored at `<app_local_data_dir>/settings.json` (never synced):
 
-Stored at `<app_local_data_dir>/config.nom` (never synced):
-
-```text
-NOM 1.0.0
-
-config 4kM9pQr2Tx 2026-12-05T12:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    app 3xN9rT 2026-12-05T12:00:00Z {
-        reduced_motion system
-        window_frame custom
-        window_header_mode pinned
-    }
-
-    editor 8pQr2m 2026-12-05T12:00:00Z {
-        auto_format true
-        auto_indent true
-        tab_width 4
-    }
-
-    file-handling 7mK4nP 2026-12-05T12:00:00Z {
-        handler 7z {
-            action external
+```json
+{
+  "global": {
+    "app": {
+      "reduced_motion": "system",
+      "window_frame": "custom",
+      "window_header_mode": "pinned"
+    },
+    "file-handling": {
+      "7z": "external",
+      "pdf": "plugin:app-pdf"
+    },
+    "global": {
+      "language": "en",
+      "theme": "dark"
+    },
+    "logging": {
+      "enabled": false,
+      "include_plugins": true,
+      "level": "info"
+    },
+    "plugins": {
+      "allow_external": false,
+      "wasm_enabled": true
+    },
+    "server": {
+      "allow_remote_vault_switch": false,
+      "auto_start": false,
+      "bind_address": "127.0.0.1:3847",
+      "mcp_enabled": true
+    },
+    "vaults": {
+      "active_id": "8pQr2mK4nV",
+      "entries": [
+        {
+          "id": "8pQr2mK4nV",
+          "path": "/home/example-user/vaults/work"
         }
-        handler pdf {
-            action plugin
-            plugin_id app-pdf
-        }
-        handler zip {
-            action external
-        }
+      ]
     }
-
-    global 5vB7wZ 2026-12-05T12:00:00Z {
-        language "en"
-        theme dark
+  },
+  "plugins": {
+    "app-gallery": {
+      "gallery_grid_size": "medium"
+    },
+    "app-log": {
+      "confirm_clear": false,
+      "timestamp_mode": "utc",
+      "wrap_lines": false
     }
-
-    logging 2cFgHj 2026-12-05T12:00:00Z {
-        enabled false
-        include_plugins true
-        level info
-    }
-
-    plugins 9wL6sD 2026-12-05T12:00:00Z {
-        allow_external false
-        wasm_enabled true
-    }
-
-    server 4tY8vB 2026-12-05T12:00:00Z {
-        allow_remote_vault_switch false
-        auto_start false
-        bind_address "127.0.0.1:3847"
-        mcp_enabled true
-    }
-
-    vaults 6hJ3kM 2026-12-05T12:00:00Z {
-        active_id 8pQr2mK4nV
-        vault 8pQr2mK4nV {
-            path "/home/example-user/vaults/work"
-        }
-        vault 3xN9rT6wL2 {
-            path "/home/example-user/vaults/personal"
-        }
-    }
-
-    app-pdf::config 7rP2xQ 2026-12-05T12:00:00Z {
-        default_zoom 100
-        recent_tags "core" "guide"
-    }
-
-    sample::ui 4dN8sK 2026-12-05T12:00:00Z {
-        bottom_panel_open true
-        compact_layout false
-    }
+  },
+  "schemaVersion": 1,
+  "tier": "device",
+  "updatedUtc": "2026-12-30T15:00:00Z"
 }
 ```
 
-### B.2 Vault Shared Configuration (`tier vault_shared`)
+### B.2 Local Per-Vault Settings (`settings.json`, `tier: "vault_local"`)
 
-Stored at `<vault>/.stratomicon/config.nom` (synced across devices via `NOM Sync 1.0.0`; contains only portable, non-secret, non-privilege settings):
+Stored at `<app_local_data_dir>/vaults/8pQr2mK4nV/settings.json` (never synced):
+
+```json
+{
+  "global": {
+    "app": {
+      "restore_workspace_state": true,
+      "vault_watch_enabled": true
+    },
+    "history": {
+      "enabled": true,
+      "max_age_days": 30,
+      "max_entries_per_document": 50
+    },
+    "sync": {
+      "webdav_base_path": "vault",
+      "webdav_enabled": true,
+      "webdav_sync_interval_seconds": 300,
+      "webdav_sync_mode": "manual",
+      "webdav_url": "https://cloud.example.com/remote.php/dav/files/example-user",
+      "webdav_username": "example-user"
+    }
+  },
+  "plugins": {},
+  "schemaVersion": 1,
+  "tier": "vault_local",
+  "updatedUtc": "2026-12-30T15:00:00Z",
+  "vaultId": "8pQr2mK4nV"
+}
+```
+
+### B.3 Synced Vault Shared Settings (`<vault>/.stratomicon/config.nom`, `tier vault_shared`)
+
+Stored at `<vault>/.stratomicon/config.nom` (synced in Phase 0 via `NOM Sync 1.0.0` + `SettingsBlockMerger`, conforming byte-for-byte to `NOM Base 1.0.0` Canonical Serialization `NOM-SER-002`):
 
 ```text
 NOM 1.0.0
 
-config 7nW3zKp8Qv 2026-12-05T12:10:00Z {
-    config_spec 0.8.0
+config VaultCfg01 2026-12-30T15:00:00Z {
+    config_spec 1.0.0
     tier vault_shared
 
-    editor 5aB2cD 2026-12-05T12:05:00Z {
-        tab_width 2
+    core g-core 2026-12-30T15:00:00Z {
+        list excluded_paths {
+            values "Agents/" "AGENTS.md"
+        }
     }
 
-    sync 9eF4gH 2026-12-05T12:00:00Z {
+    editor g-editor 2026-12-30T15:00:00Z {
+        auto_format true
+        tab_width 2
+        word_wrap false
+    }
+
+    sync g-sync 2026-12-30T15:00:00Z {
         tombstone_retention_days 45
     }
 
-    sample::config 6jK8mN 2026-12-05T12:10:00Z {
-        default_mode compact
-        pinned_tags "alpha" "beta"
-        refresh_seconds 30
-        schema_version 1.0.0
-        preset compact {
-            accent_color "#6c757d"
-            label "Compact"
-            max_items 20
-        }
-        preset detailed {
-            accent_color "#2b6cb0"
-            label "Detailed"
-            max_items 100
-        }
-    }
-}
-```
-
-### B.3 Vault Local Override Configuration (`tier vault_local`)
-
-Stored at `<app_local_data_dir>/vaults/8pQr2mK4nV/config.nom` (never synced; grants per-vault external plugin opt-in and hash-pinned WASM approval for one vault without exposing other vaults):
-
-```text
-NOM 1.0.0
-
-config 9bR5mVx1Lc 2026-12-05T12:15:00Z {
-    config_spec 0.8.0
-    tier vault_local
-    vault_id 8pQr2mK4nV
-
-    app 2fG8hJ 2026-12-05T12:15:00Z {
-        restore_workspace_state false
-    }
-
-    global 3pQ7rS 2026-12-05T12:15:00Z {
-        theme light
-    }
-
-    plugins 8tU2vW 2026-12-05T12:15:00Z {
-        allow_external true
-        plugin app-pdf {
-            enabled false
-        }
-        plugin sample {
-            enabled true
-            wasm_approved true
-            wasm_approved_at 2026-12-05T12:15:00Z
-            wasm_sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        }
-    }
-}
-```
-
-### B.4 Core `config` Ruleset and External Plugin Config Ruleset (`STRAT-RULESET 0.5.0`)
-
-#### Core `config` Ruleset Excerpt (`origin = Core`, `verified_namespace = "core"`)
-
-```text
-NOM 1.0.0
-
-ruleset 2cFgHjKlMn 2026-12-05T12:00:00Z {
-    ruleset_spec 0.5.0
-    version 1.0.0
-    namespace core
-    description "Core config entity and built-in module section schemas."
-
-    entity_rule ent-config 2026-12-05T12:00:00Z {
-        directive config
-        description "Stratomicon tiered configuration entity."
-        blocks open
-        allow_block app 0 1
-        allow_block core 0 1
-        allow_block editor 0 1
-        allow_block file-handling 0 1
-        allow_block global 0 1
-        allow_block history 0 1
-        allow_block link-handling 0 1
-        allow_block logging 0 1
-        allow_block plugins 0 1
-        allow_block server 0 1
-        allow_block sync 0 1
-        allow_block vaults 0 1
-        unknown_blocks preserve
-        unknown_fields warn
-        max_blocks 1024
-        max_stmts 160
-        field config_spec {
-            name config_spec
-            cardinality 1 1
-            arg 1 {
-                type enum
-                values 0.8.0
-            }
-        }
-        field tier {
-            name tier
-            cardinality 1 1
-            arg 1 {
-                type enum
-                values device vault_shared vault_local
-            }
-        }
-        field vault_id {
-            name vault_id
-            cardinality 0 1
-            arg 1 {
-                type entity_id
+    app-docs::config p-app-docs 2026-12-30T15:00:00Z {
+        record bookmarks {
+            record b_8pQr2mK4nV {
+                entity_id "8pQr2mK4nV"
+                group "Architecture"
+                label "Core architecture"
+                order 0
             }
         }
     }
 
-    block_rule blk-app 2026-12-05T12:00:00Z {
-        directive app
-        applies_to config
-        max_stmts 128
-        unknown_fields warn
-        field context_menu_mode {
-            name context_menu_mode
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values classic radial_default radial_trigger
-                default classic
-            }
-        }
-        field radial_marking_mode {
-            name radial_marking_mode
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-        field radial_menu_trigger {
-            name radial_menu_trigger
-            cardinality 0 1
-            arg 1 {
-                type string
-                length 2 32
-                default "ctrl+right-click"
-            }
-        }
-        field reduced_motion {
-            name reduced_motion
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values no-preference reduce system
-                default system
-            }
-        }
-        field restore_workspace_state {
-            name restore_workspace_state
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-        field window_frame {
-            name window_frame
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values custom native
-                default custom
-            }
-        }
-        field window_header_mode {
-            name window_header_mode
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values auto pinned
-                default pinned
-            }
-        }
+    app-gallery::config p-app-gallery 2026-12-30T15:00:00Z {
+        import_folder "assets/images"
     }
 
-    block_rule blk-global 2026-12-05T12:00:00Z {
-        directive global
-        applies_to config
-        max_stmts 128
-        unknown_fields warn
-        field language {
-            name language
-            cardinality 0 1
-            arg 1 {
-                type string
-                length 2 35
-                default "en"
-            }
-        }
-        field theme {
-            name theme
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values dark light system
-                default dark
-            }
-        }
-    }
-
-    block_rule blk-editor 2026-12-05T12:00:00Z {
-        directive editor
-        applies_to config
-        max_stmts 128
-        unknown_fields warn
-        field auto_format {
-            name auto_format
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-        field auto_indent {
-            name auto_indent
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-        field tab_width {
-            name tab_width
-            cardinality 0 1
-            arg 1 {
-                type int
-                range 1 8
-                default 4
-            }
-        }
-        field word_wrap {
-            name word_wrap
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-    }
-
-    block_rule blk-file-handling 2026-12-05T12:00:00Z {
-        directive file-handling
-        applies_to config
-        sub_blocks closed
-        sub_block handler 0 128
-        max_stmts 128
-        unknown_fields reject
-    }
-
-    sub_block_rule sub-handler 2026-12-05T12:00:00Z {
-        directive handler
-        parent file-handling
-        unknown_fields reject
-        field action {
-            name action
-            cardinality 1 1
-            arg 1 {
-                type enum
-                values external none plugin
-            }
-        }
-        field plugin_id {
-            name plugin_id
-            cardinality 0 1
-            arg 1 {
-                type ident
-                length 1 32
-            }
-        }
-    }
-
-    block_rule blk-link-handling 2026-12-27T00:00:00Z {
-        directive link-handling
-        applies_to config
-        sub_blocks closed
-        sub_block handler 0 2
-        max_stmts 2
-        unknown_fields reject
-    }
-
-    sub_block_rule sub-link-handler 2026-12-27T00:00:00Z {
-        directive handler
-        parent link-handling
-        unknown_fields reject
-        field action {
-            name action
-            cardinality 1 1
-            arg 1 {
-                type enum
-                values external none plugin
-            }
-        }
-        field plugin_id {
-            name plugin_id
-            cardinality 0 1
-            arg 1 {
-                type ident
-                length 1 32
-            }
-        }
-    }
-
-    block_rule blk-plugins 2026-12-05T12:00:00Z {
-        directive plugins
-        applies_to config
-        sub_blocks closed
-        sub_block plugin 0 128
-        max_stmts 128
-        unknown_fields warn
-        field allow_external {
-            name allow_external
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-        field wasm_enabled {
-            name wasm_enabled
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-    }
-
-    sub_block_rule sub-plugin 2026-12-05T12:00:00Z {
-        directive plugin
-        parent plugins
-        unknown_fields warn
-        field enabled {
-            name enabled
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default true
-            }
-        }
-        field wasm_approved {
-            name wasm_approved
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-        field wasm_sha256 {
-            name wasm_sha256
-            cardinality 0 1
-            arg 1 {
-                type string
-                length 64 64
-            }
-        }
-        field wasm_approved_at {
-            name wasm_approved_at
-            cardinality 0 1
-            arg 1 {
-                type utc_timestamp
-            }
-        }
-        field approved_permissions {
-            name approved_permissions
-            cardinality 0 1
-            arg rest {
-                type enum
-                values clipboard:read clipboard:write os:launch system_devices:manage system_devices:read system_fs:read system_fs:trash system_fs:write
-                min_args 1
-                max_args 8
-            }
-        }
-        field permissions_sha256 {
-            name permissions_sha256
-            cardinality 0 1
-            arg 1 {
-                type string
-                length 64 64
-            }
-        }
-        field permissions_approved_at {
-            name permissions_approved_at
-            cardinality 0 1
-            arg 1 {
-                type utc_timestamp
+    app-graph::config p-app-graph 2026-12-30T15:00:00Z {
+        record presets {
+            record pr_tasks {
+                color_by "custom"
+                name "Tasks focus"
+                record groups {
+                    record g1 {
+                        color "slot-1"
+                        kind "tag"
+                        value "task"
+                        visible true
+                    }
+                }
             }
         }
     }
 }
 ```
 
-#### External Plugin Config Ruleset (`origin = External`, `verified_namespace = "sample"`)
+## Appendix C: Pre-1.0 Clean-Cut Policy *(Informative)*
 
-```text
-NOM 1.0.0
+Per Stratomicon's pre-1.0 compatibility policy, `STRAT-CONFIG` (`config_spec 1.0.0`, JSON `schemaVersion: 1`) is a clean cut with zero legacy codecs, zero automatic file-format conversion shims, and zero `.bak` fallback files:
 
-ruleset 6xYzAbCdEf 2026-12-05T12:00:00Z {
-    ruleset_spec 0.5.0
-    version 1.0.0
-    namespace sample
-    description "Sample external plugin configuration schema."
-
-    block_rule cfg-sample 2026-12-05T12:00:00Z {
-        directive sample::config
-        applies_to config
-        sub_blocks closed
-        sub_block preset 0 32
-        max_stmts 64
-        unknown_fields preserve
-        field schema_version {
-            name schema_version
-            cardinality 0 1
-            arg 1 {
-                type semver
-                default 1.0.0
-            }
-        }
-        field default_mode {
-            name default_mode
-            cardinality 0 1
-            arg 1 {
-                type enum
-                values compact detailed
-                default compact
-            }
-        }
-        field refresh_seconds {
-            name refresh_seconds
-            cardinality 0 1
-            arg 1 {
-                type int
-                range 5 3600
-                default 30
-            }
-        }
-        field pinned_tags {
-            name pinned_tags
-            cardinality 0 1
-            arg rest {
-                type string
-                min_args 1
-                max_args 64
-                length 1 64
-            }
-        }
-    }
-
-    sub_block_rule sub-preset 2026-12-05T12:00:00Z {
-        directive preset
-        parent sample::config
-        unknown_fields preserve
-        field label {
-            name label
-            cardinality 1 1
-            arg 1 {
-                type string
-                length 1 64
-            }
-        }
-        field max_items {
-            name max_items
-            cardinality 1 1
-            arg 1 {
-                type int
-                range 1 500
-                default 50
-            }
-        }
-        field accent_color {
-            name accent_color
-            cardinality 0 1
-            arg 1 {
-                type string
-                length 4 9
-            }
-        }
-    }
-
-    block_rule cfg-sample-ui 2026-12-05T12:00:00Z {
-        directive sample::ui
-        applies_to config
-        max_stmts 32
-        unknown_fields preserve
-        field bottom_panel_open {
-            name bottom_panel_open
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-        field compact_layout {
-            name compact_layout
-            cardinality 0 1
-            arg 1 {
-                type bool
-                default false
-            }
-        }
-    }
-}
-```
-
-## Appendix C: Compatibility and Migration Notes *(Informative)*
-
-### C.1 Backward Compatibility and Migration From `STRAT-CONFIG 0.9.0` to `0.10.0`
-
-Upgrading from `STRAT-CONFIG 0.9.0` to `STRAT-CONFIG 0.10.0` is purely additive and requires zero automatic file rewrite:
-
-1. **Unchanged On-Disk Schema Header:** Config files across all tiers retain `config_spec 0.8.0`. Existing `config.nom` files authored under `0.8.0` or `0.9.0` load cleanly without errors or file mutation.
-2. **Additive Defaults, Sections, and Plugin Tier Targeting:**
-   - `editor.word_wrap` (`portable`, `bool`) defaults to `false` when omitted.
-   - `global.theme` adds enum member `system` alongside `dark` and `light`; omitted `global.theme` continues to resolve to `dark`.
-   - `app.context_menu_mode` (`device_only`, enum `classic` | `radial_default` | `radial_trigger`) defaults to `classic` when omitted.
-   - `app.radial_marking_mode` (`device_only`, `bool`) defaults to `true` when omitted.
-   - `app.radial_menu_trigger` (`device_only`, validated lowercase pointer or keyboard trigger string) defaults to `"ctrl+right-click"` when omitted.
-   - `app.reduced_motion` (`device_only`, enum `system` | `reduce` | `no-preference`) defaults to `system` when omitted.
-   - `app.ribbon_order` (`device_only`, optional list of `1..=64` unique `<window|action>:<plugin_id>:<item_id>` strings) defaults to empty (omitted) and atomically removes entries owned by disabled plugins on policy changes.
-   - `app.window_hover_focus` (`device_only`, `bool`) defaults to `false` when omitted.
-   - `link-handling` (`device_only`) adds per-device overrides for inline external `url` and `local_path` links (`external` | `none` | `plugin`, defaulting to automatic active `link_handler` precedence or `external`).
-   - `thumbnails` (`device_only`) adds per-device disposable thumbnail cache and source-size bounds (`max_cache_mb` `8..=2048` default `128`, `max_source_file_mb` `1..=512` default `50`).
-   - `plugin_get_config`, `plugin_set_config_option`, and `plugin_remove_config_option` add optional explicit `tier: "device" | "vault_local"` targeting so plugins (such as `app-docs` bookmarks) can isolate per-vault local preferences in `<app_local_data_dir>/vaults/<vault_id>/config.nom` while honoring manifest `tier_policy device_only` restrictions.
-3. **Canonical Token Form and Validation:** All new enum options serialize as canonical unquoted `BareWord` tokens (`theme system`, `reduced_motion no-preference`). Invalid enum strings or non-string values fail write and raw-save validation (`ConfigValidationFailed` / `CoreError::ConfigInvalidValue`), and writing `device_only` modules or `device_only` plugin config sections to `vault_local` or `vault_shared` fails tier enforcement (`ConfigTierForbidden` / `CoreError::ConfigScopeForbidden`).
-4. **Downgrade Considerations:** If a `0.10.0` config file containing `global.theme system` is opened by an older `0.9.0` client, strict validation rejects `system` until changed to `dark` or `light`. Unknown `app.reduced_motion` fields are ignored harmlessly during `0.9.0` read-only load.
-
-### C.2 Migration Mapping From Pre-1.0 `config.nom`
-
-Hosts upgrading an existing pre-1.0 v0.1 `config.nom` perform a one-time atomic migration into `tier device` `STRAT-CONFIG` (retaining `config_spec 0.8.0` on disk):
-
-| Pre-1.0 v0.1 Construct | `STRAT-CONFIG` Equivalent |
-| :--- | :--- |
-| Root `config { ... }` (no header) | `NOM 1.0.0` + `config <new_entity_id> <now_utc> { config_spec 0.8.0; tier device; ... }` |
-| `section "<module>" { ... }` (except `file_handling`) | `<module> <new_block_id> <now_utc> { ... }` |
-| `section "file_handling" { option "<ext>" "<val>" }` | `file-handling <new_block_id> <now_utc> { handler <ext> { action <external\|none\|plugin>; [plugin_id <id>] } }` |
-| `plugin "<plugin_id>" { ... }` | `<plugin_id>::config <new_block_id> <now_utc> { ... }` |
-| `option "<key>" <val>` | `<key> <val>` (enums such as `reduced_motion`, `window_frame`, `window_header_mode`, `theme`, `level` convert from `QuotedString` to `BareWord`) |
-| `option_list "<key>" "a" "b"` (non-empty) | `<key> "a" "b"` |
-| `option_list "<key>"` (empty) | Omitted (`NOM-GRAM-001`) |
-| `plugins` `disabled` list entries | `plugin <id> { enabled false }` sub-blocks inside `plugins` |
-| `plugins` `approved_external_wasm` list entries | Migrated to `PendingWasmApproval` (or pinned with computed `wasm_sha256` upon explicit re-verification so hash pinning is enforced) |
-| `vaults` `vault_ids` + `<vault_id> "<path>"` | Ordered `vault <10-char Base62 vault_id> { path "<path>" }` sub-blocks inside `vaults` (remapping legacy `vlt-*` IDs and `active_id` to fresh 10-char Base62 IDs) |
+1. **Local Storage (`device` and `vault_local`):** All local preferences, vault registries, plugin trust policies, file/link handling rules, and radial context menu profiles persist strictly in bounded `settings.json` files (`schemaVersion: 1`). Corrupt or incompatible regular non-symlink local `settings.json` files are deleted and recreated cleanly as canonical empty files.
+2. **Synced Storage (`vault_shared`):** Only `<vault>/.stratomicon/config.nom` (`NOM Base 1.0.0`, `config_spec 1.0.0`, `tier vault_shared`, fixed singleton `<entity_id>` `VaultCfg01`) participates in `WebDAV` Phase 0 synchronization. Incompatible or corrupt `<vault>/.stratomicon/config.nom` files fail closed read-only without automatic deletion until repaired or overwritten cleanly.
+3. **Single Unified API Surface:** All transports (Tauri IPC, HTTP `/api/settings/*` and `/api/plugins/settings/*`, SSE `settings_changed`, MCP read-only `get_settings` and `stratomicon://settings`), JS plugins (`context.settings` and `plugin-bridge/1` `settings.*` RPC under `settings:read` / `settings:write`), and WASM ABI v2 guests (`"settings"` and `"settingsMutations"`) route exclusively through `SettingsService`.

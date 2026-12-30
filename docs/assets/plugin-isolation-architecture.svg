@@ -90,12 +90,13 @@
     <text x="14" y="42" class="mono-amber">e.g. app-pdf / external compute</text>
     <line x1="14" y1="52" x2="238" y2="52" stroke="#5a4926" />
     <text x="14" y="72" class="label-md">Isolation: wasmi ABI v2</text>
-    <text x="14" y="92" class="label-muted">• Pure-Rust interpreter (no JIT)</text>
-    <text x="14" y="110" class="label-muted">• Fuel + 16 MiB memory cap</text>
-    <text x="14" y="128" class="label-muted">• Contained streaming file slices</text>
-    <text x="14" y="146" class="label-muted">• Hash-pinned approval &amp; commit</text>
-    <text x="14" y="162" class="label-muted">  SHA-256 + 64-mutation cap.</text>
-    <text x="14" y="184" class="mono-amber">Runs off CoreApi mutex lock</text>
+    <text x="14" y="90" class="label-muted">• Pure-Rust interpreter (no JIT)</text>
+    <text x="14" y="106" class="label-muted">• Fuel + 16 MiB memory cap</text>
+    <text x="14" y="122" class="label-muted">• Contained streaming file slices</text>
+    <text x="14" y="138" class="label-muted">• "settings" / "settingsMutations"</text>
+    <text x="14" y="154" class="label-muted">• Hash-pinned approval &amp; SHA-256</text>
+    <text x="14" y="170" class="label-muted">  commit + 64-mutation cap.</text>
+    <text x="14" y="190" class="mono-amber">Runs off CoreApi mutex lock</text>
   </g>
 
   <!-- Card 4: Verified Core (100% Pure Plugin) -->
@@ -118,7 +119,7 @@
   <text x="170" y="334" class="mono-green">Host query + render</text>
 
   <line x1="464" y1="302" x2="464" y2="354" class="pipe-purple" marker-end="url(#arrow-purple)" />
-  <text x="472" y="334" class="mono-purple">MessageChannel RPC</text>
+  <text x="472" y="334" class="mono-purple">MessageChannel RPC (settings.*)</text>
 
   <line x1="758" y1="302" x2="758" y2="354" class="pipe-amber" marker-end="url(#arrow-amber)" />
   <text x="766" y="334" class="mono-amber">WASM Host ABI v2</text>
@@ -164,7 +165,7 @@
   <rect x="890" y="398" width="266" height="140" rx="7" class="api-card" />
   <text x="904" y="418" class="title-sm">Scoped Data &amp; OS Proxies</text>
   <text x="904" y="438" class="mono">• context.transport (pinned)</text>
-  <text x="904" y="455" class="mono">• context.config (own scope)</text>
+  <text x="904" y="455" class="mono">• context.settings (0 cross-plugin)</text>
   <text x="904" y="472" class="mono">• context.files (file:write)</text>
   <text x="904" y="489" class="mono">• context.state (own slice)</text>
   <text x="904" y="506" class="mono">• context.log (PLUGIN:&lt;id&gt;)</text>
@@ -172,8 +173,8 @@
 
   <!-- ================= HARD SECURITY BOUNDARY ================= -->
   <line x1="28" y1="588" x2="1172" y2="588" class="danger-line" />
-  <rect x="184" y="572" width="832" height="30" rx="15" class="danger-pill" />
-  <text x="600" y="591" text-anchor="middle" class="mono-red">HARD BOUNDARY: Plugins NEVER touch directly: window.__TAURI__  |  fetch()  |  Shell DOM  |  Other plugins' state  |  Raw disk config.nom</text>
+  <rect x="110" y="572" width="980" height="30" rx="15" class="danger-pill" />
+  <text x="600" y="591" text-anchor="middle" class="mono-red">HARD BOUNDARY: Plugins NEVER touch: window.__TAURI__ | fetch() | Shell DOM | Other plugins' settings/state | Raw settings.json / config.nom</text>
 
   <!-- ================= BAND 3: PROTECTED HOST CORE ================= -->
   <text x="28" y="630" class="title-md">3. Protected Host Core (Entity-Blind Engine, Transport, and Single Source of Truth)</text>
@@ -212,7 +213,7 @@
   <text x="912" y="668" class="title-sm">Vault &amp; Local Persistence</text>
   <text x="912" y="688" class="label-muted">• .nom files (Sole Source of Truth)</text>
   <text x="912" y="706" class="label-muted">• SQLite v7 (Disposable cache)</text>
-  <text x="912" y="724" class="label-muted">• config.nom (3-tier settings)</text>
+  <text x="912" y="724" class="label-muted">• Settings: JSON local + .nom sync</text>
   <text x="912" y="742" class="label-muted">• workspace_state.json (v2 flat)</text>
   <text x="912" y="766" class="mono-green">Zero plugin direct disk access</text>
 </svg>

@@ -125,7 +125,7 @@ class PluginDevSdkTests(unittest.TestCase):
                         '    name "SDK demo plugin"',
                         "    version 0.1.0",
                         "    origin external",
-                        "    permissions config:read config:write",
+                        "    permissions settings:read settings:write",
                         "",
                         "    ui ui-main 2026-12-30T00:00:00Z {",
                         '        entry "ui/sdk-demo.js"',

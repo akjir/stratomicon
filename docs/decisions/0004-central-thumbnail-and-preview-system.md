@@ -41,9 +41,9 @@ Stratomicon introduces a **two-tier central thumbnail and preview subsystem** ow
    - Full-resolution interactive viewing (`<stratomicon-image-viewer>` / `app-images:viewer`) loads direct source files without `<canvas>` downscaling.
 4. **Tier B (Pure-Data Structured File Previews):**
    - `context.previews.inspect({ target })` and read-only MCP tool `get_file_preview` return a bounded `FilePreview` DTO (`archive`, `audio`, `binary`, `document`, `folder`, `image`, `pdf`, `text`, `video`) with `{ animated, coverRelativePath, excerptLines, fileName, height, kind, metadata, mimeType, sizeBytes, thumbnailSupported, title, width }` computed directly from entity/file metadata and bounded header reads without invoking external processes or WASM.
-5. **Disposable Partitioned Disk Cache and `device_only` Config:**
+5. **Disposable Partitioned Disk Cache and Device-Only Settings:**
    - Thumbnails cache exclusively under segregated `{vault,system}/` partitions keyed by length-prefixed `SHA-256("stratomicon-thumbnail-cache-v1", domain, canonical_target, size_bytes, mtime_ns, provider_id, provider_version, bucket)` with atomic sibling-temp renames, bounded worker concurrency (`2..=4`), single-flight deduplication, and `90%`-hysteresis LRU eviction.
-   - Limits live in `device_only` `thumbnails` config (`max_cache_mb` `8..=2048` default `128`; `max_source_file_mb` `1..=512` default `50`), managed in `Settings -> File handling` alongside live cache statistics and `Clear thumbnail cache`.
+   - Limits live in device-only `global:thumbnails` settings (`max_cache_mb` `8..=2048` default `128`; `max_source_file_mb` `1..=512` default `50`) in `settings.json`, managed in `Settings -> File handling` alongside live cache statistics and `Clear thumbnail cache`.
 6. **Defense-in-Depth Security Boundaries:**
    - Vault targets enforce `file:read`, `core.excluded_paths` (fail-closed `403 path_excluded`, zero existence oracle), and `vault_epoch` checks.
    - Desktop `system` targets are Tauri-IPC-only (excluded from HTTP and MCP), require declared and hash-pinned approved `system_fs:read`, reject symlinks/traversal/control chars, and mint bounded 512-entry LRU capability tokens served via `stratomicon-plugin://thumb/system/<token>` with WebView-only CORS, `Cache-Control: no-store`, and automatic revocation on plugin disable, permission revoke, or vault change.
