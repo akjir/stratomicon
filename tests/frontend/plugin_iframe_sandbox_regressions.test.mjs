@@ -3430,6 +3430,10 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
     let userActivationActive = false;
     const executedCalls = [];
     const scopedSystemFs = {
+        createSymlink: (parentPath, name, targetPath, options) => {
+            executedCalls.push({ method: "createSymlink", name, options, parentPath, targetPath });
+            return { isSymlink: true, name, path: `${parentPath}/${name}` };
+        },
         deletePermanently: (paths, options) => {
             executedCalls.push({ method: "deletePermanently", options, paths });
             return { ok: true };
@@ -3437,6 +3441,10 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
         emptyTrash: () => {
             executedCalls.push({ method: "emptyTrash" });
             return { ok: true };
+        },
+        measureDirectorySize: (targetPath, options) => {
+            executedCalls.push({ method: "measureDirectorySize", options, targetPath });
+            return { directoryCount: 0, fileCount: 1, path: targetPath, totalBytes: 42 };
         },
         openTerminal: (directoryPath) => {
             executedCalls.push({ directoryPath, method: "openTerminal" });
@@ -3446,14 +3454,51 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
             executedCalls.push({ appId, method: "openWithApp", targetPath });
             return true;
         },
+        setDefaultApp: (targetPath, appId) => {
+            executedCalls.push({ appId, method: "setDefaultApp", targetPath });
+            return { id: appId, isDefault: true, mimeType: "text/plain", name: "Editor" };
+        },
         setExecutable: (targetPath, executable) => {
             executedCalls.push({ executable, method: "setExecutable", targetPath });
             return true;
         },
+        setPermissions: (targetPath, options) => {
+            executedCalls.push({ method: "setPermissions", options, targetPath });
+            return { path: targetPath, permissionsMode: options?.mode ?? null };
+        },
     };
 
-    const makeDispatcher = (origin) =>
-        createPluginBridgeRpcDispatcher({
+    let liveExternalApproved = [
+        "os:launch",
+        "system_fs:delete",
+        "system_fs:read",
+        "system_fs:trash",
+        "system_fs:write",
+    ];
+    const makeDispatcher = (origin) => {
+        const pluginDescriptor = {
+            approvedHostPermissions: [
+                "os:launch",
+                "system_fs:delete",
+                "system_fs:read",
+                "system_fs:trash",
+                "system_fs:write",
+            ],
+            id: origin === "core" ? "app-files" : "ext-files",
+            origin,
+            permissions: [
+                "os:launch",
+                "system_fs:delete",
+                "system_fs:read",
+                "system_fs:trash",
+                "system_fs:write",
+            ],
+        };
+        return createPluginBridgeRpcDispatcher({
+            getPluginDescriptor: () =>
+                origin === "core"
+                    ? pluginDescriptor
+                    : { ...pluginDescriptor, approvedHostPermissions: liveExternalApproved },
             globalObject: {
                 navigator: {
                     get userActivation() {
@@ -3463,27 +3508,13 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
             },
             isAlive: () => true,
             isAuthorizedInteractive: () => interactiveAuthorized,
-            plugin: {
-                approvedHostPermissions: [
-                    "os:launch",
-                    "system_fs:delete",
-                    "system_fs:trash",
-                    "system_fs:write",
-                ],
-                id: origin === "core" ? "app-files" : "ext-files",
-                origin,
-                permissions: [
-                    "os:launch",
-                    "system_fs:delete",
-                    "system_fs:trash",
-                    "system_fs:write",
-                ],
-            },
+            plugin: pluginDescriptor,
             scopedConfig: {},
             scopedLog: { event: () => Promise.resolve() },
             scopedSystemFs,
             scopedTransport: {},
         });
+    };
 
     const externalDispatcher = makeDispatcher("external");
     const send = (dispatcher, id, method, params) =>
@@ -3495,42 +3526,54 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
             type: "rpc:request",
         });
 
-    // Without active focus, all 5 privileged non-Core systemFs RPCs must fail closed.
+    // Read-only measureDirectorySize succeeds without interactive focus, while all 8 privileged
+    // non-Core systemFs RPCs fail closed without focus.
     interactiveAuthorized = false;
     userActivationActive = false;
+    const measureResp = await send(externalDispatcher, 100, "systemFs.measureDirectorySize", {
+        options: { jobId: "m-1" },
+        path: "/tmp",
+    });
+    assert.equal(measureResp.ok, true, "measureDirectorySize must work without focus");
     for (const [index, [method, params]] of [
         ["systemFs.openWithApp", { appId: "editor", path: "/tmp/a.txt" }],
         ["systemFs.openTerminal", { directoryPath: "/tmp" }],
+        ["systemFs.setDefaultApp", { appId: "editor.desktop", path: "/tmp/a.txt" }],
+        ["systemFs.createSymlink", { name: "ln", parentPath: "/tmp", targetPath: "a.txt" }],
         ["systemFs.deletePermanently", { paths: ["/tmp/a.txt"] }],
         ["systemFs.emptyTrash", {}],
         ["systemFs.setExecutable", { executable: true, path: "/tmp/run.sh" }],
+        ["systemFs.setPermissions", { options: { mode: 0o644 }, path: "/tmp/run.sh" }],
     ].entries()) {
         const resp = await send(externalDispatcher, index + 1, method, params);
         assert.equal(resp.ok, false, `${method} must fail without focus`);
         assert.equal(resp.error.code, "permission_denied");
     }
 
-    // With focus but WITHOUT userActivation: destructive ops succeed, external launch ops still fail!
+    // With focus but WITHOUT userActivation: destructive/write ops succeed, OS launch/default ops still fail!
     interactiveAuthorized = true;
     userActivationActive = false;
     for (const [index, [method, params]] of [
         ["systemFs.openWithApp", { appId: "editor", path: "/tmp/a.txt" }],
         ["systemFs.openTerminal", { directoryPath: "/tmp" }],
+        ["systemFs.setDefaultApp", { appId: "editor.desktop", path: "/tmp/a.txt" }],
     ].entries()) {
         const resp = await send(externalDispatcher, 10 + index, method, params);
         assert.equal(resp.ok, false, `${method} must require active userActivation`);
         assert.equal(resp.error.code, "permission_denied");
     }
     for (const [index, [method, params]] of [
+        ["systemFs.createSymlink", { name: "ln", parentPath: "/tmp", targetPath: "a.txt" }],
         ["systemFs.deletePermanently", { paths: ["/tmp/a.txt"] }],
         ["systemFs.emptyTrash", {}],
         ["systemFs.setExecutable", { executable: true, path: "/tmp/run.sh" }],
+        ["systemFs.setPermissions", { options: { mode: 0o644 }, path: "/tmp/run.sh" }],
     ].entries()) {
         const resp = await send(externalDispatcher, 20 + index, method, params);
         assert.equal(resp.ok, true, `${method} must succeed when interactively focused`);
     }
 
-    // With both focus and userActivation, external launch ops succeed.
+    // With both focus and userActivation, OS launch and setDefaultApp ops succeed.
     userActivationActive = true;
     const openAppResp = await send(externalDispatcher, 30, "systemFs.openWithApp", {
         appId: "editor",
@@ -3539,8 +3582,26 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
     const openTermResp = await send(externalDispatcher, 31, "systemFs.openTerminal", {
         directoryPath: "/tmp",
     });
+    const setDefaultResp = await send(externalDispatcher, 32, "systemFs.setDefaultApp", {
+        appId: "editor.desktop",
+        path: "/tmp/a.txt",
+    });
     assert.equal(openAppResp.ok, true);
     assert.equal(openTermResp.ok, true);
+    assert.equal(setDefaultResp.ok, true);
+
+    // Revoking host permissions live immediately denies all four new systemFs RPC methods.
+    liveExternalApproved = [];
+    for (const [index, [method, params]] of [
+        ["systemFs.measureDirectorySize", { path: "/tmp" }],
+        ["systemFs.createSymlink", { name: "ln", parentPath: "/tmp", targetPath: "a.txt" }],
+        ["systemFs.setPermissions", { options: { mode: 0o644 }, path: "/tmp/run.sh" }],
+        ["systemFs.setDefaultApp", { appId: "editor.desktop", path: "/tmp/a.txt" }],
+    ].entries()) {
+        const resp = await send(externalDispatcher, 50 + index, method, params);
+        assert.equal(resp.ok, false, `${method} must fail immediately after permission revocation`);
+        assert.equal(resp.error.code, "permission_denied");
+    }
 
     // Core origin plugins remain exempt from external focus/userActivation gating.
     interactiveAuthorized = false;
@@ -3554,7 +3615,7 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
     });
     assert.equal(coreOpenResp.ok, true);
     assert.equal(coreDeleteResp.ok, true);
-    assert.equal(executedCalls.length, 7);
+    assert.equal(executedCalls.length, 11);
 });
 
 test("sharedClipboardActionState enforces plugin-wide cap and protects replacement ownership across frames", async () => {

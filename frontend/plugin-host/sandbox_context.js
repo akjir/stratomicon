@@ -531,6 +531,8 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("systemFs.createDirectory", { name, parentPath }),
         createFile: (parentPath, name) =>
             sendRpcRequest("systemFs.createFile", { name, parentPath }),
+        createSymlink: (parentPath, name, targetPath, options = null) =>
+            sendRpcRequest("systemFs.createSymlink", { name, options, parentPath, targetPath }),
         deletePermanently: (paths, options = null) =>
             sendRpcRequest("systemFs.deletePermanently", { options, paths }),
         ejectDevice: (deviceId) => sendRpcRequest("systemFs.ejectDevice", { deviceId }),
@@ -544,6 +546,8 @@ export function createSandboxPluginContext(runtimeDeps) {
         listPlaces: () => sendRpcRequest("systemFs.listPlaces", {}),
         listRecents: (options = null) => sendRpcRequest("systemFs.listRecents", { options }),
         listTrash: () => sendRpcRequest("systemFs.listTrash", {}),
+        measureDirectorySize: (path, options = null) =>
+            sendRpcRequest("systemFs.measureDirectorySize", { options, path }),
         mountDevice: (deviceId) => sendRpcRequest("systemFs.mountDevice", { deviceId }),
         moveEntries: (sourcePaths, targetDir, options = null) =>
             sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir }),
@@ -555,8 +559,11 @@ export function createSandboxPluginContext(runtimeDeps) {
         restoreTrashEntries: (ids) => sendRpcRequest("systemFs.restoreTrashEntries", { ids }),
         searchDirectory: (rootPath, options = null) =>
             sendRpcRequest("systemFs.searchDirectory", { options, rootPath }),
+        setDefaultApp: (path, appId) => sendRpcRequest("systemFs.setDefaultApp", { appId, path }),
         setExecutable: (path, executable) =>
             sendRpcRequest("systemFs.setExecutable", { executable: Boolean(executable), path }),
+        setPermissions: (path, options) =>
+            sendRpcRequest("systemFs.setPermissions", { options, path }),
         statPath: (path) => sendRpcRequest("systemFs.statPath", { path }),
         trashEntries: (paths) => sendRpcRequest("systemFs.trashEntries", { paths }),
         unmountDevice: (deviceId) => sendRpcRequest("systemFs.unmountDevice", { deviceId }),

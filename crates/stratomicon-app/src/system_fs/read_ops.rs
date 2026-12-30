@@ -6,22 +6,73 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::fs::{self, DirEntry};
+#[cfg(unix)]
+use std::collections::HashSet;
+use std::fs::{self, DirEntry, Metadata};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use stratomicon_library::split_file_name_stem_extension;
 
 use crate::error::IpcError;
+use crate::fs_open_flags::is_symlink_or_reparse_point;
 
-use super::dto::{SystemDirListingDto, SystemFsEntryDto, SystemFsSearchOptionsDto};
+use super::dto::{
+    SystemDirListingDto, SystemDirectorySizeDto, SystemFsEntryDto, SystemFsSearchOptionsDto,
+};
+#[cfg(unix)]
+use super::shared::MAX_MEASURE_HARDLINK_TRACK;
 use super::shared::{
-    build_system_fs_entry, check_not_cancelled, is_hidden_entry_name, validate_system_path,
-    MapSystemFsIo, MAX_DIR_ENTRIES, MAX_SEARCH_RESULTS, MAX_SEARCH_VISITED_DIRS,
+    build_system_fs_entry, check_not_cancelled, is_hidden_entry_name, open_verified_directory,
+    validate_system_path, MapSystemFsIo, VerifiedDirectory, MAX_DIR_ENTRIES, MAX_MEASURE_DIRS,
+    MAX_MEASURE_ENTRIES, MAX_SEARCH_RESULTS, MAX_SEARCH_VISITED_DIRS,
 };
 
 /// Maximum immediate children inspected inside any single directory during recursive search.
 const MAX_SEARCH_ENTRIES_PER_DIR: usize = MAX_DIR_ENTRIES;
+
+/// Mutable counters accumulated during a bounded iterative `measureDirectorySize` walk.
+struct MeasureAccumulator {
+    directory_count: u64,
+    file_count: u64,
+    #[cfg(unix)]
+    seen_hardlinks: HashSet<(u64, u64)>,
+    #[cfg(unix)]
+    size_on_disk_bytes: u64,
+    symlink_count: u64,
+    total_bytes: u64,
+    truncated: bool,
+    unreadable_count: u64,
+    visited_entries: usize,
+}
+
+impl MeasureAccumulator {
+    /// Creates a zeroed folder measurement accumulator.
+    fn new() -> Self {
+        Self {
+            directory_count: 0,
+            file_count: 0,
+            #[cfg(unix)]
+            seen_hardlinks: HashSet::new(),
+            #[cfg(unix)]
+            size_on_disk_bytes: 0,
+            symlink_count: 0,
+            total_bytes: 0,
+            truncated: false,
+            unreadable_count: 0,
+            visited_entries: 0,
+        }
+    }
+}
+
+/// Immutable bounds and cancellation state shared across `measure_directory_size` directories.
+struct MeasureContext<'a> {
+    cancel_flag: &'a AtomicBool,
+    max_dirs: usize,
+    max_entries: usize,
+}
 
 /// Immutable parameters shared across directories visited by `search_directory`.
 struct SearchContext<'a> {
@@ -84,6 +135,19 @@ pub(super) fn list_directory(
         path: directory.to_string_lossy().into_owned(),
         truncated,
     })
+}
+
+/// Recursively measures directory byte totals and item counts without following symlinks.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when `raw_root` is invalid, missing, a symlink/non-directory, unreadable,
+/// or cancelled via `cancel_flag`.
+pub(super) fn measure_directory_size(
+    raw_root: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<SystemDirectorySizeDto, IpcError> {
+    measure_directory_size_with_limits(raw_root, cancel_flag, MAX_MEASURE_DIRS, MAX_MEASURE_ENTRIES)
 }
 
 /// Performs a bounded, cancelable, non-symlink-following recursive search under `raw_root`.
@@ -290,6 +354,78 @@ fn matches_raw_search_criteria(
         .any(|allowed| allowed.eq_ignore_ascii_case(extension))
 }
 
+/// Performs a bounded recursive size measurement under explicit directory and entry caps.
+fn measure_directory_size_with_limits(
+    raw_root: &str,
+    cancel_flag: &AtomicBool,
+    max_dirs: usize,
+    max_entries: usize,
+) -> Result<SystemDirectorySizeDto, IpcError> {
+    let root = validate_system_path(raw_root)?;
+    check_not_cancelled(cancel_flag)?;
+    let root_verified = open_verified_directory(&root)?;
+    let root_read_dir = root_verified.read_dir()?;
+
+    let measure_context = MeasureContext {
+        cancel_flag,
+        max_dirs,
+        max_entries,
+    };
+    let mut accumulator = MeasureAccumulator::new();
+    let mut stack = Vec::new();
+    let mut visited_dirs = 1_usize;
+
+    scan_measure_directory_entries(
+        &root_verified,
+        root_read_dir,
+        &measure_context,
+        visited_dirs,
+        &mut stack,
+        &mut accumulator,
+    )?;
+
+    while let Some(current_directory) = stack.pop() {
+        check_not_cancelled(cancel_flag)?;
+        if accumulator.visited_entries >= max_entries || visited_dirs >= max_dirs {
+            accumulator.truncated = true;
+            break;
+        }
+        visited_dirs = visited_dirs.saturating_add(1);
+        let Ok(verified_directory) = open_verified_directory(&current_directory) else {
+            accumulator.unreadable_count = accumulator.unreadable_count.saturating_add(1);
+            continue;
+        };
+        let Ok(read_dir) = verified_directory.read_dir() else {
+            accumulator.unreadable_count = accumulator.unreadable_count.saturating_add(1);
+            continue;
+        };
+        scan_measure_directory_entries(
+            &verified_directory,
+            read_dir,
+            &measure_context,
+            visited_dirs,
+            &mut stack,
+            &mut accumulator,
+        )?;
+    }
+
+    #[cfg(unix)]
+    let size_on_disk_bytes = Some(accumulator.size_on_disk_bytes);
+    #[cfg(not(unix))]
+    let size_on_disk_bytes = None;
+
+    Ok(SystemDirectorySizeDto {
+        directory_count: accumulator.directory_count,
+        file_count: accumulator.file_count,
+        path: root.to_string_lossy().into_owned(),
+        size_on_disk_bytes,
+        symlink_count: accumulator.symlink_count,
+        total_bytes: accumulator.total_bytes,
+        truncated: accumulator.truncated,
+        unreadable_count: accumulator.unreadable_count,
+    })
+}
+
 /// Normalizes caller extension filters by trimming whitespace, leading dots, and lowercasing.
 fn normalize_extension_filters(raw_extensions: &[String]) -> BTreeSet<String> {
     let mut normalized = BTreeSet::new();
@@ -300,6 +436,73 @@ fn normalize_extension_filters(raw_extensions: &[String]) -> BTreeSet<String> {
         }
     }
     normalized
+}
+
+/// Accumulates logical and allocated disk bytes for one regular file, deduplicating Unix hard links.
+#[cfg(unix)]
+fn record_measured_file_bytes(metadata: &Metadata, accumulator: &mut MeasureAccumulator) {
+    if metadata.nlink() > 1 {
+        let inode_key = (metadata.dev(), metadata.ino());
+        if accumulator.seen_hardlinks.contains(&inode_key) {
+            return;
+        }
+        if accumulator.seen_hardlinks.len() < MAX_MEASURE_HARDLINK_TRACK {
+            accumulator.seen_hardlinks.insert(inode_key);
+        }
+    }
+    accumulator.total_bytes = accumulator.total_bytes.saturating_add(metadata.len());
+    accumulator.size_on_disk_bytes = accumulator
+        .size_on_disk_bytes
+        .saturating_add(metadata.blocks().saturating_mul(512));
+}
+
+/// Accumulates logical byte totals for one regular file on non-Unix platforms.
+#[cfg(not(unix))]
+fn record_measured_file_bytes(metadata: &Metadata, accumulator: &mut MeasureAccumulator) {
+    accumulator.total_bytes = accumulator.total_bytes.saturating_add(metadata.len());
+}
+
+/// Scans immediate entries of one verified directory during `measureDirectorySize`.
+fn scan_measure_directory_entries(
+    verified_directory: &VerifiedDirectory,
+    read_dir: fs::ReadDir,
+    measure_context: &MeasureContext<'_>,
+    visited_dirs: usize,
+    stack: &mut Vec<PathBuf>,
+    accumulator: &mut MeasureAccumulator,
+) -> Result<(), IpcError> {
+    for entry_result in read_dir {
+        check_not_cancelled(measure_context.cancel_flag)?;
+        if accumulator.visited_entries >= measure_context.max_entries {
+            accumulator.truncated = true;
+            break;
+        }
+        let Ok(entry) = entry_result else {
+            accumulator.unreadable_count = accumulator.unreadable_count.saturating_add(1);
+            continue;
+        };
+        accumulator.visited_entries = accumulator.visited_entries.saturating_add(1);
+        let file_name = entry.file_name();
+        let child_io_path = verified_directory.child_io_path(&file_name);
+        let Ok(metadata) = fs::symlink_metadata(&child_io_path) else {
+            accumulator.unreadable_count = accumulator.unreadable_count.saturating_add(1);
+            continue;
+        };
+        if is_symlink_or_reparse_point(&metadata) {
+            accumulator.symlink_count = accumulator.symlink_count.saturating_add(1);
+        } else if metadata.is_dir() {
+            accumulator.directory_count = accumulator.directory_count.saturating_add(1);
+            if visited_dirs.saturating_add(stack.len()) < measure_context.max_dirs {
+                stack.push(verified_directory.child_logical_path(&file_name));
+            } else {
+                accumulator.truncated = true;
+            }
+        } else if metadata.is_file() {
+            accumulator.file_count = accumulator.file_count.saturating_add(1);
+            record_measured_file_bytes(&metadata, accumulator);
+        }
+    }
+    Ok(())
 }
 
 /// Scans immediate children of one directory for `search_directory` without following symlinks.
@@ -427,6 +630,124 @@ mod tests {
             4,
             "scan_search_directory must stop after max_entries_per_dir entries"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn measure_directory_size_counts_nested_hidden_symlinks_caps_and_cancellation() {
+        let root = unique_read_temp_dir("measure-size");
+        let nested = root.join("nested");
+        let hidden_dir = root.join(".hidden");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        fs::create_dir_all(&hidden_dir).expect("create hidden dir");
+
+        let file_a = root.join("alpha.bin");
+        let file_b = nested.join("beta.bin");
+        let hidden_file = hidden_dir.join(".secret.bin");
+        fs::write(&file_a, vec![b'a'; 1_000]).expect("write alpha");
+        fs::write(&file_b, vec![b'b'; 2_500]).expect("write beta");
+        fs::write(&hidden_file, vec![b'c'; 500]).expect("write hidden");
+
+        #[cfg(unix)]
+        let outside = unique_read_temp_dir("measure-outside");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            fs::write(outside.join("huge.bin"), vec![b'x'; 50_000]).expect("write outside");
+            symlink(&outside, root.join("outside-link")).expect("create dir symlink");
+            symlink(&file_a, nested.join("file-link")).expect("create file symlink");
+            fs::hard_link(&file_a, nested.join("alpha-hardlink.bin")).expect("create hardlink");
+        }
+
+        let cancel = AtomicBool::new(false);
+        let summary = measure_directory_size(root.to_str().expect("utf8 root"), &cancel)
+            .expect("measure directory size");
+        assert_eq!(summary.directory_count, 2, "must count nested and .hidden");
+        assert_eq!(
+            summary.total_bytes, 4_000,
+            "logical bytes must include hidden files, skip symlinks, and deduplicate Unix hard links"
+        );
+        assert!(!summary.truncated);
+        assert_eq!(summary.unreadable_count, 0);
+        #[cfg(unix)]
+        {
+            assert_eq!(summary.file_count, 4, "must count both hard-linked entries");
+            assert_eq!(
+                summary.symlink_count, 2,
+                "must count symlinks without following"
+            );
+            assert!(summary.size_on_disk_bytes.is_some());
+        }
+        #[cfg(not(unix))]
+        {
+            assert_eq!(summary.file_count, 3);
+            assert_eq!(summary.size_on_disk_bytes, None);
+        }
+
+        // Verify entry and directory cap truncation without failing.
+        let entry_capped =
+            measure_directory_size_with_limits(root.to_str().expect("utf8 root"), &cancel, 100, 2)
+                .expect("entry-capped measurement");
+        assert!(
+            entry_capped.truncated,
+            "measurement hitting max_entries must report truncated = true"
+        );
+
+        let dir_capped =
+            measure_directory_size_with_limits(root.to_str().expect("utf8 root"), &cancel, 1, 100)
+                .expect("dir-capped measurement");
+        assert!(
+            dir_capped.truncated,
+            "measurement hitting max_dirs must report truncated = true"
+        );
+
+        // Verify cancellation aborts with SystemFsJobCancelled.
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            measure_directory_size(root.to_str().expect("utf8 root"), &cancelled),
+            Err(IpcError::SystemFsJobCancelled)
+        ));
+
+        // Verify non-directory and root symlink are rejected with SystemFsInvalidPath.
+        assert!(matches!(
+            measure_directory_size(file_a.to_str().expect("utf8 file"), &cancel),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Verify an unreadable nested directory increments unreadable_count without failing.
+            let locked_sub = root.join("locked-sub");
+            fs::create_dir(&locked_sub).expect("create locked-sub");
+            fs::write(locked_sub.join("inside.bin"), b"1234").expect("write locked child");
+            fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000))
+                .expect("chmod 0o000 locked-sub");
+            let with_locked = measure_directory_size(root.to_str().expect("utf8 root"), &cancel)
+                .expect("measurement must tolerate unreadable child dir");
+            fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o755))
+                .expect("restore locked-sub permissions");
+            // When running as non-root, locked-sub is unreadable and counted in unreadable_count.
+            if with_locked.unreadable_count > 0 {
+                assert_eq!(with_locked.unreadable_count, 1);
+            }
+
+            let root_link = root.join("outside-link");
+            assert!(matches!(
+                measure_directory_size(root_link.to_str().expect("utf8 link"), &cancel),
+                Err(IpcError::SystemFsInvalidPath)
+            ));
+            let _ = fs::remove_dir_all(&outside);
+        }
+        assert!(matches!(
+            measure_directory_size(
+                root.join("missing").to_str().expect("utf8 missing"),
+                &cancel
+            ),
+            Err(IpcError::SystemFsNotFound)
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

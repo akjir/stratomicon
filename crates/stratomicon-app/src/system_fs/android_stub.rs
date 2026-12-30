@@ -10,9 +10,11 @@ use tauri::AppHandle;
 use crate::error::IpcError;
 
 use super::dto::{
-    SystemAppInfoDto, SystemDeviceEntryDto, SystemDirListingDto, SystemDiskSpaceDto,
-    SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto, SystemFsEntryDto,
-    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
+    SystemAppInfoDto, SystemDefaultAppDto, SystemDeviceEntryDto, SystemDirListingDto,
+    SystemDirectorySizeDto, SystemDiskSpaceDto, SystemFsBatchOutcomeDto,
+    SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto,
+    SystemFsPermissionsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
+    SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 
 /// Mobile stub rejecting archive compression on Android.
@@ -61,6 +63,20 @@ pub(crate) fn create_directory(
 ///
 /// Always returns [`IpcError::SystemFsUnavailable`].
 pub(crate) fn create_file(_parent_path: &str, _name: &str) -> Result<SystemFsEntryDto, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting system symlink creation on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn create_symlink(
+    _parent_path: &str,
+    _name: &str,
+    _target_path: &str,
+    _options: &SystemFsCreateSymlinkOptionsDto,
+) -> Result<SystemFsEntryDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
@@ -160,6 +176,18 @@ pub(crate) fn list_trash() -> Result<Vec<SystemTrashEntryDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
 
+/// Mobile stub rejecting recursive folder size measurement on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn measure_directory_size(
+    _raw_root: &str,
+    _cancel_flag: &AtomicBool,
+) -> Result<SystemDirectorySizeDto, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
 /// Mobile stub rejecting removable device mount on Android.
 ///
 /// # Errors
@@ -236,6 +264,18 @@ pub(crate) fn search_directory(
     Err(IpcError::SystemFsUnavailable)
 }
 
+/// Mobile stub rejecting `setDefaultApp` on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn set_default_app(
+    _raw_path: &str,
+    _app_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
 /// Mobile stub rejecting `setExecutable` on Android.
 ///
 /// # Errors
@@ -244,6 +284,19 @@ pub(crate) fn search_directory(
 pub(crate) fn set_executable(
     _raw_path: &str,
     _executable: bool,
+) -> Result<SystemFsEntryDto, IpcError> {
+    Err(IpcError::SystemFsUnavailable)
+}
+
+/// Mobile stub rejecting `setPermissions` on Android.
+///
+/// # Errors
+///
+/// Always returns [`IpcError::SystemFsUnavailable`].
+pub(crate) fn set_permissions(
+    _raw_path: &str,
+    _options: &SystemFsPermissionsOptionsDto,
+    _cancel_flag: &AtomicBool,
 ) -> Result<SystemFsEntryDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }

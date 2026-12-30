@@ -10,9 +10,11 @@ use tauri::AppHandle;
 use crate::error::IpcError;
 
 use super::dto::{
-    SystemAppInfoDto, SystemDeviceEntryDto, SystemDirListingDto, SystemDiskSpaceDto,
-    SystemFsBatchOutcomeDto, SystemFsCompressOptionsDto, SystemFsEntryDto,
-    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
+    SystemAppInfoDto, SystemDefaultAppDto, SystemDeviceEntryDto, SystemDirListingDto,
+    SystemDirectorySizeDto, SystemDiskSpaceDto, SystemFsBatchOutcomeDto,
+    SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto,
+    SystemFsPermissionsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
+    SystemPlaceEntryDto, SystemTrashEntryDto,
 };
 use super::{
     archive_ops, devices, launch_ops, places_recents, read_ops, shared, transfer_ops, trash_ops,
@@ -72,6 +74,20 @@ pub(crate) fn create_directory(
 /// Returns [`IpcError`] on invalid arguments, collision, or I/O failure.
 pub(crate) fn create_file(parent_path: &str, name: &str) -> Result<SystemFsEntryDto, IpcError> {
     write_ops::create_file(parent_path, name)
+}
+
+/// Creates a new symbolic link under `parent_path` without overwriting existing entries.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid arguments, collision, or I/O failure.
+pub(crate) fn create_symlink(
+    parent_path: &str,
+    name: &str,
+    target_path: &str,
+    options: &SystemFsCreateSymlinkOptionsDto,
+) -> Result<SystemFsEntryDto, IpcError> {
+    write_ops::create_symlink(parent_path, name, target_path, options)
 }
 
 /// Permanently deletes OS files, symlinks, and directory trees without following symlinks.
@@ -164,6 +180,18 @@ pub(crate) fn list_trash() -> Result<Vec<SystemTrashEntryDto>, IpcError> {
     trash_ops::list_trash()
 }
 
+/// Recursively measures folder byte totals and item counts without following symlinks.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on invalid/missing/symlink root, unreadable root, or cancellation.
+pub(crate) fn measure_directory_size(
+    raw_root: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<SystemDirectorySizeDto, IpcError> {
+    read_ops::measure_directory_size(raw_root, cancel_flag)
+}
+
 /// Mounts an unmounted removable desktop storage device and returns its refreshed descriptor.
 ///
 /// # Errors
@@ -241,6 +269,18 @@ pub(crate) fn search_directory(
     read_ops::search_directory(raw_root, options, cancel_flag)
 }
 
+/// Sets the OS default desktop application for the MIME type of `raw_path` (Linux only).
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on unsupported OS, invalid/missing path or app, or XDG write failure.
+pub(crate) fn set_default_app(
+    raw_path: &str,
+    app_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    launch_ops::set_default_app(raw_path, app_id)
+}
+
 /// Toggles POSIX executable bits on Linux (`IpcError::SystemFsUnsupported` on Windows).
 ///
 /// # Errors
@@ -251,6 +291,19 @@ pub(crate) fn set_executable(
     executable: bool,
 ) -> Result<SystemFsEntryDto, IpcError> {
     write_ops::set_executable(raw_path, executable)
+}
+
+/// Updates file or directory permissions (POSIX 9-bit modes on Linux, read-only on Windows).
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on unsupported platform options, invalid/symlink path, cancellation, or I/O failure.
+pub(crate) fn set_permissions(
+    raw_path: &str,
+    options: &SystemFsPermissionsOptionsDto,
+    cancel_flag: &AtomicBool,
+) -> Result<SystemFsEntryDto, IpcError> {
+    write_ops::set_permissions(raw_path, options, cancel_flag)
 }
 
 /// Returns normalized metadata for one OS entry without following symlinks.

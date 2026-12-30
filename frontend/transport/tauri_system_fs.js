@@ -13,9 +13,11 @@ import {
 import {
     normalizeResolvedSystemFileOpen,
     normalizeSystemAppList,
+    normalizeSystemDefaultApp,
     normalizeSystemDeviceEntry,
     normalizeSystemDeviceList,
     normalizeSystemDirListing,
+    normalizeSystemDirectorySize,
     normalizeSystemDiskSpace,
     normalizeSystemFileBinary,
     normalizeSystemFsBatchOutcomes,
@@ -106,6 +108,16 @@ export function createTauriSystemFsMethods(invoke) {
             });
             return normalizeSystemFsEntry(payload, "tauri");
         },
+        async pluginSystemFsCreateSymlink(pluginId, parentPath, name, targetPath, options = null) {
+            const payload = await invoke("plugin_system_fs_create_symlink", {
+                name,
+                options,
+                parentPath,
+                pluginId,
+                targetPath,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
         async pluginSystemFsDeletePermanently(pluginId, paths, options = null) {
             await invoke("plugin_system_fs_delete_permanently", {
                 options,
@@ -164,6 +176,14 @@ export function createTauriSystemFsMethods(invoke) {
             const payload = await invoke("plugin_system_fs_list_trash", { pluginId });
             return normalizeSystemTrashList(payload, "tauri");
         },
+        async pluginSystemFsMeasureDirectorySize(pluginId, path, options = null) {
+            const payload = await invoke("plugin_system_fs_measure_directory_size", {
+                options,
+                path,
+                pluginId,
+            });
+            return normalizeSystemDirectorySize(payload, "tauri");
+        },
         async pluginSystemFsMountDevice(pluginId, deviceId) {
             const payload = await invoke("plugin_system_fs_mount_device", { deviceId, pluginId });
             return normalizeSystemDeviceEntry(payload, "tauri");
@@ -205,9 +225,25 @@ export function createTauriSystemFsMethods(invoke) {
             });
             return normalizeSystemFsEntryList(payload, "tauri");
         },
+        async pluginSystemFsSetDefaultApp(pluginId, path, appId) {
+            const payload = await invoke("plugin_system_fs_set_default_app", {
+                appId,
+                path,
+                pluginId,
+            });
+            return normalizeSystemDefaultApp(payload, "tauri");
+        },
         async pluginSystemFsSetExecutable(pluginId, path, executable) {
             const payload = await invoke("plugin_system_fs_set_executable", {
                 executable: Boolean(executable),
+                path,
+                pluginId,
+            });
+            return normalizeSystemFsEntry(payload, "tauri");
+        },
+        async pluginSystemFsSetPermissions(pluginId, path, options) {
+            const payload = await invoke("plugin_system_fs_set_permissions", {
+                options,
                 path,
                 pluginId,
             });

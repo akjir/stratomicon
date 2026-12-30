@@ -122,9 +122,22 @@ interface SystemFsEntry {
     modifiedAtMs: number | null;
     name: string;
     path: string;
+    permissionsMode: number | null;
     permissionsText: string | null;
     sizeBytes: number;
     symlinkTarget: string | null;
+}
+
+/** Recursive directory size measurement DTO (`context.systemFs.measureDirectorySize`). */
+interface SystemDirectorySize {
+    directoryCount: number;
+    fileCount: number;
+    path: string;
+    sizeOnDiskBytes: number | null;
+    symlinkCount: number;
+    totalBytes: number;
+    truncated: boolean;
+    unreadableCount: number;
 }
 
 /** Directory listing response DTO (`context.systemFs.listDirectory`). */
@@ -153,10 +166,19 @@ interface SystemAppInfo {
     name: string;
 }
 
+/** Default OS application update result DTO (`context.systemFs.setDefaultApp`). */
+interface SystemDefaultAppResult {
+    id: string;
+    isDefault: boolean;
+    mimeType: string;
+    name: string;
+}
+
 /** Platform and approval capability flags DTO (`context.systemFs.getCapabilities`). */
 interface SystemFsCapabilities {
     canChmod: boolean;
     canCompress: boolean;
+    canCreateSymlink: boolean;
     canDiskSpace: boolean;
     canEject: boolean;
     canMountDevice: boolean;
@@ -165,6 +187,7 @@ interface SystemFsCapabilities {
     canRead: boolean;
     canReadDevices: boolean;
     canRecents: boolean;
+    canSetDefaultApp: boolean;
     canTrash: boolean;
     canUnmount: boolean;
     canWatch: boolean;
@@ -218,6 +241,25 @@ interface SystemCompressOptions {
     jobId?: string;
 }
 
+/** Options accepted by `context.systemFs.createSymlink`. */
+interface SystemCreateSymlinkOptions {
+    targetKind?: "auto" | "directory" | "file" | null;
+}
+
+/** Options accepted by `context.systemFs.measureDirectorySize`. */
+interface SystemMeasureDirectorySizeOptions {
+    jobId?: string | null;
+}
+
+/** Options accepted by `context.systemFs.setPermissions`. */
+interface SystemSetPermissionsOptions {
+    fileMode?: number | null;
+    jobId?: string | null;
+    mode?: number | null;
+    readonly?: boolean | null;
+    recursive?: boolean;
+}
+
 /**
  * Permission-gated desktop host filesystem API exposed at `pluginContext.systemFs`.
  *
@@ -240,6 +282,12 @@ interface SystemFsHostApi {
     ) => Promise<SystemFsBatchOutcome[]>;
     createDirectory?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
     createFile?: (parentPath: string, name: string) => Promise<SystemFsEntry>;
+    createSymlink?: (
+        parentPath: string,
+        name: string,
+        targetPath: string,
+        options?: SystemCreateSymlinkOptions | null
+    ) => Promise<SystemFsEntry>;
     deletePermanently?: (paths: string[], options?: SystemDeleteOptions | null) => Promise<null>;
     ejectDevice?: (deviceId: string) => Promise<null>;
     emptyTrash?: () => Promise<null>;
@@ -254,6 +302,10 @@ interface SystemFsHostApi {
     listPlaces?: () => Promise<SystemPlaceEntry[]>;
     listRecents?: (options?: SystemRecentsOptions | null) => Promise<SystemFsEntry[]>;
     listTrash?: () => Promise<SystemTrashEntry[]>;
+    measureDirectorySize?: (
+        path: string,
+        options?: SystemMeasureDirectorySizeOptions | null
+    ) => Promise<SystemDirectorySize>;
     mountDevice?: (deviceId: string) => Promise<SystemDeviceEntry>;
     moveEntries?: (
         sourcePaths: string[],
@@ -268,7 +320,12 @@ interface SystemFsHostApi {
         rootPath: string,
         options?: SystemSearchOptions | null
     ) => Promise<SystemFsEntry[]>;
+    setDefaultApp?: (path: string, appId: string) => Promise<SystemDefaultAppResult>;
     setExecutable?: (path: string, executable: boolean) => Promise<SystemFsEntry>;
+    setPermissions?: (
+        path: string,
+        options: SystemSetPermissionsOptions
+    ) => Promise<SystemFsEntry>;
     statPath?: (path: string) => Promise<SystemFsEntry>;
     trashEntries?: (paths: string[]) => Promise<string[]>;
     unmountDevice?: (deviceId: string) => Promise<null>;

@@ -491,10 +491,12 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
             return {
                 canChmod: false,
                 canCompress: false,
+                canCreateSymlink: false,
                 canOpenTerminal: false,
                 canOpenWith: false,
                 canRead: true,
                 canRecents: true,
+                canSetDefaultApp: false,
                 canTrash: false,
                 canWatch: true,
                 canWrite: false,
@@ -506,9 +508,34 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
             rawCalls.push({ op: "sysfs:list", options, path, pluginId });
             return { entries: [], parentPath: "/", path, truncated: false };
         },
+        async pluginSystemFsMeasureDirectorySize(pluginId, path, options) {
+            rawCalls.push({ op: "sysfs:measure", options, path, pluginId });
+            return {
+                directoryCount: 1,
+                fileCount: 2,
+                path,
+                sizeOnDiskBytes: 4096,
+                symlinkCount: 0,
+                totalBytes: 256,
+                truncated: false,
+                unreadableCount: 0,
+            };
+        },
         async pluginSystemFsCreateDirectory(pluginId, parentPath, name) {
             rawCalls.push({ name, op: "sysfs:mkdir", parentPath, pluginId });
             return { name, path: `${parentPath}/${name}` };
+        },
+        async pluginSystemFsCreateSymlink(pluginId, parentPath, name, targetPath, options) {
+            rawCalls.push({ name, op: "sysfs:symlink", options, parentPath, pluginId, targetPath });
+            return { isSymlink: true, name, path: `${parentPath}/${name}`, symlinkTarget: targetPath };
+        },
+        async pluginSystemFsSetPermissions(pluginId, path, options) {
+            rawCalls.push({ op: "sysfs:chmod", options, path, pluginId });
+            return { name: "item", path, permissionsMode: options?.mode ?? null };
+        },
+        async pluginSystemFsSetDefaultApp(pluginId, path, appId) {
+            rawCalls.push({ appId, op: "sysfs:defaultApp", path, pluginId });
+            return { id: appId, isDefault: true, mimeType: "text/plain", name: "Editor" };
         },
         async pluginSystemFsTrashEntries(pluginId, paths) {
             rawCalls.push({ op: "sysfs:trash", paths, pluginId });
@@ -573,12 +600,17 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
 
     const systemFs = createScopedPluginSystemFsApi(rawTransport, approvedReadPlugin);
     assert.equal(typeof systemFs.listDirectory, "function");
+    assert.equal(typeof systemFs.measureDirectorySize, "function");
     // Declared system_fs:write is NOT approved -> omitted.
     assert.equal(systemFs.createDirectory, undefined);
+    assert.equal(systemFs.createSymlink, undefined);
+    assert.equal(systemFs.setPermissions, undefined);
     // Approved system_fs:trash is NOT declared in manifest -> omitted!
     assert.equal(systemFs.trashEntries, undefined);
+    assert.equal(systemFs.setDefaultApp, undefined);
 
     await systemFs.listDirectory("/home/demo", { includeHidden: true });
+    await systemFs.measureDirectorySize("/home/demo", { jobId: "size-1" });
     assert.deepEqual(rawCalls, [
         { op: "copy", pluginId: "files-plugin", source: "notes/a.txt", target: "notes/b.txt" },
         { op: "deleteFile", pluginId: "files-plugin", relativePath: "notes/b.txt" },
@@ -591,6 +623,48 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
             path: "/home/demo",
             pluginId: "files-plugin",
         },
+        {
+            op: "sysfs:measure",
+            options: { jobId: "size-1" },
+            path: "/home/demo",
+            pluginId: "files-plugin",
+        },
+    ]);
+
+    const fullApprovedPlugin = {
+        approvedHostPermissions: ["system_fs:read", "system_fs:write", "os:launch"],
+        id: "files-full",
+        origin: "external",
+        permissions: ["system_fs:read", "system_fs:write", "os:launch"],
+    };
+    const fullSystemFs = createScopedPluginSystemFsApi(rawTransport, fullApprovedPlugin);
+    assert.equal(typeof fullSystemFs.createSymlink, "function");
+    assert.equal(typeof fullSystemFs.setPermissions, "function");
+    assert.equal(typeof fullSystemFs.setDefaultApp, "function");
+    await fullSystemFs.createSymlink("/home/demo", "link.txt", "target.txt", { targetKind: "file" });
+    await fullSystemFs.setPermissions("/home/demo/target.txt", { mode: 0o640 });
+    await fullSystemFs.setDefaultApp("/home/demo/target.txt", "editor.desktop");
+    assert.deepEqual(rawCalls.slice(-3), [
+        {
+            name: "link.txt",
+            op: "sysfs:symlink",
+            options: { targetKind: "file" },
+            parentPath: "/home/demo",
+            pluginId: "files-full",
+            targetPath: "target.txt",
+        },
+        {
+            op: "sysfs:chmod",
+            options: { mode: 0o640 },
+            path: "/home/demo/target.txt",
+            pluginId: "files-full",
+        },
+        {
+            appId: "editor.desktop",
+            op: "sysfs:defaultApp",
+            path: "/home/demo/target.txt",
+            pluginId: "files-full",
+        },
     ]);
 
     // HTTP-like transport without pluginSystemFs* methods degrades safely with all-false capabilities.
@@ -598,6 +672,8 @@ test("plugin sandbox gates Vault v1 mutations by file:write and gates context.sy
     assert.equal(httpSystemFs.listDirectory, undefined);
     const httpCaps = await httpSystemFs.getCapabilities();
     assert.equal(httpCaps.canRead, false);
+    assert.equal(httpCaps.canCreateSymlink, false);
+    assert.equal(httpCaps.canSetDefaultApp, false);
     assert.equal(httpCaps.platform, "browser");
 });
 
@@ -831,10 +907,12 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                             return {
                                 canChmod: true,
                                 canCompress: true,
+                                canCreateSymlink: true,
                                 canOpenTerminal: true,
                                 canOpenWith: true,
                                 canRead: true,
                                 canRecents: true,
+                                canSetDefaultApp: true,
                                 canTrash: true,
                                 canWatch: true,
                                 canWrite: true,
@@ -859,6 +937,7 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                                         modifiedAtMs: 200,
                                         name: "hello.txt",
                                         path: "/home/demo/hello.txt",
+                                        permissionsMode: 0o644,
                                         permissionsText: "rw-r--r--",
                                         sizeBytes: 42,
                                         symlinkTarget: null,
@@ -867,6 +946,62 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
                                 parentPath: "/home",
                                 path: "/home/demo",
                                 truncated: false,
+                            };
+                        case "plugin_system_fs_measure_directory_size":
+                            return {
+                                directoryCount: 3,
+                                fileCount: 12,
+                                path: payload.path,
+                                sizeOnDiskBytes: 8192,
+                                symlinkCount: 1,
+                                totalBytes: 4096,
+                                truncated: false,
+                                unreadableCount: 0,
+                            };
+                        case "plugin_system_fs_create_symlink":
+                            return {
+                                childCount: null,
+                                createdAtMs: 150,
+                                extension: "txt",
+                                isDir: false,
+                                isExecutable: false,
+                                isHidden: false,
+                                isReadonly: false,
+                                isSymlink: true,
+                                mimeType: "",
+                                modifiedAtMs: 150,
+                                name: payload.name,
+                                path: `${payload.parentPath}/${payload.name}`,
+                                permissionsMode: 0o777,
+                                permissionsText: "rwxrwxrwx",
+                                sizeBytes: 9,
+                                symlinkTarget: payload.targetPath,
+                            };
+                        case "plugin_system_fs_set_permissions":
+                            return {
+                                childCount: null,
+                                createdAtMs: 100,
+                                extension: "txt",
+                                isDir: false,
+                                isExecutable: false,
+                                isHidden: false,
+                                isReadonly: false,
+                                isSymlink: false,
+                                mimeType: "text/plain",
+                                modifiedAtMs: 250,
+                                name: "hello.txt",
+                                path: payload.path,
+                                permissionsMode: payload.options?.mode ?? 0o600,
+                                permissionsText: "rw-------",
+                                sizeBytes: 42,
+                                symlinkTarget: null,
+                            };
+                        case "plugin_system_fs_set_default_app":
+                            return {
+                                id: payload.appId,
+                                isDefault: true,
+                                mimeType: "text/plain",
+                                name: "Text Editor",
                             };
                         case "plugin_system_fs_list_trash":
                             return [
@@ -1019,8 +1154,44 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
     const desktopCaps = await tauriTransport.pluginSystemFsGetCapabilities("files");
     assert.equal(desktopCaps.canRead, true);
     assert.equal(desktopCaps.canWrite, true);
+    assert.equal(desktopCaps.canCreateSymlink, true);
+    assert.equal(desktopCaps.canSetDefaultApp, true);
     assert.equal((await tauriTransport.pluginSystemFsListPlaces("files"))[0].path, "/home/demo");
-    assert.equal((await tauriTransport.pluginSystemFsListDirectory("files", "/home/demo")).entries.length, 1);
+    const listedDir = await tauriTransport.pluginSystemFsListDirectory("files", "/home/demo");
+    assert.equal(listedDir.entries.length, 1);
+    assert.equal(listedDir.entries[0].permissionsMode, 0o644);
+    const measuredDir = await tauriTransport.pluginSystemFsMeasureDirectorySize("files", "/home/demo", {
+        jobId: "measure-1",
+    });
+    assert.equal(measuredDir.totalBytes, 4096);
+    assert.equal(measuredDir.sizeOnDiskBytes, 8192);
+    assert.equal(measuredDir.directoryCount, 3);
+    assert.equal(measuredDir.fileCount, 12);
+    assert.equal(measuredDir.symlinkCount, 1);
+    const createdLink = await tauriTransport.pluginSystemFsCreateSymlink(
+        "files",
+        "/home/demo",
+        "hello-link.txt",
+        "hello.txt",
+        { targetKind: "file" }
+    );
+    assert.equal(createdLink.isSymlink, true);
+    assert.equal(createdLink.symlinkTarget, "hello.txt");
+    const updatedPerms = await tauriTransport.pluginSystemFsSetPermissions(
+        "files",
+        "/home/demo/hello.txt",
+        { mode: 0o600 }
+    );
+    assert.equal(updatedPerms.permissionsMode, 0o600);
+    assert.equal(updatedPerms.permissionsText, "rw-------");
+    const updatedDefaultApp = await tauriTransport.pluginSystemFsSetDefaultApp(
+        "files",
+        "/home/demo/hello.txt",
+        "org.gnome.TextEditor.desktop"
+    );
+    assert.equal(updatedDefaultApp.id, "org.gnome.TextEditor.desktop");
+    assert.equal(updatedDefaultApp.isDefault, true);
+    assert.equal(updatedDefaultApp.mimeType, "text/plain");
     assert.equal((await tauriTransport.pluginSystemFsListTrash("files"))[0].id, "trash-1");
     assert.deepEqual(
         await tauriTransport.pluginSystemFsTrashEntries("files", ["/home/demo/a.txt", "/home/demo/b.txt"]),
@@ -1037,8 +1208,14 @@ test("Tauri and HTTP transports enforce parity for Vault v1 mutations, host perm
 
     const browserCaps = await httpTransport.pluginSystemFsGetCapabilities("files");
     assert.equal(browserCaps.canRead, false);
+    assert.equal(browserCaps.canCreateSymlink, false);
+    assert.equal(browserCaps.canSetDefaultApp, false);
     assert.equal(browserCaps.platform, "browser");
     assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsListDirectory, undefined);
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsMeasureDirectorySize, undefined);
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsCreateSymlink, undefined);
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsSetPermissions, undefined);
+    assert.equal(/** @type {any} */ (httpTransport).pluginSystemFsSetDefaultApp, undefined);
     assert.ok(httpRequests.some((req) => req.path === "/api/plugins/host-permissions"));
     assert.ok(tauriCalls.some((call) => call.command === "plugin_system_fs_list_directory"));
 

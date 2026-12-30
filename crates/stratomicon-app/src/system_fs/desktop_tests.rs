@@ -1536,3 +1536,72 @@ fn trash_entries_returns_created_ids_that_restore_entries_end_to_end() {
     );
     guard.trash_ids.clear();
 }
+
+#[test]
+fn desktop_capabilities_and_new_system_fs_endpoints_validate_end_to_end() {
+    use std::collections::BTreeSet;
+    use stratomicon_core::PluginPermission;
+
+    let read_only = BTreeSet::from([PluginPermission::SystemFsRead]);
+    let read_caps = shared::build_capabilities(&read_only);
+    assert!(read_caps.can_read);
+    assert!(!read_caps.can_create_symlink);
+    assert!(!read_caps.can_set_default_app);
+
+    let full = BTreeSet::from([
+        PluginPermission::SystemFsRead,
+        PluginPermission::SystemFsWrite,
+        PluginPermission::OsLaunch,
+    ]);
+    let full_caps = shared::build_capabilities(&full);
+    assert!(full_caps.can_create_symlink);
+    assert_eq!(full_caps.can_set_default_app, cfg!(target_os = "linux"));
+
+    let root = unique_temp_dir("new-endpoints").expect("temp dir");
+    let root_str = root.to_str().expect("utf8 root");
+    let cancel = AtomicBool::new(false);
+
+    let child = create_file(root_str, "sample.txt").expect("create sample");
+    fs::write(&child.path, "1234567890").expect("write sample");
+
+    let measured = measure_directory_size(root_str, &cancel).expect("measure root");
+    assert_eq!(measured.file_count, 1);
+    assert_eq!(measured.total_bytes, 10);
+
+    #[cfg(unix)]
+    {
+        let link = create_symlink(
+            root_str,
+            "sample-link.txt",
+            "sample.txt",
+            &SystemFsCreateSymlinkOptionsDto::default(),
+        )
+        .expect("create symlink");
+        assert!(link.is_symlink);
+        assert_eq!(link.symlink_target.as_deref(), Some("sample.txt"));
+
+        let chmodded = set_permissions(
+            &child.path,
+            &SystemFsPermissionsOptionsDto {
+                mode: Some(0o600),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            &cancel,
+        )
+        .expect("set 0o600 permissions");
+        assert_eq!(chmodded.permissions_mode, Some(0o600));
+        assert_eq!(chmodded.permissions_text.as_deref(), Some("rw-------"));
+
+        let statted = stat_path(&child.path).expect("stat chmodded file");
+        assert_eq!(statted.permissions_mode, Some(0o600));
+    }
+
+    // set_default_app rejects invalid desktop IDs on Linux and returns unsupported on Windows.
+    let bad_default = set_default_app(&child.path, "../evil.desktop");
+    #[cfg(target_os = "linux")]
+    assert!(matches!(bad_default, Err(IpcError::SystemFsInvalidPath)));
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(bad_default, Err(IpcError::SystemFsUnsupported)));
+
+    let _ = fs::remove_dir_all(&root);
+}

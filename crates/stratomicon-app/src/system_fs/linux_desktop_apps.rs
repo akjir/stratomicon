@@ -7,20 +7,37 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use stratomicon_library::is_forbidden_control_or_bidi;
 
 use crate::error::IpcError;
 
-use super::dto::SystemAppInfoDto;
-use super::shared::read_bounded_follow_symlinks;
+use super::dto::{SystemAppInfoDto, SystemDefaultAppDto};
+use super::shared::{
+    generate_temp_entropy_token, map_io_error, open_verified_regular_file,
+    read_bounded_follow_symlinks, MapSystemFsIo,
+};
 
 /// Maximum bytes read from a `.desktop` or MIME cache file (2 MiB).
 const MAX_DESKTOP_FILE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum UTF-8 byte length permitted for a bare `type/subtype` MIME essence.
+const MAX_MIME_TYPE_BYTES: usize = 128;
+
 /// Maximum candidate applications returned by `listOpenWithApps`.
 const MAX_OPEN_WITH_APPS: usize = 32;
+
+/// Monotonic sequence counter for unpredictable sibling temporary filenames during `mimeapps.list` updates.
+static MIMEAPPS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Process-wide lock serializing read-modify-write updates to user XDG `mimeapps.list`.
+static MIMEAPPS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Parsed metadata for one Linux freedesktop `.desktop` application entry.
 struct DesktopEntrySpecification {
@@ -172,6 +189,43 @@ pub(super) fn resolve_linux_mimeapps_files(
     files
 }
 
+/// Resolves the primary user-writable Linux XDG `mimeapps.list` path (`$XDG_CONFIG_HOME/mimeapps.list`
+/// or `$HOME/.config/mimeapps.list`), ignoring empty or relative environment paths.
+pub(super) fn resolve_user_mimeapps_write_path(
+    xdg_config_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(config_home) = xdg_config_home.filter(|path| path.is_absolute()) {
+        return Some(config_home.join("mimeapps.list"));
+    }
+    home.filter(|path| path.is_absolute())
+        .map(|home_dir| home_dir.join(".config").join("mimeapps.list"))
+}
+
+/// Persists `desktop_id` as the user's default Linux application for `mime_type` in XDG `mimeapps.list`.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] for invalid IDs/MIME strings, [`IpcError::SystemFsNotFound`]
+/// when no installed visible `.desktop` entry matches `desktop_id`, or [`IpcError::SystemFsOperationFailed`]
+/// if `mimeapps.list` is a symlink, exceeds bounds, or fails to write atomically.
+pub(super) fn set_default_app_for_mime(
+    mime_type: &str,
+    desktop_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    let config_home = env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let mimeapps_path = resolve_user_mimeapps_write_path(config_home.as_deref(), home.as_deref())
+        .ok_or(IpcError::SystemFsOperationFailed)?;
+    let application_directories = collect_linux_application_directories();
+    set_default_app_for_mime_at(
+        mime_type,
+        desktop_id,
+        &mimeapps_path,
+        &application_directories,
+    )
+}
+
 /// Tokenizes a freedesktop `Exec=` command string respecting quotes, empty quoted args, and escapes.
 pub(super) fn tokenize_desktop_exec(exec_line: &str) -> Vec<String> {
     let mut state = ExecTokenizerState {
@@ -188,6 +242,75 @@ pub(super) fn tokenize_desktop_exec(exec_line: &str) -> Vec<String> {
         state.tokens.push(state.current);
     }
     state.tokens
+}
+
+/// Updates freedesktop `mimeapps.list` text so `desktop_id` is the default for `mime_type` under
+/// `[Default Applications]` and cleared from `[Removed Associations]` while preserving all other entries.
+pub(super) fn update_mimeapps_content(existing: &str, mime_type: &str, desktop_id: &str) -> String {
+    let mut output_lines: Vec<String> = Vec::new();
+    let mut current_section = String::new();
+    let mut pending_default_line = Some(format!("{mime_type}={desktop_id};"));
+
+    for raw_line in existing.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if current_section == "[Default Applications]" {
+                if let Some(default_line) = pending_default_line.take() {
+                    insert_before_trailing_blanks(&mut output_lines, default_line);
+                }
+            }
+            current_section.clear();
+            current_section.push_str(trimmed);
+            output_lines.push(line.to_owned());
+            continue;
+        }
+
+        if current_section == "[Default Applications]" {
+            if let Some((key, _)) = line.split_once('=') {
+                if key.trim() == mime_type {
+                    if let Some(default_line) = pending_default_line.take() {
+                        output_lines.push(default_line);
+                    }
+                    continue;
+                }
+            }
+        } else if current_section == "[Removed Associations]" {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == mime_type {
+                    let remaining: Vec<&str> = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty() && *entry != desktop_id)
+                        .collect();
+                    if !remaining.is_empty() {
+                        output_lines.push(format!("{mime_type}={};", remaining.join(";")));
+                    }
+                    continue;
+                }
+            }
+        }
+
+        output_lines.push(line.to_owned());
+    }
+
+    if current_section == "[Default Applications]" {
+        if let Some(default_line) = pending_default_line.take() {
+            insert_before_trailing_blanks(&mut output_lines, default_line);
+        }
+    }
+
+    if let Some(default_line) = pending_default_line {
+        if !output_lines.is_empty() && !output_lines.last().is_some_and(String::is_empty) {
+            output_lines.push(String::new());
+        }
+        output_lines.push("[Default Applications]".to_owned());
+        output_lines.push(default_line);
+    }
+
+    let mut rendered = output_lines.join("\n");
+    rendered.push('\n');
+    rendered
 }
 
 /// Loads unique `.desktop` entries up to [`MAX_OPEN_WITH_APPS`], marking the first
@@ -388,6 +511,15 @@ const fn is_rfc3986_file_url_path_byte(byte: u8) -> bool {
         )
 }
 
+/// Inserts `entry_line` directly before any trailing blank lines in `lines`.
+fn insert_before_trailing_blanks(lines: &mut Vec<String>, entry_line: String) {
+    let mut insert_at = lines.len();
+    while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+        insert_at -= 1;
+    }
+    lines.insert(insert_at, entry_line);
+}
+
 /// Validates a freedesktop `.desktop` identifier rejecting slashes, traversal, and control chars.
 fn is_safe_desktop_id(desktop_id: &str) -> bool {
     !desktop_id.is_empty()
@@ -398,6 +530,25 @@ fn is_safe_desktop_id(desktop_id: &str) -> bool {
         && !desktop_id.contains("..")
         && !desktop_id.contains('\0')
         && !desktop_id.chars().any(is_forbidden_control_or_bidi)
+}
+
+/// Validates a bare `type/subtype` MIME essence suitable for an XDG `mimeapps.list` key.
+fn is_safe_mime_type(mime_type: &str) -> bool {
+    if mime_type.is_empty() || mime_type.len() > MAX_MIME_TYPE_BYTES || !mime_type.is_ascii() {
+        return false;
+    }
+    let Some((top_level, subtype)) = mime_type.split_once('/') else {
+        return false;
+    };
+    !top_level.is_empty()
+        && !subtype.is_empty()
+        && !subtype.contains('/')
+        && top_level
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
+        && subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
 }
 
 /// Loads and parses the `[Desktop Entry]` section of `desktop_id` from XDG `applications/` directories.
@@ -525,6 +676,56 @@ fn parse_mimeinfo_cache(
     }
 }
 
+/// Reads an existing regular non-symlink `mimeapps.list` file bounded by [`MAX_DESKTOP_FILE_BYTES`].
+fn read_existing_user_mimeapps(mimeapps_path: &Path) -> Result<String, IpcError> {
+    match fs::symlink_metadata(mimeapps_path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(IpcError::SystemFsOperationFailed);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(map_io_error(&error)),
+    }
+    let file = open_verified_regular_file(mimeapps_path)?;
+    let max_bytes_u64 = u64::try_from(MAX_DESKTOP_FILE_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_sysfs_io()?;
+    if bytes.len() > MAX_DESKTOP_FILE_BYTES {
+        return Err(IpcError::SystemFsOperationFailed);
+    }
+    String::from_utf8(bytes).map_err(|_| IpcError::SystemFsOperationFailed)
+}
+
+/// Validates and atomically updates `mimeapps_path` to set `desktop_id` as default for `mime_type`.
+fn set_default_app_for_mime_at(
+    mime_type: &str,
+    desktop_id: &str,
+    mimeapps_path: &Path,
+    application_directories: &[PathBuf],
+) -> Result<SystemDefaultAppDto, IpcError> {
+    let trimmed_id = desktop_id.trim();
+    if !is_safe_desktop_id(trimmed_id) || !is_safe_mime_type(mime_type) {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let desktop_entry = load_desktop_entry(application_directories, trimmed_id)
+        .ok_or(IpcError::SystemFsNotFound)?;
+    let _write_guard = MIMEAPPS_WRITE_LOCK
+        .lock()
+        .map_err(|_| IpcError::StateUnavailable)?;
+    let existing = read_existing_user_mimeapps(mimeapps_path)?;
+    let updated = update_mimeapps_content(&existing, mime_type, &desktop_entry.id);
+    write_user_mimeapps_atomic(mimeapps_path, updated.as_bytes())?;
+    Ok(SystemDefaultAppDto {
+        id: desktop_entry.id,
+        is_default: true,
+        mime_type: mime_type.to_owned(),
+        name: desktop_entry.name,
+    })
+}
+
 /// Advances [`ExecTokenizerState`] by one character from a freedesktop `Exec=` line.
 fn step_exec_tokenizer(state: &mut ExecTokenizerState, character: char) {
     if state.escaped {
@@ -573,6 +774,58 @@ fn unescape_desktop_percent(token: &str) -> String {
         unescaped.push(character);
     }
     unescaped
+}
+
+/// Atomically writes `content` to `mimeapps_path` via an unpredictable sibling temp file while
+/// refusing to replace symlinks or non-regular files.
+fn write_user_mimeapps_atomic(mimeapps_path: &Path, content: &[u8]) -> Result<(), IpcError> {
+    let parent = mimeapps_path
+        .parent()
+        .ok_or(IpcError::SystemFsOperationFailed)?;
+    fs::create_dir_all(parent).map_sysfs_io()?;
+    let process_id = process::id();
+    let mut temp_target: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..64_u32 {
+        let sequence = MIMEAPPS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let entropy = generate_temp_entropy_token(sequence);
+        let candidate = parent.join(format!(
+            ".stratomicon-mimeapps-{process_id}-{entropy:016x}-{sequence}.tmp"
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp_target = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(map_io_error(&error)),
+        }
+    }
+    let (temp_path, mut temp_file) = temp_target.ok_or(IpcError::SystemFsOperationFailed)?;
+    if let Err(error) = temp_file
+        .write_all(content)
+        .and_then(|()| temp_file.sync_all())
+    {
+        drop(temp_file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(map_io_error(&error));
+    }
+    drop(temp_file);
+
+    if let Ok(metadata) = fs::symlink_metadata(mimeapps_path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            let _ = fs::remove_file(&temp_path);
+            return Err(IpcError::SystemFsOperationFailed);
+        }
+    }
+    if let Err(error) = fs::rename(&temp_path, mimeapps_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(map_io_error(&error));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -950,6 +1203,219 @@ mod tests {
         assert!(default_apps[0].is_default);
         assert_eq!(default_apps[1].id, "blocked.desktop");
         assert!(!default_apps[1].is_default);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_user_mimeapps_write_path_and_update_mimeapps_content_preserve_sections_and_comments()
+    {
+        assert_eq!(
+            resolve_user_mimeapps_write_path(
+                Some(Path::new("/custom/config")),
+                Some(Path::new("/home/alice")),
+            ),
+            Some(PathBuf::from("/custom/config/mimeapps.list"))
+        );
+        assert_eq!(
+            resolve_user_mimeapps_write_path(
+                Some(Path::new("relative/config")),
+                Some(Path::new("/home/alice")),
+            ),
+            Some(PathBuf::from("/home/alice/.config/mimeapps.list"))
+        );
+        assert_eq!(
+            resolve_user_mimeapps_write_path(None, Some(Path::new("rel-home"))),
+            None
+        );
+
+        assert_eq!(
+            update_mimeapps_content("", "image/png", "viewer.desktop"),
+            "[Default Applications]\nimage/png=viewer.desktop;\n"
+        );
+
+        let existing = "\
+# User MIME preferences
+[Added Associations]
+text/plain=kate.desktop;nvim.desktop;
+
+[Default Applications]
+image/png=old-a.desktop;
+image/png=old-b.desktop;
+text/plain=kate.desktop;
+
+[Removed Associations]
+image/png=viewer.desktop;blocked.desktop;
+text/plain=unused.desktop;
+";
+        let updated = update_mimeapps_content(existing, "image/png", "viewer.desktop");
+        assert_eq!(
+            updated,
+            "\
+# User MIME preferences
+[Added Associations]
+text/plain=kate.desktop;nvim.desktop;
+
+[Default Applications]
+image/png=viewer.desktop;
+text/plain=kate.desktop;
+
+[Removed Associations]
+image/png=blocked.desktop;
+text/plain=unused.desktop;
+"
+        );
+    }
+
+    #[test]
+    fn set_default_app_for_mime_at_round_trips_discovery_and_rejects_symlinks_and_hidden_apps() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let sequence = DISCOVERY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "stratomicon-set-default-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
+        let applications_dir = root.join("applications");
+        fs::create_dir_all(&applications_dir).expect("create applications dir");
+        fs::write(
+            applications_dir.join("alpha.desktop"),
+            "[Desktop Entry]\nName=Alpha Viewer\nExec=alpha %f\n",
+        )
+        .expect("write alpha.desktop");
+        fs::write(
+            applications_dir.join("beta.desktop"),
+            "[Desktop Entry]\nName=Beta Viewer\nExec=beta %f\n",
+        )
+        .expect("write beta.desktop");
+        fs::write(
+            applications_dir.join("hidden.desktop"),
+            "[Desktop Entry]\nName=Hidden\nExec=hidden %f\nHidden=true\n",
+        )
+        .expect("write hidden.desktop");
+
+        let mimeapps_path = root.join("config").join("mimeapps.list");
+        let first = set_default_app_for_mime_at(
+            "image/png",
+            "alpha.desktop",
+            &mimeapps_path,
+            std::slice::from_ref(&applications_dir),
+        )
+        .expect("set alpha.desktop default");
+        assert_eq!(first.id, "alpha.desktop");
+        assert_eq!(first.name, "Alpha Viewer");
+        assert_eq!(first.mime_type, "image/png");
+        assert!(first.is_default);
+
+        let second = set_default_app_for_mime_at(
+            "image/png",
+            "beta.desktop",
+            &mimeapps_path,
+            std::slice::from_ref(&applications_dir),
+        )
+        .expect("switch default to beta.desktop");
+        assert_eq!(second.id, "beta.desktop");
+
+        let discovered = discover_apps_for_single_mime_with_files(
+            "image/png",
+            std::slice::from_ref(&mimeapps_path),
+            std::slice::from_ref(&applications_dir),
+        );
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].id, "beta.desktop");
+        assert!(discovered[0].is_default);
+
+        // Reject missing, hidden, unsafe desktop IDs, and unsafe MIME types.
+        assert!(matches!(
+            set_default_app_for_mime_at(
+                "image/png",
+                "missing.desktop",
+                &mimeapps_path,
+                std::slice::from_ref(&applications_dir),
+            ),
+            Err(IpcError::SystemFsNotFound)
+        ));
+        assert!(matches!(
+            set_default_app_for_mime_at(
+                "image/png",
+                "hidden.desktop",
+                &mimeapps_path,
+                std::slice::from_ref(&applications_dir),
+            ),
+            Err(IpcError::SystemFsNotFound)
+        ));
+        assert!(matches!(
+            set_default_app_for_mime_at(
+                "image/png",
+                "../evil.desktop",
+                &mimeapps_path,
+                std::slice::from_ref(&applications_dir),
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+        assert!(matches!(
+            set_default_app_for_mime_at(
+                "image/png\n[Default Applications]",
+                "alpha.desktop",
+                &mimeapps_path,
+                std::slice::from_ref(&applications_dir),
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+
+        // Refuse to overwrite symlinked mimeapps.list.
+        let outside_target = root.join("outside.list");
+        fs::write(&outside_target, "do-not-overwrite\n").expect("write outside target");
+        let symlink_mimeapps = root.join("symlink-mimeapps.list");
+        symlink(&outside_target, &symlink_mimeapps).expect("create mimeapps symlink");
+        assert!(matches!(
+            set_default_app_for_mime_at(
+                "image/png",
+                "alpha.desktop",
+                &symlink_mimeapps,
+                std::slice::from_ref(&applications_dir),
+            ),
+            Err(IpcError::SystemFsOperationFailed)
+        ));
+        assert_eq!(
+            fs::read_to_string(&outside_target).expect("read outside target"),
+            "do-not-overwrite\n"
+        );
+
+        // Concurrent updates to distinct MIME types must serialize without clobbering each other.
+        let concurrent_mimeapps = root.join("config").join("concurrent-mimeapps.list");
+        let app_dirs_a = vec![applications_dir.clone()];
+        let app_dirs_b = vec![applications_dir];
+        let path_a = concurrent_mimeapps.clone();
+        let path_b = concurrent_mimeapps.clone();
+        let worker_a = std::thread::spawn(move || {
+            for _ in 0..8_u32 {
+                set_default_app_for_mime_at("image/png", "alpha.desktop", &path_a, &app_dirs_a)
+                    .expect("concurrent image/png update");
+            }
+        });
+        let worker_b = std::thread::spawn(move || {
+            for _ in 0..8_u32 {
+                set_default_app_for_mime_at("text/plain", "beta.desktop", &path_b, &app_dirs_b)
+                    .expect("concurrent text/plain update");
+            }
+        });
+        worker_a.join().expect("join worker_a");
+        worker_b.join().expect("join worker_b");
+        let final_content =
+            fs::read_to_string(&concurrent_mimeapps).expect("read concurrent mimeapps");
+        assert!(
+            final_content.contains("image/png=alpha.desktop;"),
+            "image/png entry must survive concurrent updates: {final_content}"
+        );
+        assert!(
+            final_content.contains("text/plain=beta.desktop;"),
+            "text/plain entry must survive concurrent updates: {final_content}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -20,7 +20,8 @@ pub use stratomicon_protocol::{
 
 pub use crate::system_fs::dto::{
     ResolvedSystemFileOpenDto, SystemFileBinaryDto, SystemFsCapabilitiesDto,
-    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsListOptionsDto,
+    SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsDeleteOptionsDto,
+    SystemFsListOptionsDto, SystemFsMeasureOptionsDto, SystemFsPermissionsOptionsDto,
     SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
 };
 

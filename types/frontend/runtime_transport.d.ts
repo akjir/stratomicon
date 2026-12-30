@@ -541,6 +541,13 @@ interface StratomiconTransport {
         parentPath: string,
         name: string
     ) => Promise<SystemFsEntry>;
+    pluginSystemFsCreateSymlink?: (
+        pluginId: string,
+        parentPath: string,
+        name: string,
+        targetPath: string,
+        options?: SystemCreateSymlinkOptions | null
+    ) => Promise<SystemFsEntry>;
     pluginSystemFsDeletePermanently?: (
         pluginId: string,
         paths: string[],
@@ -563,6 +570,11 @@ interface StratomiconTransport {
         options?: SystemRecentsOptions | null
     ) => Promise<SystemFsEntry[]>;
     pluginSystemFsListTrash?: (pluginId: string) => Promise<SystemTrashEntry[]>;
+    pluginSystemFsMeasureDirectorySize?: (
+        pluginId: string,
+        path: string,
+        options?: SystemMeasureDirectorySizeOptions | null
+    ) => Promise<SystemDirectorySize>;
     pluginSystemFsMountDevice?: (pluginId: string, deviceId: string) => Promise<SystemDeviceEntry>;
     pluginSystemFsMoveEntries?: (
         pluginId: string,
@@ -587,10 +599,20 @@ interface StratomiconTransport {
         rootPath: string,
         options?: SystemSearchOptions | null
     ) => Promise<SystemFsEntry[]>;
+    pluginSystemFsSetDefaultApp?: (
+        pluginId: string,
+        path: string,
+        appId: string
+    ) => Promise<SystemDefaultAppResult>;
     pluginSystemFsSetExecutable?: (
         pluginId: string,
         path: string,
         executable: boolean
+    ) => Promise<SystemFsEntry>;
+    pluginSystemFsSetPermissions?: (
+        pluginId: string,
+        path: string,
+        options: SystemSetPermissionsOptions
     ) => Promise<SystemFsEntry>;
     pluginSystemFsStatPath?: (pluginId: string, path: string) => Promise<SystemFsEntry>;
     pluginSystemFsTrashEntries?: (pluginId: string, paths: string[]) => Promise<string[]>;

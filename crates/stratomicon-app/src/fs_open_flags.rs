@@ -126,6 +126,50 @@ const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
 ))]
 const UNIX_OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
 
+/// Linux `O_PATH | O_NOFOLLOW` flags for `arm`/`aarch64`/`powerpc`/`powerpc64`.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const UNIX_OPEN_NOFOLLOW_PATH: i32 = 0x8000 | 0x20_0000;
+
+/// Linux `O_PATH | O_NOFOLLOW` flags for `x86`/`x86_64` and `asm-generic` targets.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_OPEN_NOFOLLOW_PATH: i32 = 0x2_0000 | 0x20_0000;
+
+/// Fallback Linux `O_PATH | O_NOFOLLOW` flags when architecture-specific flag values are unknown.
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    ))
+))]
+const UNIX_OPEN_NOFOLLOW_PATH: i32 = 0;
+
 /// Linux/Android `O_NONBLOCK` flag preventing `open` from blocking on FIFOs while following symlinks.
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
@@ -209,6 +253,18 @@ pub(crate) fn apply_nofollow_nonblock_open_flags(options: &mut OpenOptions) {
     options.custom_flags(WINDOWS_FILE_FLAG_OPEN_REPARSE_POINT);
     #[cfg(not(any(unix, windows)))]
     let _ = options;
+}
+
+/// Applies Linux `O_PATH | O_NOFOLLOW` flags allowing `fstat` and `/proc/self/fd/<fd>`
+/// permission recovery on unreadable (`0o000`) entries without following symlinks.
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_nofollow_path_open_flags(options: &mut OpenOptions) -> bool {
+    if UNIX_OPEN_NOFOLLOW_PATH != 0 {
+        options.custom_flags(UNIX_OPEN_NOFOLLOW_PATH);
+        true
+    } else {
+        false
+    }
 }
 
 /// Applies platform non-blocking open flags (`O_NONBLOCK` on Unix) when symlinks are allowed.

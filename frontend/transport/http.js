@@ -37,6 +37,7 @@ const BROWSER_PLATFORM_CAPABILITIES = Object.freeze({
 const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canChmod: false,
     canCompress: false,
+    canCreateSymlink: false,
     canDiskSpace: false,
     canEject: false,
     canMountDevice: false,
@@ -45,6 +46,7 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canRead: false,
     canReadDevices: false,
     canRecents: false,
+    canSetDefaultApp: false,
     canTrash: false,
     canUnmount: false,
     canWatch: false,

@@ -17,7 +17,8 @@ use tauri::{AppHandle, State};
 
 use crate::commands;
 use crate::dto::{
-    SystemFsCompressOptionsDto, SystemFsDeleteOptionsDto, SystemFsListOptionsDto,
+    SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsDeleteOptionsDto,
+    SystemFsListOptionsDto, SystemFsMeasureOptionsDto, SystemFsPermissionsOptionsDto,
     SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
 };
 use crate::ipc::{AppState, IpcError};
@@ -190,6 +191,27 @@ pub(crate) async fn plugin_system_fs_create_file(
         PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_create_file IPC request.",
         move || system_fs::create_file(&parent_path, &name),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_create_symlink` IPC command (`system_fs:write`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_create_symlink(
+    plugin_id: String,
+    parent_path: String,
+    name: String,
+    target_path: String,
+    options: Option<SystemFsCreateSymlinkOptionsDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let symlink_options = options.unwrap_or_default();
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        "Handled plugin_system_fs_create_symlink IPC request.",
+        move || system_fs::create_symlink(&parent_path, &name, &target_path, &symlink_options),
     )
     .await
 }
@@ -398,6 +420,26 @@ pub(crate) async fn plugin_system_fs_list_trash(
     .await
 }
 
+/// Handles the `plugin_system_fs_measure_directory_size` IPC command (`system_fs:read`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_measure_directory_size(
+    plugin_id: String,
+    path: String,
+    options: Option<SystemFsMeasureOptionsDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let job_id = options.and_then(|measure_options| measure_options.job_id);
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsRead,
+        job_id,
+        "Handled plugin_system_fs_measure_directory_size IPC request.",
+        move |cancel_flag| system_fs::measure_directory_size(&path, cancel_flag),
+    )
+    .await
+}
+
 /// Handles the `plugin_system_fs_mount_device` IPC command (`system_devices:manage`).
 #[tauri::command]
 pub(crate) async fn plugin_system_fs_mount_device(
@@ -531,6 +573,24 @@ pub(crate) async fn plugin_system_fs_search_directory(
     .await
 }
 
+/// Handles the `plugin_system_fs_set_default_app` IPC command (`os:launch`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_set_default_app(
+    plugin_id: String,
+    path: String,
+    app_id: String,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    run_system_fs(
+        state.inner(),
+        plugin_id,
+        PluginPermission::OsLaunch,
+        "Handled plugin_system_fs_set_default_app IPC request.",
+        move || system_fs::set_default_app(&path, &app_id),
+    )
+    .await
+}
+
 /// Handles the `plugin_system_fs_set_executable` IPC command (`system_fs:write`).
 #[tauri::command]
 pub(crate) async fn plugin_system_fs_set_executable(
@@ -545,6 +605,27 @@ pub(crate) async fn plugin_system_fs_set_executable(
         PluginPermission::SystemFsWrite,
         "Handled plugin_system_fs_set_executable IPC request.",
         move || system_fs::set_executable(&path, executable),
+    )
+    .await
+}
+
+/// Handles the `plugin_system_fs_set_permissions` IPC command (`system_fs:write`).
+#[tauri::command]
+pub(crate) async fn plugin_system_fs_set_permissions(
+    plugin_id: String,
+    path: String,
+    options: Option<SystemFsPermissionsOptionsDto>,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let permission_options = options.unwrap_or_default();
+    let job_id = permission_options.job_id.clone();
+    run_system_fs_job(
+        state.inner(),
+        plugin_id,
+        PluginPermission::SystemFsWrite,
+        job_id,
+        "Handled plugin_system_fs_set_permissions IPC request.",
+        move |cancel_flag| system_fs::set_permissions(&path, &permission_options, cancel_flag),
     )
     .await
 }

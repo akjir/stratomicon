@@ -7,6 +7,7 @@
 use std::env;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 use std::ffi::OsStr;
+use std::fs;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -29,10 +30,10 @@ use tauri::AppHandle;
 use crate::error::IpcError;
 use crate::platform_os;
 
-use super::dto::SystemAppInfoDto;
+use super::dto::{SystemAppInfoDto, SystemDefaultAppDto};
 #[cfg(target_os = "linux")]
 use super::linux_desktop_apps;
-use super::shared::{path_exists_no_follow, validate_system_path};
+use super::shared::{path_exists_no_follow, validate_system_path, MapSystemFsIo};
 
 /// Poll interval used by the shared Linux child reaper while detached children remain alive.
 #[cfg(target_os = "linux")]
@@ -191,13 +192,7 @@ impl SharedChildReaper {
 /// Returns [`IpcError`] when `raw_path` fails validation or does not exist.
 pub(super) fn list_open_with_apps(raw_path: &str) -> Result<Vec<SystemAppInfoDto>, IpcError> {
     let path = validate_system_path(raw_path)?;
-    if !path_exists_no_follow(&path) {
-        return Err(IpcError::SystemFsNotFound);
-    }
-    let file_name = path
-        .file_name()
-        .map_or_default(|name| name.to_string_lossy().into_owned());
-    let mime_type = resolve_desktop_mime_essence(&file_name);
+    let mime_type = resolve_path_mime_essence(&path)?;
     Ok(discover_apps_for_mime(mime_type))
 }
 
@@ -233,6 +228,21 @@ pub(super) fn open_with_app(
         return platform_os::open_system_path_with_default_app(app_handle, &path);
     };
     launch_explicit_app(&path, target_app_id)
+}
+
+/// Sets the OS default application for the MIME type of `raw_path` on Linux (`SystemFsUnsupported` on Windows).
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when validation fails, the path or application is missing, the OS is
+/// unsupported, or updating XDG `mimeapps.list` fails.
+pub(super) fn set_default_app(
+    raw_path: &str,
+    app_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    let path = validate_system_path(raw_path)?;
+    let mime_type = resolve_path_mime_essence(&path)?;
+    set_platform_default_app(mime_type, app_id)
 }
 
 /// Resolves the bare `type/subtype` MIME essence for OS application lookup without `; charset=...` parameters.
@@ -313,6 +323,39 @@ fn launch_explicit_app(_path: &Path, _app_id: &str) -> Result<(), IpcError> {
 #[cfg(target_os = "linux")]
 fn reap_finished_children(pending: &mut Vec<Child>) {
     pending.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+}
+
+/// Resolves the MIME essence for an existing OS path, returning `inode/directory` for folders.
+fn resolve_path_mime_essence(path: &Path) -> Result<&'static str, IpcError> {
+    let metadata = fs::symlink_metadata(path).map_sysfs_io()?;
+    if !metadata.file_type().is_symlink() && metadata.is_dir() {
+        return Ok("inode/directory");
+    }
+    let file_name = path
+        .file_name()
+        .map_or_default(|name| name.to_string_lossy().into_owned());
+    Ok(resolve_desktop_mime_essence(&file_name))
+}
+
+/// Persists a user-level freedesktop default MIME association on Linux.
+#[cfg(target_os = "linux")]
+fn set_platform_default_app(
+    mime_type: &str,
+    app_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    linux_desktop_apps::set_default_app_for_mime(mime_type, app_id)
+}
+
+/// Rejects programmatic default application mutation on non-Linux targets (Windows `UserChoice` lock).
+#[cfg(not(target_os = "linux"))]
+fn set_platform_default_app(
+    _mime_type: &str,
+    app_id: &str,
+) -> Result<SystemDefaultAppDto, IpcError> {
+    if app_id.trim().is_empty() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Err(IpcError::SystemFsUnsupported)
 }
 
 /// Spawns a detached OS process directly via `Command` (never via a shell) and reaps it cleanly on Linux.

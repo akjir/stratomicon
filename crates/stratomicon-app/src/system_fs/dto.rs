@@ -77,6 +77,20 @@ pub struct SystemAppInfoDto {
     pub name: String,
 }
 
+/// Serializable result returned by `setDefaultApp` after updating OS MIME association.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDefaultAppDto {
+    /// Verified host application identifier (`.desktop` entry ID on Linux).
+    pub id: String,
+    /// Always `true`, indicating this application is now the default handler for `mime_type`.
+    pub is_default: bool,
+    /// Bare `type/subtype` MIME essence whose default association was updated.
+    pub mime_type: String,
+    /// Human-readable application display name.
+    pub name: String,
+}
+
 /// Serializable desktop storage or removable device descriptor returned by `listDevices`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +143,28 @@ pub struct SystemDirListingDto {
     pub truncated: bool,
 }
 
+/// Serializable recursive folder size summary returned by `measureDirectorySize`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemDirectorySizeDto {
+    /// Number of nested subdirectories traversed (excluding the measured root directory).
+    pub directory_count: u64,
+    /// Number of regular files counted (including hard-linked directory entries).
+    pub file_count: u64,
+    /// Normalized absolute path of the measured directory.
+    pub path: String,
+    /// Allocated disk usage in bytes on Unix (`st_blocks * 512`, hard-link deduplicated), or `None` on Windows.
+    pub size_on_disk_bytes: Option<u64>,
+    /// Number of symlinks or reparse points encountered without dereferencing.
+    pub symlink_count: u64,
+    /// Total logical size in bytes across regular files (Unix hard links deduplicated).
+    pub total_bytes: u64,
+    /// True when traversal stopped early at bounded entry or directory caps.
+    pub truncated: bool,
+    /// Number of subdirectories or entries skipped due to permission or I/O errors.
+    pub unreadable_count: u64,
+}
+
 /// Serializable disk capacity and filesystem summary returned by `getDiskSpace`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,10 +201,12 @@ pub struct SystemFsBatchOutcomeDto {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemFsCapabilitiesDto {
-    /// True when POSIX executable bit toggling (`setExecutable`) is supported and permitted.
+    /// True when POSIX mode editing (`setExecutable` / `setPermissions`) is supported and permitted.
     pub can_chmod: bool,
     /// True when archive compression (`compressEntries`) is supported and permitted.
     pub can_compress: bool,
+    /// True when symbolic link creation (`createSymlink`) is supported and permitted.
+    pub can_create_symlink: bool,
     /// True when querying disk space (`getDiskSpace`) is supported and permitted (`system_fs:read`).
     pub can_disk_space: bool,
     /// True when ejecting removable drives (`ejectDevice`) is supported and permitted (`system_devices:manage`).
@@ -185,6 +223,8 @@ pub struct SystemFsCapabilitiesDto {
     pub can_read_devices: bool,
     /// True when OS recent files (`listRecents`) are supported and permitted.
     pub can_recents: bool,
+    /// True when setting default desktop file associations (`setDefaultApp`) is supported and permitted.
+    pub can_set_default_app: bool,
     /// True when OS Trash operations (`system_fs:trash`) are supported and permitted.
     pub can_trash: bool,
     /// True when unmounting mounted volumes (`unmountDevice`) is supported and permitted (`system_devices:manage`).
@@ -211,6 +251,15 @@ pub struct SystemFsCompressOptionsDto {
     /// Optional caller-supplied job identifier for cancellation via `cancelJob`.
     #[serde(default)]
     pub job_id: Option<String>,
+}
+
+/// Serializable options accepted by `createSymlink`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsCreateSymlinkOptionsDto {
+    /// Target kind hint for Windows symlinks: `"auto"` (default), `"file"`, or `"directory"`.
+    #[serde(default)]
+    pub target_kind: Option<String>,
 }
 
 /// Serializable options accepted by `deletePermanently`.
@@ -250,6 +299,8 @@ pub struct SystemFsEntryDto {
     pub name: String,
     /// Absolute OS path of the entry.
     pub path: String,
+    /// Numeric POSIX permission bits (`mode & 0o7777` on Unix, `None` on Windows).
+    pub permissions_mode: Option<u32>,
     /// Human-readable permission string (for example `"rwxr-xr-x"` on Unix, `None` on Windows).
     pub permissions_text: Option<String>,
     /// Entry size in bytes (`0` for directories).
@@ -265,6 +316,36 @@ pub struct SystemFsListOptionsDto {
     /// Include dot-prefixed or OS-hidden entries when true.
     #[serde(default)]
     pub include_hidden: bool,
+}
+
+/// Serializable options accepted by `measureDirectorySize`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsMeasureOptionsDto {
+    /// Optional caller-supplied job identifier for cancellation via `cancelJob`.
+    #[serde(default)]
+    pub job_id: Option<String>,
+}
+
+/// Serializable options accepted by `setPermissions`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsPermissionsOptionsDto {
+    /// Optional POSIX mode bits (`0o000..=0o777`) applied to enclosed regular files when `recursive` is true.
+    #[serde(default)]
+    pub file_mode: Option<u32>,
+    /// Optional caller-supplied job identifier for cancelling recursive updates via `cancelJob`.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Optional exact POSIX mode bits (`0o000..=0o777`) applied on Unix (unsupported on Windows).
+    #[serde(default)]
+    pub mode: Option<u32>,
+    /// Optional OS read-only attribute toggle (Windows `FILE_ATTRIBUTE_READONLY`; Linux fallback when `mode` is omitted).
+    #[serde(default)]
+    pub readonly: Option<bool>,
+    /// Apply permission changes recursively across a directory subtree without following symlinks.
+    #[serde(default)]
+    pub recursive: bool,
 }
 
 /// Serializable options accepted by `listRecents`.

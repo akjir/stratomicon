@@ -65,6 +65,18 @@ pub(super) const MAX_BATCH_PATHS: usize = 10_000;
 #[cfg(not(target_os = "android"))]
 pub(super) const MAX_DIR_ENTRIES: usize = 10_000;
 
+/// Maximum directories visited during a single `measureDirectorySize` traversal.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_MEASURE_DIRS: usize = 50_000;
+
+/// Maximum filesystem entries inspected during a single `measureDirectorySize` traversal.
+#[cfg(not(target_os = "android"))]
+pub(super) const MAX_MEASURE_ENTRIES: usize = 250_000;
+
+/// Maximum distinct Unix `(dev, ino)` hard-linked file identities tracked during `measureDirectorySize`.
+#[cfg(all(unix, not(target_os = "android")))]
+pub(super) const MAX_MEASURE_HARDLINK_TRACK: usize = 65_536;
+
 /// Maximum recent file entries returned by `listRecents`.
 #[cfg(not(target_os = "android"))]
 pub(super) const MAX_RECENTS: usize = 200;
@@ -178,6 +190,15 @@ pub(super) struct DirectoryIdentity {
     inode: u64,
 }
 
+#[cfg(target_os = "linux")]
+impl DirectoryIdentity {
+    /// Returns true when `metadata` matches this captured directory identity.
+    #[must_use]
+    pub(super) fn matches_metadata(self, metadata: &Metadata) -> bool {
+        metadata.dev() == self.device && metadata.ino() == self.inode
+    }
+}
+
 /// Extension trait mapping `std::io::Result<T>` into sanitized desktop System-FS [`IpcError`] values.
 #[cfg(not(target_os = "android"))]
 pub(super) trait MapSystemFsIo<T> {
@@ -231,6 +252,16 @@ impl VerifiedDirectory {
         self.identity
     }
 
+    /// Reads metadata directly from the pinned open directory handle (`fstat`) without re-resolving the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when reading handle metadata fails.
+    #[cfg(unix)]
+    pub(super) fn metadata(&self) -> Result<Metadata, IpcError> {
+        self.handle.metadata().map_sysfs_io()
+    }
+
     /// Enumerates immediate entries of this verified directory via its pinned handle when supported.
     ///
     /// # Errors
@@ -242,6 +273,16 @@ impl VerifiedDirectory {
             return fs::read_dir(proc_directory).map_sysfs_io();
         }
         fs::read_dir(&self.path).map_sysfs_io()
+    }
+
+    /// Updates permissions on this verified open directory handle via `fchmod` without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when updating directory permissions fails.
+    #[cfg(unix)]
+    pub(super) fn set_permissions(&self, permissions: fs::Permissions) -> Result<(), IpcError> {
+        self.handle.set_permissions(permissions).map_sysfs_io()
     }
 
     /// Re-verifies that the directory path still points to this exact non-symlink directory.
@@ -287,6 +328,7 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
     SystemFsCapabilitiesDto {
         can_chmod: is_linux && can_write,
         can_compress: can_write,
+        can_create_symlink: can_write,
         can_disk_space: can_read,
         can_eject: can_manage_devices,
         can_mount_device: is_linux && can_manage_devices,
@@ -295,6 +337,7 @@ pub fn build_capabilities(approved: &BTreeSet<PluginPermission>) -> SystemFsCapa
         can_read,
         can_read_devices,
         can_recents: can_read,
+        can_set_default_app: is_linux && can_launch,
         can_trash,
         can_unmount: can_manage_devices,
         can_watch: can_read,
@@ -344,6 +387,11 @@ pub(super) fn build_system_fs_entry(
     };
 
     #[cfg(unix)]
+    let permissions_mode = Some(metadata.permissions().mode() & 0o7777);
+    #[cfg(not(unix))]
+    let permissions_mode = None;
+
+    #[cfg(unix)]
     let permissions_text = Some(format_unix_permissions_text(&metadata));
     #[cfg(not(unix))]
     let permissions_text = None;
@@ -361,6 +409,7 @@ pub(super) fn build_system_fs_entry(
         modified_at_ms: metadata.modified().ok().and_then(system_time_to_unix_ms),
         name,
         path: path.to_string_lossy().into_owned(),
+        permissions_mode,
         permissions_text,
         size_bytes: if is_dir { 0 } else { metadata.len() },
         symlink_target,
@@ -723,6 +772,36 @@ pub(super) fn validate_single_segment(raw: &str) -> Result<&str, IpcError> {
         return Err(IpcError::SystemFsInvalidPath);
     }
     Ok(raw)
+}
+
+/// Validates a symbolic link target string, permitting validated absolute paths or safe relative
+/// targets while rejecting NUL/control/BiDi characters, oversized strings, and forbidden Windows
+/// device/pipe or drive-relative prefixes.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsInvalidPath`] when `raw` fails safety checks.
+#[cfg(not(target_os = "android"))]
+pub(super) fn validate_symlink_target(raw: &str) -> Result<PathBuf, IpcError> {
+    if raw.is_empty()
+        || raw.len() > MAX_SYSTEM_PATH_BYTES
+        || raw.contains('\0')
+        || raw.chars().any(is_forbidden_control_or_bidi)
+        || (cfg!(windows) && is_forbidden_windows_namespace_path(raw))
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return validate_system_path(raw);
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Validates and normalizes an absolute OS filesystem path rejecting NUL bytes, BiDi/control chars,

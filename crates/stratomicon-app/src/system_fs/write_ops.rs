@@ -7,8 +7,10 @@
 use std::fs::{self, FileType, OpenOptions};
 #[cfg(windows)]
 use std::io::ErrorKind;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -16,20 +18,36 @@ use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::error::IpcError;
+#[cfg(target_os = "linux")]
+use crate::fs_open_flags::apply_nofollow_path_open_flags;
+use crate::fs_open_flags::is_symlink_or_reparse_point;
 
-use super::dto::SystemFsEntryDto;
+use super::dto::{
+    SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto, SystemFsPermissionsOptionsDto,
+};
 #[cfg(unix)]
 use super::shared::open_verified_regular_file;
 use super::shared::{
     build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, is_filesystem_root,
     map_io_error, open_verified_directory, path_exists_no_follow, paths_refer_to_same_entry,
-    validate_existing_target_dir, validate_single_segment, validate_system_path,
-    verify_directory_identity, DirectoryIdentity, MapSystemFsIo, VerifiedDirectory,
-    MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
+    validate_existing_target_dir, validate_single_segment, validate_symlink_target,
+    validate_system_path, verify_directory_identity, DirectoryIdentity, MapSystemFsIo,
+    VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
 };
 
 /// Monotonic sequence counter guaranteeing unique temporary sibling names during two-step case renames.
 static TEMP_RENAME_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Post-order iterative permission update item pairing a directory path with its traversal phase.
+enum ChmodStackItem {
+    /// Previously verified directory ready for permission update after all children were processed.
+    ApplyDirectory {
+        identity: DirectoryIdentity,
+        path: PathBuf,
+    },
+    /// Directory not yet opened or enumerated; must be verified before updating children.
+    Expand(PathBuf),
+}
 
 /// Post-order iterative deletion work item pairing a directory path with its traversal phase.
 enum DeleteStackItem {
@@ -40,6 +58,81 @@ enum DeleteStackItem {
         identity: DirectoryIdentity,
         path: PathBuf,
     },
+}
+
+/// Validated permission update plan derived from [`SystemFsPermissionsOptionsDto`].
+#[derive(Clone, Copy, Debug)]
+struct PermissionChangePlan {
+    #[cfg(unix)]
+    dir_mode: Option<u32>,
+    #[cfg(unix)]
+    file_mode: Option<u32>,
+    readonly: Option<bool>,
+    recursive: bool,
+}
+
+impl PermissionChangePlan {
+    /// Validates permission options and enforces platform-specific POSIX vs Windows rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::SystemFsInvalidPath`] for invalid/conflicting options or
+    /// [`IpcError::SystemFsUnsupported`] when POSIX modes are requested on non-Unix platforms.
+    fn from_options(options: &SystemFsPermissionsOptionsDto) -> Result<Self, IpcError> {
+        if options.mode.is_none() && options.readonly.is_none() {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        if options.mode.is_some() && options.readonly.is_some() {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        if options.mode.is_some_and(|bits| bits > 0o777)
+            || options.file_mode.is_some_and(|bits| bits > 0o777)
+        {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        if options.file_mode.is_some() && (!options.recursive || options.mode.is_none()) {
+            return Err(IpcError::SystemFsInvalidPath);
+        }
+        #[cfg(not(unix))]
+        if options.mode.is_some() || options.file_mode.is_some() {
+            return Err(IpcError::SystemFsUnsupported);
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            dir_mode: options.mode,
+            #[cfg(unix)]
+            file_mode: options.file_mode.or(options.mode),
+            readonly: options.readonly,
+            recursive: options.recursive,
+        })
+    }
+}
+
+/// Validated Windows target-kind hint for symbolic link creation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SymlinkTargetKind {
+    Auto,
+    Directory,
+    File,
+}
+
+impl SymlinkTargetKind {
+    /// Parses an optional wire target-kind token (`"auto"`, `"file"`, `"directory"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError::SystemFsInvalidPath`] for unrecognized tokens.
+    fn parse(raw: Option<&str>) -> Result<Self, IpcError> {
+        let Some(token) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(Self::Auto);
+        };
+        match token {
+            "auto" => Ok(Self::Auto),
+            "directory" => Ok(Self::Directory),
+            "file" => Ok(Self::File),
+            _ => Err(IpcError::SystemFsInvalidPath),
+        }
+    }
 }
 
 /// Creates a single new child directory under `parent_path` without overwriting existing entries.
@@ -76,6 +169,30 @@ pub(super) fn create_file(parent_path: &str, name: &str) -> Result<SystemFsEntry
         .open(&target)
         .map_sysfs_io()?;
     build_system_fs_entry(&target, false)
+}
+
+/// Creates a new symbolic link under `parent_path` without overwriting existing entries.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] when paths, `name`, `target_path`, or options are invalid, the link
+/// already exists, or OS symlink creation fails.
+pub(super) fn create_symlink(
+    parent_path: &str,
+    name: &str,
+    target_path: &str,
+    options: &SystemFsCreateSymlinkOptionsDto,
+) -> Result<SystemFsEntryDto, IpcError> {
+    let parent = validate_existing_target_dir(parent_path)?;
+    let segment = validate_single_segment(name)?;
+    let target = validate_symlink_target(target_path)?;
+    let target_kind = SymlinkTargetKind::parse(options.target_kind.as_deref())?;
+    let link_path = parent.join(segment);
+    if path_exists_no_follow(&link_path) {
+        return Err(IpcError::SystemFsConflict);
+    }
+    create_platform_symlink(&parent, &target, &link_path, target_kind)?;
+    build_system_fs_entry(&link_path, false)
 }
 
 /// Permanently deletes files, symlinks, and directory subtrees without following symlinks.
@@ -216,6 +333,302 @@ pub(super) fn set_executable(
     Err(IpcError::SystemFsUnsupported)
 }
 
+/// Updates file or directory permissions without following symlinks, supporting full 9-bit POSIX
+/// modes on Linux, Windows read-only attributes, and bounded cancelable recursive directory trees.
+///
+/// # Errors
+///
+/// Returns [`IpcError`] on unsupported platform options, invalid/symlink path, cancellation, cap
+/// overflow, or permission failure.
+pub(super) fn set_permissions(
+    raw_path: &str,
+    options: &SystemFsPermissionsOptionsDto,
+    cancel_flag: &AtomicBool,
+) -> Result<SystemFsEntryDto, IpcError> {
+    set_permissions_with_limit(raw_path, options, cancel_flag, MAX_TREE_OPERATIONS)
+}
+
+/// Updates permissions on a verified non-symlink directory without following symlinks.
+#[cfg(unix)]
+fn apply_directory_permissions_no_follow(
+    path: &Path,
+    expected_identity: Option<DirectoryIdentity>,
+    plan: PermissionChangePlan,
+) -> Result<(), IpcError> {
+    match open_verified_directory(path) {
+        Ok(verified_directory) => {
+            if let Some(expected) = expected_identity {
+                if verified_directory.identity() != expected {
+                    return Err(IpcError::SystemFsInvalidPath);
+                }
+            }
+            let existing_metadata = verified_directory.metadata()?;
+            let updated_mode = compute_unix_updated_mode(
+                existing_metadata.permissions().mode(),
+                plan.dir_mode,
+                plan.readonly,
+            );
+            verified_directory.set_permissions(fs::Permissions::from_mode(updated_mode))
+        }
+        #[cfg(target_os = "linux")]
+        Err(IpcError::SystemFsOperationFailed) => apply_linux_opath_permissions(
+            path,
+            true,
+            expected_identity,
+            plan.dir_mode,
+            plan.readonly,
+        ),
+        Err(error) => Err(error),
+    }
+}
+
+/// Updates Windows read-only attribute on a verified non-symlink directory.
+#[cfg(not(unix))]
+fn apply_directory_permissions_no_follow(
+    path: &Path,
+    _expected_identity: Option<DirectoryIdentity>,
+    plan: PermissionChangePlan,
+) -> Result<(), IpcError> {
+    apply_windows_readonly_no_follow(path, true, plan.readonly)
+}
+
+/// Updates permissions on a verified non-symlink regular file without following symlinks.
+#[cfg(unix)]
+fn apply_file_permissions_no_follow(
+    path: &Path,
+    plan: PermissionChangePlan,
+) -> Result<(), IpcError> {
+    match open_verified_regular_file(path) {
+        Ok(file) => {
+            let opened_metadata = file.metadata().map_sysfs_io()?;
+            let mut permissions = opened_metadata.permissions();
+            let updated_mode =
+                compute_unix_updated_mode(permissions.mode(), plan.file_mode, plan.readonly);
+            permissions.set_mode(updated_mode);
+            file.set_permissions(permissions).map_sysfs_io()
+        }
+        #[cfg(target_os = "linux")]
+        Err(IpcError::SystemFsOperationFailed) => {
+            apply_linux_opath_permissions(path, false, None, plan.file_mode, plan.readonly)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Updates Windows read-only attribute on a verified non-symlink regular file.
+#[cfg(not(unix))]
+fn apply_file_permissions_no_follow(
+    path: &Path,
+    plan: PermissionChangePlan,
+) -> Result<(), IpcError> {
+    apply_windows_readonly_no_follow(path, false, plan.readonly)
+}
+
+/// Recovers permissions on an unreadable (`0o000`) regular file or directory on Linux using an
+/// `O_PATH | O_NOFOLLOW` descriptor verified by `(dev, ino)` and `/proc/self/fd/<fd>`.
+#[cfg(target_os = "linux")]
+fn apply_linux_opath_permissions(
+    path: &Path,
+    expect_dir: bool,
+    expected_identity: Option<DirectoryIdentity>,
+    target_mode: Option<u32>,
+    readonly: Option<bool>,
+) -> Result<(), IpcError> {
+    let link_metadata = fs::symlink_metadata(path).map_sysfs_io()?;
+    let matches_kind = if expect_dir {
+        link_metadata.is_dir()
+    } else {
+        link_metadata.is_file()
+    };
+    if is_symlink_or_reparse_point(&link_metadata) || !matches_kind {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let mut open_options = OpenOptions::new();
+    open_options.read(true);
+    if !apply_nofollow_path_open_flags(&mut open_options) {
+        return Err(IpcError::SystemFsOperationFailed);
+    }
+    let handle = open_options.open(path).map_sysfs_io()?;
+    let opened_metadata = handle.metadata().map_sysfs_io()?;
+    let opened_matches_kind = if expect_dir {
+        opened_metadata.is_dir()
+    } else {
+        opened_metadata.is_file()
+    };
+    if is_symlink_or_reparse_point(&opened_metadata)
+        || !opened_matches_kind
+        || opened_metadata.dev() != link_metadata.dev()
+        || opened_metadata.ino() != link_metadata.ino()
+        || expected_identity.is_some_and(|expected| !expected.matches_metadata(&opened_metadata))
+    {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let updated_mode =
+        compute_unix_updated_mode(opened_metadata.permissions().mode(), target_mode, readonly);
+    let proc_fd_path = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    fs::set_permissions(&proc_fd_path, fs::Permissions::from_mode(updated_mode)).map_sysfs_io()
+}
+
+/// Applies recursive permission updates in post-order across a verified directory tree.
+fn apply_recursive_permissions(
+    root: &Path,
+    plan: PermissionChangePlan,
+    cancel_flag: &AtomicBool,
+    max_operations: usize,
+) -> Result<(), IpcError> {
+    let mut stack = vec![ChmodStackItem::Expand(root.to_path_buf())];
+    let mut operations = 0_usize;
+
+    while let Some(item) = stack.pop() {
+        check_not_cancelled(cancel_flag)?;
+        operations = operations.saturating_add(1);
+        if operations > max_operations {
+            return Err(IpcError::SystemFsOperationFailed);
+        }
+        match item {
+            ChmodStackItem::ApplyDirectory { identity, path } => {
+                apply_directory_permissions_no_follow(&path, Some(identity), plan)?;
+            }
+            ChmodStackItem::Expand(current) => {
+                let verified_directory = open_verified_directory(&current)?;
+                let identity = verified_directory.identity();
+                stack.push(ChmodStackItem::ApplyDirectory {
+                    identity,
+                    path: current,
+                });
+                enqueue_directory_chmod_children(
+                    &verified_directory,
+                    plan,
+                    cancel_flag,
+                    max_operations,
+                    &mut operations,
+                    &mut stack,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Updates Windows `FILE_ATTRIBUTE_READONLY` on a verified non-symlink file or directory.
+#[cfg(not(unix))]
+fn apply_windows_readonly_no_follow(
+    path: &Path,
+    expect_dir: bool,
+    readonly: Option<bool>,
+) -> Result<(), IpcError> {
+    let Some(readonly_flag) = readonly else {
+        return Err(IpcError::SystemFsInvalidPath);
+    };
+    let link_metadata = fs::symlink_metadata(path).map_sysfs_io()?;
+    let matches_kind = if expect_dir {
+        link_metadata.is_dir()
+    } else {
+        link_metadata.is_file()
+    };
+    if is_symlink_or_reparse_point(&link_metadata) || !matches_kind {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    let mut permissions = link_metadata.permissions();
+    permissions.set_readonly(readonly_flag);
+    fs::set_permissions(path, permissions).map_sysfs_io()
+}
+
+/// Computes the target 9-bit POSIX mode from explicit `target_mode` or `readonly` fallback.
+#[cfg(unix)]
+const fn compute_unix_updated_mode(
+    existing_mode: u32,
+    target_mode: Option<u32>,
+    readonly: Option<bool>,
+) -> u32 {
+    if let Some(bits) = target_mode {
+        return bits & 0o777;
+    }
+    match readonly {
+        Some(true) => (existing_mode & 0o777) & !0o222,
+        Some(false) => (existing_mode & 0o777) | 0o200,
+        None => existing_mode & 0o777,
+    }
+}
+
+/// Creates a Unix symbolic link without following or validating existence of `target`.
+#[cfg(unix)]
+fn create_platform_symlink(
+    parent: &Path,
+    target: &Path,
+    link_path: &Path,
+    target_kind: SymlinkTargetKind,
+) -> Result<(), IpcError> {
+    let _ = (parent, target_kind);
+    std::os::unix::fs::symlink(target, link_path).map_sysfs_io()
+}
+
+/// Creates a Windows file or directory symbolic link selecting `symlink_dir` vs `symlink_file`.
+#[cfg(windows)]
+fn create_platform_symlink(
+    parent: &Path,
+    target: &Path,
+    link_path: &Path,
+    target_kind: SymlinkTargetKind,
+) -> Result<(), IpcError> {
+    let use_directory_symlink = match target_kind {
+        SymlinkTargetKind::Directory => true,
+        SymlinkTargetKind::File => false,
+        SymlinkTargetKind::Auto => {
+            let resolved = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                parent.join(target)
+            };
+            fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_dir())
+        }
+    };
+    if use_directory_symlink {
+        std::os::windows::fs::symlink_dir(target, link_path).map_sysfs_io()
+    } else {
+        std::os::windows::fs::symlink_file(target, link_path).map_sysfs_io()
+    }
+}
+
+/// Applies file permissions to immediate children of a verified directory and enqueues child
+/// directories while enforcing `max_operations` bounds and skipping symlinks.
+fn enqueue_directory_chmod_children(
+    verified_directory: &VerifiedDirectory,
+    plan: PermissionChangePlan,
+    cancel_flag: &AtomicBool,
+    max_operations: usize,
+    operations: &mut usize,
+    stack: &mut Vec<ChmodStackItem>,
+) -> Result<(), IpcError> {
+    let entries = verified_directory.read_dir()?;
+    for entry_result in entries {
+        check_not_cancelled(cancel_flag)?;
+        verified_directory.verify_path_unchanged()?;
+        let entry = entry_result.map_sysfs_io()?;
+        let file_name = entry.file_name();
+        let child_io_path = verified_directory.child_io_path(&file_name);
+        let metadata = fs::symlink_metadata(&child_io_path).map_sysfs_io()?;
+        if is_symlink_or_reparse_point(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            if operations.saturating_add(stack.len()) >= max_operations {
+                return Err(IpcError::SystemFsOperationFailed);
+            }
+            stack.push(ChmodStackItem::Expand(
+                verified_directory.child_logical_path(&file_name),
+            ));
+        } else if metadata.is_file() {
+            *operations = operations.saturating_add(1);
+            if *operations > max_operations {
+                return Err(IpcError::SystemFsOperationFailed);
+            }
+            apply_file_permissions_no_follow(&child_io_path, plan)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes immediate files/symlinks via a verified open directory handle and enqueues child
 /// directories onto the post-order delete stack while enforcing `max_operations` bounds.
 fn enqueue_directory_delete_children(
@@ -344,6 +757,36 @@ fn remove_leaf_or_symlink(path: &Path, file_type: FileType) -> Result<(), IpcErr
     {
         fs::remove_file(path).map_sysfs_io()
     }
+}
+
+/// Updates permissions on a verified file or directory under an explicit `max_operations` cap.
+fn set_permissions_with_limit(
+    raw_path: &str,
+    options: &SystemFsPermissionsOptionsDto,
+    cancel_flag: &AtomicBool,
+    max_operations: usize,
+) -> Result<SystemFsEntryDto, IpcError> {
+    let path = validate_system_path(raw_path)?;
+    let plan = PermissionChangePlan::from_options(options)?;
+    check_not_cancelled(cancel_flag)?;
+
+    let root_metadata = fs::symlink_metadata(&path).map_sysfs_io()?;
+    if is_symlink_or_reparse_point(&root_metadata) {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    if root_metadata.is_dir() {
+        if plan.recursive {
+            apply_recursive_permissions(&path, plan, cancel_flag, max_operations)?;
+        } else {
+            apply_directory_permissions_no_follow(&path, None, plan)?;
+        }
+        return build_system_fs_entry(&path, true);
+    }
+    if !root_metadata.is_file() {
+        return Err(IpcError::SystemFsInvalidPath);
+    }
+    apply_file_permissions_no_follow(&path, plan)?;
+    build_system_fs_entry(&path, false)
 }
 
 /// Updates the Windows DOS read-only file attribute (`FILE_ATTRIBUTE_READONLY`) without altering ACLs.
@@ -569,6 +1012,309 @@ mod tests {
             planted.iter().all(|path| path.is_file()),
             "pre-existing predictable sibling files must remain untouched"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_symlink_supports_absolute_relative_and_dangling_targets_and_rejects_conflicts() {
+        let root = unique_write_temp_dir("create-symlink");
+        let root_str = root.to_str().expect("utf8 root");
+        let target_file = root.join("target.txt");
+        fs::write(&target_file, "hello").expect("write target");
+
+        let abs_link = create_symlink(
+            root_str,
+            "abs-link",
+            target_file.to_str().expect("utf8 target"),
+            &SystemFsCreateSymlinkOptionsDto::default(),
+        )
+        .expect("create absolute symlink");
+        assert!(abs_link.is_symlink);
+        assert!(!abs_link.is_dir);
+        assert_eq!(
+            abs_link.symlink_target.as_deref(),
+            target_file.to_str(),
+            "symlink_target must preserve raw target"
+        );
+
+        let rel_link = create_symlink(
+            root_str,
+            "rel-link",
+            "../dangling/file.txt",
+            &SystemFsCreateSymlinkOptionsDto {
+                target_kind: Some("file".to_owned()),
+            },
+        )
+        .expect("create relative dangling symlink");
+        assert!(rel_link.is_symlink);
+        assert_eq!(
+            rel_link.symlink_target.as_deref(),
+            Some("../dangling/file.txt")
+        );
+
+        // Colliding link path must fail with SystemFsConflict.
+        assert!(matches!(
+            create_symlink(
+                root_str,
+                "abs-link",
+                "other.txt",
+                &SystemFsCreateSymlinkOptionsDto::default(),
+            ),
+            Err(IpcError::SystemFsConflict)
+        ));
+
+        // Invalid names, targets, and target_kind values must fail with SystemFsInvalidPath.
+        assert!(matches!(
+            create_symlink(
+                root_str,
+                "bad/name",
+                "target.txt",
+                &SystemFsCreateSymlinkOptionsDto::default(),
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+        assert!(matches!(
+            create_symlink(
+                root_str,
+                "bad-target",
+                "has\0nul",
+                &SystemFsCreateSymlinkOptionsDto::default(),
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+        assert!(matches!(
+            create_symlink(
+                root_str,
+                "bad-kind",
+                "target.txt",
+                &SystemFsCreateSymlinkOptionsDto {
+                    target_kind: Some("pipe".to_owned()),
+                },
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_permissions_updates_files_dirs_recursive_trees_and_recovers_zero_mode_safely() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_write_temp_dir("set-permissions");
+        let cancel = AtomicBool::new(false);
+
+        let file_path = root.join("script.sh");
+        fs::write(&file_path, "#!/bin/sh\n").expect("write script");
+        let updated = set_permissions(
+            file_path.to_str().expect("utf8 file"),
+            &SystemFsPermissionsOptionsDto {
+                mode: Some(0o750),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            &cancel,
+        )
+        .expect("set 0o750 on regular file");
+        assert_eq!(updated.permissions_mode, Some(0o750));
+        assert_eq!(updated.permissions_text.as_deref(), Some("rwxr-x---"));
+        assert!(updated.is_executable);
+
+        // Lock file down to 0o000, then recover back to 0o644 via O_PATH + /proc/self/fd on Linux.
+        let locked = set_permissions(
+            file_path.to_str().expect("utf8 file"),
+            &SystemFsPermissionsOptionsDto {
+                mode: Some(0o000),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            &cancel,
+        )
+        .expect("set 0o000 on regular file");
+        assert_eq!(locked.permissions_mode, Some(0o000));
+        #[cfg(target_os = "linux")]
+        {
+            let recovered = set_permissions(
+                file_path.to_str().expect("utf8 file"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o644),
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancel,
+            )
+            .expect("recover 0o000 regular file on Linux");
+            assert_eq!(recovered.permissions_mode, Some(0o644));
+
+            // Lock a directory to 0o000 and recover it back to 0o755 via O_PATH + /proc/self/fd.
+            let locked_dir = root.join("locked-dir");
+            fs::create_dir(&locked_dir).expect("create locked dir");
+            let locked_dir_entry = set_permissions(
+                locked_dir.to_str().expect("utf8 locked dir"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o000),
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancel,
+            )
+            .expect("lock directory to 0o000");
+            assert_eq!(locked_dir_entry.permissions_mode, Some(0o000));
+            let recovered_dir = set_permissions(
+                locked_dir.to_str().expect("utf8 locked dir"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o755),
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancel,
+            )
+            .expect("recover 0o000 directory on Linux");
+            assert_eq!(recovered_dir.permissions_mode, Some(0o755));
+        }
+
+        // Recursive directory permissions with post-order directory lockdown and symlink skip.
+        let outside_file = root.join("outside.txt");
+        fs::write(&outside_file, "keep-0600").expect("write outside");
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let tree = root.join("tree");
+        let child_dir = tree.join("sub");
+        fs::create_dir_all(&child_dir).expect("create tree/sub");
+        let child_file = child_dir.join("leaf.txt");
+        fs::write(&child_file, "leaf").expect("write leaf");
+        let inner_link = child_dir.join("outside-link");
+        symlink(&outside_file, &inner_link).expect("create inner symlink");
+
+        let tree_entry = set_permissions(
+            tree.to_str().expect("utf8 tree"),
+            &SystemFsPermissionsOptionsDto {
+                file_mode: Some(0o444),
+                job_id: None,
+                mode: Some(0o555),
+                readonly: None,
+                recursive: true,
+            },
+            &cancel,
+        )
+        .expect("recursive post-order lockdown must succeed");
+        assert_eq!(tree_entry.permissions_mode, Some(0o555));
+        assert_eq!(
+            fs::symlink_metadata(&child_dir)
+                .expect("stat sub")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::symlink_metadata(&child_file)
+                .expect("stat leaf")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert_eq!(
+            fs::symlink_metadata(&outside_file)
+                .expect("stat outside")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "recursive chmod must never dereference symlinks"
+        );
+
+        // Restore write bits so cleanup can delete tree cleanly.
+        let restored_tree = set_permissions(
+            tree.to_str().expect("utf8 tree"),
+            &SystemFsPermissionsOptionsDto {
+                file_mode: Some(0o644),
+                job_id: None,
+                mode: Some(0o755),
+                readonly: None,
+                recursive: true,
+            },
+            &cancel,
+        )
+        .expect("restore recursive tree permissions");
+        assert_eq!(restored_tree.permissions_mode, Some(0o755));
+
+        // Reject root symlinks, special bits (> 0o777), empty options, conflicting mode+readonly, and cap overflow.
+        assert!(matches!(
+            set_permissions(
+                inner_link.to_str().expect("utf8 link"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o644),
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancel,
+            ),
+            Err(IpcError::SystemFsInvalidPath)
+        ));
+        for invalid in [
+            SystemFsPermissionsOptionsDto::default(),
+            SystemFsPermissionsOptionsDto {
+                mode: Some(0o4755),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            SystemFsPermissionsOptionsDto {
+                mode: Some(0o644),
+                readonly: Some(true),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            SystemFsPermissionsOptionsDto {
+                file_mode: Some(0o644),
+                mode: Some(0o755),
+                recursive: false,
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+        ] {
+            assert!(
+                matches!(
+                    set_permissions(file_path.to_str().expect("utf8 file"), &invalid, &cancel),
+                    Err(IpcError::SystemFsInvalidPath)
+                ),
+                "expected SystemFsInvalidPath for invalid options: {invalid:?}"
+            );
+        }
+
+        // Verify readonly fallback works on Unix when mode is omitted.
+        let ro_entry = set_permissions(
+            file_path.to_str().expect("utf8 file"),
+            &SystemFsPermissionsOptionsDto {
+                readonly: Some(true),
+                ..SystemFsPermissionsOptionsDto::default()
+            },
+            &cancel,
+        )
+        .expect("readonly fallback true");
+        assert!(ro_entry.is_readonly);
+
+        // Verify recursive cap overflow and cancellation.
+        assert!(matches!(
+            set_permissions_with_limit(
+                tree.to_str().expect("utf8 tree"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o755),
+                    recursive: true,
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancel,
+                2,
+            ),
+            Err(IpcError::SystemFsOperationFailed)
+        ));
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            set_permissions(
+                file_path.to_str().expect("utf8 file"),
+                &SystemFsPermissionsOptionsDto {
+                    mode: Some(0o644),
+                    ..SystemFsPermissionsOptionsDto::default()
+                },
+                &cancelled,
+            ),
+            Err(IpcError::SystemFsJobCancelled)
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

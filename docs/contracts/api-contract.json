@@ -4754,6 +4754,51 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "system_fs_conflict",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsCreateSymlink",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_create_symlink",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, parentPath: string, name: string, targetPath: string, options?: SystemFsCreateSymlinkOptionsDto | null }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_create_symlink",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
         "system_fs_invalid_path",
         "system_fs_job_cancelled",
         "system_fs_not_found",
@@ -5226,6 +5271,51 @@
         "plugin_not_found",
         "plugin_permission_denied",
         "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsMeasureDirectorySize",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_measure_directory_size",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, options?: SystemFsMeasureOptionsDto | null }",
+      "responseType": "SystemDirectorySizeDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_measure_directory_size",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
         "system_fs_device_busy",
         "system_fs_invalid_path",
         "system_fs_not_found",
@@ -5548,6 +5638,51 @@
         "system_fs_unsupported"
       ],
       "frontend": {
+        "method": "pluginSystemFsSetDefaultApp",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_set_default_app",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, appId: string }",
+      "responseType": "SystemDefaultAppDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_set_default_app",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
         "method": "pluginSystemFsSetExecutable",
         "sharedRpc": false,
         "transportCall": false
@@ -5570,6 +5705,52 @@
         },
         "tauri": {
           "command": "plugin_system_fs_set_executable",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "system_fs",
+      "coreBridge": {
+        "exposed": false,
+        "method": null
+      },
+      "errorCodes": [
+        "host_permission_approval_required",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable",
+        "system_fs_invalid_path",
+        "system_fs_job_cancelled",
+        "system_fs_not_found",
+        "system_fs_operation_failed",
+        "system_fs_unavailable",
+        "system_fs_unsupported"
+      ],
+      "frontend": {
+        "method": "pluginSystemFsSetPermissions",
+        "sharedRpc": false,
+        "transportCall": false
+      },
+      "id": "plugin_system_fs_set_permissions",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{ pluginId: string, path: string, options?: SystemFsPermissionsOptionsDto | null }",
+      "responseType": "SystemFsEntryDto",
+      "securityBoundary": "desktop_host_only",
+      "transports": {
+        "http": {
+          "enabled": false,
+          "method": null,
+          "path": null
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_system_fs_set_permissions",
           "enabled": true
         }
       }

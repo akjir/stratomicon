@@ -126,6 +126,30 @@ export function normalizeSystemAppList(payload, transportKind) {
 }
 
 /**
+ * Normalizes the result returned by `plugin_system_fs_set_default_app`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemDefaultAppResult}
+ */
+export function normalizeSystemDefaultApp(payload, transportKind) {
+    const message = "Backend returned an invalid default application result.";
+    const record = requireRecord(payload, message, transportKind);
+    if (
+        typeof record.id !== "string" ||
+        typeof record.name !== "string" ||
+        typeof record.mimeType !== "string"
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        id: record.id,
+        isDefault: Boolean(record.isDefault),
+        mimeType: record.mimeType,
+        name: record.name,
+    };
+}
+
+/**
  * Normalizes a single storage or removable device descriptor DTO.
  * @param {unknown} payload Raw IPC response.
  * @param {string} transportKind Origin transport identifier.
@@ -226,6 +250,51 @@ export function normalizeSystemDirListing(payload, transportKind) {
 }
 
 /**
+ * Normalizes a recursive folder size summary returned by `plugin_system_fs_measure_directory_size`.
+ * @param {unknown} payload Raw IPC response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemDirectorySize}
+ */
+export function normalizeSystemDirectorySize(payload, transportKind) {
+    const message = "Backend returned an invalid directory size measurement.";
+    const record = requireRecord(payload, message, transportKind);
+    if (typeof record.path !== "string") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return {
+        directoryCount:
+            Number.isFinite(record.directoryCount) &&
+            /** @type {number} */ (record.directoryCount) >= 0
+                ? /** @type {number} */ (record.directoryCount)
+                : 0,
+        fileCount:
+            Number.isFinite(record.fileCount) && /** @type {number} */ (record.fileCount) >= 0
+                ? /** @type {number} */ (record.fileCount)
+                : 0,
+        path: record.path,
+        sizeOnDiskBytes:
+            Number.isFinite(record.sizeOnDiskBytes) &&
+            /** @type {number} */ (record.sizeOnDiskBytes) >= 0
+                ? /** @type {number} */ (record.sizeOnDiskBytes)
+                : null,
+        symlinkCount:
+            Number.isFinite(record.symlinkCount) && /** @type {number} */ (record.symlinkCount) >= 0
+                ? /** @type {number} */ (record.symlinkCount)
+                : 0,
+        totalBytes:
+            Number.isFinite(record.totalBytes) && /** @type {number} */ (record.totalBytes) >= 0
+                ? /** @type {number} */ (record.totalBytes)
+                : 0,
+        truncated: Boolean(record.truncated),
+        unreadableCount:
+            Number.isFinite(record.unreadableCount) &&
+            /** @type {number} */ (record.unreadableCount) >= 0
+                ? /** @type {number} */ (record.unreadableCount)
+                : 0,
+    };
+}
+
+/**
  * Normalizes per-item outcomes returned by `moveEntries` and `copyEntries`.
  * @param {unknown} payload Raw IPC response.
  * @param {string} transportKind Origin transport identifier.
@@ -270,6 +339,7 @@ export function normalizeSystemFsCapabilities(payload, transportKind) {
     return {
         canChmod: Boolean(record.canChmod),
         canCompress: Boolean(record.canCompress),
+        canCreateSymlink: Boolean(record.canCreateSymlink),
         canDiskSpace: Boolean(record.canDiskSpace),
         canEject: Boolean(record.canEject),
         canMountDevice: Boolean(record.canMountDevice),
@@ -278,6 +348,7 @@ export function normalizeSystemFsCapabilities(payload, transportKind) {
         canRead: Boolean(record.canRead),
         canReadDevices: Boolean(record.canReadDevices),
         canRecents: Boolean(record.canRecents),
+        canSetDefaultApp: Boolean(record.canSetDefaultApp),
         canTrash: Boolean(record.canTrash),
         canUnmount: Boolean(record.canUnmount),
         canWatch: Boolean(record.canWatch),
@@ -319,6 +390,12 @@ export function normalizeSystemFsEntry(payload, transportKind) {
             : null,
         name: record.name,
         path: record.path,
+        permissionsMode:
+            Number.isInteger(record.permissionsMode) &&
+            /** @type {number} */ (record.permissionsMode) >= 0 &&
+            /** @type {number} */ (record.permissionsMode) <= 0o7777
+                ? /** @type {number} */ (record.permissionsMode)
+                : null,
         permissionsText:
             typeof record.permissionsText === "string" ? record.permissionsText : null,
         sizeBytes: Number.isFinite(record.sizeBytes) ? /** @type {number} */ (record.sizeBytes) : 0,

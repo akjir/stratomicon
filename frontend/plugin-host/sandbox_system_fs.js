@@ -11,6 +11,7 @@ import { TransportError } from "../transport/errors.js";
 const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canChmod: false,
     canCompress: false,
+    canCreateSymlink: false,
     canDiskSpace: false,
     canEject: false,
     canMountDevice: false,
@@ -19,6 +20,7 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     canRead: false,
     canReadDevices: false,
     canRecents: false,
+    canSetDefaultApp: false,
     canTrash: false,
     canUnmount: false,
     canWatch: false,
@@ -51,6 +53,12 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         "statPath",
         "pluginSystemFsStatPath",
         (pluginId, path) => [pluginId, path],
+    ],
+    [
+        "system_fs:read",
+        "measureDirectorySize",
+        "pluginSystemFsMeasureDirectorySize",
+        (pluginId, path, options = null) => [pluginId, path, options],
     ],
     [
         "system_fs:read",
@@ -93,6 +101,18 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         "createFile",
         "pluginSystemFsCreateFile",
         (pluginId, parentPath, name) => [pluginId, parentPath, name],
+    ],
+    [
+        "system_fs:write",
+        "createSymlink",
+        "pluginSystemFsCreateSymlink",
+        (pluginId, parentPath, name, targetPath, options = null) => [
+            pluginId,
+            parentPath,
+            name,
+            targetPath,
+            options,
+        ],
     ],
     [
         "system_fs:write",
@@ -146,6 +166,12 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         (pluginId, path, executable) => [pluginId, path, executable],
     ],
     [
+        "system_fs:write",
+        "setPermissions",
+        "pluginSystemFsSetPermissions",
+        (pluginId, path, options) => [pluginId, path, options],
+    ],
+    [
         "system_fs:trash",
         "trashEntries",
         "pluginSystemFsTrashEntries",
@@ -170,6 +196,12 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         "openWithApp",
         "pluginSystemFsOpenWithApp",
         (pluginId, path, appId = null) => [pluginId, path, appId],
+    ],
+    [
+        "os:launch",
+        "setDefaultApp",
+        "pluginSystemFsSetDefaultApp",
+        (pluginId, path, appId) => [pluginId, path, appId],
     ],
     [
         "os:launch",
