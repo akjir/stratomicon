@@ -105,16 +105,17 @@ export function loadPluginDescriptorFromDir(pluginDir, options = {}) {
         blockRules: /** @type {Array<Record<string, any>>} */ ([]),
         entityRules: /** @type {Array<Record<string, any>>} */ ([]),
         rulesets: /** @type {Array<Record<string, any>>} */ ([]),
+        subBlockRules: /** @type {Array<Record<string, any>>} */ ([]),
     };
-    for (const rs of parsedManifest.rulesets) {
-        const fullPath = assertContainedRegularFile(resolvedRoot, rs.path);
+    for (const rulesetDecl of parsedManifest.rulesets) {
+        const fullPath = assertContainedRegularFile(resolvedRoot, rulesetDecl.path);
         const stat = fs.lstatSync(fullPath);
         if (stat.size > MAX_RULESET_BYTES) {
-            throw new Error(`Ruleset exceeds MAX_RULESET_BYTES: ${rs.path}`);
+            throw new Error(`Ruleset exceeds MAX_RULESET_BYTES: ${rulesetDecl.path}`);
         }
         const rawNom = fs.readFileSync(fullPath, "utf8");
-        rulesetFiles.push({ path: rs.path, rawNom });
-        const parsedRuleset = parseRulesetNom(rawNom, parsedManifest.id);
+        rulesetFiles.push({ path: rulesetDecl.path, rawNom });
+        const parsedRuleset = parseRulesetNom(rawNom, parsedManifest.id, parsedManifest.origin);
         schema.rulesets.push(parsedRuleset.meta);
         schema.entityRules.push(...parsedRuleset.entityRules);
         schema.blockRules.push(...parsedRuleset.blockRules);
@@ -149,7 +150,13 @@ export function loadPluginDescriptorFromDir(pluginDir, options = {}) {
         enabled,
         entityHandlers: parsedManifest.entityHandlers,
         fileHandlers: parsedManifest.fileHandlers,
-        hasUi: Boolean(parsedManifest.ui || parsedManifest.uiSlots.some((slot) => Boolean(slot.entry))),
+        hasUi: Boolean(
+            parsedManifest.ui ||
+                parsedManifest.uiSlots.some((slot) => Boolean(slot.entry)) ||
+                parsedManifest.entityHandlers.length > 0 ||
+                parsedManifest.blockHandlers.length > 0 ||
+                parsedManifest.linkHandlers.length > 0
+        ),
         hostPermissionsDeclared: declaredHostPermissions,
         id: parsedManifest.id,
         linkHandlers: parsedManifest.linkHandlers,
@@ -414,7 +421,9 @@ function parsePluginManifestNom(rawManifest) {
                     region,
                     styles: firstFieldScalar(block, "styles") ?? null,
                     title: firstFieldScalar(block, "title") ?? slotId,
-                    windowMode: firstFieldScalar(block, "window_mode") ?? "multi",
+                    windowMode:
+                        firstFieldScalar(block, "window_mode") ??
+                        (region === "window" ? "multi" : null),
                 });
                 break;
             }
@@ -453,24 +462,29 @@ function parsePluginManifestNom(rawManifest) {
             }
             case "entity_handler":
                 entityHandlers.push({
-                    appliesTo: flattenFieldValues(block, "applies_to"),
-                    mode: firstFieldScalar(block, "mode") ?? "view",
+                    directive: firstFieldScalar(block, "directive") ?? "",
                     priority: parseOptionalInt(firstFieldScalar(block, "priority"), 100),
                     tagName: firstFieldScalar(block, "tag_name") ?? null,
                 });
                 break;
-            case "block_handler":
+            case "block_handler": {
+                const appliesTo = flattenFieldValues(block, "applies_to");
                 blockHandlers.push({
-                    appliesTo: flattenFieldValues(block, "applies_to"),
-                    mode: firstFieldScalar(block, "mode") ?? "view",
+                    appliesTo: appliesTo.length > 0 ? appliesTo : ["*"],
+                    directive: firstFieldScalar(block, "directive") ?? "",
                     priority: parseOptionalInt(firstFieldScalar(block, "priority"), 100),
                     tagName: firstFieldScalar(block, "tag_name") ?? null,
                 });
                 break;
+            }
             case "file_handler":
                 fileHandlers.push({
-                    extensions: flattenFieldValues(block, "extensions"),
-                    mimeTypes: flattenFieldValues(block, "mime_types"),
+                    extensions: flattenFieldValues(block, "extensions").map((entry) =>
+                        entry.toLowerCase()
+                    ),
+                    mimeTypes: flattenFieldValues(block, "mime_types").map((entry) =>
+                        entry.toLowerCase()
+                    ),
                     mode: firstFieldScalar(block, "mode") ?? "view",
                     priority: parseOptionalInt(firstFieldScalar(block, "priority"), 100),
                     windowSlot: firstFieldScalar(block, "window_slot") ?? null,
@@ -498,12 +512,16 @@ function parsePluginManifestNom(rawManifest) {
                     strategy: firstFieldScalar(block, "strategy") ?? "binary_atomic",
                 });
                 break;
-            case "wasm":
+            case "wasm": {
+                const wasmPath =
+                    firstFieldScalar(block, "path") ?? firstFieldScalar(block, "entry") ?? null;
                 wasm = {
-                    entry: firstFieldScalar(block, "entry") ?? null,
+                    entry: wasmPath,
                     mode: firstFieldScalar(block, "mode") ?? "optional",
+                    path: wasmPath,
                 };
                 break;
+            }
             default:
                 break;
         }
@@ -534,15 +552,17 @@ function parsePluginManifestNom(rawManifest) {
     };
 }
 
-function parseRulesetNom(rawNom, fallbackNamespace) {
+function parseRulesetNom(rawNom, fallbackNamespace, origin = "external") {
     const roots = parseNomBlocks(rawNom);
     const rulesetBlock = roots.find((block) => block.directive === "ruleset");
     if (!rulesetBlock) {
         throw new Error("Ruleset file must contain a top-level 'ruleset' block.");
     }
+    const entityId = rulesetBlock.tokens[0] ?? "";
     const namespace = firstFieldScalar(rulesetBlock, "namespace") ?? fallbackNamespace;
+    const rulesetSpec = firstFieldScalar(rulesetBlock, "ruleset_spec") ?? "0.5.0";
     const version = firstFieldScalar(rulesetBlock, "version") ?? "0.1.0";
-    const description = firstFieldScalar(rulesetBlock, "description") ?? "";
+    const description = firstFieldScalar(rulesetBlock, "description") ?? null;
     const entityRules = [];
     const blockRules = [];
 
@@ -551,6 +571,7 @@ function parseRulesetNom(rawNom, fallbackNamespace) {
             continue;
         }
         const directive = firstFieldScalar(block, "directive") ?? "";
+        const ruleId = block.tokens[0] ?? "";
         const fields = [];
         for (const child of block.blocks) {
             if (child.directive !== "field") {
@@ -561,27 +582,43 @@ function parseRulesetNom(rawNom, fallbackNamespace) {
                 continue;
             }
             const cardinalityValues = child.fields.get("cardinality")?.[0] ?? ["0", "1"];
-            const argSlots = [];
+            const fixedArgs = [];
+            let restArg = null;
             for (const argBlock of child.blocks) {
                 if (argBlock.directive !== "arg") {
                     continue;
                 }
-                const position = parseOptionalInt(argBlock.tokens[0], argSlots.length + 1);
-                const primitive = firstFieldScalar(argBlock, "type") ?? "string";
+                const isRest = argBlock.tokens[0] === "rest";
+                const primitiveType = firstFieldScalar(argBlock, "type") ?? "string";
                 const enumValues = flattenFieldValues(argBlock, "enum");
                 const rangeValues = argBlock.fields.get("range")?.[0] ?? null;
                 const lengthValues = argBlock.fields.get("length")?.[0] ?? null;
                 const rawDefault = firstFieldScalar(argBlock, "default");
-                argSlots.push({
-                    defaultValue: coerceDefaultValue(rawDefault, primitive),
-                    enumValues: enumValues.length > 0 ? enumValues : null,
+                const argRecord = {
+                    defaultValue:
+                        rawDefault !== null
+                            ? {
+                                  type: primitiveType,
+                                  value: coerceDefaultValue(rawDefault, primitiveType),
+                              }
+                            : null,
+                    description: firstFieldScalar(argBlock, "description") ?? null,
+                    enumValues,
+                    floatRange:
+                        rangeValues && rangeValues.length >= 2 && primitiveType === "float"
+                            ? {
+                                  max: Number.parseFloat(rangeValues[1]),
+                                  min: Number.parseFloat(rangeValues[0]),
+                              }
+                            : null,
                     intRange:
-                        rangeValues && rangeValues.length >= 2 && primitive === "int"
+                        rangeValues && rangeValues.length >= 2 && primitiveType === "int"
                             ? {
                                   max: Number.parseInt(rangeValues[1], 10),
                                   min: Number.parseInt(rangeValues[0], 10),
                               }
                             : null,
+                    kind: isRest ? "rest" : "fixed",
                     lengthRange:
                         lengthValues && lengthValues.length >= 2
                             ? {
@@ -589,27 +626,43 @@ function parseRulesetNom(rawNom, fallbackNamespace) {
                                   min: Number.parseInt(lengthValues[0], 10),
                               }
                             : null,
-                    position,
-                    primitive,
-                });
+                    maxArgs: isRest ? parseOptionalInt(firstFieldScalar(argBlock, "max_args"), 1000) : null,
+                    minArgs: isRest ? parseOptionalInt(firstFieldScalar(argBlock, "min_args"), 0) : null,
+                    optional: firstFieldScalar(argBlock, "optional") === "true",
+                    position: isRest ? null : parseOptionalInt(argBlock.tokens[0], fixedArgs.length + 1),
+                    primitiveType,
+                };
+                if (isRest) {
+                    restArg = argRecord;
+                } else {
+                    fixedArgs.push(argRecord);
+                }
             }
             fields.push({
-                argSlots,
-                description: firstFieldScalar(child, "description") ?? "",
-                maxCardinality:
+                description: firstFieldScalar(child, "description") ?? null,
+                fixedArgs,
+                maxOccurrences:
                     cardinalityValues[1] === "*"
-                        ? null
+                        ? 1_000_000
                         : parseOptionalInt(cardinalityValues[1], 1),
-                minCardinality: parseOptionalInt(cardinalityValues[0], 0),
+                minOccurrences: parseOptionalInt(cardinalityValues[0], 0),
                 name: fieldName,
+                restArg,
             });
         }
+        const appliesToTokens = flattenFieldValues(block, "applies_to");
         const ruleRecord = {
-            appliesTo: flattenFieldValues(block, "applies_to"),
-            description: firstFieldScalar(block, "description") ?? "",
+            appliesTo:
+                appliesToTokens.length === 0 || appliesToTokens.includes("*")
+                    ? { kind: "wildcard" }
+                    : { directives: appliesToTokens, kind: "explicit" },
+            description: firstFieldScalar(block, "description") ?? null,
             directive,
             fields,
             namespace,
+            origin,
+            ruleId,
+            rulesetId: entityId,
             unknownFields: firstFieldScalar(block, "unknown_fields") ?? "reject",
         };
         if (block.directive === "entity_rule") {
@@ -622,7 +675,7 @@ function parseRulesetNom(rawNom, fallbackNamespace) {
     return {
         blockRules,
         entityRules,
-        meta: { description, namespace, version },
+        meta: { description, entityId, namespace, origin, rulesetSpec, version },
     };
 }
 

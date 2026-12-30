@@ -216,3 +216,590 @@ test("createPluginTestHost boots mock-external from disk, mounts Tile Window & S
     await mountedWin.close();
     await host.dispose();
 });
+
+test("createPluginTestHost.mountNomBlock renders defineNomElement block, captures chrome/input/commit, updates nomContext, and unmounts cleanly", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-nom-block-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "ui"), { recursive: true });
+    fs.mkdirSync(path.join(tempDir, "rulesets"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8nOmBlK001 2026-12-30T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id card-kit",
+            '    name "Card kit"',
+            "    version 0.1.0",
+            "    origin external",
+            "",
+            "    ui ui-main 2026-12-30T00:00:00Z {",
+            '        entry "ui/card-kit.js"',
+            "    }",
+            "",
+            "    ruleset_file rs-card 2026-12-30T00:00:00Z {",
+            '        path "rulesets/card.nom"',
+            "    }",
+            "",
+            "    block_handler bh-card 2026-12-30T00:00:00Z {",
+            "        directive card-kit::card",
+            "        applies_to *",
+            "        tag_name card-kit-block",
+            "        priority 100",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    fs.writeFileSync(
+        path.join(tempDir, "rulesets", "card.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "ruleset 8nOmBlKRs1 2026-12-30T00:00:00Z {",
+            "    ruleset_spec 0.5.0",
+            "    version 0.1.0",
+            "    namespace card-kit",
+            '    description "Card block ruleset."',
+            "",
+            "    block_rule br-card 2026-12-30T00:00:00Z {",
+            "        directive card-kit::card",
+            "        applies_to *",
+            "        unknown_fields reject",
+            "        field title {",
+            "            name title",
+            "            cardinality 0 1",
+            "            arg 1 {",
+            "                type string",
+            '                default "Untitled"',
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    fs.writeFileSync(
+        path.join(tempDir, "ui", "card-kit.js"),
+        [
+            "// SPDX-License-Identifier: GPL-3.0-or-later",
+            "// Copyright (C) 2026 Stefan Stark",
+            "",
+            "function readTitleField(block) {",
+            "    const children = Array.isArray(block?.children) ? block.children : [];",
+            '    const field = children.find((member) => member?.kind === "field" && member?.name === "title");',
+            '    return String(field?.arguments?.[0]?.value ?? "Untitled");',
+            "}",
+            "",
+            "export function registerNomComponents(globalObject, ui) {",
+            '    ui.dom.defineNomElement("card-kit-block", {',
+            '        chrome: "framed",',
+            "        mount(host, context, scope) {",
+            "            let currentContext = context;",
+            '            currentContext.nom.onRegisterCommitMode("enter");',
+            '            const label = host.ownerDocument.createElement("p");',
+            '            label.setAttribute("data-card-title", "");',
+            '            const modeBadge = host.ownerDocument.createElement("span");',
+            '            modeBadge.setAttribute("data-card-mode", "");',
+            '            const editButton = host.ownerDocument.createElement("button");',
+            '            editButton.setAttribute("data-card-edit", "");',
+            '            editButton.textContent = "Edit";',
+            '            const commitButton = host.ownerDocument.createElement("button");',
+            '            commitButton.setAttribute("data-card-commit", "");',
+            '            commitButton.textContent = "Commit";',
+            "",
+            "            const render = () => {",
+            "                label.textContent = readTitleField(currentContext.nom?.block);",
+            '                modeBadge.textContent = currentContext.nom?.isEditing ? "editing" : "view";',
+            "            };",
+            '            scope.on(editButton, "click", () => {',
+            "                const nextBlock = ui.dom.patchNomBlockFields(currentContext.nom.block, {",
+            '                    title: "Draft headline",',
+            "                });",
+            "                currentContext.nom.onInputBlock(nextBlock);",
+            "            });",
+            '            scope.on(commitButton, "click", () => {',
+            "                currentContext.nom.onCommitInline();",
+            "            });",
+            "            render();",
+            "            host.replaceChildren(label, modeBadge, editButton, commitButton);",
+            "            return {",
+            "                update(nextContext) {",
+            "                    currentContext = nextContext;",
+            "                    render();",
+            "                    return true;",
+            "                },",
+            "            };",
+            "        },",
+            "    }, globalObject);",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        pluginDir: tempDir,
+        testContext: t,
+    });
+
+    assert.equal(host.descriptor.blockHandlers.length, 1);
+    assert.equal(host.descriptor.blockHandlers[0].directive, "card-kit::card");
+    assert.equal(host.descriptor.blockHandlers[0].tagName, "card-kit-block");
+
+    const initialBlock = {
+        children: [
+            {
+                arguments: [{ kind: "quoted", value: "Initial card" }],
+                kind: "field",
+                name: "title",
+            },
+        ],
+        directive: "card-kit::card",
+        id: "card-01",
+    };
+
+    const mountedBlock = await host.mountNomBlock("card-kit::card", initialBlock, {
+        entityDirective: "doc",
+        entityId: "1aBcDeFg01",
+        isInlineEditing: false,
+        readOnly: false,
+        relativePath: "notes/card-demo.nom",
+    });
+
+    assert.equal(Boolean(mountedBlock.container), true, "nom_block sandbox body must mount");
+    assert.equal(Boolean(mountedBlock.frame), true, "nom_block frame reference must exist");
+    assert.equal(mountedBlock.getRegisteredChrome(), "framed", "chrome registration must be captured");
+    assert.equal(
+        mountedBlock.getRegisteredCommitMode(),
+        "enter",
+        "commit mode registration must be captured"
+    );
+
+    const titleNode = mountedBlock.container.querySelector("[data-card-title]");
+    const modeNode = mountedBlock.container.querySelector("[data-card-mode]");
+    assert.equal(Boolean(titleNode), true, "block title element must render");
+    assert.equal(titleNode.textContent, "Initial card");
+    assert.equal(modeNode.textContent, "view");
+
+    await mountedBlock.updateNomContext({
+        block: {
+            ...initialBlock,
+            children: [
+                {
+                    arguments: [{ kind: "quoted", value: "Updated card" }],
+                    kind: "field",
+                    name: "title",
+                },
+            ],
+        },
+        isInlineEditing: true,
+    });
+    assert.equal(titleNode.textContent, "Updated card", "updateNomContext must refresh rendered block");
+    assert.equal(modeNode.textContent, "editing", "updateNomContext must update editing state");
+
+    const editButton = mountedBlock.container.querySelector("[data-card-edit]");
+    assert.equal(Boolean(editButton), true, "edit button must exist");
+    editButton.dispatchEvent({ bubbles: true, type: "click" });
+    await host.settle();
+
+    const inputs = mountedBlock.getInputBlocks();
+    assert.equal(inputs.length, 1, "onInputBlock must be captured");
+    assert.equal(inputs[0].children[0].arguments[0].value, "Draft headline");
+
+    const commitButton = mountedBlock.container.querySelector("[data-card-commit]");
+    commitButton.dispatchEvent({ bubbles: true, type: "click" });
+    await host.settle();
+
+    const commits = mountedBlock.getCommittedBlocks();
+    assert.equal(commits.length, 1, "onCommitInline must record committed draft block");
+    assert.equal(commits[0].children[0].arguments[0].value, "Draft headline");
+
+    await mountedBlock.unmount();
+    await host.dispose();
+});
+
+test("createPluginTestHost.mountNomEntity mounts entity_handler, updates nomContext, and captures entity edits", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-nom-entity-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "ui"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8nOmEnT001 2026-12-30T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id board-kit",
+            '    name "Board kit"',
+            "    version 0.1.0",
+            "    origin external",
+            "",
+            "    ui ui-main 2026-12-30T00:00:00Z {",
+            '        entry "ui/board-kit.js"',
+            "    }",
+            "",
+            "    entity_handler eh-board 2026-12-30T00:00:00Z {",
+            "        directive board-kit::board",
+            "        tag_name board-kit-entity",
+            "        priority 100",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    fs.writeFileSync(
+        path.join(tempDir, "ui", "board-kit.js"),
+        [
+            "// SPDX-License-Identifier: GPL-3.0-or-later",
+            "// Copyright (C) 2026 Stefan Stark",
+            "",
+            "export function registerNomComponents(globalObject, ui) {",
+            '    ui.dom.defineNomElement("board-kit-entity", {',
+            "        mount(host, context, scope) {",
+            "            let currentContext = context;",
+            '            const heading = host.ownerDocument.createElement("h2");',
+            '            heading.setAttribute("data-board-heading", "");',
+            '            const inputButton = host.ownerDocument.createElement("button");',
+            '            inputButton.setAttribute("data-board-input", "");',
+            '            const saveButton = host.ownerDocument.createElement("button");',
+            '            saveButton.setAttribute("data-board-save", "");',
+            "            const render = () => {",
+            '                heading.textContent = String(currentContext.nom?.detail?.title ?? "Untitled board");',
+            "            };",
+            '            scope.on(inputButton, "click", () => {',
+            "                const nextFile = {",
+            "                    ...(currentContext.nom?.file ?? {}),",
+            "                    entity: {",
+            "                        ...(currentContext.nom?.file?.entity ?? {}),",
+            '                        status: "draft",',
+            "                    },",
+            "                };",
+            "                currentContext.nom.onInputFile(nextFile);",
+            "            });",
+            '            scope.on(saveButton, "click", () => {',
+            "                const nextFile = {",
+            "                    ...(currentContext.nom?.file ?? {}),",
+            "                    entity: {",
+            "                        ...(currentContext.nom?.file?.entity ?? {}),",
+            '                        status: "published",',
+            "                    },",
+            "                };",
+            "                currentContext.nom.onMutateFile(nextFile);",
+            "            });",
+            "            render();",
+            "            host.replaceChildren(heading, inputButton, saveButton);",
+            "            return {",
+            "                update(nextContext) {",
+            "                    currentContext = nextContext;",
+            "                    render();",
+            "                    return true;",
+            "                },",
+            "            };",
+            "        },",
+            "    }, globalObject);",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        pluginDir: tempDir,
+        testContext: t,
+    });
+
+    assert.equal(host.descriptor.entityHandlers.length, 1);
+    assert.equal(host.descriptor.entityHandlers[0].directive, "board-kit::board");
+    assert.equal(host.descriptor.entityHandlers[0].tagName, "board-kit-entity");
+
+    const mountedEntity = await host.mountNomEntity(
+        "board-kit::board",
+        {
+            blocks: [],
+            directive: "board-kit::board",
+            fields: [],
+            id: "2bOaRdEn01",
+        },
+        {
+            relativePath: "boards/roadmap.nom",
+            title: "Q1 roadmap",
+        }
+    );
+
+    assert.equal(Boolean(mountedEntity.container), true, "nom_entity sandbox body must mount");
+    const headingNode = mountedEntity.container.querySelector("[data-board-heading]");
+    assert.equal(Boolean(headingNode), true, "entity heading must render");
+    assert.equal(headingNode.textContent, "Q1 roadmap");
+
+    await mountedEntity.updateNomContext({ title: "Q2 roadmap" });
+    assert.equal(headingNode.textContent, "Q2 roadmap", "updateNomContext must update entity title");
+
+    mountedEntity.container
+        .querySelector("[data-board-input]")
+        .dispatchEvent({ bubbles: true, type: "click" });
+    await host.settle();
+    assert.equal(mountedEntity.getInputEntities().length, 1, "onInputFile must be captured");
+    assert.equal(mountedEntity.getInputEntities()[0].entity.status, "draft");
+
+    mountedEntity.container
+        .querySelector("[data-board-save]")
+        .dispatchEvent({ bubbles: true, type: "click" });
+    await host.settle();
+    assert.equal(mountedEntity.getCommittedEntities().length, 1, "onMutateFile must be captured");
+    assert.equal(mountedEntity.getCommittedEntities()[0].entity.status, "published");
+
+    await mountedEntity.unmount();
+    await host.dispose();
+});
+
+test("createPluginTestHost.mountFileHandler mounts both inline file_handler elements and window_slot file handlers", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-file-handler-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "ui"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8fIlEhNd01 2026-12-30T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id media-viewer",
+            '    name "Media viewer"',
+            "    version 0.1.0",
+            "    origin external",
+            "    permissions file:read",
+            "",
+            "    ui ui-main 2026-12-30T00:00:00Z {",
+            '        entry "ui/media-viewer.js"',
+            "        tag_name media-viewer-inline",
+            "    }",
+            "",
+            "    ui_slot slot-viewer 2026-12-30T00:00:00Z {",
+            "        id viewer",
+            "        region window",
+            '        title "Media viewer"',
+            "        icon file",
+            "        window_mode multi",
+            "        placement none",
+            "        order 40",
+            "    }",
+            "",
+            "    file_handler fh-inline 2026-12-30T00:00:00Z {",
+            '        extensions ".csv"',
+            '        mime_types "text/csv"',
+            "        mode view",
+            "        priority 100",
+            "    }",
+            "",
+            "    file_handler fh-window 2026-12-30T00:00:00Z {",
+            '        extensions ".svg"',
+            '        mime_types "image/svg+xml"',
+            "        mode view",
+            "        priority 100",
+            "        window_slot viewer",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    fs.writeFileSync(
+        path.join(tempDir, "ui", "media-viewer.js"),
+        [
+            "// SPDX-License-Identifier: GPL-3.0-or-later",
+            "// Copyright (C) 2026 Stefan Stark",
+            "",
+            "export function registerNomComponents(globalObject, ui) {",
+            '    ui.dom.defineNomElement("media-viewer-inline", {',
+            "        mount(host, context) {",
+            '            const info = host.ownerDocument.createElement("div");',
+            '            info.setAttribute("data-inline-file", "");',
+            '            info.textContent = `${context.file?.relativePath ?? ""}|${context.file?.mimeType ?? ""}|${context.file?.sizeBytes ?? 0}`;',
+            "            host.replaceChildren(info);",
+            "        },",
+            "    }, globalObject);",
+            "}",
+            "",
+            "export function activate(context) {",
+            "    let statusElement = null;",
+            '    const disposeSlot = context.shell.mountWindowSlot("viewer", {',
+            "        mount({ container, windowShell }) {",
+            '            statusElement = context.documentObject.createElement("div");',
+            '            statusElement.setAttribute("data-window-file", "");',
+            '            statusElement.textContent = String(windowShell.launchParams?.relativePath ?? "");',
+            "            container.replaceChildren(statusElement);",
+            "            return () => {",
+            "                statusElement = null;",
+            "                container.replaceChildren();",
+            "            };",
+            "        },",
+            "        onOpenVaultFile(payload) {",
+            "            if (statusElement) {",
+            '                statusElement.textContent = `opened:${String(payload?.relativePath ?? "")}`;',
+            "            }",
+            "        },",
+            "    });",
+            "    return { dispose: disposeSlot };",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        pluginDir: tempDir,
+        testContext: t,
+    });
+
+    const inlineMount = await host.mountFileHandler("data/metrics.csv", {
+        mimeType: "text/csv",
+        sizeBytes: 512,
+    });
+    assert.equal(inlineMount.windowId, null, "inline file_handler mount must have null windowId");
+    assert.equal(Boolean(inlineMount.frame), true, "inline file_handler must mount sandbox iframe");
+    const inlineInfo = inlineMount.container.querySelector("[data-inline-file]");
+    assert.equal(Boolean(inlineInfo), true, "inline file_handler custom element must render");
+    assert.equal(inlineInfo.textContent, "data/metrics.csv|text/csv|512");
+    await inlineMount.unmount();
+
+    const windowMount = await host.mountFileHandler("assets/diagram.svg", {
+        mimeType: "image/svg+xml",
+        sizeBytes: 1024,
+    });
+    assert.equal(typeof windowMount.windowId, "string", "window_slot file_handler must return windowId");
+    assert.equal(windowMount.windowId.length > 0, true);
+    const windowInfo = windowMount.container.querySelector("[data-window-file]");
+    assert.equal(Boolean(windowInfo), true, "window_slot viewer must render");
+    assert.equal(
+        windowInfo.textContent,
+        "opened:assets/diagram.svg",
+        "window_slot file_handler must receive shell:open-vault-file payload"
+    );
+    await windowMount.close();
+    await host.dispose();
+});
+
+test("createPluginTestHost.openSettings renders native Host Settings auto_form with zero settings JS and persists edits", async (t) => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "stratomicon-sdk-auto-form-"));
+    t.after(() => fs.rmSync(tempDir, { force: true, recursive: true }));
+    fs.mkdirSync(path.join(tempDir, "rulesets"), { recursive: true });
+
+    fs.writeFileSync(
+        path.join(tempDir, "plugin.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "plugin 8aUtOfRm01 2026-12-30T00:00:00Z {",
+            "    plugin_spec 0.5.0",
+            "    id auto-prefs",
+            '    name "Auto prefs"',
+            "    version 0.1.0",
+            "    origin external",
+            "    permissions config:read config:write",
+            "",
+            "    ruleset_file rs-config 2026-12-30T00:00:00Z {",
+            '        path "rulesets/config.nom"',
+            "    }",
+            "",
+            "    config_section cfg-default 2026-12-30T00:00:00Z {",
+            "        section config",
+            "        tier_policy portable",
+            "        auto_form true",
+            '        settings_title "Auto prefs"',
+            '        description "Schema-driven plugin preferences without custom JS."',
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    fs.writeFileSync(
+        path.join(tempDir, "rulesets", "config.nom"),
+        [
+            "NOM 1.0.0",
+            "",
+            "ruleset 8aUtOfRs01 2026-12-30T00:00:00Z {",
+            "    ruleset_spec 0.5.0",
+            "    version 0.1.0",
+            "    namespace auto-prefs",
+            '    description "Auto-form config ruleset."',
+            "",
+            "    block_rule br-config 2026-12-30T00:00:00Z {",
+            "        directive auto-prefs::config",
+            "        applies_to config",
+            "        unknown_fields reject",
+            "        field enabled_flag {",
+            "            name enabled_flag",
+            "            cardinality 0 1",
+            '            description "Enable automatic processing."',
+            "            arg 1 {",
+            "                type bool",
+            "                default false",
+            "            }",
+            "        }",
+            "        field max_items {",
+            "            name max_items",
+            "            cardinality 0 1",
+            '            description "Maximum items to display."',
+            "            arg 1 {",
+            "                type int",
+            "                range 1 500",
+            "                default 25",
+            "            }",
+            "        }",
+            "    }",
+            "}",
+            "",
+        ].join("\n"),
+        "utf8"
+    );
+
+    const host = await createPluginTestHost({
+        initialConfig: {
+            "auto-prefs": { enabled_flag: false, max_items: 25 },
+        },
+        pluginDir: tempDir,
+        testContext: t,
+    });
+
+    assert.equal(host.descriptor.hasUi, false, "auto_form plugin needs zero JS UI");
+    assert.equal(host.descriptor.uiSlots.length, 0, "auto_form plugin needs zero settings ui_slot");
+
+    const settings = await host.openSettings();
+    assert.equal(settings.frame, null, "native Host Settings auto_form must not spawn an iframe");
+    assert.equal(Boolean(settings.container), true, "native Host Settings pane must exist");
+
+    const formRoot = settings.container.querySelector(".skit-config-form");
+    assert.equal(Boolean(formRoot), true, "createConfigForm root must render natively");
+
+    const toggleControl = settings.container.querySelector('[data-config-control="enabled_flag"]');
+    const intControl = settings.container.querySelector('[data-config-control="max_items"]');
+    assert.equal(Boolean(toggleControl), true, "bool toggle control must render");
+    assert.equal(Boolean(intControl), true, "int input control must render");
+    assert.equal(intControl.value, "25", "initial config value must hydrate into form control");
+
+    toggleControl.dispatchEvent({ bubbles: true, type: "click" });
+    intControl.value = "80";
+    intControl.dispatchEvent({ bubbles: true, type: "change" });
+    await host.settle();
+
+    const updated = host.getPluginConfig();
+    assert.equal(updated.enabled_flag, true, "toggling auto_form bool control must persist");
+    assert.equal(updated.max_items, 80, "editing auto_form int control must persist");
+
+    await settings.close();
+    await host.dispose();
+});

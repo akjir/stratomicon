@@ -115,8 +115,9 @@ jobs:
           INPUT_PLUGIN_DIR: ${{ inputs.plugin_dir }}
         run: |
           set -euo pipefail
+          # strat-plugin check is the authoritative verification command with full hygiene parity
+          # (sdk/tools/check-plugin-hygiene.py remains bundled in the SDK tarball for zero-Rust setups).
           ./_stratomicon/build/cargo/release/strat-plugin check "${INPUT_PLUGIN_DIR}"
-          python3 "${STRATOMICON_SDK_DIR}/tools/check-plugin-hygiene.py" "${INPUT_PLUGIN_DIR}"
 
       - name: Run static TypeScript type check
         if: inputs.run_tsc

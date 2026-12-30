@@ -20,7 +20,7 @@ use stratomicon_plugin::{
     PLUGIN_MANIFEST_FILE_NAME,
 };
 
-use crate::check::read_bounded_utf8;
+use crate::check::{check_plugin_directory, read_bounded_utf8, CheckDiagnostic};
 use crate::cli::DevArgs;
 use crate::js_css_lint::is_symlink_or_reparse;
 
@@ -83,7 +83,7 @@ pub fn run_dev_watch<F>(args: &DevArgs, mut on_sync: F) -> Result<DevSyncReport,
 where
     F: FnMut(&DevSyncReport),
 {
-    let initial = sync_plugin_to_vault_once(&args.dir, &args.vault)?;
+    let initial = sync_plugin_to_vault_once_with_check(&args.dir, &args.vault, args.check)?;
     if args.once {
         return Ok(initial);
     }
@@ -99,24 +99,57 @@ where
             continue;
         }
         last_fingerprint = current_fingerprint;
-        if let Ok(report) = sync_plugin_to_vault_once(&args.dir, &args.vault) {
+        if let Ok(report) = sync_plugin_to_vault_once_with_check(&args.dir, &args.vault, args.check)
+        {
             on_sync(&report);
         }
     }
 }
 
 /// Mirrors strictly canonical runtime files from `source_dir` into
-/// `<vault_dir>/.stratomicon/plugins/<plugin_id>` atomically while pruning stale files and
-/// verifying canonical SHA-256 parity.
+/// `<vault_dir>/.stratomicon/plugins/<plugin_id>` atomically after passing full `check`
+/// validation, pruning stale files and verifying canonical SHA-256 parity.
 ///
 /// # Errors
 ///
-/// Returns a concise Sentence-case error string when manifest validation, symlink checks, file
-/// mirroring, or digest verification fails.
+/// Returns a concise Sentence-case error string when pre-sync validation, manifest validation,
+/// symlink checks, file mirroring, or digest verification fails.
 pub fn sync_plugin_to_vault_once(
     source_dir: &Path,
     vault_dir: &Path,
 ) -> Result<DevSyncReport, String> {
+    sync_plugin_to_vault_once_with_check(source_dir, vault_dir, true)
+}
+
+/// Mirrors strictly canonical runtime files from `source_dir` into
+/// `<vault_dir>/.stratomicon/plugins/<plugin_id>` atomically while pruning stale files and
+/// verifying canonical SHA-256 parity.
+///
+/// When `run_check` is `true`, executes [`check_plugin_directory`] with canonical runtime
+/// filtering before modifying `<vault_dir>/.stratomicon/plugins/<plugin_id>`, aborting cleanly
+/// on any validation error so the last valid mirrored plugin remains intact.
+///
+/// # Errors
+///
+/// Returns a concise Sentence-case error string when pre-sync validation, manifest validation,
+/// symlink checks, file mirroring, or digest verification fails.
+pub fn sync_plugin_to_vault_once_with_check(
+    source_dir: &Path,
+    vault_dir: &Path,
+    run_check: bool,
+) -> Result<DevSyncReport, String> {
+    if run_check {
+        let report = check_plugin_directory(
+            source_dir,
+            PackOptions {
+                canonical_runtime_only: true,
+            },
+        );
+        if !report.ok {
+            return Err(format_dev_check_failure(&report.errors));
+        }
+    }
+
     let manifest_source = read_bounded_utf8(
         &source_dir.join(PLUGIN_MANIFEST_FILE_NAME),
         MAX_MANIFEST_BYTES,
@@ -290,6 +323,29 @@ fn ensure_symlink_free_target_plugin_dir(
     ensure_real_subdir(&plugins_dir, plugin_id)
 }
 
+/// Formats a concise Sentence-case summary when `dev` pre-sync validation fails.
+fn format_dev_check_failure(errors: &[CheckDiagnostic]) -> String {
+    let count = errors.len();
+    let Some(first) = errors.first() else {
+        return "Plugin check failed before mirroring; vault target left unchanged.".to_owned();
+    };
+    let location = match (&first.path, first.line) {
+        (Some(path), Some(line)) => format!("{path}:{line} "),
+        (Some(path), None) => format!("{path} "),
+        (None, Some(line)) => format!("line {line} "),
+        (None, None) => String::new(),
+    };
+    format!(
+        "Plugin check failed with {count} error(s); vault target left unchanged. First error: {location}[{}] {}",
+        first.code, first.message
+    )
+}
+
+/// Formats a target cleanup directory scan error outside traversal loops.
+fn format_target_cleanup_error(error: &std::io::Error) -> String {
+    format!("Cannot scan target directory during cleanup: {error}")
+}
+
 /// Formats a directory-entry inspection error outside traversal loops.
 fn format_target_entry_error(error: &std::io::Error) -> String {
     format!("Cannot inspect target entry: {error}")
@@ -298,11 +354,6 @@ fn format_target_entry_error(error: &std::io::Error) -> String {
 /// Formats a target directory read error outside traversal loops.
 fn format_target_read_dir_error(error: &std::io::Error) -> String {
     format!("Cannot read target plugin directory: {error}")
-}
-
-/// Formats a target cleanup directory scan error outside traversal loops.
-fn format_target_cleanup_error(error: &std::io::Error) -> String {
-    format!("Cannot scan target directory during cleanup: {error}")
 }
 
 /// Formats a target metadata stat error outside traversal loops.

@@ -108,6 +108,7 @@ User-disruptive operations (`notify`, `openEntity`, `openVaultFile`, `openSystem
 | `getVaultEpoch` | `() => number` | `number` | `number` | Synchronous monotonic active vault epoch (`0` when closed) in both Core and External. |
 | `getVaultSnapshot` | `() => VaultSnapshot \| null` | Frozen clone | `Promise<VaultSnapshot \| null>` | Returns shallow-frozen active vault snapshot (`entities`, `files`, `folders`, `stats`, `vaultPath` omitted for non-Core). Requires `isAlive()` and `isCore \|\| file:read`. |
 | `getPlatformCapabilities` | `() => PlatformCapabilities \| null` | Snapshot clone | `Promise<Snapshot \| null>` | Returns `{ os, isDesktop, isMobile, nativeDialogSupported, externalOpenSupported, embeddedServerSupported, clipboardWriteSupported }` (shallow clone). |
+| `watchVault` | `(optionsOrCallback: PluginVaultWatchOptions \| PluginVaultWatchCallback, maybeCallback?: PluginVaultWatchCallback) => () => void` | `() => void` | `() => void` | Coalesced vault change watcher subscribing to file, folder, index, sync, and vault open/close events with optional `debounceMs` (default `120`, max `10_000`), `extensions`, and `paths` filters, bounded bulk overflow escalation to `"full"`, `vaultEpoch` staleness checks, and automatic `context.signal` cleanup. |
 
 ### 3.4 Core-Only Shell Functions (`origin === "core"`)
 
@@ -170,15 +171,15 @@ Deeply frozen library (`version: "1.0.0"`) injected into Core UI plugins, Core `
 
 | Namespace | Core UI / Core Handlers | External `<iframe>` | Exports Summary |
 | :--- | :---: | :---: | :--- |
-| `components` | Yes (19) | Yes (19) | All 19 `.skit-*` safe-DOM component factories (including `createTabs`, `createProgressBar`, `createVirtualList`). |
+| `components` | Yes (21) | Yes (21) | All 21 `.skit-*` safe-DOM component factories (including `createConfigForm`, `createTabs`, `createProgressBar`, `createVirtualGrid`, `createVirtualList`). |
 | `theme` | Yes (7) | Yes (7) | `UI_TOKENS` (28 keys), `UI_Z_INDEX`, `createStyleScope`, `getActiveTheme`, `readThemeSnapshot` (camelCase keys), `readToken`, `tokenVar` (`theme_helpers.js` also exports host `UI_THEME_PALETTES`). |
-| `dom` | Yes (10) | Yes (10) | Safe DOM/SVG builders, executable-tag/attr guards, Shadow-DOM-aware `isEditableTarget`, geometry/math helpers. |
+| `dom` | Yes (16) | Yes (16) | Safe DOM/SVG builders, executable-tag/attr guards, Shadow-DOM-aware `isEditableTarget`, geometry/math helpers, plus `createDisposableScope`, `observeTileVisibility`, `defineNomElement`, `patchNomBlockFields`, `formatByteSize`, and `splitVaultPath`. |
 | `overlays` | Yes (`createOverlayService`) | Yes (`createOverlayService`) | `confirm`/`prompt` (host-delegated via `shell`) + local safe-DOM `choose`, `showCustomModal`, `showPopover`, `showShortcutsModal`, `closeAll`, `dispose`. |
 | `selection` | Yes (11) | Yes (11) | Pure single, range (`Shift`), toggle (`Ctrl`), keyboard cursor, and marquee selection engine. |
 | `shortcuts` | Yes (3) | Yes (3) | Shadow-DOM-safe (`composedPath()[0]`) keyboard shortcut manager and cheat-sheet section builder. |
 | `pointerDrag` | Yes (1 -> 5) | Yes (1 -> 5) | Generalized pointer-capture drag-and-drop with ghost pill, auto-scroll, and optional `Ctrl` copy mode. |
 
-### 5.1 `context.ui.components` (19 Factories)
+### 5.1 `context.ui.components` (21 Factories)
 Every factory requires `(documentObject, options)` (External sandbox also tolerates 1-arg `(options)`), uses `textContent` (zero `innerHTML`), accepts `className` (appended safely via `composeClasses` without erasing `.skit-*` base classes), accepts `attrs` (filtered so callers can never override `class`, `type`, `on*`, or required ARIA/state attributes), and binds event listeners to optional `signal: AbortSignal`:
 
 | Factory | Key Options | Return Value |
@@ -187,6 +188,7 @@ Every factory requires `(documentObject, options)` (External sandbox also tolera
 | `createBanner` | `{ tone?: "info"\|"success"\|"warn"\|"danger", title?, message?, children?, actions?, className?, attrs? }` (`warn`/`danger` set `role="alert"`, else `"status"`) | `<div class="skit-banner ...">` |
 | `createButton` | `{ label?, icon?, variant?: "default"\|"primary"\|"solid"\|"danger"\|"danger-solid"\|"ghost"\|"ghost-danger", size?: "md"\|"xs", disabled?, pressed?, ariaLabel?, title?, onClick?, signal?, className?, attrs? }` | `<button type="button" class="skit-btn ...">` |
 | `createCard` | `{ header?, children?, footer?, padding?: "md"\|"sm"\|"none", interactive?, selected?, className?, attrs? }` | `<div class="skit-card ...">` |
+| `createConfigForm` | `{ activeSchema?, blockRule?, directive?, values?, bindConfig?: { config, scope?, debounceMs? }, fieldLabels?, fieldOrder?, showResetButton?, emptyState?, disabled?, readOnly?, onChange?, onReset?, signal?, className?, attrs? }` (also powers zero-code Host Settings for `config_section { auto_form true }`) | `{ root, getValues(), setValues(v), validate(), isValid(), resetToDefaults(), dispose() }` |
 | `createEmptyState` | `{ title, description?, icon?, actions?, className?, attrs? }` | `<div class="skit-empty-state">` |
 | `createField` | `{ label, control, id?, hint?, error?, className?, attrs? }` | `{ root, labelNode, errorNode, setError(msg \| null) }` |
 | `createFramedCard` | `{ chip?, actions?, body?, footer?, embeddedInBlockCard?, className?, attrs? }` (Archetype 5 Canonical Framed Block Card) | `{ root, headerNode, chipNode, actionsNode, bodyNode, footerNode, setChip(label), setFooter(content) }` |
@@ -201,6 +203,7 @@ Every factory requires `(documentObject, options)` (External sandbox also tolera
 | `createTextarea` | `{ value?, placeholder?, rows? (1..40), disabled?, readOnly?, invalid?, mono?, ltrCode?, ariaLabel?, title?, onInput?(val, ev), onChange?(val, ev), signal?, className?, attrs? }` | `<textarea class="skit-textarea ...">` |
 | `createToggle` | `{ label?, description?, ariaLabel?, checked?, disabled?, onChange?(checked, ev), signal?, className?, attrs? }` | `{ root, button, isChecked(), setChecked(bool), setDisabled(bool) }` |
 | `createToolbar` | `{ left?, center?, right?, className?, attrs? }` (`role="toolbar"`) | `<div class="skit-toolbar">` |
+| `createVirtualGrid` | `{ items, itemMinWidth?, itemHeight?, gap?, overscanRows?, renderItem(item, index), emptyState?, ariaLabel?, signal?, className?, attrs? }` (responsive `ResizeObserver` multi-column virtualized grid) | `{ root, setItems(items), scrollToIndex(idx, align?), refresh(), getColumnCount(), getVisibleRange(), dispose() }` |
 | `createVirtualList` | `{ items, itemHeight?, overscan?, renderItem(item, index), emptyState?, ariaLabel?, signal?, className?, attrs? }` (windowed `role="list"` using spacer + `translateY` + batched `DocumentFragment`) | `{ root, setItems(items), scrollToIndex(idx, align?), refresh(), getVisibleRange(), dispose() }` |
 
 ### 5.2 `context.ui.theme` (7 Exports)
@@ -212,7 +215,7 @@ Every factory requires `(documentObject, options)` (External sandbox also tolera
 - `readToken(documentObject, tokenKeyOrVar, globalObject?)` -> computed `string` (accepts camelCase `UI_TOKENS` key or `"--*"` CSS var).
 - `tokenVar(tokenKeyOrVar)` -> `"var(--...)"` (throws `RangeError` if outside `UI_TOKENS` allowlist).
 
-### 5.3 `context.ui.dom` (10 Exports)
+### 5.3 `context.ui.dom` (16 Exports)
 - `SVG_NAMESPACE`: `"http://www.w3.org/2000/svg"`.
 - `createElement(documentObject, tagName, options?)`: Throws `RangeError` for executable/active HTML tags (`applet`, `base`, `embed`, `iframe`, `link`, `math`, `meta`, `noscript`, `object`, `script`, `style`, `svg`, `template`). Blocks `on*`, `class`, `data`, `formaction`, `href`, `is`, `src`, `srcdoc`, `srcset`, `style`, `xlink:href`, `xml:base`, `xmlns`, explicit `type` overrides, and invalid attribute name characters (`/^[a-zA-Z_:][a-zA-Z0-9_.:-]*$/`).
 - `createSvgIcon(documentObject, shapes, options?)`: Allowlists SVG shape tags (`circle`, `ellipse`, `g`, `line`, `path`, `polygon`, `polyline`, `rect`), validates 4-number `viewBox` (fallback `"0 0 24 24"`), validates `fill`/`strokeWidth`, and rejects `url(...)` and control chars in all SVG attributes.
@@ -222,6 +225,11 @@ Every factory requires `(documentObject, options)` (External sandbox also tolera
 - `isEditableTarget(target)`: True for `INPUT`/`SELECT`/`TEXTAREA`, `isContentEditable`, or nodes inside `[contenteditable]` ancestors (safe across Shadow DOM).
 - `readBoundingRect(element)` -> `{ bottom, height, left, right, top, width } | null`.
 - `clampNumber(value, minimum, maximum)` -> finite clamped `number`.
+- `createDisposableScope(parentSignal?)`: Leak-safe scoped resource owner (`add`, `on`, `timeout`, `debounce`, `guardAsync`, `isAlive`, `signal`, `dispose`) running cleanups in reverse insertion order and auto-disposing on parent abort.
+- `observeTileVisibility(target, { trimDelayMs?, onVisibilityChange?, onTrim?, onRestore?, signal? })`: Observes `stratomicon:tile-visibility` events (in both Core tiles and bridged external window iframes) with a default `15_000 ms` grace timer before invoking `onTrim`.
+- `defineNomElement(tagName, { chrome?, commitMode?, mount(host, ctx, scope) }, globalObject?)`: Idempotent Custom Element factory for `.nom` and file handlers with `WeakMap` host state, `AbortSignal` teardown, incremental `update`, and throw-safe scope disposal.
+- `patchNomBlockFields(block, fieldUpdates)`: Lossless immutable `NomBlock` field patcher updating `block.children` (`NomBlockMember[]`) while preserving unknown `NOM-EXT-001` fields, member order, and nested `sub_block`s.
+- `formatByteSize(rawBytes)` and `splitVaultPath(rawRelativePath)`: Binary size formatting (`B`..`TB`) and normalized vault path splitting (`{ directory, extension, fileName, stem }`).
 
 ### 5.4 `context.ui.overlays`, `selection`, `shortcuts`, and `pointerDrag`
 - **`overlays.createOverlayService({ documentObject, globalObject?, shell? })`:** Returns 11 methods: `confirm(spec)`, `prompt(spec)` (delegated to `shell.showConfirm`/`shell.showPrompt` when present, else safe local modal with focus, `selectStem`, `trim()`, and `spec.validate`), `choose(spec)` (multi-action + optional `applyToAllLabel`), `showCustomModal(spec)`, `showPopover(spec)` (attached to `body` before `spec.mount(popover, close)` so synchronous `.focus()` and `close()` work identically in Core and External), `showShortcutsModal(title, sections)`, `closePopover()`, `closeAll()`, `isModalOpen()`, `isPopoverOpen()`, `dispose()`.
@@ -254,7 +262,8 @@ Every `plugin*` and `invokePluginCommand` call ignores any caller-supplied `plug
 - `watch(scopeOrCallback, callbackOrOptions?, maybeOptions?) -> () => void`: Reactive section watcher available identically in Core plugins, `.nom`/file handlers, and sandboxed External iframes. Accepts `watch(callback, { immediate?, tier? })` (watches own plugin default scope `{ kind: "plugin", name: pluginId }`) or `watch(sectionOrScope, callback, { immediate?, tier? })` where string `"editor"`/`"global"` (or Core-declared `config_modules`) maps to `{ kind: "module", name }`, own `pluginId` maps to `{ kind: "plugin", name: pluginId }`, and plugin section suffixes (for example `"config"`, `"preferences"`) map to `{ kind: "plugin", name: "${pluginId}::${section}" }`. Enforces `config:read` (`permission_denied`) and `STRAT-CONFIG-010` readable scope isolation (`config_scope_forbidden`), subscribes to `core:config:changed` (including raw saves with `keys.length === 0`) and `core:resync`, coalesces rapid bursts via microtask, discards stale async `config.get` results on superseded generation, `vaultEpoch` change, unsubscribe, or teardown, invokes `callback(frozenSection, { keys, reason, scope, vaultEpoch })` with error isolation, and returns an idempotent disposer also auto-bound to `context.signal` / sandbox unmount.
 
 ### 6.3 `context.files` (`PluginFilesApi`)
-All ten methods require `file:write` and route exclusively through `MutationCoordinator`:
+All ten mutating methods require `file:write` and route exclusively through `MutationCoordinator`, while `createMediaUrlPool` provides managed full-resolution media URL resolution and Blob lifecycle cleanup (`file:read` / read-only system grants):
+- `createMediaUrlPool(poolOptions?)` -> `Readonly<PluginMediaUrlPool>` (`acquire(source, opts?)`, `acquireBlobFallback(source, opts?)`, `trimMemory()`, `getStats()`, `dispose()`; validates safe direct URL schemes, neutralizes executable HTML/JS MIME types to `application/octet-stream`, bounds Base64 decoding, and revokes owned `blob:` URLs automatically on `trimMemory()` or `context.signal` abort)
 - `copyFolder(sourceRelativePath, targetRelativePath)` -> `Promise<CopiedFolder>` (recursive vault folder copy returning `{ copiedFileCount, copiedFolderCount, newRelativePath, oldRelativePath }`)
 - `copyVaultFile(sourceRelativePath, targetRelativePath)` -> `Promise<VaultFileEntry>`
 - `createBinaryVaultFile(relativePath, bytesBase64)` -> `Promise<VaultFileEntry>` (forbids `.nom`; strict Base64 bounded by `MAX_VAULT_BINARY_BYTES` in Core/HTTP/Tauri, and additionally bounded by the `1 MiB` `plugin-bridge/1` `MAX_RPC_PAYLOAD_BYTES` cap for sandboxed external iframes, ~768 KiB raw binary per RPC call)

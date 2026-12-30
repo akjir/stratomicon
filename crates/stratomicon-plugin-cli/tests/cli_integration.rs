@@ -7,14 +7,115 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
-use stratomicon_library::sha256_hex;
+use stratomicon_library::{is_valid_sha256_hex, sha256_hex};
 use stratomicon_plugin::{compute_directory_package_sha256, NompArchive};
+use stratomicon_plugin_cli::js_css_lint::lint_plugin_hygiene;
 use stratomicon_plugin_cli::run_cli;
 
 static CLI_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const NODE_MANIFEST_LOADER_SCRIPT: &str = "\
+import { pathToFileURL } from \"node:url\";\n\
+const loaderPath = process.argv[1];\n\
+const pluginDir = process.argv[2];\n\
+const { loadPluginDescriptorFromDir } = await import(pathToFileURL(loaderPath).href);\n\
+const loaded = loadPluginDescriptorFromDir(pluginDir);\n\
+process.stdout.write(JSON.stringify({ descriptor: loaded.descriptor, schema: loaded.schema }));\n";
+
+fn collect_bundled_plugin_dirs() -> Result<Vec<PathBuf>, std::io::Error> {
+    let root = repo_root_dir();
+    let mut dirs = Vec::new();
+    for group in ["core", "examples"] {
+        let group_dir = root.join("plugins").join(group);
+        for entry_result in fs::read_dir(&group_dir)? {
+            let entry = entry_result?;
+            let path = entry.path();
+            let entry_meta = fs::symlink_metadata(&path)?;
+            if !entry_meta.is_dir() {
+                continue;
+            }
+            let manifest_ok =
+                fs::symlink_metadata(path.join("plugin.nom")).is_ok_and(|meta| meta.is_file());
+            if manifest_ok {
+                dirs.push(path);
+            }
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn error_codes_from_check_json(value: &Value) -> Vec<String> {
+    value["errors"].as_array().map_or_default(|items| {
+        items
+            .iter()
+            .filter_map(|item| item["code"].as_str().map(str::to_owned))
+            .collect()
+    })
+}
+
+fn examples_dir() -> PathBuf {
+    repo_root_dir().join("plugins").join("examples")
+}
+
+fn invoke_sdk_manifest_loader(loader_path: &Path, plugin_dir: &Path) -> Result<Value, String> {
+    let output = Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(NODE_MANIFEST_LOADER_SCRIPT)
+        .arg("--")
+        .arg(loader_path)
+        .arg(plugin_dir)
+        .output()
+        .map_err(|error| format!("Failed to invoke node manifest loader: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "SDK manifest_loader.mjs failed for {}: {stderr}",
+            plugin_dir.display()
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Invalid JSON from SDK manifest_loader.mjs: {error}"))
+}
+
+fn is_node_available() -> bool {
+    Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn parse_json_stdout(stdout: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(stdout)
+}
+
+fn repo_root_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+fn run_inspect_binary_json(plugin_dir: &Path) -> Result<Value, String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_strat-plugin"))
+        .args(["inspect", "--json"])
+        .arg(plugin_dir)
+        .output()
+        .map_err(|error| format!("Failed to invoke strat-plugin binary: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "strat-plugin inspect failed for {}: {stderr}",
+            plugin_dir.display()
+        ));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Invalid JSON from strat-plugin inspect: {error}"))
+}
 
 fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
     let sequence = CLI_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -25,27 +126,6 @@ fn unique_temp_dir(label: &str) -> Result<PathBuf, std::io::Error> {
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path)?;
     Ok(path)
-}
-
-fn examples_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("plugins")
-        .join("examples")
-}
-
-fn parse_json_stdout(stdout: &str) -> Result<Value, serde_json::Error> {
-    serde_json::from_str(stdout)
-}
-
-fn error_codes_from_check_json(value: &Value) -> Vec<String> {
-    value["errors"].as_array().map_or_default(|items| {
-        items
-            .iter()
-            .filter_map(|item| item["code"].as_str().map(str::to_owned))
-            .collect()
-    })
 }
 
 fn write_minimal_plugin(dir: &Path, manifest: &str) -> Result<(), std::io::Error> {
@@ -756,4 +836,508 @@ fn dev_once_refuses_symlinked_vault_plugin_target() {
     assert!(!outside_dir.join("plugin.nom").exists());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_hygiene_catches_repo_defects_wildcard_exports_and_unsafe_dom_assertions() {
+    let root = unique_temp_dir("check-hygiene").expect("create temp dir");
+    let plugin_dir = root.join("hygiene-demo");
+    let dir_arg = plugin_dir.to_str().expect("utf8 path");
+
+    let init_out = run_cli([
+        "strat-plugin",
+        "init",
+        "hygiene-demo",
+        "--template",
+        "window-multi",
+        "--dir",
+        dir_arg,
+    ]);
+    assert_eq!(init_out.exit_code, 0, "init failed: {}", init_out.stderr);
+
+    // Safe projected DOM assertions and rulesets/config.nom must pass cleanly.
+    fs::write(
+        plugin_dir.join("tests").join("safe.test.mjs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n\
+         // Copyright (C) 2026 Stratomicon Plugin Author\n\
+         \n\
+         import assert from \"node:assert/strict\";\n\
+         \n\
+         export function verifySafe(doc) {\n\
+             assert.equal(doc.querySelector(\".card\") === null, true);\n\
+             assert.strictEqual(doc.querySelector(\".card\")?.textContent, \"Title\");\n\
+             assert.equal(doc.getElementById(\"root\")?.getAttribute(\"role\"), \"region\");\n\
+             assert.ok(!doc.querySelector(\".missing\"));\n\
+         }\n",
+    )
+    .expect("write safe test");
+    fs::write(
+        plugin_dir.join("ui").join("helper.js"),
+        "export const helperValue = 1;\n",
+    )
+    .expect("write helper.js");
+
+    let baseline_out = run_cli(["strat-plugin", "check", dir_arg, "--json"]);
+    assert_eq!(
+        baseline_out.exit_code, 0,
+        "clean plugin with safe DOM assertions must pass: stdout={} stderr={}",
+        baseline_out.stdout, baseline_out.stderr
+    );
+
+    // Introduce every Stage 8 hygiene defect plus wildcard export in ui/.
+    fs::create_dir_all(plugin_dir.join("docs")).expect("create docs");
+    fs::write(plugin_dir.join("committed.nomp"), b"fake-nomp").expect("write committed nomp");
+    fs::write(plugin_dir.join("config.nom"), "NOM 1.0.0\n").expect("write stray config.nom");
+    fs::write(
+        plugin_dir.join("docs").join("crlf.md"),
+        "Line one\r\nLine two\r\n",
+    )
+    .expect("write crlf.md");
+    fs::write(
+        plugin_dir.join("docs").join("bad-utf8.md"),
+        [0xFF_u8, 0xFE_u8, b'\n'],
+    )
+    .expect("write bad-utf8.md");
+    fs::write(plugin_dir.join("docs").join("no-eof.md"), "Missing newline")
+        .expect("write no-eof.md");
+    fs::write(
+        plugin_dir.join("docs").join("multi-eof.md"),
+        "Two blanks\n\n",
+    )
+    .expect("write multi-eof.md");
+    fs::write(
+        plugin_dir.join("docs").join("trailing.md"),
+        "clean\nbad line   \nthird\t\n",
+    )
+    .expect("write trailing.md");
+    fs::write(
+        plugin_dir.join("ui").join("barrel.js"),
+        "export * from \"./helper.js\";\n",
+    )
+    .expect("write barrel.js");
+    fs::write(
+        plugin_dir.join("tests").join("bad.test.mjs"),
+        "// SPDX-License-Identifier: GPL-3.0-or-later\n\
+         // Copyright (C) 2026 Stratomicon Plugin Author\n\
+         \n\
+         import assert from \"node:assert/strict\";\n\
+         \n\
+         export function verifyUnsafe(doc, el, root, btn, child) {\n\
+             assert.equal(doc.querySelector(\".card\"), null);\n\
+             assert.strictEqual(doc.getElementById(\"root\"), null);\n\
+             assert.deepStrictEqual(doc.activeElement, btn);\n\
+             assert.deepEqual(el.parentNode, root);\n\
+             assert.equal(root.firstChild, child);\n\
+             assert.equal(root.children[0], child);\n\
+         }\n",
+    )
+    .expect("write bad.test.mjs");
+
+    let check_out = run_cli(["strat-plugin", "check", dir_arg, "--json"]);
+    assert_eq!(check_out.exit_code, 1);
+    let check_json = parse_json_stdout(&check_out.stdout).expect("valid hygiene json");
+    assert!(!check_json["ok"].as_bool().unwrap_or(true));
+    let codes = error_codes_from_check_json(&check_json);
+    for expected_code in [
+        "hygiene_committed_nomp",
+        "hygiene_stray_config_nom",
+        "hygiene_crlf_line_ending",
+        "hygiene_invalid_utf8",
+        "hygiene_missing_eof_newline",
+        "hygiene_multiple_eof_newlines",
+        "hygiene_trailing_whitespace",
+        "js_forbidden_wildcard_export",
+        "hygiene_unsafe_dom_assert",
+    ] {
+        assert!(
+            codes.iter().any(|code| code == expected_code),
+            "expected error code `{expected_code}` in {codes:?}"
+        );
+    }
+
+    let errors = check_json["errors"].as_array().expect("errors array");
+    let trailing_diag = errors
+        .iter()
+        .find(|item| item["code"].as_str() == Some("hygiene_trailing_whitespace"))
+        .expect("trailing whitespace diagnostic");
+    assert_eq!(trailing_diag["path"], "docs/trailing.md");
+    assert_eq!(trailing_diag["line"], 2);
+
+    let unsafe_lines: Vec<u64> = errors
+        .iter()
+        .filter(|item| item["code"].as_str() == Some("hygiene_unsafe_dom_assert"))
+        .filter_map(|item| item["line"].as_u64())
+        .collect();
+    assert_eq!(unsafe_lines, vec![7, 8, 9, 10, 11, 12]);
+    assert!(
+        errors
+            .iter()
+            .all(|item| item["path"].as_str() != Some("tests/safe.test.mjs")),
+        "safe projected assertions in tests/safe.test.mjs must not emit diagnostics"
+    );
+
+    // All bundled Core and Example plugins must pass Stage 8 repository hygiene cleanly.
+    let bundled = collect_bundled_plugin_dirs().expect("collect bundled plugins");
+    assert!(
+        bundled.len() >= 10,
+        "expected bundled core and example plugins"
+    );
+    for bundled_dir in bundled {
+        let hygiene_diags = lint_plugin_hygiene(&bundled_dir);
+        assert!(
+            hygiene_diags.is_empty(),
+            "bundled plugin {} failed Stage 8 hygiene: {hygiene_diags:?}",
+            bundled_dir.display()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn dev_check_guard_preserves_last_valid_mirror_and_no_check_overrides() {
+    let root = unique_temp_dir("dev-check-guard").expect("create temp dir");
+    let source_dir = root.join("guarded-plugin");
+    let vault_dir = root.join("vault");
+    fs::create_dir_all(&vault_dir).expect("create vault");
+
+    let init_out = run_cli([
+        "strat-plugin",
+        "init",
+        "guarded-demo",
+        "--template",
+        "window-multi",
+        "--dir",
+        source_dir.to_str().expect("utf8"),
+    ]);
+    assert_eq!(init_out.exit_code, 0, "init failed: {}", init_out.stderr);
+
+    let initial_dev = run_cli([
+        "strat-plugin",
+        "dev",
+        source_dir.to_str().expect("utf8"),
+        "--vault",
+        vault_dir.to_str().expect("utf8"),
+        "--once",
+        "--json",
+    ]);
+    assert_eq!(
+        initial_dev.exit_code, 0,
+        "initial dev --once failed: {}",
+        initial_dev.stderr
+    );
+    let target_plugin_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("guarded-demo");
+    let valid_css_before =
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.css")).expect("read css");
+    let valid_js_before =
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.js")).expect("read js");
+    let valid_sha_before =
+        compute_directory_package_sha256(&target_plugin_dir).expect("compute valid sha");
+
+    // Introduce CSS and JS lint defects while keeping plugin.nom valid.
+    let broken_css = ".broken { color: #ff00aa; }\n";
+    let broken_js = "export function activate(ctx) { ctx.container.innerHTML = \"<b>bad</b>\"; }\n";
+    fs::write(source_dir.join("ui").join("window.css"), broken_css).expect("write broken css");
+    fs::write(source_dir.join("ui").join("window.js"), broken_js).expect("write broken js");
+
+    // Default `--check` must refuse to overwrite the last valid mirrored vault copy.
+    let blocked_dev = run_cli([
+        "strat-plugin",
+        "dev",
+        source_dir.to_str().expect("utf8"),
+        "--vault",
+        vault_dir.to_str().expect("utf8"),
+        "--once",
+    ]);
+    assert_eq!(
+        blocked_dev.exit_code, 1,
+        "default dev --check must reject broken plugin edits"
+    );
+    assert!(
+        blocked_dev.stderr.contains("Plugin check failed"),
+        "expected check failure summary in stderr, got: {}",
+        blocked_dev.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.css")).expect("read css"),
+        valid_css_before
+    );
+    assert_eq!(
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.js")).expect("read js"),
+        valid_js_before
+    );
+    assert_eq!(
+        compute_directory_package_sha256(&target_plugin_dir).expect("recompute valid sha"),
+        valid_sha_before
+    );
+
+    // Explicit `--no-check` bypasses static lint checks when the manifest is valid.
+    let override_dev = run_cli([
+        "strat-plugin",
+        "dev",
+        source_dir.to_str().expect("utf8"),
+        "--vault",
+        vault_dir.to_str().expect("utf8"),
+        "--once",
+        "--no-check",
+        "--json",
+    ]);
+    assert_eq!(
+        override_dev.exit_code, 0,
+        "dev --no-check must mirror manifest-valid edits: {}",
+        override_dev.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.css")).expect("read css"),
+        broken_css
+    );
+    assert_eq!(
+        fs::read_to_string(target_plugin_dir.join("ui").join("window.js")).expect("read js"),
+        broken_js
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn inspect_json_matches_sdk_manifest_loader_across_bundled_plugins() {
+    if !is_node_available() {
+        return;
+    }
+
+    let loader_path = repo_root_dir()
+        .join("sdk")
+        .join("plugin-test-host")
+        .join("manifest_loader.mjs");
+    let bundled_dirs = collect_bundled_plugin_dirs().expect("collect bundled plugin dirs");
+    assert!(
+        bundled_dirs.len() >= 10,
+        "expected at least 10 bundled core and example plugins, found {}",
+        bundled_dirs.len()
+    );
+
+    for plugin_dir in bundled_dirs {
+        let label = plugin_dir.display().to_string();
+        let rust_report = run_inspect_binary_json(&plugin_dir).expect("strat-plugin inspect");
+        let js_payload =
+            invoke_sdk_manifest_loader(&loader_path, &plugin_dir).expect("sdk manifest_loader");
+
+        let rust_manifest = &rust_report["manifest"];
+        let js_desc = &js_payload["descriptor"];
+        let js_schema = &js_payload["schema"];
+
+        assert_eq!(js_desc["id"], rust_manifest["id"], "id for {label}");
+        assert_eq!(
+            js_desc["version"], rust_manifest["version"],
+            "version for {label}"
+        );
+        assert_eq!(
+            js_desc["origin"], rust_manifest["origin"],
+            "origin for {label}"
+        );
+        assert_eq!(
+            js_desc["permissions"], rust_manifest["permissions"],
+            "permissions for {label}"
+        );
+
+        let rust_sha = rust_report["packageSha256"]
+            .as_str()
+            .expect("rust packageSha256");
+        let js_sha = js_desc["packageSha256"].as_str().expect("js packageSha256");
+        assert!(
+            is_valid_sha256_hex(rust_sha),
+            "invalid rust packageSha256 for {label}"
+        );
+        assert!(
+            is_valid_sha256_hex(js_sha),
+            "invalid js packageSha256 for {label}"
+        );
+        assert_eq!(js_sha, rust_sha, "packageSha256 mismatch for {label}");
+
+        let rust_slots = rust_manifest["uiSlots"].as_array().expect("rust uiSlots");
+        let js_slots = js_desc["uiSlots"].as_array().expect("js uiSlots");
+        assert_eq!(
+            js_slots.len(),
+            rust_slots.len(),
+            "uiSlots count mismatch for {label}"
+        );
+        for (rust_slot, js_slot) in rust_slots.iter().zip(js_slots.iter()) {
+            assert_eq!(js_slot["id"], rust_slot["id"], "uiSlot.id for {label}");
+            assert_eq!(
+                js_slot["region"], rust_slot["region"],
+                "uiSlot.region for {label}"
+            );
+            assert_eq!(
+                js_slot["title"], rust_slot["title"],
+                "uiSlot.title for {label}"
+            );
+            assert_eq!(
+                js_slot.get("entry").and_then(Value::as_str),
+                rust_slot.get("entry").and_then(Value::as_str),
+                "uiSlot.entry for {label}"
+            );
+            assert_eq!(
+                js_slot.get("styles").and_then(Value::as_str),
+                rust_slot.get("styles").and_then(Value::as_str),
+                "uiSlot.styles for {label}"
+            );
+            assert_eq!(
+                js_slot["windowMode"].as_str(),
+                rust_slot["windowMode"].as_str(),
+                "uiSlot.windowMode for {label}"
+            );
+        }
+
+        let rust_sections = rust_manifest["configSections"]
+            .as_array()
+            .expect("rust configSections");
+        let js_sections = js_desc["configSections"]
+            .as_array()
+            .expect("js configSections");
+        assert_eq!(
+            js_sections.len(),
+            rust_sections.len(),
+            "configSections count mismatch for {label}"
+        );
+        for (rust_sec, js_sec) in rust_sections.iter().zip(js_sections.iter()) {
+            assert_eq!(
+                js_sec["section"], rust_sec["section"],
+                "configSection.section for {label}"
+            );
+            assert_eq!(
+                js_sec["tierPolicy"], rust_sec["tierPolicy"],
+                "configSection.tierPolicy for {label}"
+            );
+            assert_eq!(
+                js_sec["autoForm"], rust_sec["autoForm"],
+                "configSection.autoForm for {label}"
+            );
+            assert_eq!(
+                js_sec["settingsTitle"], rust_sec["settingsTitle"],
+                "configSection.settingsTitle for {label}"
+            );
+            assert_eq!(
+                js_sec["settingsOrder"], rust_sec["settingsOrder"],
+                "configSection.settingsOrder for {label}"
+            );
+        }
+
+        let rust_block_handlers = rust_manifest["blockHandlers"]
+            .as_array()
+            .expect("rust blockHandlers");
+        let js_block_handlers = js_desc["blockHandlers"]
+            .as_array()
+            .expect("js blockHandlers");
+        assert_eq!(
+            js_block_handlers.len(),
+            rust_block_handlers.len(),
+            "blockHandlers count mismatch for {label}"
+        );
+        for (rust_handler, js_handler) in rust_block_handlers.iter().zip(js_block_handlers.iter()) {
+            assert_eq!(
+                js_handler["directive"], rust_handler["directive"],
+                "blockHandler.directive for {label}"
+            );
+            assert_eq!(
+                js_handler["tagName"], rust_handler["tagName"],
+                "blockHandler.tagName for {label}"
+            );
+            assert_eq!(
+                js_handler["priority"], rust_handler["priority"],
+                "blockHandler.priority for {label}"
+            );
+            assert_eq!(
+                js_handler["appliesTo"], rust_handler["appliesTo"],
+                "blockHandler.appliesTo for {label}"
+            );
+        }
+
+        let rust_entity_handlers = rust_manifest["entityHandlers"]
+            .as_array()
+            .expect("rust entityHandlers");
+        let js_entity_handlers = js_desc["entityHandlers"]
+            .as_array()
+            .expect("js entityHandlers");
+        assert_eq!(
+            js_entity_handlers.len(),
+            rust_entity_handlers.len(),
+            "entityHandlers count mismatch for {label}"
+        );
+        for (rust_handler, js_handler) in rust_entity_handlers.iter().zip(js_entity_handlers.iter())
+        {
+            assert_eq!(
+                js_handler["directive"], rust_handler["directive"],
+                "entityHandler.directive for {label}"
+            );
+            assert_eq!(
+                js_handler["tagName"], rust_handler["tagName"],
+                "entityHandler.tagName for {label}"
+            );
+            assert_eq!(
+                js_handler["priority"], rust_handler["priority"],
+                "entityHandler.priority for {label}"
+            );
+        }
+
+        let rust_file_handlers = rust_manifest["fileHandlers"]
+            .as_array()
+            .expect("rust fileHandlers");
+        let js_file_handlers = js_desc["fileHandlers"].as_array().expect("js fileHandlers");
+        assert_eq!(
+            js_file_handlers.len(),
+            rust_file_handlers.len(),
+            "fileHandlers count mismatch for {label}"
+        );
+        for (rust_handler, js_handler) in rust_file_handlers.iter().zip(js_file_handlers.iter()) {
+            assert_eq!(
+                js_handler["extensions"], rust_handler["extensions"],
+                "fileHandler.extensions for {label}"
+            );
+            assert_eq!(
+                js_handler["mimeTypes"], rust_handler["mimeTypes"],
+                "fileHandler.mimeTypes for {label}"
+            );
+            assert_eq!(
+                js_handler["mode"], rust_handler["mode"],
+                "fileHandler.mode for {label}"
+            );
+            assert_eq!(
+                js_handler["priority"], rust_handler["priority"],
+                "fileHandler.priority for {label}"
+            );
+            assert_eq!(
+                js_handler.get("windowSlot").and_then(Value::as_str),
+                rust_handler.get("windowSlot").and_then(Value::as_str),
+                "fileHandler.windowSlot for {label}"
+            );
+        }
+
+        let rust_rulesets_count = rust_report["rulesets"]
+            .as_array()
+            .expect("rust rulesets")
+            .len();
+        let rust_manifest_rulesets_count = rust_manifest["rulesets"]
+            .as_array()
+            .expect("rust manifest.rulesets")
+            .len();
+        let js_desc_rulesets_count = js_desc["rulesets"]
+            .as_array()
+            .expect("js descriptor.rulesets")
+            .len();
+        let js_schema_rulesets_count = js_schema["rulesets"]
+            .as_array()
+            .expect("js schema.rulesets")
+            .len();
+        assert_eq!(
+            js_desc_rulesets_count, rust_rulesets_count,
+            "descriptor.rulesets count mismatch for {label}"
+        );
+        assert_eq!(
+            js_schema_rulesets_count, rust_manifest_rulesets_count,
+            "schema.rulesets count mismatch for {label}"
+        );
+    }
 }

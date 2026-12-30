@@ -61,7 +61,7 @@ pub struct CheckReport {
     pub warnings: Vec<CheckDiagnostic>,
 }
 
-/// Runs all seven host-parity validation stages over `plugin_dir`.
+/// Runs all eight host-parity validation stages over `plugin_dir`.
 #[must_use]
 pub fn check_plugin_directory(plugin_dir: &Path, options: PackOptions) -> CheckReport {
     let mut errors: Vec<CheckDiagnostic> = Vec::new();
@@ -135,6 +135,12 @@ pub fn check_plugin_directory(plugin_dir: &Path, options: PackOptions) -> CheckR
     }
     for diag in js_outcome.warnings {
         warnings.push(from_lint_diagnostic(diag));
+    }
+
+    // Stage 8: Repository hygiene lint (CRLF, UTF-8, EOF newlines, trailing spaces,
+    // committed .nomp, stray config.nom, and unsafe DOM assertions in tests/).
+    for diag in js_css_lint::lint_plugin_hygiene(plugin_dir) {
+        errors.push(from_lint_diagnostic(diag));
     }
 
     let ok = errors.is_empty();

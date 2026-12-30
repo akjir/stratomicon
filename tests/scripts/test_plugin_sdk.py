@@ -21,6 +21,11 @@ from tests.scripts.shell_helpers import resolve_bash_executable
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SYNC_SCRIPT = REPO_ROOT / "scripts" / "sync-plugin-api.py"
 BUILD_SDK_SCRIPT = REPO_ROOT / "scripts" / "build-plugin-sdk.sh"
+HYGIENE_SCRIPT = REPO_ROOT / "sdk" / "tools" / "check-plugin-hygiene.py"
+EXAMPLE_PLUGIN_DIRS = (
+    REPO_ROOT / "plugins" / "examples" / "mock-external",
+    REPO_ROOT / "plugins" / "examples" / "task-tracker",
+)
 
 
 class PluginDevSdkTests(unittest.TestCase):
@@ -218,6 +223,10 @@ class PluginDevSdkTests(unittest.TestCase):
                         "        testContext: t,",
                         "    });",
                         '    assert.equal(host.descriptor.id, "sdk-demo");',
+                        '    assert.equal(typeof host.mountNomBlock, "function");',
+                        '    assert.equal(typeof host.mountNomEntity, "function");',
+                        '    assert.equal(typeof host.mountFileHandler, "function");',
+                        '    assert.equal(typeof host.openSettings, "function");',
                         '    const win = await host.mountWindow("main");',
                         "    assert.equal(Boolean(win.container), true);",
                         '    assert.equal(win.container.textContent.includes("Standalone SDK OK"), true);',
@@ -288,6 +297,24 @@ class PluginDevSdkTests(unittest.TestCase):
                     0,
                     f"Standalone node --test against extracted SDK failed:\n{node_test.stdout}\n{node_test.stderr}",
                 )
+
+    def test_hygiene_checker_passes_on_bundled_example_plugins(self) -> None:
+        for plugin_dir in EXAMPLE_PLUGIN_DIRS:
+            self.assertTrue(plugin_dir.is_dir(), f"Missing bundled example plugin: {plugin_dir}")
+            result = subprocess.run(
+                [sys.executable, "-B", str(HYGIENE_SCRIPT), str(plugin_dir)],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"check-plugin-hygiene.py failed on {plugin_dir.name}:\n{result.stdout}\n{result.stderr}",
+            )
 
 
 if __name__ == "__main__":

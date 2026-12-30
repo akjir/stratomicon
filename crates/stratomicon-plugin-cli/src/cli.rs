@@ -75,6 +75,8 @@ impl Error for CliParseError {}
 /// Arguments parsed for `strat-plugin dev`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DevArgs {
+    /// Run `check` validation before mirroring runtime files into the vault (default `true`).
+    pub check: bool,
     /// Target plugin source directory (defaults to `.`).
     pub dir: PathBuf,
     /// Emit structured JSON sync report output.
@@ -236,7 +238,7 @@ pub const fn usage_text(topic: Option<HelpTopic>) -> &'static str {
              \n\
              Commands:\n\
                init <id>      Scaffold a new Stratomicon plugin from a template\n\
-               check [dir]    Validate manifest, rulesets, views, vendor hashes, CSS, and JS\n\
+               check [dir]    Validate manifest, rulesets, views, vendor hashes, CSS, JS, and hygiene\n\
                pack [dir]     Validate and pack a deterministic .nomp plugin archive\n\
                inspect [dir]  Inspect manifest, trust profile, ruleset schemas, and views\n\
                dev [dir]      Mirror canonical runtime files into a local vault for live testing\n\
@@ -293,6 +295,8 @@ pub const fn usage_text(topic: Option<HelpTopic>) -> &'static str {
              \n\
              Options:\n\
                --vault <PATH>   Target Stratomicon vault root directory (required)\n\
+               --check          Validate plugin with `check` before mirroring (default)\n\
+               --no-check       Skip `check` guard and mirror manifest-valid runtime files\n\
                --once           Sync once and exit immediately\n\
                --poll-ms <MS>   Polling interval in milliseconds (100..=60000, default: 500)\n\
                --json           Emit structured JSON sync report\n\
@@ -367,6 +371,7 @@ fn parse_check_args(args: &[OsString]) -> Result<CliCommand, CliParseError> {
 
 /// Parses `strat-plugin dev` arguments.
 fn parse_dev_args(args: &[OsString]) -> Result<CliCommand, CliParseError> {
+    let mut check = true;
     let mut dir: Option<PathBuf> = None;
     let mut vault: Option<PathBuf> = None;
     let mut once = false;
@@ -378,6 +383,16 @@ fn parse_dev_args(args: &[OsString]) -> Result<CliCommand, CliParseError> {
         if let Some(text) = token.to_str() {
             if matches!(text, "-h" | "--help") {
                 return Ok(CliCommand::Help(Some(HelpTopic::Dev)));
+            }
+            if text == "--check" {
+                check = true;
+                index += 1;
+                continue;
+            }
+            if text == "--no-check" {
+                check = false;
+                index += 1;
+                continue;
             }
             if text == "--once" {
                 once = true;
@@ -431,6 +446,7 @@ fn parse_dev_args(args: &[OsString]) -> Result<CliCommand, CliParseError> {
     };
 
     Ok(CliCommand::Dev(DevArgs {
+        check,
         dir: dir.unwrap_or_else(|| PathBuf::from(".")),
         json,
         once,
@@ -785,10 +801,47 @@ mod tests {
         assert_eq!(
             dev_cmd,
             CliCommand::Dev(DevArgs {
+                check: true,
                 dir: PathBuf::from("my-dir"),
                 json: false,
                 once: true,
                 poll_ms: 250,
+                vault: PathBuf::from("my-vault"),
+            })
+        );
+
+        let dev_no_check =
+            parse_cli_args(["strat-plugin", "dev", "--vault", "my-vault", "--no-check"])
+                .expect("dev --no-check parse");
+        assert_eq!(
+            dev_no_check,
+            CliCommand::Dev(DevArgs {
+                check: false,
+                dir: PathBuf::from("."),
+                json: false,
+                once: false,
+                poll_ms: DEFAULT_DEV_POLL_MS,
+                vault: PathBuf::from("my-vault"),
+            })
+        );
+
+        let dev_re_enable_check = parse_cli_args([
+            "strat-plugin",
+            "dev",
+            "--vault",
+            "my-vault",
+            "--no-check",
+            "--check",
+        ])
+        .expect("dev --no-check --check parse");
+        assert_eq!(
+            dev_re_enable_check,
+            CliCommand::Dev(DevArgs {
+                check: true,
+                dir: PathBuf::from("."),
+                json: false,
+                once: false,
+                poll_ms: DEFAULT_DEV_POLL_MS,
                 vault: PathBuf::from("my-vault"),
             })
         );

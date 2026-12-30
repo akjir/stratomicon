@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Static CSS, ES-module JavaScript, import-cycle, and ADR-0001 `vendor/` manifest verification
-//! linters for `strat-plugin check`.
+//! Static CSS, ES-module JavaScript, import-cycle, repository hygiene, and ADR-0001 `vendor/`
+//! manifest verification linters for `strat-plugin check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use stratomicon_library::{is_valid_sha256_hex, sha256_hex};
@@ -26,6 +26,25 @@ const APPROVED_VENDOR_SPDX_LICENSES: &[&str] = &[
     "MPL-2.0",
 ];
 
+/// Directory names skipped during Stage 8 repository hygiene traversal.
+const HYGIENE_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".stratomicon",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+    "vendor",
+];
+
+/// Text file suffixes validated for LF endings, UTF-8, EOF newline, and trailing whitespace.
+const HYGIENE_TEXT_SUFFIXES: &[&str] = &[
+    ".css", ".d.ts", ".html", ".js", ".json", ".md", ".mjs", ".nom", ".py", ".sh", ".yaml", ".yml",
+];
+
+/// Maximum total directory entries inspected during Stage 8 repository hygiene traversal.
+const MAX_HYGIENE_ENTRIES: usize = 8_192;
+
 /// Maximum permitted `z-index` literal in plugin CSS before colliding with Shell overlays.
 const MAX_PLUGIN_CSS_Z_INDEX: i64 = 1_200;
 
@@ -34,6 +53,30 @@ const MAX_STATIC_LINT_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum raw byte length of `vendor/THIRD_PARTY_NOTICES.json` (1 MiB).
 const MAX_VENDOR_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// `node:assert/strict` equality methods that must not receive raw DOM nodes directly.
+const UNSAFE_ASSERT_METHODS: &[&[u8]] =
+    &[b"deepEqual", b"deepStrictEqual", b"equal", b"strictEqual"];
+
+/// Safe primitive-returning DOM methods permitted in `node:assert/strict` first arguments.
+const UNSAFE_ASSERT_SAFE_METHODS: &[&[u8]] =
+    &[b"contains", b"getAttribute", b"hasAttribute", b"matches"];
+
+/// Safe primitive-returning DOM properties permitted in `node:assert/strict` first arguments.
+const UNSAFE_ASSERT_SAFE_PROPS: &[&[u8]] = &[
+    b"checked",
+    b"className",
+    b"dataset",
+    b"disabled",
+    b"hidden",
+    b"id",
+    b"innerText",
+    b"length",
+    b"nodeName",
+    b"tagName",
+    b"textContent",
+    b"value",
+];
 
 /// Required manifest filename inside every plugin `vendor/` directory.
 const VENDOR_MANIFEST_FILENAME: &str = "THIRD_PARTY_NOTICES.json";
@@ -237,6 +280,83 @@ pub fn lint_js_files(plugin_root: &Path, js_relative_paths: &[String]) -> LintOu
 
     detect_js_import_cycles(&import_graph, &mut outcome.errors);
     outcome
+}
+
+/// Walks `plugin_dir` (skipping VCS, build, and `vendor/` trees) to validate repository hygiene:
+/// symlink rejection, committed `.nomp` archives, stray `config.nom` outside `rulesets/`, LF line
+/// endings, valid UTF-8, single trailing EOF newline, zero trailing whitespace, and safe primitive
+/// projection in `tests/**/*.{js,mjs}` `node:assert/strict` assertions.
+#[must_use]
+pub fn lint_plugin_hygiene(plugin_dir: &Path) -> Vec<LintDiagnostic> {
+    let meta = match fs::symlink_metadata(plugin_dir) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return vec![LintDiagnostic {
+                code: "hygiene_io_error",
+                line: None,
+                message: format!("Cannot inspect plugin directory: {error}"),
+                path: ".".to_owned(),
+            }];
+        }
+    };
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return vec![LintDiagnostic {
+            code: "hygiene_invalid_root",
+            line: None,
+            message: "Plugin root must be a regular non-symlink directory.".to_owned(),
+            path: ".".to_owned(),
+        }];
+    }
+
+    let mut errors = Vec::new();
+    let mut pending: Vec<(String, PathBuf)> = vec![(String::new(), plugin_dir.to_path_buf())];
+    let mut scanned_entries: usize = 0;
+
+    while let Some((prefix, current_dir)) = pending.pop() {
+        let entries = match read_sorted_hygiene_entries(&current_dir) {
+            Ok(list) => list,
+            Err(message) => {
+                let path_label = if prefix.is_empty() {
+                    ".".to_owned()
+                } else {
+                    prefix
+                };
+                errors.push(LintDiagnostic {
+                    code: "hygiene_io_error",
+                    line: None,
+                    message,
+                    path: path_label,
+                });
+                continue;
+            }
+        };
+
+        let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+        for (name_str, entry_path) in entries {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > MAX_HYGIENE_ENTRIES {
+                errors.push(build_hygiene_entry_limit_diagnostic());
+                return errors;
+            }
+            if HYGIENE_SKIP_DIRS.contains(&name_str.as_str()) {
+                continue;
+            }
+            let relative_path = join_hygiene_relative_path(&prefix, &name_str);
+            inspect_hygiene_entry(
+                &entry_path,
+                &name_str,
+                relative_path,
+                &mut child_dirs,
+                &mut errors,
+            );
+        }
+
+        for child in child_dirs.into_iter().rev() {
+            pending.push(child);
+        }
+    }
+
+    errors
 }
 
 /// Verifies `vendor/THIRD_PARTY_NOTICES.json` SHA-256 digests, approved SPDX licenses, and
@@ -877,6 +997,12 @@ fn read_bounded_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> 
         ));
     }
     let file = File::open(path).map_err(|error| format!("Cannot open file: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("Cannot inspect opened file metadata: {error}"))?;
+    if !metadata.is_file() {
+        return Err("File must be a regular non-symlink file.".to_owned());
+    }
     let mut bytes = Vec::with_capacity(file_len.min(64 * 1024));
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -996,9 +1122,9 @@ fn scan_js_forbidden_sinks(relative_path: &str, code_only: &str, errors: &mut Ve
 
         if trimmed.starts_with("export") && matches_barrel_export(trimmed) {
             errors.push(LintDiagnostic {
-                code: "js_forbidden_barrel_export",
+                code: "js_forbidden_wildcard_export",
                 line: Some(line_no),
-                message: "Forbidden barrel re-export `export * from`.".to_owned(),
+                message: "Forbidden wildcard re-export `export * from`.".to_owned(),
                 path: relative_path.to_owned(),
             });
         }
@@ -1025,6 +1151,15 @@ fn scan_js_forbidden_sinks(relative_path: &str, code_only: &str, errors: &mut Ve
                         code: "js_forbidden_dom_sink",
                         line: Some(line_no),
                         message: "Forbidden DOM sink `.insertAdjacentHTML`.".to_owned(),
+                        path: relative_path.to_owned(),
+                    });
+                } else if is_member_at(bytes, index + 1, b"srcdoc")
+                    && matches_assignment_equals(bytes, index + 7)
+                {
+                    errors.push(LintDiagnostic {
+                        code: "js_forbidden_dom_sink",
+                        line: Some(line_no),
+                        message: "Forbidden iframe `.srcdoc` assignment.".to_owned(),
                         path: relative_path.to_owned(),
                     });
                 }
@@ -1081,12 +1216,25 @@ fn format_escaping_import_error(specifier: &str) -> String {
     format!("Relative JS import `{specifier}` escapes plugin package root.")
 }
 
-/// Returns true when the next non-whitespace byte after `offset` is `(`.
-fn follows_with_open_paren(bytes: &[u8], mut offset: usize) -> bool {
+/// Returns true when the next non-whitespace byte after `offset` equals `target`.
+fn follows_with_byte(bytes: &[u8], mut offset: usize, target: u8) -> bool {
     while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
         offset += 1;
     }
-    bytes.get(offset) == Some(&b'(')
+    bytes.get(offset) == Some(&target)
+}
+
+/// Returns true when the next non-whitespace byte after `offset` is `(`.
+fn follows_with_open_paren(bytes: &[u8], offset: usize) -> bool {
+    follows_with_byte(bytes, offset, b'(')
+}
+
+/// Returns true when `bytes[offset..]` begins with whitespace followed by assignment `=` (not `==`).
+fn matches_assignment_equals(bytes: &[u8], mut offset: usize) -> bool {
+    while offset < bytes.len() && bytes[offset].is_ascii_whitespace() {
+        offset += 1;
+    }
+    bytes.get(offset) == Some(&b'=') && bytes.get(offset + 1) != Some(&b'=')
 }
 
 /// Returns true when `bytes[offset..]` starts with exact member identifier `name`.
@@ -1314,6 +1462,343 @@ fn verify_vendor_files_against_digests(
     }
 }
 
+/// Builds a diagnostic when Stage 8 hygiene exceeds `MAX_HYGIENE_ENTRIES`.
+fn build_hygiene_entry_limit_diagnostic() -> LintDiagnostic {
+    LintDiagnostic {
+        code: "hygiene_entry_limit_exceeded",
+        line: None,
+        message: format!(
+            "Plugin directory exceeds maximum hygiene scan entries ({MAX_HYGIENE_ENTRIES})."
+        ),
+        path: ".".to_owned(),
+    }
+}
+
+/// Builds a Stage 8 I/O error diagnostic outside traversal loops.
+fn build_hygiene_io_diagnostic(relative_path: String, error: &std::io::Error) -> LintDiagnostic {
+    LintDiagnostic {
+        code: "hygiene_io_error",
+        line: None,
+        message: format!("Cannot inspect path during hygiene scan: {error}"),
+        path: relative_path,
+    }
+}
+
+/// Returns true when `first_arg` contains a raw DOM-node lookup or traversal expression.
+fn contains_dom_node_expression(first_arg: &[u8]) -> bool {
+    let mut pos: usize = 0;
+    while pos < first_arg.len() {
+        let is_dom_node = (is_word_at(first_arg, pos, b"querySelector")
+            && follows_with_byte(first_arg, pos + 13, b'('))
+            || (is_word_at(first_arg, pos, b"getElementById")
+                && follows_with_byte(first_arg, pos + 14, b'('))
+            || is_word_at(first_arg, pos, b"activeElement")
+            || is_word_at(first_arg, pos, b"parentNode")
+            || is_word_at(first_arg, pos, b"firstChild")
+            || (is_word_at(first_arg, pos, b"children")
+                && follows_with_byte(first_arg, pos + 8, b'['));
+        if is_dom_node {
+            return true;
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// Returns true when `first_arg` projects a DOM node to a primitive value or boolean comparison.
+fn contains_primitive_projection(first_arg: &[u8]) -> bool {
+    let mut pos: usize = 0;
+    while pos < first_arg.len() {
+        if first_arg
+            .get(pos..pos + 3)
+            .is_some_and(|slice| slice == b"===" || slice == b"!==")
+        {
+            return true;
+        }
+        if first_arg[pos] == b'.' {
+            let mut member_pos = pos + 1;
+            while member_pos < first_arg.len() && first_arg[member_pos].is_ascii_whitespace() {
+                member_pos += 1;
+            }
+            if UNSAFE_ASSERT_SAFE_PROPS
+                .iter()
+                .any(|prop| is_member_at(first_arg, member_pos, prop))
+            {
+                return true;
+            }
+            if UNSAFE_ASSERT_SAFE_METHODS.iter().any(|method| {
+                is_member_at(first_arg, member_pos, method)
+                    && follows_with_byte(first_arg, member_pos + method.len(), b'(')
+            }) {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+/// Returns true when `path` ends with ASCII `suffix` (case-insensitive).
+fn has_ascii_suffix_ignore_case(path: &str, suffix: &str) -> bool {
+    path.len() >= suffix.len()
+        && path
+            .get(path.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+}
+
+/// Inspects one directory entry during Stage 8 repository hygiene traversal.
+fn inspect_hygiene_entry(
+    entry_path: &Path,
+    file_name: &str,
+    relative_path: String,
+    child_dirs: &mut Vec<(String, PathBuf)>,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let entry_meta = match fs::symlink_metadata(entry_path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            errors.push(build_hygiene_io_diagnostic(relative_path, &error));
+            return;
+        }
+    };
+    if is_symlink_or_reparse(&entry_meta) {
+        errors.push(LintDiagnostic {
+            code: "hygiene_symlink",
+            line: None,
+            message: "Symbolic links are forbidden inside plugin repositories.".to_owned(),
+            path: relative_path,
+        });
+        return;
+    }
+    if entry_meta.is_dir() {
+        child_dirs.push((relative_path, entry_path.to_path_buf()));
+        return;
+    }
+    if !entry_meta.is_file() {
+        return;
+    }
+    if has_ascii_suffix_ignore_case(file_name, ".nomp") {
+        errors.push(LintDiagnostic {
+            code: "hygiene_committed_nomp",
+            line: None,
+            message: "Packaged `.nomp` archive must not be committed in plugin source.".to_owned(),
+            path: relative_path,
+        });
+        return;
+    }
+    if file_name.eq_ignore_ascii_case("config.nom") && !relative_path.starts_with("rulesets/") {
+        errors.push(LintDiagnostic {
+            code: "hygiene_stray_config_nom",
+            line: None,
+            message: "Local `config.nom` outside `rulesets/` must not be committed.".to_owned(),
+            path: relative_path,
+        });
+        return;
+    }
+    if !is_hygiene_text_file(&relative_path) {
+        return;
+    }
+    inspect_hygiene_text_file(entry_path, &relative_path, errors);
+}
+
+/// Validates LF endings, UTF-8, single EOF newline, trailing whitespace, and safe test assertions.
+fn inspect_hygiene_text_file(
+    entry_path: &Path,
+    relative_path: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let raw_bytes = match read_bounded_bytes(entry_path, MAX_STATIC_LINT_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            errors.push(LintDiagnostic {
+                code: "hygiene_unreadable_file",
+                line: None,
+                message: reason,
+                path: relative_path.to_owned(),
+            });
+            return;
+        }
+    };
+    if raw_bytes.windows(2).any(|pair| pair == b"\r\n") {
+        errors.push(LintDiagnostic {
+            code: "hygiene_crlf_line_ending",
+            line: None,
+            message: "CRLF line endings are forbidden; use LF.".to_owned(),
+            path: relative_path.to_owned(),
+        });
+    }
+    let Ok(text) = String::from_utf8(raw_bytes) else {
+        errors.push(LintDiagnostic {
+            code: "hygiene_invalid_utf8",
+            line: None,
+            message: "Text file must be valid UTF-8.".to_owned(),
+            path: relative_path.to_owned(),
+        });
+        return;
+    };
+    if !text.is_empty() && !text.ends_with('\n') {
+        errors.push(LintDiagnostic {
+            code: "hygiene_missing_eof_newline",
+            line: None,
+            message: "Text file is missing a single trailing newline at EOF.".to_owned(),
+            path: relative_path.to_owned(),
+        });
+    }
+    if text.ends_with("\n\n") || text.ends_with("\r\n\r\n") {
+        errors.push(LintDiagnostic {
+            code: "hygiene_multiple_eof_newlines",
+            line: None,
+            message: "Text file has multiple blank lines at EOF.".to_owned(),
+            path: relative_path.to_owned(),
+        });
+    }
+    for (line_idx, line) in text.lines().enumerate() {
+        if line.ends_with([' ', '\t']) {
+            errors.push(LintDiagnostic {
+                code: "hygiene_trailing_whitespace",
+                line: Some(line_idx + 1),
+                message: "Line contains trailing whitespace.".to_owned(),
+                path: relative_path.to_owned(),
+            });
+            break;
+        }
+    }
+    if relative_path.starts_with("tests/")
+        && (has_ascii_suffix_ignore_case(relative_path, ".js")
+            || has_ascii_suffix_ignore_case(relative_path, ".mjs"))
+    {
+        let masked = mask_js_source(&text);
+        scan_unsafe_dom_assertions(relative_path, &masked.code_only, errors);
+    }
+}
+
+/// Returns true when `relative_path` matches a hygiene-checked text file suffix.
+fn is_hygiene_text_file(relative_path: &str) -> bool {
+    HYGIENE_TEXT_SUFFIXES
+        .iter()
+        .any(|suffix| has_ascii_suffix_ignore_case(relative_path, suffix))
+}
+
+/// Joins a relative prefix and child entry name without loop `format!` allocations.
+fn join_hygiene_relative_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(prefix.len() + 1 + name.len());
+    out.push_str(prefix);
+    out.push('/');
+    out.push_str(name);
+    out
+}
+
+/// Matches `.<strictEqual|equal|deepStrictEqual|deepEqual>(` immediately after `assert`,
+/// returning the byte index right after `(` while advancing `line`.
+fn match_unsafe_assert_call_open(bytes: &[u8], start: usize, line: &mut usize) -> Option<usize> {
+    let after_assert = skip_ws_counting_lines(bytes, start, line);
+    if bytes.get(after_assert) != Some(&b'.') {
+        return None;
+    }
+    let method_start = skip_ws_counting_lines(bytes, after_assert + 1, line);
+    let matched_method = UNSAFE_ASSERT_METHODS
+        .iter()
+        .find(|method| is_member_at(bytes, method_start, method))?;
+    let paren_pos = skip_ws_counting_lines(bytes, method_start + matched_method.len(), line);
+    if bytes.get(paren_pos) != Some(&b'(') {
+        return None;
+    }
+    Some(paren_pos + 1)
+}
+
+/// Reads and deterministically sorts directory entries under `dir`.
+fn read_sorted_hygiene_entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let read_dir = fs::read_dir(dir)
+        .map_err(|error| format!("Cannot read directory during hygiene scan: {error}"))?;
+    let mut entries = Vec::new();
+    for entry_result in read_dir {
+        let entry = entry_result.map_err(|error| error.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((name, entry.path()));
+    }
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    Ok(entries)
+}
+
+/// Scans forward from `arg_start` to the top-level `,` or `)` terminating the first call argument,
+/// updating `line` for every newline crossed.
+fn scan_first_call_argument(bytes: &[u8], arg_start: usize, line: &mut usize) -> usize {
+    let mut pos = arg_start;
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'\n' => *line += 1,
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return pos;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                return pos;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    bytes.len()
+}
+
+/// Scans comment-and-string-masked test JavaScript in `O(N)` for unsafe `node:assert/strict`
+/// raw DOM-node equality assertions lacking primitive projection.
+fn scan_unsafe_dom_assertions(
+    relative_path: &str,
+    code_only: &str,
+    errors: &mut Vec<LintDiagnostic>,
+) {
+    let bytes = code_only.as_bytes();
+    let len = bytes.len();
+    let mut index: usize = 0;
+    let mut line: usize = 1;
+
+    while index < len {
+        if bytes[index] == b'\n' {
+            line += 1;
+            index += 1;
+            continue;
+        }
+        if !is_word_at(bytes, index, b"assert") || (index > 0 && bytes[index - 1] == b'.') {
+            index += 1;
+            continue;
+        }
+        let assert_line = line;
+        let mut scan_line = line;
+        let Some(arg_start) = match_unsafe_assert_call_open(bytes, index + 6, &mut scan_line)
+        else {
+            index += 6;
+            continue;
+        };
+        let arg_end = scan_first_call_argument(bytes, arg_start, &mut scan_line);
+        let first_arg = &bytes[arg_start..arg_end];
+        if contains_dom_node_expression(first_arg) && !contains_primitive_projection(first_arg) {
+            errors.push(LintDiagnostic {
+                code: "hygiene_unsafe_dom_assert",
+                line: Some(assert_line),
+                message: "Unsafe `node:assert/strict` DOM-node equality assertion; project to a primitive first.".to_owned(),
+                path: relative_path.to_owned(),
+            });
+        }
+        index = arg_end;
+        line = scan_line;
+    }
+}
+
 /// Builds a diagnostic for an untracked file inside `vendor/`.
 fn build_untracked_vendor_diagnostic(vendor_rel: &str, manifest_rel: &str) -> LintDiagnostic {
     LintDiagnostic {
@@ -1414,6 +1899,7 @@ export * from "./other.js";
 el.innerHTML = "<b>x</b>";
 el.outerHTML = "x";
 el.insertAdjacentHTML("beforeend", "x");
+frame.srcdoc = "<p>x</p>";
 document.write("x");
 eval("1+1");
 const fnRef = new Function("return 1");
@@ -1422,7 +1908,56 @@ const api = window.__TAURI__;
         let masked_unsafe = mask_js_source(unsafe_code);
         let mut unsafe_errors = Vec::new();
         scan_js_forbidden_sinks("ui/bad.js", &masked_unsafe.code_only, &mut unsafe_errors);
-        assert!(unsafe_errors.len() >= 8);
+        assert!(unsafe_errors.len() >= 9);
+        assert!(unsafe_errors
+            .iter()
+            .any(|diag| diag.code == "js_forbidden_wildcard_export"));
+    }
+
+    #[test]
+    fn unsafe_dom_assert_scanner_rejects_raw_nodes_and_allows_primitive_projections() {
+        let safe_test = r#"
+// assert.equal(doc.querySelector(".ignored"), null);
+assert.equal(doc.querySelector(".card") === null, true);
+assert.strictEqual(doc.querySelector(".card") !== null, true);
+assert.strictEqual(doc.querySelector(".card")?.textContent, "Hello");
+assert.equal(doc.getElementById("root")?.getAttribute("role"), "region");
+assert.equal(doc.querySelector(".card")?.dataset.mode, "view");
+assert.ok(!doc.querySelector(".missing"));
+"#;
+        let masked_safe = mask_js_source(safe_test);
+        let mut safe_errors = Vec::new();
+        scan_unsafe_dom_assertions(
+            "tests/safe.test.mjs",
+            &masked_safe.code_only,
+            &mut safe_errors,
+        );
+        assert!(safe_errors.is_empty(), "unexpected errors: {safe_errors:?}");
+
+        let unsafe_test = r#"
+import assert from "node:assert/strict";
+assert.equal(doc.querySelector(".a, .b"), null);
+assert.strictEqual(doc.getElementById("x"), null);
+assert.deepStrictEqual(doc.activeElement, btn);
+assert.deepEqual(el.parentNode, root);
+assert.equal(root.firstChild, child);
+assert.equal(root.children[0], child);
+"#;
+        let masked_unsafe = mask_js_source(unsafe_test);
+        let mut unsafe_errors = Vec::new();
+        scan_unsafe_dom_assertions(
+            "tests/bad.test.mjs",
+            &masked_unsafe.code_only,
+            &mut unsafe_errors,
+        );
+        let lines: Vec<Option<usize>> = unsafe_errors.iter().map(|diag| diag.line).collect();
+        assert_eq!(
+            lines,
+            vec![Some(3), Some(4), Some(5), Some(6), Some(7), Some(8)]
+        );
+        assert!(unsafe_errors
+            .iter()
+            .all(|diag| diag.code == "hygiene_unsafe_dom_assert"));
     }
 
     #[test]
