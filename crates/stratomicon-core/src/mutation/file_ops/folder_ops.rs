@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent};
 use stratomicon_library::{
-    compose_renamed_folder_relative_path, is_taggable_image_path, is_valid_folder_name,
+    compose_renamed_folder_relative_path, is_taggable_media_path, is_valid_folder_name,
     rewrite_relative_path_prefix, NomUtcTimestamp,
 };
 use stratomicon_plugin::has_nom_extension;
@@ -465,7 +465,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
 
                 if index_error.is_none() && !index.is_degraded() {
                     for (copied_path, _) in &created_non_nom_files {
-                        if is_taggable_image_path(copied_path) {
+                        if is_taggable_media_path(copied_path) {
                             if let Ok(prepared) =
                                 inspect_vault_image_tags_on_disk(files, copied_path)
                             {

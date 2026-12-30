@@ -34,7 +34,7 @@ const FIT_MODE_OPTIONS = Object.freeze([
  * @returns {{ mount: (container: HTMLElement) => () => void, sync: () => void }}
  */
 export function createImagesSettingsController(options) {
-    /** @type {{ backdropSelect: HTMLSelectElement, fitSelect: HTMLSelectElement, pixelatedCheckbox: HTMLInputElement } | null} */
+    /** @type {{ backdropSelect: HTMLSelectElement, fitSelect: HTMLSelectElement, pixelatedCheckbox: HTMLInputElement, videoAutoplayCheckbox: HTMLInputElement, videoLoopCheckbox: HTMLInputElement, videoMutedCheckbox: HTMLInputElement } | null} */
     let activeElements = null;
 
     const syncTarget = (targetElements) => {
@@ -45,6 +45,9 @@ export function createImagesSettingsController(options) {
         targetElements.fitSelect.value = preferences.defaultFitMode;
         targetElements.backdropSelect.value = preferences.defaultBackdrop;
         targetElements.pixelatedCheckbox.checked = preferences.pixelatedRendering;
+        targetElements.videoAutoplayCheckbox.checked = preferences.videoAutoplay;
+        targetElements.videoLoopCheckbox.checked = preferences.videoLoop;
+        targetElements.videoMutedCheckbox.checked = preferences.videoMuted;
     };
 
     const sync = () => {
@@ -75,14 +78,42 @@ export function createImagesSettingsController(options) {
             description: "Preserves sharp pixel edges when inspecting sprites or UI screenshots.",
             title: "Pixelated zoom rendering",
         });
+        const videoAutoplayRow = buildCheckboxRow(documentObject, {
+            checkboxId: "settings-images-video-autoplay",
+            checkboxLabel: "Start video playback automatically when opening a video",
+            description: "Applies to the dedicated viewer window when opening supported videos.",
+            title: "Autoplay videos",
+        });
+        const videoLoopRow = buildCheckboxRow(documentObject, {
+            checkboxId: "settings-images-video-loop",
+            checkboxLabel: "Loop video playback continuously",
+            description: "Automatically restarts videos when playback reaches the end.",
+            title: "Loop videos",
+        });
+        const videoMutedRow = buildCheckboxRow(documentObject, {
+            checkboxId: "settings-images-video-muted",
+            checkboxLabel: "Start videos muted by default",
+            description: "Opens videos with audio muted until unmuted in the viewer controls.",
+            title: "Mute videos by default",
+        });
 
-        root.append(fitRow.row, backdropRow.row, pixelatedRow.row);
+        root.append(
+            fitRow.row,
+            backdropRow.row,
+            pixelatedRow.row,
+            videoAutoplayRow.row,
+            videoLoopRow.row,
+            videoMutedRow.row
+        );
         container.replaceChildren(root);
 
         const mountedElements = {
             backdropSelect: backdropRow.select,
             fitSelect: fitRow.select,
             pixelatedCheckbox: pixelatedRow.checkbox,
+            videoAutoplayCheckbox: videoAutoplayRow.checkbox,
+            videoLoopCheckbox: videoLoopRow.checkbox,
+            videoMutedCheckbox: videoMutedRow.checkbox,
         };
         activeElements = mountedElements;
         scope.add(() => {
@@ -110,6 +141,27 @@ export function createImagesSettingsController(options) {
                 "pixelated_rendering",
                 Boolean(mountedElements.pixelatedCheckbox.checked),
                 "Updated pixelated zoom preference."
+            );
+        });
+        scope.on(mountedElements.videoAutoplayCheckbox, "change", () => {
+            void options.onUpdatePreference(
+                "video_autoplay",
+                Boolean(mountedElements.videoAutoplayCheckbox.checked),
+                "Updated video autoplay preference."
+            );
+        });
+        scope.on(mountedElements.videoLoopCheckbox, "change", () => {
+            void options.onUpdatePreference(
+                "video_loop",
+                Boolean(mountedElements.videoLoopCheckbox.checked),
+                "Updated video loop preference."
+            );
+        });
+        scope.on(mountedElements.videoMutedCheckbox, "change", () => {
+            void options.onUpdatePreference(
+                "video_muted",
+                Boolean(mountedElements.videoMutedCheckbox.checked),
+                "Updated default video mute preference."
             );
         });
 

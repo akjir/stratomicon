@@ -287,7 +287,11 @@ export function createGalleryWorkspaceController(options) {
             if (tagsListing && Array.isArray(tagsListing.files)) {
                 tagsByPath.clear();
                 for (const item of tagsListing.files) {
-                    if (item && typeof item.relativePath === "string") {
+                    if (
+                        item &&
+                        typeof item.relativePath === "string" &&
+                        liveImagePaths.has(item.relativePath)
+                    ) {
                         tagsByPath.set(item.relativePath, {
                             relativePath: item.relativePath,
                             sidecarPath: item.sidecarPath ?? null,
@@ -296,9 +300,7 @@ export function createGalleryWorkspaceController(options) {
                         });
                     }
                 }
-                allTagCounts = Array.isArray(tagsListing.tagCounts)
-                    ? tagsListing.tagCounts
-                    : buildTagCountsFromMap(tagsByPath);
+                allTagCounts = buildTagCountsFromMap(tagsByPath);
                 tagsRevision += 1;
             } else if (pruneMapKeysNotInSet(tagsByPath, liveImagePaths)) {
                 allTagCounts = buildTagCountsFromMap(tagsByPath);
@@ -481,7 +483,11 @@ export function createGalleryWorkspaceController(options) {
     };
 
     const applyTagDetailUpdate = (detail) => {
-        if (!detail || typeof detail.relativePath !== "string") {
+        if (
+            !detail ||
+            typeof detail.relativePath !== "string" ||
+            !isImageRelativePath(detail.relativePath)
+        ) {
             return;
         }
         tagsByPath.set(detail.relativePath, {

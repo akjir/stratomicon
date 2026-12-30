@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use stratomicon_library::{
     extract_relative_file_name, extract_relative_parent_folder, is_valid_relative_path_segment,
-    is_xmp_sidecar_path, mime_type_for_path, resolve_paired_image_for_xmp, system_time_to_unix_ms,
+    is_xmp_sidecar_path, mime_type_for_path, resolve_paired_media_for_xmp, system_time_to_unix_ms,
     PathExclusionSet,
 };
 use stratomicon_plugin::{has_nom_extension, TEXT_SNIFF_BYTES};
@@ -724,7 +724,7 @@ fn mark_paired_xmp_sidecars(entries: &mut [VaultFileEntry]) {
         .collect();
     for entry in entries.iter_mut() {
         if is_xmp_sidecar_path(&entry.relative_path)
-            && resolve_paired_image_for_xmp(&entry.relative_path, |candidate| {
+            && resolve_paired_media_for_xmp(&entry.relative_path, |candidate| {
                 known_paths.contains(candidate)
             })
             .is_some()

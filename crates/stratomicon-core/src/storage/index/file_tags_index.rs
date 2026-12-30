@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use stratomicon_library::{
-    fallback_xmp_sidecar_path, is_taggable_image_path, is_valid_relative_path_segment,
+    fallback_xmp_sidecar_path, is_taggable_media_path, is_valid_relative_path_segment,
     is_xmp_sidecar_path, normalize_tag, normalize_tag_key, preferred_xmp_sidecar_path,
     rewrite_relative_path_prefix, tag_ancestor_paths, PathExclusionSet,
 };
@@ -92,7 +92,7 @@ fn discover_vault_images_and_sidecars(
                 continue;
             }
 
-            if is_taggable_image_path(&normalized) {
+            if is_taggable_media_path(&normalized) {
                 if exclusions.is_file_excluded(&normalized) {
                     continue;
                 }

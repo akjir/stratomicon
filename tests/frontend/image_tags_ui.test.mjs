@@ -663,3 +663,205 @@ test("Settings -> File handling renders Image tag storage section and persists c
         "embedded"
     );
 });
+
+test("Image viewer Inspector displays video duration and edits hierarchical XMP tags on vault videos while Gallery ignores video-only tags", async (t) => {
+    const documentObject = createMockDocument();
+    const savedTagCalls = [];
+    let currentVideoDetail = {
+        relativePath: "clips/trip.mp4",
+        sidecarPath: "clips/trip.mp4.xmp",
+        source: "sidecar",
+        tags: ["Travel/Alps"],
+    };
+
+    let mountedWindowType = null;
+    const shell = {
+        getVaultEpoch: () => 1,
+        mountWindowSlot(_typeId, spec) {
+            mountedWindowType = spec;
+            return () => {};
+        },
+        notify() {},
+        on() {
+            return () => {};
+        },
+        registerSettingsSection() {
+            return () => {};
+        },
+    };
+    const pluginHandle = await activateAppImages({
+        documentObject,
+        files: {
+            async getVaultFileTags() {
+                return currentVideoDetail;
+            },
+            async listVaultFileTags() {
+                return {
+                    files: [currentVideoDetail],
+                    indexStatus: "current",
+                    tagCounts: [{ count: 1, key: "travel", tag: "Travel" }],
+                };
+            },
+            async setVaultFileTags(relativePath, tags) {
+                savedTagCalls.push({ relativePath, tags });
+                currentVideoDetail = {
+                    relativePath,
+                    sidecarPath: `${relativePath}.xmp`,
+                    source: "sidecar",
+                    tags: [...tags],
+                };
+                return currentVideoDetail;
+            },
+        },
+        globalObject: { Blob, URL, document: documentObject },
+        settings: {
+            async get() {
+                return {};
+            },
+        },
+        shell,
+        transport: {
+            async listVaultFiles() {
+                return [
+                    makeVaultFile("clips/trip.mp4", {
+                        mimeType: "video/mp4",
+                        sizeBytes: 12_288,
+                    }),
+                ];
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => pluginHandle.dispose());
+
+    const winShell = createWindowShellMock(documentObject);
+    const paneContainer = documentObject.createElement("div");
+    const unmount = mountedWindowType.mount({
+        container: paneContainer,
+        launchParams: { relativePath: "clips/trip.mp4" },
+        restoredState: null,
+        windowId: "win-video-tags",
+        windowShell: winShell,
+    });
+    t.after(() => unmount());
+    const inspectorContainer = winShell.mountDrawer("right", "inspector");
+    await flushMicrotasks();
+
+    const videoEl = paneContainer.querySelector("video.video-viewer-video");
+    assert.equal(videoEl !== null, true);
+    videoEl.videoWidth = 1280;
+    videoEl.videoHeight = 720;
+    videoEl.duration = 83;
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+
+    assert.equal(
+        inspectorContainer.textContent.includes("1:23"),
+        true,
+        "Inspector must display formatted video duration"
+    );
+    assert.equal(
+        inspectorContainer.textContent.includes("#Travel/Alps"),
+        true,
+        "Inspector must display loaded XMP tags for vault video"
+    );
+
+    const tagInput = inspectorContainer.querySelector('[data-action="inspector-tag-input"]');
+    const addButton = inspectorContainer.querySelector('[data-action="inspector-add-tag"]');
+    assert.equal(tagInput !== null && addButton !== null, true);
+    tagInput.value = "#Videos/Drone";
+    addButton.click();
+    await flushMicrotasks();
+
+    assert.equal(savedTagCalls.length, 1);
+    assert.equal(savedTagCalls[0].relativePath, "clips/trip.mp4");
+    assert.deepEqual(savedTagCalls[0].tags, ["Travel/Alps", "Videos/Drone"]);
+
+    // Verify app-gallery isolates its tag counts strictly to images when vault also has tagged videos.
+    let galleryWindowType = null;
+    const galleryHandle = await activateAppGallery({
+        documentObject,
+        files: {
+            async listVaultFileTags() {
+                return {
+                    files: [
+                        {
+                            relativePath: "photos/one.png",
+                            sidecarPath: "photos/one.png.xmp",
+                            source: "sidecar",
+                            tags: ["Photos/Nature"],
+                        },
+                        {
+                            relativePath: "clips/trip.mp4",
+                            sidecarPath: "clips/trip.mp4.xmp",
+                            source: "sidecar",
+                            tags: ["VideoOnly/Tag"],
+                        },
+                    ],
+                    indexStatus: "current",
+                    tagCounts: [
+                        { count: 1, key: "photos/nature", tag: "Photos/Nature" },
+                        { count: 1, key: "videoonly/tag", tag: "VideoOnly/Tag" },
+                    ],
+                };
+            },
+        },
+        globalObject: { Blob, URL, document: documentObject },
+        settings: {
+            async get() {
+                return {};
+            },
+        },
+        shell: {
+            getVaultEpoch: () => 1,
+            mountWindowSlot(_id, spec) {
+                galleryWindowType = spec;
+                return () => {};
+            },
+            notify() {},
+            on() {
+                return () => {};
+            },
+            registerSettingsSection() {
+                return () => {};
+            },
+        },
+        transport: {
+            async listVaultFiles() {
+                return [
+                    makeVaultFile("photos/one.png", { mimeType: "image/png" }),
+                    makeVaultFile("clips/trip.mp4", { mimeType: "video/mp4" }),
+                ];
+            },
+        },
+    });
+    t.after(() => galleryHandle.dispose());
+
+    const galleryWinShell = createWindowShellMock(documentObject);
+    const galleryContainer = documentObject.createElement("div");
+    const unmountGallery =
+        typeof galleryWindowType === "function"
+            ? galleryWindowType({
+                  container: galleryContainer,
+                  launchParams: null,
+                  restoredState: null,
+                  windowId: "win-gallery-isolation",
+                  windowShell: galleryWinShell,
+              })
+            : galleryWindowType.mount({
+                  container: galleryContainer,
+                  launchParams: null,
+                  restoredState: null,
+                  windowId: "win-gallery-isolation",
+                  windowShell: galleryWinShell,
+              });
+    t.after(() => unmountGallery());
+    const foldersDrawer = galleryWinShell.mountDrawer("left", "folders");
+    await flushMicrotasks();
+
+    assert.equal(foldersDrawer.textContent.includes("Photos"), true);
+    assert.equal(
+        foldersDrawer.textContent.includes("VideoOnly"),
+        false,
+        "Gallery tag sidebar must exclude tags belonging exclusively to vault videos"
+    );
+});

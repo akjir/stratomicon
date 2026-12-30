@@ -8,18 +8,20 @@
 
 import {
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
-    collectVaultImageFiles,
+    collectVaultMediaFiles,
     extractParentFolder,
+    getMediaKind,
     readPluginPreferences,
 } from "./image_model.js";
 import { createImageViewportController } from "./image_viewport.js";
+import { createVideoViewportController } from "./video_viewport.js";
 
 export const IMAGE_VIEWER_TAG_NAME = "stratomicon-image-viewer";
 
 const MODULE_HTML_ELEMENT =
     typeof globalThis.HTMLElement === "function" ? globalThis.HTMLElement : null;
 
-/** @type {WeakMap<object, { abortCleanup: (() => void) | null, context: PluginFileHostContext | null, controller: ReturnType<typeof createImageViewportController> | null, generation: number }>} */
+/** @type {WeakMap<object, { abortCleanup: (() => void) | null, context: PluginFileHostContext | null, controller: (ReturnType<typeof createImageViewportController> | ReturnType<typeof createVideoViewportController>) | null, generation: number, viewportKind: "image" | "video" | null }>} */
 const VIEWER_STATES = new WeakMap();
 
 /** @type {Readonly<ShellPluginApi> | null} */
@@ -114,6 +116,7 @@ function disposeViewerHost(host) {
         state.controller.dispose();
         state.controller = null;
     }
+    state.viewportKind = null;
     if (typeof host.replaceChildren === "function") {
         host.replaceChildren();
     }
@@ -133,9 +136,9 @@ async function loadSameFolderSiblings(pluginContext, relativePath) {
     }
     try {
         const vaultFiles = await transport.listVaultFiles();
-        const images = collectVaultImageFiles(vaultFiles);
+        const mediaFiles = collectVaultMediaFiles(vaultFiles);
         const parentFolder = extractParentFolder(relativePath);
-        return images.filter((entry) => extractParentFolder(entry.relativePath) === parentFolder);
+        return mediaFiles.filter((entry) => extractParentFolder(entry.relativePath) === parentFolder);
     } catch {
         return [];
     }
@@ -150,7 +153,13 @@ function mountViewerIntoHost(host, pluginContext) {
     disposeViewerHost(host);
     let state = VIEWER_STATES.get(host);
     if (!state) {
-        state = { abortCleanup: null, context: null, controller: null, generation: 0 };
+        state = {
+            abortCleanup: null,
+            context: null,
+            controller: null,
+            generation: 0,
+            viewportKind: null,
+        };
         VIEWER_STATES.set(host, state);
     }
     state.generation += 1;
@@ -172,52 +181,81 @@ function mountViewerIntoHost(host, pluginContext) {
         /** @type {StratomiconGlobalObject} */ (host.ownerDocument?.defaultView ?? globalThis);
     /** @type {Array<VaultFileEntry>} */
     let currentSiblings = [];
+    /** @type {import("./image_model.js").ImagePreferences | null} */
+    let loadedPreferences = null;
 
-    const controller = createImageViewportController({
-        container: host,
-        documentObject: host.ownerDocument,
-        file: activeFile,
-        files: pluginContext?.files ?? null,
-        globalObject,
-        isInteractionBlocked: () =>
-            Boolean(activeShellHandle?.isModalOpen?.() || activeShellHandle?.isContextMenuOpen?.()),
-        loaderScope: "lazy",
-        onNavigateSibling: (nextRelativePath) => {
-            const matched = currentSiblings.find(
-                (entry) => entry.relativePath === nextRelativePath
-            );
-            controller.loadFile(
-                matched ?? {
-                    fileName: nextRelativePath.split("/").pop() ?? nextRelativePath,
-                    relativePath: nextRelativePath,
-                    sizeBytes: 0,
-                }
-            );
-        },
-        onOpenInWindow:
-            activeShellHandle &&
-            (typeof activeShellHandle.openVaultFile === "function" ||
-                typeof activeShellHandle.spawnWindow === "function")
-                ? (relativePath) => {
-                      if (typeof activeShellHandle?.openVaultFile === "function") {
-                          void activeShellHandle.openVaultFile(relativePath, { newWindow: true });
-                          return;
-                      }
-                      activeShellHandle?.spawnWindow(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
-                          launchParams: { relativePath },
-                      });
+    const openInWindowHandler =
+        activeShellHandle &&
+        (typeof activeShellHandle.openVaultFile === "function" ||
+            typeof activeShellHandle.spawnWindow === "function")
+            ? (relativePath) => {
+                  if (typeof activeShellHandle?.openVaultFile === "function") {
+                      void activeShellHandle.openVaultFile(relativePath, { newWindow: true });
+                      return;
                   }
-                : null,
-        signal,
-        transport: pluginContext?.transport ?? null,
-    });
-    state.controller = controller;
+                  activeShellHandle?.spawnWindow(APP_IMAGES_VIEWER_WINDOW_TYPE_ID, {
+                      launchParams: { relativePath },
+                  });
+              }
+            : null;
+
+    const mountControllerForFile = (fileDescriptor) => {
+        const targetKind = getMediaKind(
+            fileDescriptor?.relativePath ?? fileDescriptor?.fileName ?? "",
+            fileDescriptor?.mimeType ?? ""
+        );
+        if (state.controller !== null && state.viewportKind === targetKind) {
+            state.controller.loadFile(fileDescriptor);
+            return;
+        }
+        if (state.controller !== null) {
+            state.controller.dispose();
+            state.controller = null;
+        }
+        const sharedOptions = {
+            container: host,
+            documentObject: host.ownerDocument,
+            file: fileDescriptor,
+            files: pluginContext?.files ?? null,
+            globalObject,
+            isInteractionBlocked: () =>
+                Boolean(
+                    activeShellHandle?.isModalOpen?.() || activeShellHandle?.isContextMenuOpen?.()
+                ),
+            loaderScope: /** @type {"lazy"} */ ("lazy"),
+            onNavigateSibling: (nextRelativePath) => {
+                const matched = currentSiblings.find(
+                    (entry) => entry.relativePath === nextRelativePath
+                );
+                mountControllerForFile(
+                    matched ?? {
+                        fileName: nextRelativePath.split("/").pop() ?? nextRelativePath,
+                        relativePath: nextRelativePath,
+                        sizeBytes: 0,
+                    }
+                );
+            },
+            onOpenInWindow: openInWindowHandler,
+            preferences: loadedPreferences,
+            siblings: currentSiblings,
+            signal,
+            transport: pluginContext?.transport ?? null,
+        };
+        state.viewportKind = targetKind;
+        state.controller =
+            targetKind === "video"
+                ? createVideoViewportController(sharedOptions)
+                : createImageViewportController(sharedOptions);
+    };
+
+    mountControllerForFile(activeFile);
 
     void readPluginPreferences(pluginContext?.settings).then((preferences) => {
         if (preferences === null || state.generation !== mountGeneration || signal?.aborted) {
             return;
         }
-        controller.applyPreferences(preferences);
+        loadedPreferences = preferences;
+        state.controller?.applyPreferences(preferences);
     });
 
     void loadSameFolderSiblings(pluginContext, activeFile.relativePath).then((siblings) => {
@@ -225,6 +263,6 @@ function mountViewerIntoHost(host, pluginContext) {
             return;
         }
         currentSiblings = siblings;
-        controller.setSiblings(siblings);
+        state.controller?.setSiblings(siblings);
     });
 }

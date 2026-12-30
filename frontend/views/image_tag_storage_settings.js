@@ -58,7 +58,7 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";
     intro.textContent =
-        "Choose where edited image tags are written. Stratomicon always reads both .xmp sidecars (Immich and digiKam compatible) and embedded XMP metadata, with sidecars taking precedence.";
+        "Choose where edited image and video tags are written. Stratomicon always reads both .xmp sidecars (Immich and digiKam compatible) and embedded XMP metadata, with sidecars taking precedence.";
     section.appendChild(intro);
 
     const panel = documentObject.createElement("div");
@@ -97,7 +97,7 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
     const scopeNote = documentObject.createElement("span");
     scopeNote.className = "muted-note image-tag-storage-settings-scope";
     scopeNote.textContent =
-        "Writes Immich-compatible <image>.xmp sidecars without modifying original image binaries.";
+        "Writes Immich-compatible <file>.xmp sidecars without modifying original image or video binaries.";
 
     const errorNote = documentObject.createElement("span");
     errorNote.className = "muted-note image-tag-storage-settings-error";
@@ -124,13 +124,13 @@ export function createImageTagStorageSettingsSection(documentObject, callbacks) 
         select.disabled = !hasActiveVault || Boolean(snapshot?.saving);
         if (!hasActiveVault) {
             scopeNote.textContent =
-                "Open a vault to configure how image tags are written for that vault.";
+                "Open a vault to configure how image and video tags are written for that vault.";
         } else if (mode === "embedded") {
             scopeNote.textContent =
-                "Losslessly embeds XMP into JPEG, PNG, WebP, and SVG without re-encoding pixels; falls back to .xmp sidecar for BMP, ICO, AVIF, and GIF.";
+                "Losslessly embeds XMP into JPEG, PNG, WebP, and SVG without re-encoding pixels; falls back to .xmp sidecar for BMP, ICO, AVIF, GIF, and videos.";
         } else {
             scopeNote.textContent =
-                "Writes Immich-compatible <image>.xmp sidecars without modifying original image binaries.";
+                "Writes Immich-compatible <file>.xmp sidecars without modifying original image or video binaries.";
         }
         const errorText =
             typeof snapshot?.errorMessage === "string" && snapshot.errorMessage.trim().length > 0

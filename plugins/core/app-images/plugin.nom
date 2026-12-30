@@ -4,14 +4,14 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-images
     name "Images"
-    version 0.28.0
-    description "Optional core multi-window image viewer, standalone image viewer fallback, and .nom app-images::image embed block."
+    version 0.29.0
+    description "Optional core multi-window image and video viewer, standalone fallback, and .nom app-images::image / app-images::video embed blocks."
     origin core
     permissions clipboard:read clipboard:write file:read file:write settings:read settings:write
 
     file_handler fh-images 2026-12-27T00:00:00Z {
-        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg"
-        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml"
+        extensions ".png" ".jpg" ".jpeg" ".webp" ".gif" ".bmp" ".avif" ".ico" ".svg" ".mp4" ".webm" ".mov" ".m4v" ".ogv" ".mkv"
+        mime_types "image/png" "image/jpeg" "image/webp" "image/gif" "image/bmp" "image/avif" "image/x-icon" "image/svg+xml" "video/mp4" "video/webm" "video/quicktime" "video/x-m4v" "video/ogg" "video/x-matroska"
         priority 100
         mode view
         window_slot viewer
@@ -53,10 +53,17 @@ plugin 6iMgApP100 2026-12-27T00:00:00Z {
         priority 100
     }
 
+    block_handler bh-video 2026-12-30T00:00:00Z {
+        directive app-images::video
+        applies_to *
+        tag_name stratomicon-video-block
+        priority 100
+    }
+
     config_section cfg-config 2026-12-27T00:00:00Z {
         section config
         storage_bucket device
-        description "Device-local image viewer fit mode, backdrop, and pixelated rendering preferences."
+        description "Device-local image and video viewer display and playback preferences."
     }
 
     sync sync-main 2026-12-27T00:00:00Z {

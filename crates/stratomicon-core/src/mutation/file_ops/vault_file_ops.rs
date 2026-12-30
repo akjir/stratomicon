@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_library::nom_base::{parse_nom_base_str, serialize_nom_base_with_indent, FileNode};
 use stratomicon_library::{
-    is_taggable_image_path, is_xmp_sidecar_path, mime_type_for_path, resolve_paired_image_for_xmp,
+    is_taggable_media_path, is_xmp_sidecar_path, mime_type_for_path, resolve_paired_media_for_xmp,
 };
 use stratomicon_plugin::has_nom_extension;
 use stratomicon_ruleset::{validate, CompiledRegistry};
@@ -387,7 +387,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                     revision,
                     source_path,
                 } => {
-                    if !index.is_degraded() && is_taggable_image_path(&entry.relative_path) {
+                    if !index.is_degraded() && is_taggable_media_path(&entry.relative_path) {
                         if let Ok(prepared) =
                             inspect_vault_image_tags_on_disk(files, &entry.relative_path)
                         {
@@ -503,7 +503,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 .with_resulting_revision(Some(revision)))
             },
             |files, index, _rulesets, persisted| {
-                if !index.is_degraded() && is_taggable_image_path(&persisted.entry.relative_path) {
+                if !index.is_degraded() && is_taggable_media_path(&persisted.entry.relative_path) {
                     if let Ok(prepared) =
                         inspect_vault_image_tags_on_disk(files, &persisted.entry.relative_path)
                     {
@@ -653,7 +653,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             },
             |files, index, _rulesets, ()| {
                 if !is_nom && !index.is_degraded() {
-                    if is_taggable_image_path(&target_path) {
+                    if is_taggable_media_path(&target_path) {
                         let _ = index.delete_vault_file_tags(&target_path);
                     } else if is_xmp_sidecar_path(&target_path) {
                         reindex_images_for_sidecar_change(files, index, &target_path);
@@ -907,10 +907,10 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
                 } = persisted;
                 if !moved.is_nom {
                     if moved.old_relative_path != moved.new_relative_path && !index.is_degraded() {
-                        if is_taggable_image_path(&moved.old_relative_path) {
+                        if is_taggable_media_path(&moved.old_relative_path) {
                             let _ = index.delete_vault_file_tags(&moved.old_relative_path);
                         }
-                        if is_taggable_image_path(&moved.new_relative_path) {
+                        if is_taggable_media_path(&moved.new_relative_path) {
                             if let Ok(prepared) =
                                 inspect_vault_image_tags_on_disk(files, &moved.new_relative_path)
                             {
@@ -1031,7 +1031,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, _index, _rulesets| {
                 let validated = RelativeVaultPath::parse(relative_path)?;
                 files.ensure_file_not_excluded(validated.as_str())?;
-                if !is_taggable_image_path(validated.as_str()) {
+                if !is_taggable_media_path(validated.as_str()) {
                     return Err(CoreError::InvalidRelativeVaultPath);
                 }
                 let _ = files.resolve_contained_file(&validated)?;
@@ -1096,7 +1096,7 @@ fn reindex_images_for_sidecar_change(
     let mut affected = index
         .find_image_paths_referencing_sidecar(sidecar_path)
         .unwrap_or_default();
-    if let Some(paired) = resolve_paired_image_for_xmp(sidecar_path, |candidate| {
+    if let Some(paired) = resolve_paired_media_for_xmp(sidecar_path, |candidate| {
         RelativeVaultPath::parse(candidate)
             .ok()
             .and_then(|rel| files.resolve_contained_file(&rel).ok())

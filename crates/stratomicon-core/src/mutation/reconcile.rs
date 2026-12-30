@@ -13,7 +13,7 @@ use std::path::Path;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode};
 use stratomicon_library::{
-    is_taggable_image_path, is_xmp_sidecar_path, resolve_paired_image_for_xmp,
+    is_taggable_media_path, is_xmp_sidecar_path, resolve_paired_media_for_xmp,
 };
 use stratomicon_plugin::has_nom_extension;
 
@@ -834,7 +834,7 @@ fn reconcile_non_nom_image_tags(
         return Vec::new();
     }
     let mut updated = Vec::new();
-    if is_taggable_image_path(relative_path) {
+    if is_taggable_media_path(relative_path) {
         if change_kind == VaultFileChangeKind::Deleted {
             let _ = index.delete_vault_file_tags(relative_path);
         } else if let Ok(prepared) = inspect_vault_image_tags_on_disk(files, relative_path) {
@@ -850,7 +850,7 @@ fn reconcile_non_nom_image_tags(
         let mut affected = index
             .find_image_paths_referencing_sidecar(relative_path)
             .unwrap_or_default();
-        if let Some(paired) = resolve_paired_image_for_xmp(relative_path, |candidate| {
+        if let Some(paired) = resolve_paired_media_for_xmp(relative_path, |candidate| {
             RelativeVaultPath::parse(candidate)
                 .ok()
                 .and_then(|rel| files.resolve_contained_file(&rel).ok())

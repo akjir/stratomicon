@@ -214,6 +214,7 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         doc_blocks,
         vec![
             "app-images::image",
+            "app-images::video",
             "app-table::query",
             "app-table::table",
             "callout",
@@ -232,6 +233,13 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
         .expect("app-images::image block rule must exist when app-images is active");
     assert_eq!(image_rule.namespace(), "app-images");
     assert_eq!(image_rule.origin(), RulesetOrigin::External);
+    let video_rule = registry
+        .block_rules_for_entity("document")
+        .into_iter()
+        .find(|rule| rule.directive() == "app-images::video")
+        .expect("app-images::video block rule must exist when app-images is active");
+    assert_eq!(video_rule.namespace(), "app-images");
+    assert_eq!(video_rule.origin(), RulesetOrigin::External);
     for table_directive in ["app-table::table", "app-table::query"] {
         let table_rule = registry
             .block_rules_for_entity("document")
@@ -924,8 +932,9 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
             .ruleset_registry()
             .block_rules_for_entity("document")
             .into_iter()
-            .any(|rule| rule.directive() == "app-images::image"),
-        "disabling app-images must unload app-images::image ruleset"
+            .any(|rule| rule.directive() == "app-images::image"
+                || rule.directive() == "app-images::video"),
+        "disabling app-images must unload app-images::image and app-images::video rulesets"
     );
     let gallery_after = core
         .list_plugins()

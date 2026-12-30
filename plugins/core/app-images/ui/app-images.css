@@ -179,6 +179,29 @@ html[data-theme="light"] .image-block-stage[data-backdrop="light"] .inline-place
     image-rendering: pixelated;
 }
 
+.video-viewer-speed-select {
+    min-width: 60px;
+    padding: 2px 6px;
+    font-size: 11.5px;
+}
+
+.video-viewer-canvas {
+    width: 100%;
+    height: 100%;
+}
+
+.video-viewer-video {
+    display: block;
+    max-width: 100%;
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    border-radius: 2px;
+    background: var(--bg);
+    outline: none;
+    transition: transform 120ms ease;
+}
+
 /* Multi-window Image viewer Tile Window */
 
 .app-images-viewer-root {
@@ -492,6 +515,41 @@ html[data-theme="light"] .image-block-stage[data-backdrop="light"] .inline-place
 .image-block-stage[data-width="full"] .image-block-img {
     width: 100%;
     max-height: none;
+}
+
+.video-block-video {
+    display: block;
+    max-width: 100%;
+    max-height: 520px;
+    width: auto;
+    height: auto;
+    border-radius: 2px;
+    background: var(--bg);
+    outline: none;
+}
+
+.video-block-stage[data-width="small"] .video-block-video {
+    max-width: 320px;
+}
+
+.video-block-stage[data-width="medium"] .video-block-video {
+    max-width: 560px;
+}
+
+.video-block-stage[data-width="full"] .video-block-video {
+    width: 100%;
+    max-height: none;
+}
+
+.video-block-toggles-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 14px;
+}
+
+.video-block-checkbox {
+    font-size: 12px;
 }
 
 .image-block-caption {

@@ -9,18 +9,24 @@
 export const APP_IMAGES_BLOCK_DIRECTIVE = "app-images::image";
 export const APP_IMAGES_PLUGIN_ID = "app-images";
 export const APP_IMAGES_SETTINGS_SECTION_ID = "images-settings";
+export const APP_IMAGES_VIDEO_BLOCK_DIRECTIVE = "app-images::video";
 export const APP_IMAGES_VIEWER_WINDOW_TYPE_ID = "app-images:viewer";
 
 export const DEFAULT_ZOOM_PERCENT = 100;
+export const MAX_VIDEO_BLOB_FALLBACK_BYTES = 32 * 1024 * 1024;
 export const MAX_ZOOM_PERCENT = 1600;
 export const MIN_ZOOM_PERCENT = 10;
 
 /** @type {ReadonlyArray<"theme" | "checkerboard" | "dark" | "light">} */
 export const BACKDROP_MODES = Object.freeze(["theme", "checkerboard", "dark", "light"]);
+/** @type {ReadonlyArray<"theme" | "dark" | "light">} */
+export const VIDEO_BACKDROP_MODES = Object.freeze(["theme", "dark", "light"]);
 export const BLOCK_ALIGN_VALUES = Object.freeze(["left", "center", "right"]);
 export const BLOCK_BACKDROP_VALUES = Object.freeze(["auto", "checkerboard", "dark", "light"]);
+export const VIDEO_BLOCK_BACKDROP_VALUES = Object.freeze(["auto", "dark", "light"]);
 export const BLOCK_WIDTH_VALUES = Object.freeze(["auto", "small", "medium", "full"]);
 export const FIT_MODES = Object.freeze(["fit", "width", "actual"]);
+export const VIDEO_PLAYBACK_RATES = Object.freeze([0.5, 0.75, 1, 1.25, 1.5, 2]);
 
 export const IMAGE_EXTENSIONS = new Set([
     ".png",
@@ -34,6 +40,10 @@ export const IMAGE_EXTENSIONS = new Set([
     ".svg",
 ]);
 
+export const VIDEO_EXTENSIONS = new Set([".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv"]);
+
+export const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
+
 export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
     ".avif": "image/avif",
     ".bmp": "image/bmp",
@@ -46,10 +56,27 @@ export const IMAGE_MIME_BY_EXTENSION = Object.freeze({
     ".webp": "image/webp",
 });
 
+export const VIDEO_MIME_BY_EXTENSION = Object.freeze({
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".ogv": "video/ogg",
+    ".webm": "video/webm",
+});
+
+export const MEDIA_MIME_BY_EXTENSION = Object.freeze({
+    ...IMAGE_MIME_BY_EXTENSION,
+    ...VIDEO_MIME_BY_EXTENSION,
+});
+
 export const DEFAULT_IMAGE_PREFERENCES = Object.freeze({
     defaultBackdrop: "theme",
     defaultFitMode: "fit",
     pixelatedRendering: false,
+    videoAutoplay: false,
+    videoLoop: false,
+    videoMuted: false,
 });
 
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -67,6 +94,9 @@ const ZOOM_STEPS = Object.freeze([
  *   defaultBackdrop: "theme" | "checkerboard" | "dark" | "light",
  *   defaultFitMode: "fit" | "width" | "actual",
  *   pixelatedRendering: boolean,
+ *   videoAutoplay: boolean,
+ *   videoLoop: boolean,
+ *   videoMuted: boolean,
  * }} ImagePreferences
  */
 
@@ -107,6 +137,52 @@ export function collectVaultImageFiles(vaultFiles) {
                 !entry.isHidden &&
                 !entry.isSidecar &&
                 isImageRelativePath(entry.relativePath)
+        )
+        .sort((left, right) =>
+            left.relativePath.localeCompare(right.relativePath, undefined, { sensitivity: "base" })
+        );
+}
+
+/**
+ * Filters vault file listings to supported non-hidden image and video files sorted by path.
+ * @param {Array<VaultFileEntry> | null | undefined} vaultFiles Complete vault file listing.
+ * @returns {Array<VaultFileEntry>}
+ */
+export function collectVaultMediaFiles(vaultFiles) {
+    if (!Array.isArray(vaultFiles)) {
+        return [];
+    }
+    return vaultFiles
+        .filter(
+            (entry) =>
+                Boolean(entry) &&
+                !entry.isNom &&
+                !entry.isHidden &&
+                !entry.isSidecar &&
+                isMediaRelativePath(entry.relativePath)
+        )
+        .sort((left, right) =>
+            left.relativePath.localeCompare(right.relativePath, undefined, { sensitivity: "base" })
+        );
+}
+
+/**
+ * Filters vault file listings to supported non-hidden video files sorted by path.
+ * @param {Array<VaultFileEntry> | null | undefined} vaultFiles Complete vault file listing.
+ * @returns {Array<VaultFileEntry>}
+ */
+export function collectVaultVideoFiles(vaultFiles) {
+    if (!Array.isArray(vaultFiles)) {
+        return [];
+    }
+    return vaultFiles
+        .filter(
+            (entry) =>
+                Boolean(entry) &&
+                !entry.isNom &&
+                !entry.isHidden &&
+                !entry.isSidecar &&
+                isVideoRelativePath(entry.relativePath)
         )
         .sort((left, right) =>
             left.relativePath.localeCompare(right.relativePath, undefined, { sensitivity: "base" })
@@ -253,8 +329,76 @@ export function formatDimensionsSummary(width, height) {
 }
 
 /**
- * Returns a concise uppercase format badge (`PNG`, `JPG`, `WEBP`, `AVIF`, `SVG`, etc.).
- * @param {string | null | undefined} relativePath Vault-relative image path.
+ * Formats a media duration in seconds into `M:SS` or `H:MM:SS` (`""` when unavailable).
+ * @param {number | null | undefined} durationSeconds Total duration in seconds.
+ * @returns {string}
+ */
+export function formatDuration(durationSeconds) {
+    if (
+        typeof durationSeconds !== "number" ||
+        !Number.isFinite(durationSeconds) ||
+        durationSeconds <= 0
+    ) {
+        return "";
+    }
+    const totalSeconds = Math.round(durationSeconds);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    const paddedSeconds = String(seconds).padStart(2, "0");
+    if (hours > 0) {
+        return `${hours}:${String(minutes).padStart(2, "0")}:${paddedSeconds}`;
+    }
+    return `${minutes}:${paddedSeconds}`;
+}
+
+/**
+ * Formats video pixel dimensions, reduced aspect ratio, and optional duration summary.
+ * @param {number} width Natural video pixel width.
+ * @param {number} height Natural video pixel height.
+ * @param {number} [durationSeconds] Optional video duration in seconds.
+ * @returns {string}
+ */
+export function formatVideoDimensionsSummary(width, height, durationSeconds = 0) {
+    /** @type {Array<string>} */
+    const parts = [];
+    if (Number.isFinite(width) && Number.isFinite(height)) {
+        const roundedWidth = Math.round(width);
+        const roundedHeight = Math.round(height);
+        if (roundedWidth > 0 && roundedHeight > 0) {
+            parts.push(`${roundedWidth} × ${roundedHeight}`);
+            const aspect = formatAspectRatio(roundedWidth, roundedHeight);
+            if (aspect.length > 0) {
+                parts.push(aspect);
+            }
+        }
+    }
+    const formattedDuration = formatDuration(durationSeconds);
+    if (formattedDuration.length > 0) {
+        parts.push(formattedDuration);
+    }
+    return parts.join(" · ");
+}
+
+/**
+ * Classifies a media file path or MIME type as `"video"` or `"image"`.
+ * @param {string | null | undefined} relativePath Candidate path or filename.
+ * @param {string | null | undefined} [mimeType] Optional MIME type hint.
+ * @returns {"video" | "image"}
+ */
+export function getMediaKind(relativePath, mimeType = "") {
+    if (isVideoRelativePath(relativePath)) {
+        return "video";
+    }
+    if (typeof mimeType === "string" && mimeType.trim().toLowerCase().startsWith("video/")) {
+        return "video";
+    }
+    return "image";
+}
+
+/**
+ * Returns a concise uppercase format badge (`PNG`, `JPG`, `WEBP`, `MP4`, `WEBM`, etc.).
+ * @param {string | null | undefined} relativePath Vault-relative media path.
  * @returns {string}
  */
 export function getImageFormatBadge(relativePath) {
@@ -292,11 +436,56 @@ export function isImageRelativePath(relativePath) {
 }
 
 /**
+ * Returns true when `relativePath` ends with a supported image or video extension.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isMediaRelativePath(relativePath) {
+    return MEDIA_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
+ * Returns true when `relativePath` ends with one of the supported video extensions.
+ * @param {string | null | undefined} relativePath Candidate relative path.
+ * @returns {boolean}
+ */
+export function isVideoRelativePath(relativePath) {
+    return VIDEO_EXTENSIONS.has(extractLowercaseExtension(relativePath));
+}
+
+/**
  * Returns true when `relativePath` is a safe, traversal-free vault-relative image path.
  * @param {unknown} relativePath Candidate vault-relative image path.
  * @returns {boolean}
  */
 export function isSafeVaultImagePath(relativePath) {
+    return isSafeVaultRelativeFilePath(relativePath) && isImageRelativePath(/** @type {string} */ (relativePath).trim());
+}
+
+/**
+ * Returns true when `relativePath` is a safe, traversal-free vault-relative image or video path.
+ * @param {unknown} relativePath Candidate vault-relative media path.
+ * @returns {boolean}
+ */
+export function isSafeVaultMediaPath(relativePath) {
+    return isSafeVaultRelativeFilePath(relativePath) && isMediaRelativePath(/** @type {string} */ (relativePath).trim());
+}
+
+/**
+ * Returns true when `relativePath` is a safe, traversal-free vault-relative video path.
+ * @param {unknown} relativePath Candidate vault-relative video path.
+ * @returns {boolean}
+ */
+export function isSafeVaultVideoPath(relativePath) {
+    return isSafeVaultRelativeFilePath(relativePath) && isVideoRelativePath(/** @type {string} */ (relativePath).trim());
+}
+
+/**
+ * Returns true when `relativePath` is a safe, traversal-free vault-relative file path.
+ * @param {unknown} relativePath Candidate vault-relative path.
+ * @returns {boolean}
+ */
+function isSafeVaultRelativeFilePath(relativePath) {
     if (typeof relativePath !== "string") {
         return false;
     }
@@ -316,7 +505,7 @@ export function isSafeVaultImagePath(relativePath) {
             return false;
         }
     }
-    return isImageRelativePath(trimmed);
+    return true;
 }
 
 /**
@@ -376,13 +565,13 @@ export function isValidPathSegment(segment) {
 }
 
 /**
- * Returns the inferred MIME type for a supported image path or `"application/octet-stream"`.
+ * Returns the inferred MIME type for a supported image or video path or `"application/octet-stream"`.
  * @param {string | null | undefined} relativePath Candidate relative path.
  * @returns {string}
  */
 export function mimeTypeForImagePath(relativePath) {
     const extension = extractLowercaseExtension(relativePath);
-    return IMAGE_MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
+    return MEDIA_MIME_BY_EXTENSION[extension] ?? "application/octet-stream";
 }
 
 /**
@@ -394,6 +583,29 @@ export function nextBackdropMode(current) {
     const index = BACKDROP_MODES.indexOf(/** @type {any} */ (current));
     const nextIndex = index >= 0 ? (index + 1) % BACKDROP_MODES.length : 1;
     return BACKDROP_MODES[nextIndex];
+}
+
+/**
+ * Cycles through the three video viewer backdrop contrast modes (`theme`, `dark`, `light`).
+ * @param {string} current Current video backdrop mode.
+ * @returns {"theme" | "dark" | "light"}
+ */
+export function nextVideoBackdropMode(current) {
+    const index = VIDEO_BACKDROP_MODES.indexOf(/** @type {any} */ (current));
+    const nextIndex = index >= 0 ? (index + 1) % VIDEO_BACKDROP_MODES.length : 1;
+    return VIDEO_BACKDROP_MODES[nextIndex];
+}
+
+/**
+ * Maps any viewer backdrop mode into a valid video backdrop mode (`"checkerboard"` -> `"dark"`).
+ * @param {string} rawBackdrop Candidate backdrop mode.
+ * @returns {"theme" | "dark" | "light"}
+ */
+export function normalizeVideoBackdrop(rawBackdrop) {
+    if (VIDEO_BACKDROP_MODES.includes(/** @type {any} */ (rawBackdrop))) {
+        return /** @type {"theme" | "dark" | "light"} */ (rawBackdrop);
+    }
+    return rawBackdrop === "checkerboard" ? "dark" : "theme";
 }
 
 /**
@@ -409,6 +621,9 @@ export function normalizeImagePreferences(rawSection) {
     const rawBackdrop = source.default_backdrop ?? source.defaultBackdrop;
     const rawFitMode = source.default_fit_mode ?? source.defaultFitMode;
     const rawPixelated = source.pixelated_rendering ?? source.pixelatedRendering;
+    const rawVideoAutoplay = source.video_autoplay ?? source.videoAutoplay;
+    const rawVideoLoop = source.video_loop ?? source.videoLoop;
+    const rawVideoMuted = source.video_muted ?? source.videoMuted;
 
     const defaultBackdrop = BACKDROP_MODES.includes(/** @type {any} */ (rawBackdrop))
         ? /** @type {ImagePreferences["defaultBackdrop"]} */ (rawBackdrop)
@@ -420,11 +635,22 @@ export function normalizeImagePreferences(rawSection) {
         typeof rawPixelated === "boolean"
             ? rawPixelated
             : DEFAULT_IMAGE_PREFERENCES.pixelatedRendering;
+    const videoAutoplay =
+        typeof rawVideoAutoplay === "boolean"
+            ? rawVideoAutoplay
+            : DEFAULT_IMAGE_PREFERENCES.videoAutoplay;
+    const videoLoop =
+        typeof rawVideoLoop === "boolean" ? rawVideoLoop : DEFAULT_IMAGE_PREFERENCES.videoLoop;
+    const videoMuted =
+        typeof rawVideoMuted === "boolean" ? rawVideoMuted : DEFAULT_IMAGE_PREFERENCES.videoMuted;
 
     return {
         defaultBackdrop,
         defaultFitMode,
         pixelatedRendering,
+        videoAutoplay,
+        videoLoop,
+        videoMuted,
     };
 }
 

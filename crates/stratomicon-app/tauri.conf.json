@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Stratomicon",
-  "version": "0.74.0",
+  "version": "0.75.0",
   "identifier": "dev.stratomicon.app",
   "build": {
     "frontendDist": "../../frontend"
@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; style-src 'self' 'unsafe-inline' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; img-src 'self' data: blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; frame-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; object-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; base-uri 'self'; form-action 'self'"
+      "csp": "default-src 'self'; script-src 'self' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; style-src 'self' 'unsafe-inline' stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; img-src 'self' data: blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; media-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; frame-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; object-src 'self' blob: stratomicon-plugin: http://stratomicon-plugin.localhost https://stratomicon-plugin.localhost; base-uri 'self'; form-action 'self'"
     }
   },
   "bundle": {

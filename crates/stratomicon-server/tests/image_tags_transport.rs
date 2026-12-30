@@ -432,5 +432,39 @@ mod tests {
             excluded["result"]["structuredContent"]["code"],
             json!("path_excluded")
         );
+
+        // Video XMP tags roundtrip cleanly over MCP (creating companion .mp4.xmp sidecar).
+        fs::write(
+            gallery_dir.join("clip.mp4"),
+            b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom",
+        )
+        .expect("write clip.mp4");
+        let set_video = call_mcp_tool(
+            &state,
+            "set_vault_file_tags",
+            json!({
+                "relativePath": "Gallery/clip.mp4",
+                "tags": ["Videos/Demos", "Favorites"]
+            }),
+        );
+        assert_eq!(set_video["result"]["isError"], json!(false));
+        assert_eq!(
+            set_video["result"]["structuredContent"]["sidecarPath"],
+            json!("Gallery/clip.mp4.xmp")
+        );
+        assert_eq!(
+            set_video["result"]["structuredContent"]["tags"],
+            json!(["Favorites", "Videos/Demos"])
+        );
+        let get_video = call_mcp_tool(
+            &state,
+            "get_vault_file_tags",
+            json!({ "relativePath": "Gallery/clip.mp4" }),
+        );
+        assert_eq!(get_video["result"]["isError"], json!(false));
+        assert_eq!(
+            get_video["result"]["structuredContent"]["tags"],
+            json!(["Favorites", "Videos/Demos"])
+        );
     }
 }

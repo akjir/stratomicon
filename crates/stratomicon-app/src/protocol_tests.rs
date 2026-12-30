@@ -875,6 +875,7 @@ fn tauri_csp_allows_all_three_plugin_protocol_origins_across_asset_directives() 
         "script-src",
         "style-src",
         "img-src",
+        "media-src",
         "connect-src",
         "frame-src",
         "object-src",
@@ -2598,6 +2599,79 @@ fn protocol_head_vault_thumbnail_serves_metadata_empty_body_and_304_parity() {
     );
     assert_eq!(not_modified.status().as_u16(), 304);
     assert_eq!(not_modified.body().as_slice(), b"");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn vault_video_protocol_serves_video_mime_and_bounded_byte_range_chunks() {
+    let root = unique_temp_dir("protocol-vault-video-range");
+    let vault_dir = root.join("vault");
+    std::fs::create_dir_all(vault_dir.join("clips")).expect("create clips dir");
+    let video_bytes: Vec<u8> = (0..1024_usize)
+        .map(|index| u8::try_from(index % 251).unwrap_or(0))
+        .collect();
+    std::fs::write(vault_dir.join("clips").join("demo.mp4"), &video_bytes).expect("write demo.mp4");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let _ = state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+        .expect("open vault");
+
+    let partial = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::GET,
+        "/vault/clips/demo.mp4",
+        Some("tauri://localhost"),
+        None,
+        Some("bytes=100-199"),
+    );
+    assert_eq!(partial.status().as_u16(), 206);
+    assert_eq!(
+        partial
+            .headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        partial
+            .headers()
+            .get("Accept-Ranges")
+            .and_then(|value| value.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        partial
+            .headers()
+            .get("Content-Range")
+            .and_then(|value| value.to_str().ok()),
+        Some("bytes 100-199/1024")
+    );
+    assert_eq!(partial.body().as_slice(), &video_bytes[100..200]);
+
+    let head = build_plugin_protocol_http_response(
+        &state,
+        &HttpMethod::HEAD,
+        "/vault/clips/demo.mp4",
+        Some("tauri://localhost"),
+        None,
+        None,
+    );
+    assert_eq!(head.status().as_u16(), 200);
+    assert_eq!(
+        head.headers()
+            .get("Content-Type")
+            .and_then(|value| value.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        head.headers()
+            .get("Content-Length")
+            .and_then(|value| value.to_str().ok()),
+        Some("1024")
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

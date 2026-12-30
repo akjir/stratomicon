@@ -39,6 +39,7 @@ const IMAGE_EXTENSION_SET = new Set([
     ".svg",
     ".webp",
 ]);
+const VIDEO_EXTENSION_SET = new Set([".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"]);
 
 /**
  * Base class for all typed representations attached to a `ClipboardItem`.
@@ -175,6 +176,9 @@ export class VaultFilesClipboardData extends ClipboardData {
         this.allImages =
             entries.length > 0 &&
             entries.every((entry) => !entry.isDir && isImagePathOrMime(entry.relativePath, entry.mimeType));
+        this.allVideos =
+            entries.length > 0 &&
+            entries.every((entry) => !entry.isDir && isVideoPathOrMime(entry.relativePath, entry.mimeType));
         Object.freeze(this);
     }
 
@@ -259,6 +263,7 @@ export class VaultFilesClipboardData extends ClipboardData {
         return {
             allImages: this.allImages,
             allNom: this.allNom,
+            allVideos: this.allVideos,
             hasEntityIds: this.entries.some((entry) => entry.entityId !== null),
             hasFiles: this.hasFiles,
             hasFolders: this.hasFolders,
@@ -303,6 +308,9 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
         this.allImages =
             entries.length > 0 &&
             entries.every((entry) => !entry.isDir && isImagePathOrMime(entry.path, entry.mimeType));
+        this.allVideos =
+            entries.length > 0 &&
+            entries.every((entry) => !entry.isDir && isVideoPathOrMime(entry.path, entry.mimeType));
         Object.freeze(this);
     }
 
@@ -388,6 +396,7 @@ export class SystemFsEntriesClipboardData extends ClipboardData {
     toHints() {
         return {
             allImages: this.allImages,
+            allVideos: this.allVideos,
             hasDirectories: this.entries.some((entry) => entry.isDir),
             itemCount: this.entries.length,
         };
@@ -1200,6 +1209,18 @@ function isImagePathOrMime(pathText, mimeType) {
         return false;
     }
     return IMAGE_EXTENSION_SET.has(lower.slice(dotIndex));
+}
+
+function isVideoPathOrMime(pathText, mimeType) {
+    if (typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/")) {
+        return true;
+    }
+    const lower = String(pathText ?? "").toLowerCase();
+    const dotIndex = lower.lastIndexOf(".");
+    if (dotIndex < 0) {
+        return false;
+    }
+    return VIDEO_EXTENSION_SET.has(lower.slice(dotIndex));
 }
 
 function normalizePreviewOverride(rawPreview, fallback) {

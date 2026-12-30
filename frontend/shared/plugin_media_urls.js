@@ -24,11 +24,17 @@ const DEFAULT_MIME_BY_EXTENSION = Object.freeze({
     ".ico": "image/x-icon",
     ".jpeg": "image/jpeg",
     ".jpg": "image/jpeg",
+    ".m4v": "video/x-m4v",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".ogv": "video/ogg",
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".svg": "image/svg+xml",
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
+    ".webm": "video/webm",
     ".webp": "image/webp",
 });
 const FORBIDDEN_ACTIVE_MIME_TYPES = new Set([

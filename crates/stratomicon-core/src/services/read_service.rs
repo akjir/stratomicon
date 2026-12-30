@@ -620,7 +620,7 @@ impl CoreReadSession {
         snapshot
             .files
             .ensure_file_not_excluded(validated.as_str())?;
-        if !stratomicon_library::is_taggable_image_path(validated.as_str()) {
+        if !stratomicon_library::is_taggable_media_path(validated.as_str()) {
             return Err(CoreError::InvalidRelativeVaultPath);
         }
         let image_abs = snapshot.files.resolve_contained_file(&validated)?;

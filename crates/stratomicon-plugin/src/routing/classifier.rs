@@ -25,10 +25,10 @@ pub use crate::routing::file::{
 pub const KNOWN_HANDLED_EXTENSIONS: &[&str] = &[
     ".7z", ".avi", ".avif", ".bin", ".bmp", ".class", ".csv", ".dat", ".db", ".dll", ".doc",
     ".docx", ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg",
-    ".jpg", ".json", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf",
-    ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar", ".rtf", ".so", ".sqlite", ".sqlite3", ".svg",
-    ".tar", ".ttf", ".txt", ".wasm", ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx",
-    ".xml", ".xz", ".yaml", ".yml", ".zip",
+    ".jpg", ".json", ".m4v", ".md", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg",
+    ".ogv", ".otf", ".pdf", ".png", ".ppt", ".pptx", ".pyc", ".rar", ".rtf", ".so", ".sqlite",
+    ".sqlite3", ".svg", ".tar", ".ttf", ".txt", ".wasm", ".wav", ".webm", ".webp", ".woff",
+    ".woff2", ".xls", ".xlsx", ".xml", ".xz", ".yaml", ".yml", ".zip",
 ];
 
 /// Maximum file size permitted for plain-text raw editing in the UI (2 MiB).
@@ -41,9 +41,9 @@ pub const TEXT_SNIFF_BYTES: usize = 8_192;
 const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
     ".7z", ".avi", ".avif", ".bin", ".bmp", ".class", ".dat", ".db", ".dll", ".doc", ".docx",
     ".dylib", ".eot", ".epub", ".exe", ".flac", ".gif", ".gz", ".ico", ".jar", ".jpeg", ".jpg",
-    ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".otf", ".pdf", ".png", ".ppt",
-    ".pptx", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm", ".wav",
-    ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
+    ".m4v", ".mkv", ".mov", ".mp3", ".mp4", ".o", ".ods", ".odt", ".ogg", ".ogv", ".otf", ".pdf",
+    ".png", ".ppt", ".pptx", ".pyc", ".rar", ".so", ".sqlite", ".sqlite3", ".tar", ".ttf", ".wasm",
+    ".wav", ".webm", ".webp", ".woff", ".woff2", ".xls", ".xlsx", ".xz", ".zip",
 ];
 
 /// Maximum byte length retained for caller-supplied MIME hints in binary fallback labels.

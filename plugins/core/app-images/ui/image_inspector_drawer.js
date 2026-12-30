@@ -11,7 +11,10 @@ import {
     extractParentFolder,
     formatByteSize,
     formatDimensionsSummary,
+    formatDuration,
+    formatVideoDimensionsSummary,
     getImageFormatBadge,
+    getMediaKind,
 } from "./image_model.js";
 
 const FORBIDDEN_TAG_CHARS_PATTERN =
@@ -55,6 +58,7 @@ export function normalizeInspectorTagInput(rawTag) {
  *   allTagCounts?: ReadonlyArray<VaultTagCount>,
  *   container: HTMLElement,
  *   documentObject: Document,
+ *   durationSeconds?: number,
  *   fileName: string,
  *   isLoadingTags?: boolean,
  *   isSavingTags?: boolean,
@@ -72,6 +76,7 @@ export function renderImageInspectorDrawer(options) {
     const {
         container,
         documentObject,
+        durationSeconds = 0,
         fileName,
         isLoadingTags = false,
         isSavingTags = false,
@@ -92,12 +97,13 @@ export function renderImageInspectorDrawer(options) {
     if (!pathLabel) {
         const empty = documentObject.createElement("p");
         empty.className = "app-images-inspector-empty";
-        empty.textContent = "Open an image to inspect metadata and tags.";
+        empty.textContent = "Open an image or video to inspect metadata and tags.";
         root.appendChild(empty);
         container.replaceChildren(root);
         return;
     }
 
+    const mediaKind = getMediaKind(fileName || pathLabel, mimeType);
     const title = documentObject.createElement("div");
     title.className = "app-images-inspector-title";
     title.textContent = fileName || pathLabel;
@@ -128,8 +134,14 @@ export function renderImageInspectorDrawer(options) {
             documentObject,
             metaList,
             "Dimensions",
-            formatDimensionsSummary(naturalWidth, naturalHeight)
+            mediaKind === "video"
+                ? formatVideoDimensionsSummary(naturalWidth, naturalHeight)
+                : formatDimensionsSummary(naturalWidth, naturalHeight)
         );
+    }
+    const formattedDuration = mediaKind === "video" ? formatDuration(durationSeconds) : "";
+    if (formattedDuration.length > 0) {
+        appendMetaRow(documentObject, metaList, "Duration", formattedDuration);
     }
 
     root.append(title, metaList);
@@ -139,7 +151,9 @@ export function renderImageInspectorDrawer(options) {
         readonlyNote.className = "app-images-inspector-note";
         readonlyNote.setAttribute("data-system-file-readonly", "true");
         readonlyNote.textContent =
-            "External system file (read-only). Import this image into a vault to edit hierarchical XMP tags.";
+            mediaKind === "video"
+                ? "External system file (read-only). Import this video into a vault to edit hierarchical XMP tags."
+                : "External system file (read-only). Import this image into a vault to edit hierarchical XMP tags.";
         root.appendChild(readonlyNote);
         container.replaceChildren(root);
         return;
@@ -281,7 +295,7 @@ function buildInspectorTagInput(documentObject, options) {
     input.placeholder = "Add #tag/subtag...";
     input.disabled = options.disabled;
     input.setAttribute("data-action", "inspector-tag-input");
-    input.setAttribute("aria-label", "Add hierarchical image tag");
+    input.setAttribute("aria-label", "Add hierarchical media tag");
     input.setAttribute("autocomplete", "off");
 
     const addButton = documentObject.createElement("button");

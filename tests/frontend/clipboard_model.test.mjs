@@ -41,10 +41,12 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     assert.equal(vaultFiles.getItemCount(), 2);
     assert.equal(vaultFiles.allNom, false);
     assert.equal(vaultFiles.allImages, false);
+    assert.equal(vaultFiles.allVideos, false);
     assert.equal(vaultFiles.toOsText(), "docs/Note.nom\nassets/photo.png");
     assert.deepEqual(vaultFiles.toHints(), {
         allImages: false,
         allNom: false,
+        allVideos: false,
         hasEntityIds: true,
         hasFiles: true,
         hasFolders: false,
@@ -56,7 +58,16 @@ test("typed clipboard classes validate payloads, derive hints, and project clean
     ]);
     assert.ok(imageOnly);
     assert.equal(imageOnly.allImages, true);
+    assert.equal(imageOnly.allVideos, false);
     assert.equal(imageOnly.toPreview().icon, "image");
+
+    const videoOnly = VaultFilesClipboardData.fromRaw([
+        { isDir: false, mimeType: "video/mp4", name: "demo.mp4", relativePath: "videos/demo.mp4" },
+    ]);
+    assert.ok(videoOnly);
+    assert.equal(videoOnly.allImages, false);
+    assert.equal(videoOnly.allVideos, true);
+    assert.equal(videoOnly.toHints().allVideos, true);
 
     const entities = NomEntitiesClipboardData.fromRaw([
         { directive: "document", entityId: "1234567890", relativePath: "Notes.nom", title: "Notes" },

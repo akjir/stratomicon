@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Pure, `std`-only embedded XMP extraction and lossless container splicing across image formats
-//! (`JPEG`, `PNG`, `WebP`, `GIF` read-only, `SVG`), plus Immich-compatible `.xmp` sidecar path
-//! resolution.
+//! (`JPEG`, `PNG`, `WebP`, `GIF` read-only, `SVG`) and read-only ISO BMFF video containers
+//! (`MP4`, `M4V`, `MOV`), plus Immich-compatible `.xmp` sidecar path resolution.
 
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -14,6 +14,11 @@ use crate::path::{
 };
 use crate::thumbnail::crc32_ieee;
 use crate::xmp::{XmpError, MAX_XMP_PACKET_BYTES};
+
+/// Adobe XMP Specification Part 3 top-level ISO BMFF `uuid` box identifier (`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`).
+pub const ISO_BMFF_XMP_UUID: [u8; 16] = [
+    0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC,
+];
 
 /// Maximum full image container byte size accepted for in-memory lossless embedded XMP splicing
 /// (`32 MiB`, matching `MAX_VAULT_BINARY_BYTES`).
@@ -29,10 +34,19 @@ pub const MAX_JPEG_APP1_XMP_BYTES: usize = 65_533 - JPEG_XMP_HEADER.len();
 /// PNG `iTXt` chunk keyword identifying an embedded XMP packet (`XML:com.adobe.xmp`).
 pub const PNG_XMP_ITXT_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
 
-/// Canonical lowercase dot-prefixed image extensions supported by Stratomicon's image tagging flow.
+/// Canonical lowercase dot-prefixed image extensions supported by Stratomicon's tagging flow.
 pub const TAGGABLE_IMAGE_EXTENSIONS: &[&str] = &[
     ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg", ".webp",
 ];
+
+/// Canonical lowercase dot-prefixed media (image and video) extensions supported by Stratomicon's XMP tagging flow.
+pub const TAGGABLE_MEDIA_EXTENSIONS: &[&str] = &[
+    ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".m4v", ".mkv", ".mov", ".mp4", ".ogv",
+    ".png", ".svg", ".webm", ".webp",
+];
+
+/// Canonical lowercase dot-prefixed video extensions supported by Stratomicon's XMP tagging flow.
+pub const TAGGABLE_VIDEO_EXTENSIONS: &[&str] = &[".m4v", ".mkv", ".mov", ".mp4", ".ogv", ".webm"];
 
 /// GIF Application Extension 11-byte identifier + auth code for embedded XMP (`XMP DataXMP`).
 const GIF_XMP_APP_ID: &[u8] = b"XMP DataXMP";
@@ -58,18 +72,20 @@ pub enum ExtractedImageXmp {
     RawXml(Vec<u8>),
 }
 
-/// Supported image container classification for embedded XMP read/write capabilities.
+/// Supported media container classification for embedded XMP read/write capabilities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageXmpContainer {
     /// GIF container (read-only embedded XMP extraction; writes use `.xmp` sidecar).
     Gif,
+    /// ISO BMFF / `QuickTime` container (`MP4`, `M4V`, `MOV`; read-only `uuid`/`moov.udta.XMP_` extraction; writes use `.xmp` sidecar).
+    IsoBmff,
     /// JPEG container (lossless `APP1` XMP read and write).
     Jpeg,
     /// PNG container (lossless `iTXt` XMP read and write).
     Png,
     /// SVG XML container (lossless `<metadata>` XMP read and write).
     Svg,
-    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`).
+    /// Container without safe lossless embedded XMP support (such as `.bmp`, `.ico`, `.avif`, `.webm`, `.mkv`, `.ogv`).
     Unsupported,
     /// WebP RIFF container (lossless `XMP ` chunk + `VP8X` read and write).
     Webp,
@@ -146,16 +162,19 @@ pub fn detect_image_xmp_container(bytes: &[u8]) -> ImageXmpContainer {
     if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
         return ImageXmpContainer::Gif;
     }
+    if looks_like_isobmff(bytes) {
+        return ImageXmpContainer::IsoBmff;
+    }
     if looks_like_svg(bytes) {
         return ImageXmpContainer::Svg;
     }
     ImageXmpContainer::Unsupported
 }
 
-/// Extracts an embedded XMP packet from leading or full image bytes without decoding pixels.
+/// Extracts an embedded XMP packet from leading or full media bytes without decoding pixels or frames.
 ///
-/// Tolerates truncated trailing pixel payloads (such as when scanning a leading `64 KiB` header
-/// buffer) while strictly enforcing chunk and XMP packet size caps.
+/// Tolerates truncated trailing payloads (such as when scanning a leading `64 KiB` header buffer)
+/// while strictly enforcing chunk and XMP packet size caps.
 ///
 /// # Errors
 ///
@@ -166,24 +185,26 @@ pub fn extract_embedded_xmp(bytes: &[u8]) -> Result<ExtractedImageXmp, ImageXmpE
         ImageXmpContainer::Png => extract_png_xmp(bytes),
         ImageXmpContainer::Webp => extract_webp_xmp(bytes),
         ImageXmpContainer::Gif => extract_gif_xmp(bytes),
+        ImageXmpContainer::IsoBmff => extract_isobmff_xmp(bytes),
         ImageXmpContainer::Svg => extract_svg_xmp(bytes),
         ImageXmpContainer::Unsupported => Ok(ExtractedImageXmp::None),
     }
 }
 
-/// Returns the fallback Immich-style sidecar path replacing the image extension with `.xmp`
-/// (`"assets/photo.jpg"` -> `Some("assets/photo.xmp")`), or `None` when no stem exists.
+/// Returns the fallback Immich-style sidecar path replacing the media extension with `.xmp`
+/// (`"assets/photo.jpg"` -> `Some("assets/photo.xmp")`, `"clips/demo.mp4"` -> `Some("clips/demo.xmp")`),
+/// or `None` when the path is not taggable or has no stem.
 #[must_use]
-pub fn fallback_xmp_sidecar_path(image_relative_path: &str) -> Option<String> {
-    if !is_taggable_image_path(image_relative_path) {
+pub fn fallback_xmp_sidecar_path(media_relative_path: &str) -> Option<String> {
+    if !is_taggable_media_path(media_relative_path) {
         return None;
     }
-    let file_name = extract_relative_file_name(image_relative_path);
+    let file_name = extract_relative_file_name(media_relative_path);
     let (stem, extension) = split_file_name_stem_extension(file_name);
     if stem.is_empty() || extension.is_empty() {
         return None;
     }
-    let parent = extract_relative_parent_folder(image_relative_path);
+    let parent = extract_relative_parent_folder(media_relative_path);
     let sidecar_name = format!("{stem}.xmp");
     Some(join_relative_path(parent, &sidecar_name))
 }
@@ -191,14 +212,37 @@ pub fn fallback_xmp_sidecar_path(image_relative_path: &str) -> Option<String> {
 /// Returns true when `relative_path` has a supported image extension (case-insensitive).
 #[must_use]
 pub fn is_taggable_image_path(relative_path: &str) -> bool {
-    let file_name = extract_relative_file_name(relative_path);
-    let (_, extension) = split_file_name_stem_extension(file_name);
-    if extension.is_empty() || !extension.is_ascii() {
+    has_ascii_extension_in(relative_path, TAGGABLE_IMAGE_EXTENSIONS)
+}
+
+/// Returns true when `relative_path` has a supported taggable image or video extension (case-insensitive).
+#[must_use]
+pub fn is_taggable_media_path(relative_path: &str) -> bool {
+    has_ascii_extension_in(relative_path, TAGGABLE_MEDIA_EXTENSIONS)
+}
+
+/// Returns true when `relative_path` has a supported video extension (case-insensitive).
+#[must_use]
+pub fn is_taggable_video_path(relative_path: &str) -> bool {
+    has_ascii_extension_in(relative_path, TAGGABLE_VIDEO_EXTENSIONS)
+}
+
+/// Returns true when leading bytes begin with a structurally valid ISO BMFF / `QuickTime` box header
+/// (`ftyp`, `wide`, `moov`, `mdat`, `free`, `skip`, or `uuid`).
+#[must_use]
+pub fn looks_like_isobmff(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
         return false;
     }
-    TAGGABLE_IMAGE_EXTENSIONS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(extension))
+    let raw_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let box_type = &bytes[4..8];
+    if box_type == b"ftyp" {
+        return bytes.len() >= 12 && (raw_size == 0 || (16..=1024).contains(&raw_size));
+    }
+    matches!(
+        box_type,
+        b"free" | b"mdat" | b"moov" | b"skip" | b"uuid" | b"wide"
+    ) && (raw_size == 0 || raw_size == 1 || raw_size >= 8)
 }
 
 /// Returns true when `relative_path` ends with `.xmp` (case-insensitive).
@@ -277,12 +321,26 @@ pub fn preferred_xmp_sidecar_path(image_relative_path: &str) -> String {
     sidecar
 }
 
-/// Resolves the vault-relative taggable image paired with `xmp_relative_path` using `path_exists`.
+/// Resolves the vault-relative taggable media file (image or video) paired with `xmp_relative_path`
+/// using `path_exists`.
 ///
-/// Checks preferred `<image>.<ext>.xmp` first, then unambiguous fallback `<stem>.xmp` (returning
-/// `None` when multiple taggable images share the same stem to prevent ambiguity).
+/// Checks preferred `<media>.<ext>.xmp` first, then unambiguous fallback `<stem>.xmp` across all
+/// taggable image and video extensions (returning `None` when multiple media files share the stem).
 #[must_use]
-pub fn resolve_paired_image_for_xmp<F>(
+pub fn resolve_paired_image_for_xmp<F>(xmp_relative_path: &str, path_exists: F) -> Option<String>
+where
+    F: FnMut(&str) -> bool,
+{
+    resolve_paired_media_for_xmp(xmp_relative_path, path_exists)
+}
+
+/// Resolves the vault-relative taggable media file (image or video) paired with `xmp_relative_path`
+/// using `path_exists`.
+///
+/// Checks preferred `<media>.<ext>.xmp` first, then unambiguous fallback `<stem>.xmp` (returning
+/// `None` when multiple taggable media files share the same stem to prevent ambiguity).
+#[must_use]
+pub fn resolve_paired_media_for_xmp<F>(
     xmp_relative_path: &str,
     mut path_exists: F,
 ) -> Option<String>
@@ -294,13 +352,13 @@ where
     }
     let without_xmp_len = xmp_relative_path.len().saturating_sub(4);
     let without_xmp = xmp_relative_path.get(..without_xmp_len)?;
-    if is_taggable_image_path(without_xmp) && path_exists(without_xmp) {
+    if is_taggable_media_path(without_xmp) && path_exists(without_xmp) {
         return Some(without_xmp.to_owned());
     }
 
     let mut matched: Option<String> = None;
     let mut candidate = String::with_capacity(without_xmp.len().saturating_add(6));
-    for ext in TAGGABLE_IMAGE_EXTENSIONS {
+    for ext in TAGGABLE_MEDIA_EXTENSIONS {
         candidate.clear();
         candidate.push_str(without_xmp);
         candidate.push_str(ext);
@@ -341,7 +399,7 @@ pub fn splice_embedded_xmp(
         ImageXmpContainer::Png => splice_png_xmp(bytes, xmp_packet)?,
         ImageXmpContainer::Webp => splice_webp_xmp(bytes, xmp_packet)?,
         ImageXmpContainer::Svg => splice_svg_xmp(bytes, xmp_packet)?,
-        ImageXmpContainer::Gif | ImageXmpContainer::Unsupported => {
+        ImageXmpContainer::Gif | ImageXmpContainer::IsoBmff | ImageXmpContainer::Unsupported => {
             return Err(ImageXmpError::UnsupportedContainer);
         }
     };
@@ -827,6 +885,122 @@ fn build_vp8x_payload(
     let w = (width - 1).to_le_bytes();
     let h = (height - 1).to_le_bytes();
     Ok(vec![flags, 0, 0, 0, w[0], w[1], w[2], h[0], h[1], h[2]])
+}
+
+/// Returns true when `relative_path` ends with an ASCII case-insensitive extension from `allowed`.
+fn has_ascii_extension_in(relative_path: &str, allowed: &[&str]) -> bool {
+    let file_name = extract_relative_file_name(relative_path);
+    let (_, extension) = split_file_name_stem_extension(file_name);
+    if extension.is_empty() || !extension.is_ascii() {
+        return false;
+    }
+    allowed
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(extension))
+}
+
+/// Extracts an embedded XMP packet from an ISO BMFF / `QuickTime` container (`MP4`, `M4V`, `MOV`)
+/// by scanning top-level Adobe `uuid` XMP boxes and `QuickTime` `moov -> udta -> XMP_` atoms.
+fn extract_isobmff_xmp(bytes: &[u8]) -> Result<ExtractedImageXmp, ImageXmpError> {
+    let mut boxes_scanned: usize = 0;
+    scan_isobmff_box_range(bytes, 0, bytes.len(), 0, &mut boxes_scanned)
+}
+
+/// Parses one ISO BMFF box header inside `bytes[offset..limit]`, returning
+/// `(box_type, payload_start, box_end)` or `None` when truncated/malformed.
+fn parse_isobmff_box_header(
+    bytes: &[u8],
+    offset: usize,
+    limit: usize,
+) -> Option<([u8; 4], usize, usize)> {
+    let header = bytes.get(offset..offset.checked_add(8)?)?;
+    if offset.checked_add(8)? > limit {
+        return None;
+    }
+    let raw_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let box_type = [header[4], header[5], header[6], header[7]];
+    let (header_len, box_end) = match raw_size {
+        0 => (8_usize, limit),
+        1 => {
+            let ext_end = offset.checked_add(16)?;
+            if ext_end > limit {
+                return None;
+            }
+            let ext = bytes.get(offset + 8..ext_end)?;
+            let large_size = u64::from_be_bytes([
+                ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+            ]);
+            if large_size < 16 {
+                return None;
+            }
+            let extended_len = usize::try_from(large_size).ok()?;
+            let end = offset.checked_add(extended_len)?;
+            (16_usize, end)
+        }
+        size if size >= 8 => {
+            let end = offset.checked_add(size as usize)?;
+            (8_usize, end)
+        }
+        _ => return None,
+    };
+    if box_end > limit || box_end <= offset {
+        return None;
+    }
+    let payload_start = offset.checked_add(header_len)?;
+    if payload_start > box_end {
+        return None;
+    }
+    Some((box_type, payload_start, box_end))
+}
+
+/// Walks ISO BMFF boxes within `bytes[start..limit]` up to depth 2 (`root` -> `moov` -> `udta`).
+fn scan_isobmff_box_range(
+    bytes: &[u8],
+    start: usize,
+    limit: usize,
+    depth: u8,
+    boxes_scanned: &mut usize,
+) -> Result<ExtractedImageXmp, ImageXmpError> {
+    let mut offset = start;
+    while offset < limit {
+        *boxes_scanned = boxes_scanned.saturating_add(1);
+        if *boxes_scanned > MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            return Err(ImageXmpError::TooManyChunks);
+        }
+        let Some((box_type, payload_start, box_end)) =
+            parse_isobmff_box_header(bytes, offset, limit)
+        else {
+            break;
+        };
+        let payload = &bytes[payload_start..box_end];
+
+        if depth == 0 && &box_type == b"uuid" {
+            if let Some(xmp_slice) = payload.strip_prefix(&ISO_BMFF_XMP_UUID) {
+                if xmp_slice.len() > MAX_XMP_PACKET_BYTES {
+                    return Err(ImageXmpError::Xmp(XmpError::PacketTooLarge));
+                }
+                return Ok(ExtractedImageXmp::RawXml(xmp_slice.to_vec()));
+            }
+        } else if depth == 0 && &box_type == b"moov" {
+            let nested = scan_isobmff_box_range(bytes, payload_start, box_end, 1, boxes_scanned)?;
+            if nested != ExtractedImageXmp::None {
+                return Ok(nested);
+            }
+        } else if depth == 1 && &box_type == b"udta" {
+            let nested = scan_isobmff_box_range(bytes, payload_start, box_end, 2, boxes_scanned)?;
+            if nested != ExtractedImageXmp::None {
+                return Ok(nested);
+            }
+        } else if depth == 2 && &box_type == b"XMP_" {
+            if payload.len() > MAX_XMP_PACKET_BYTES {
+                return Err(ImageXmpError::Xmp(XmpError::PacketTooLarge));
+            }
+            return Ok(ExtractedImageXmp::RawXml(payload.to_vec()));
+        }
+
+        offset = box_end;
+    }
+    Ok(ExtractedImageXmp::None)
 }
 
 /// Extracts an embedded XMP Application Extension from GIF bytes (read-only).
@@ -1388,6 +1562,166 @@ mod tests {
         assert_eq!(
             splice_embedded_xmp(&ext_jpeg, Some(&packet)),
             Err(ImageXmpError::XmpPacketTooLargeForContainer)
+        );
+    }
+
+    fn make_isobmff_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("box size");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_isobmff_large_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u64::try_from(16 + payload.len()).expect("large box size");
+        let mut out = Vec::with_capacity(16 + payload.len());
+        out.extend_from_slice(&1_u32.to_be_bytes());
+        out.extend_from_slice(&box_type);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn isobmff_extracts_adobe_uuid_and_quicktime_udta_xmp_and_rejects_splice() {
+        let packet = render_canonical_xmp_packet(&["Videos/Travel/Alps".to_owned()])
+            .expect("render")
+            .expect("packet");
+
+        // 1. Standard MP4 with ftyp + mdat + 32-bit uuid XMP box.
+        let mut uuid_payload = Vec::with_capacity(16 + packet.len());
+        uuid_payload.extend_from_slice(&ISO_BMFF_XMP_UUID);
+        uuid_payload.extend_from_slice(&packet);
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_isobmff_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41"));
+        mp4.extend_from_slice(&make_isobmff_box(*b"mdat", &[0xAA; 32]));
+        mp4.extend_from_slice(&make_isobmff_box(*b"uuid", &uuid_payload));
+
+        assert_eq!(detect_image_xmp_container(&mp4), ImageXmpContainer::IsoBmff);
+        let extracted_xml = match extract_embedded_xmp(&mp4).expect("extract mp4 uuid xmp") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml from MP4 uuid box");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&extracted_xml)
+                .expect("parse mp4 xmp")
+                .tags,
+            vec!["Videos/Travel/Alps".to_owned()]
+        );
+        assert_eq!(
+            splice_embedded_xmp(&mp4, Some(&packet)),
+            Err(ImageXmpError::UnsupportedContainer)
+        );
+
+        // 2. 64-bit largesize box (size == 1) carrying Adobe XMP UUID.
+        let mut mp4_large = Vec::new();
+        mp4_large.extend_from_slice(&make_isobmff_box(*b"ftyp", b"mp42\x00\x00\x00\x00mp42isom"));
+        mp4_large.extend_from_slice(&make_isobmff_large_box(*b"uuid", &uuid_payload));
+        let extracted_large = match extract_embedded_xmp(&mp4_large).expect("extract large uuid") {
+            ExtractedImageXmp::RawXml(xml) => Some(xml),
+            _ => None,
+        }
+        .expect("expected RawXml from 64-bit uuid box");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&extracted_large)
+                .expect("parse large xmp")
+                .tags,
+            vec!["Videos/Travel/Alps".to_owned()]
+        );
+
+        // 3. QuickTime MOV with moov -> udta -> XMP_ atom.
+        let xmp_atom = make_isobmff_box(*b"XMP_", &packet);
+        let udta = make_isobmff_box(*b"udta", &xmp_atom);
+        let moov = make_isobmff_box(*b"moov", &udta);
+        let mut quicktime_bytes = Vec::new();
+        quicktime_bytes.extend_from_slice(&make_isobmff_box(*b"ftyp", b"qt  \x00\x00\x02\x00qt  "));
+        quicktime_bytes.extend_from_slice(&moov);
+        let extracted_mov =
+            match extract_embedded_xmp(&quicktime_bytes).expect("extract mov udta xmp") {
+                ExtractedImageXmp::RawXml(xml) => Some(xml),
+                _ => None,
+            }
+            .expect("expected RawXml from QuickTime moov/udta/XMP_");
+        assert_eq!(
+            extract_tags_from_xmp_bytes(&extracted_mov)
+                .expect("parse mov xmp")
+                .tags,
+            vec!["Videos/Travel/Alps".to_owned()]
+        );
+    }
+
+    #[test]
+    fn isobmff_rejects_oversized_xmp_and_handles_corrupt_or_excessive_boxes_safely() {
+        let oversized_xml = vec![b' '; MAX_XMP_PACKET_BYTES + 1];
+        let mut uuid_payload = Vec::with_capacity(16 + oversized_xml.len());
+        uuid_payload.extend_from_slice(&ISO_BMFF_XMP_UUID);
+        uuid_payload.extend_from_slice(&oversized_xml);
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_isobmff_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41"));
+        mp4.extend_from_slice(&make_isobmff_box(*b"uuid", &uuid_payload));
+        assert_eq!(
+            extract_embedded_xmp(&mp4),
+            Err(ImageXmpError::Xmp(XmpError::PacketTooLarge))
+        );
+
+        // Corrupt box with size < 8 (size == 4) stops cleanly without infinite loop.
+        let mut corrupt = Vec::new();
+        corrupt.extend_from_slice(&make_isobmff_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41"));
+        corrupt.extend_from_slice(&[0, 0, 0, 4, b'f', b'r', b'e', b'e']);
+        assert_eq!(extract_embedded_xmp(&corrupt), Ok(ExtractedImageXmp::None));
+
+        // Excessive empty free boxes hit MAX_IMAGE_CONTAINER_SCAN_CHUNKS cleanly.
+        let mut too_many = Vec::new();
+        too_many.extend_from_slice(&make_isobmff_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41"));
+        for _ in 0..=MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+            too_many.extend_from_slice(&make_isobmff_box(*b"free", &[]));
+        }
+        assert_eq!(
+            extract_embedded_xmp(&too_many),
+            Err(ImageXmpError::TooManyChunks)
+        );
+    }
+
+    #[test]
+    fn video_sidecar_pairing_resolves_preferred_fallback_and_cross_media_ambiguity() {
+        assert!(is_taggable_video_path("clips/demo.MP4"));
+        assert!(is_taggable_video_path("clips/demo.webm"));
+        assert!(is_taggable_video_path("clips/demo.mov"));
+        assert!(is_taggable_video_path("clips/demo.m4v"));
+        assert!(is_taggable_video_path("clips/demo.ogv"));
+        assert!(is_taggable_video_path("clips/demo.mkv"));
+        assert!(!is_taggable_video_path("assets/photo.png"));
+        assert!(is_taggable_media_path("clips/demo.mp4"));
+        assert!(is_taggable_media_path("assets/photo.png"));
+
+        assert_eq!(
+            fallback_xmp_sidecar_path("clips/demo.mp4"),
+            Some("clips/demo.xmp".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.mp4.xmp", |p| p == "clips/demo.mp4"),
+            Some("clips/demo.mp4".to_owned())
+        );
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.xmp", |p| p == "clips/demo.webm"),
+            Some("clips/demo.webm".to_owned())
+        );
+        // Cross-media stem collision (photo.jpg + photo.mp4) makes fallback photo.xmp ambiguous.
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.xmp", |p| {
+                p == "clips/demo.jpg" || p == "clips/demo.mp4"
+            }),
+            None
+        );
+        // Preferred sidecar photo.mp4.xmp still resolves unambiguously even when photo.jpg exists.
+        assert_eq!(
+            resolve_paired_media_for_xmp("clips/demo.mp4.xmp", |p| {
+                p == "clips/demo.jpg" || p == "clips/demo.mp4"
+            }),
+            Some("clips/demo.mp4".to_owned())
         );
     }
 }

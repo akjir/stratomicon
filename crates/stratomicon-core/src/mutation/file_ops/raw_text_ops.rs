@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use stratomicon_library::{is_xmp_sidecar_path, resolve_paired_image_for_xmp};
+use stratomicon_library::{is_xmp_sidecar_path, resolve_paired_media_for_xmp};
 use stratomicon_plugin::{has_nom_extension, ResolvedSyncRules, MAX_RAW_TEXT_FILE_BYTES};
 
 use crate::error::CoreError;
@@ -97,7 +97,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, index, _rulesets, detail| {
                 if !index.is_degraded() && is_xmp_sidecar_path(&detail.relative_path) {
                     if let Some(paired) =
-                        resolve_paired_image_for_xmp(&detail.relative_path, |candidate| {
+                        resolve_paired_media_for_xmp(&detail.relative_path, |candidate| {
                             RelativeVaultPath::parse(candidate)
                                 .ok()
                                 .and_then(|rel| files.resolve_contained_file(&rel).ok())
@@ -256,7 +256,7 @@ impl<R: RevisionGuard, H: IndexHealthObserver> MutationCoordinator<'_, R, H> {
             |files, index, _rulesets, detail| {
                 if !index.is_degraded() && is_xmp_sidecar_path(&detail.relative_path) {
                     if let Some(paired) =
-                        resolve_paired_image_for_xmp(&detail.relative_path, |candidate| {
+                        resolve_paired_media_for_xmp(&detail.relative_path, |candidate| {
                             RelativeVaultPath::parse(candidate)
                                 .ok()
                                 .and_then(|rel| files.resolve_contained_file(&rel).ok())

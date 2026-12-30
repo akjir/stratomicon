@@ -1,6 +1,6 @@
 # Stratomicon Configuration Specification
 
-**Version:** 0.18.0
+**Version:** 0.19.0
 **Status:** Active (Unified Domain-Scoped Settings Store on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), and [STRAT-RULESET](strat-ruleset-spec.md))
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `config` (`vault_shared` synced tier, `config_spec 1.0.0`)
@@ -221,7 +221,7 @@ Every built-in Global Store domain defines canonical defaults and domain validat
    - `word_wrap` (`Bool`, default `false`): Soft word wrapping in Raw `.nom` view and edit modes.
 3. **`core`:**
    - `excluded_paths` (`StringList`, `0..=64` validated relative path/glob patterns, default `[]`): Vault-level exclusion rules enforced across `FileStore`, `SQLite` indexing (`exclusion_fingerprint`), external reconciliation, history, `WebDAV` Phase 1 content sync, HTTP `/api/*`, and MCP `2026-07-28`. Rejects empty strings, leading `/`, drive prefixes, `.`/`..` traversal, control characters, and BiDi controls. `<vault>/.stratomicon/config.nom` itself can NEVER be excluded by `core.excluded_paths`.
-   - `image_tag_storage` (`String` enum `"sidecar" | "embedded"`, default `"sidecar"`, sync-eligible): Controls where hierarchical image XMP tag mutations persist on disk. `"sidecar"` writes Immich-compatible companion `<image>.<ext>.xmp` files (preserving foreign XMP properties and writing an empty-tag override sidecar when clearing tags on an image with embedded XMP); `"embedded"` splices XMP packets losslessly into `.jpg`/`.jpeg`, `.png`, `.webp`, and `.svg` containers while falling back automatically to sidecar files for `.bmp`, `.ico`, `.avif`, `.gif`, and Extended-XMP JPEGs. Reads always evaluate `.xmp` sidecars overriding embedded XMP regardless of write mode. Additive option (`"sidecar"` default preserves existing vaults with zero migration required).
+   - `image_tag_storage` (`String` enum `"sidecar" | "embedded"`, default `"sidecar"`, sync-eligible): Controls where hierarchical image and video XMP tag mutations persist on disk. `"sidecar"` writes Immich-compatible companion `<file>.<ext>.xmp` files (preserving foreign XMP properties and writing an empty-tag override sidecar when clearing tags on an image or ISO BMFF video with embedded XMP); `"embedded"` splices XMP packets losslessly into `.jpg`/`.jpeg`, `.png`, `.webp`, and `.svg` containers while falling back automatically to sidecar files for `.bmp`, `.ico`, `.avif`, `.gif`, Extended-XMP JPEGs, and all supported videos (`.mp4`, `.webm`, `.mov`, `.m4v`, `.ogv`, `.mkv`). Reads always evaluate `.xmp` sidecars overriding embedded XMP (including streaming ISO BMFF `uuid` and QuickTime `moov.udta.XMP_` boxes) regardless of write mode. Additive option (`"sidecar"` default preserves existing vaults with zero migration required).
    - `seed_starter_vault` (`Bool`, default `true`, `device` only): Controls starter `.nom` seeding when creating a new empty vault.
 4. **`sync`:**
    - `tombstone_retention_days` (`Int`, range `1..=3650`, default `30`, sync-eligible): Retention window passed to `NOM-SYNC-007` and `SyncEngine`.

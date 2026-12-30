@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::ZlibDecoder;
 use stratomicon_library::{
-    extract_embedded_xmp, extract_tags_from_xmp_bytes, fallback_xmp_sidecar_path,
-    is_taggable_image_path, normalize_tag_list, parse_png_itxt_xmp_chunk,
-    preferred_xmp_sidecar_path, resolve_paired_image_for_xmp, splice_embedded_xmp,
-    update_xmp_packet_tags, ExtractedImageXmp, ImageXmpError, MAX_EMBEDDED_IMAGE_BYTES,
+    detect_image_xmp_container, extract_embedded_xmp, extract_tags_from_xmp_bytes,
+    fallback_xmp_sidecar_path, is_taggable_media_path, is_taggable_video_path, looks_like_isobmff,
+    normalize_tag_list, parse_png_itxt_xmp_chunk, preferred_xmp_sidecar_path,
+    resolve_paired_media_for_xmp, splice_embedded_xmp, update_xmp_packet_tags, ExtractedImageXmp,
+    ImageXmpContainer, ImageXmpError, ISO_BMFF_XMP_UUID, MAX_EMBEDDED_IMAGE_BYTES,
     MAX_IMAGE_CONTAINER_SCAN_CHUNKS, MAX_XMP_PACKET_BYTES,
 };
 
@@ -225,7 +226,7 @@ pub(crate) fn resolve_existing_sidecar_for_image(
     }
     let fallback_rel = fallback_xmp_sidecar_path(image_rel)?;
     // Ensure the fallback `<stem>.xmp` unambiguously pairs with `image_rel` (no sibling stem clash).
-    let paired = resolve_paired_image_for_xmp(&fallback_rel, |candidate| {
+    let paired = resolve_paired_media_for_xmp(&fallback_rel, |candidate| {
         if candidate == image_rel {
             return true;
         }
@@ -290,7 +291,7 @@ pub(crate) fn inspect_vault_image_tags_on_disk(
 ) -> Result<PreparedVaultFileTags, CoreError> {
     let validated = RelativeVaultPath::parse(image_rel)?;
     files.ensure_file_not_excluded(validated.as_str())?;
-    if !is_taggable_image_path(validated.as_str()) {
+    if !is_taggable_media_path(validated.as_str()) {
         return Err(CoreError::InvalidRelativeVaultPath);
     }
     let image_abs = files.resolve_contained_file(&validated)?;
@@ -326,7 +327,7 @@ pub(crate) fn persist_vault_image_tags(
 ) -> Result<PreparedVaultFileTags, CoreError> {
     let validated = RelativeVaultPath::parse(image_rel)?;
     files.ensure_file_not_excluded(validated.as_str())?;
-    if !is_taggable_image_path(validated.as_str()) {
+    if !is_taggable_media_path(validated.as_str()) {
         return Err(CoreError::InvalidRelativeVaultPath);
     }
     let canonical_tags = normalize_tag_list(raw_tags).map_err(|error| CoreError::InvalidQuery {
@@ -363,6 +364,29 @@ fn persist_embedded_xmp(
     image_rel: &str,
     canonical_tags: &[String],
 ) -> Result<PreparedVaultFileTags, EmbeddedPersistError> {
+    if is_taggable_video_path(image_rel) {
+        return Err(EmbeddedPersistError::FallbackToSidecar);
+    }
+    let is_svg_path = image_rel
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+    if !is_svg_path {
+        if let Ok((mut file, _)) = open_regular_file_nofollow(image_abs) {
+            let mut sniff = Vec::with_capacity(64);
+            if (&mut file).take(64).read_to_end(&mut sniff).is_ok()
+                && matches!(
+                    detect_image_xmp_container(&sniff),
+                    ImageXmpContainer::Gif
+                        | ImageXmpContainer::IsoBmff
+                        | ImageXmpContainer::Unsupported
+                )
+            {
+                return Err(EmbeddedPersistError::FallbackToSidecar);
+            }
+        }
+    }
+
     let image_bytes = read_regular_file_bounded_bytes(
         image_abs,
         MAX_EMBEDDED_IMAGE_BYTES,
@@ -630,6 +654,8 @@ fn extract_embedded_image_tags_streaming(image_abs: &Path, image_rel: &str) -> V
         seek_png_xmp_chunk(&mut file, file_size)
     } else if magic_len >= 12 && &magic[..4] == b"RIFF" && &magic[8..12] == b"WEBP" {
         seek_webp_xmp_chunk(&mut file, file_size)
+    } else if looks_like_isobmff(&magic[..magic_len]) {
+        seek_isobmff_xmp_box(&mut file, file_size)
     } else {
         let is_svg = image_rel
             .rsplit('.')
@@ -660,6 +686,107 @@ fn extract_embedded_image_tags_streaming(image_abs: &Path, image_rel: &str) -> V
     xml_bytes
         .and_then(|bytes| extract_tags_from_xmp_bytes(&bytes).ok())
         .map_or_else(Vec::new, |parsed| parsed.tags)
+}
+
+/// Seeks across ISO BMFF / `QuickTime` boxes (`MP4`, `M4V`, `MOV`) skipping `mdat` media payloads
+/// to locate an Adobe top-level `uuid` XMP box or `QuickTime` `moov -> udta -> XMP_` atom without
+/// reading multi-megabyte video frames into RAM.
+fn seek_isobmff_xmp_box(file: &mut File, file_size: u64) -> ExtractedImageXmp {
+    let mut boxes_scanned: usize = 0;
+    seek_isobmff_range(file, 0, file_size, 0, &mut boxes_scanned)
+}
+
+/// Recursively seeks ISO BMFF boxes within `[start..limit)` up to depth 2 (`root` -> `moov` -> `udta`).
+fn seek_isobmff_range(
+    file: &mut File,
+    start: u64,
+    limit: u64,
+    depth: u8,
+    boxes_scanned: &mut usize,
+) -> ExtractedImageXmp {
+    let mut offset = start;
+    let mut header = [0_u8; 8];
+    let mut large_buf = [0_u8; 8];
+    let max_xmp = u64::try_from(MAX_XMP_PACKET_BYTES).unwrap_or(u64::MAX);
+
+    while offset.saturating_add(8) <= limit && *boxes_scanned < MAX_IMAGE_CONTAINER_SCAN_CHUNKS {
+        *boxes_scanned += 1;
+        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let raw_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let box_type = [header[4], header[5], header[6], header[7]];
+        let (header_len, next_offset) = match raw_size {
+            0 => (8_u64, limit),
+            1 => {
+                if offset.saturating_add(16) > limit || file.read_exact(&mut large_buf).is_err() {
+                    break;
+                }
+                let large_size = u64::from_be_bytes(large_buf);
+                if large_size < 16 {
+                    break;
+                }
+                let Some(end) = offset.checked_add(large_size) else {
+                    break;
+                };
+                (16_u64, end)
+            }
+            size if size >= 8 => {
+                let Some(end) = offset.checked_add(u64::from(size)) else {
+                    break;
+                };
+                (8_u64, end)
+            }
+            _ => break,
+        };
+        if next_offset > limit || next_offset <= offset {
+            break;
+        }
+        let Some(payload_start) = offset.checked_add(header_len) else {
+            break;
+        };
+        let payload_len = next_offset.saturating_sub(payload_start);
+
+        if depth == 0 && &box_type == b"uuid" && payload_len >= 16 {
+            let xmp_len = payload_len - 16;
+            if xmp_len <= max_xmp {
+                let mut uuid = [0_u8; 16];
+                if file.read_exact(&mut uuid).is_ok() && uuid == ISO_BMFF_XMP_UUID {
+                    if let Ok(len_usize) = usize::try_from(xmp_len) {
+                        let mut payload = vec![0_u8; len_usize];
+                        if file.read_exact(&mut payload).is_ok() {
+                            return ExtractedImageXmp::RawXml(payload);
+                        }
+                    }
+                    return ExtractedImageXmp::None;
+                }
+            }
+        } else if depth == 0 && &box_type == b"moov" {
+            let nested = seek_isobmff_range(file, payload_start, next_offset, 1, boxes_scanned);
+            if nested != ExtractedImageXmp::None {
+                return nested;
+            }
+        } else if depth == 1 && &box_type == b"udta" {
+            let nested = seek_isobmff_range(file, payload_start, next_offset, 2, boxes_scanned);
+            if nested != ExtractedImageXmp::None {
+                return nested;
+            }
+        } else if depth == 2 && &box_type == b"XMP_" {
+            if payload_len <= max_xmp {
+                if let Ok(len_usize) = usize::try_from(payload_len) {
+                    let mut payload = vec![0_u8; len_usize];
+                    if file.read_exact(&mut payload).is_ok() {
+                        return ExtractedImageXmp::RawXml(payload);
+                    }
+                }
+            }
+            return ExtractedImageXmp::None;
+        }
+
+        offset = next_offset;
+    }
+
+    ExtractedImageXmp::None
 }
 
 /// Seeks across PNG chunks skipping `IDAT` pixel payloads to locate an `iTXt` XMP chunk anywhere in
@@ -782,13 +909,13 @@ fn inflate_zlib_bounded(compressed: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Best-effort companion `.xmp` sidecar move paired with a moved/renamed taggable image.
+/// Best-effort companion `.xmp` sidecar move paired with a moved/renamed taggable media file.
 pub(crate) fn move_companion_sidecar_if_present(
     files: &FileStore,
     old_image_rel: &str,
     new_image_rel: &str,
 ) -> Option<String> {
-    if !is_taggable_image_path(old_image_rel) || !is_taggable_image_path(new_image_rel) {
+    if !is_taggable_media_path(old_image_rel) || !is_taggable_media_path(new_image_rel) {
         return None;
     }
     let old_preferred = preferred_xmp_sidecar_path(old_image_rel);
@@ -824,13 +951,13 @@ pub(crate) fn move_companion_sidecar_if_present(
     }
 }
 
-/// Best-effort companion `.xmp` sidecar copy paired with a copied taggable image.
+/// Best-effort companion `.xmp` sidecar copy paired with a copied taggable media file.
 pub(crate) fn copy_companion_sidecar_if_present(
     files: &FileStore,
     source_image_rel: &str,
     target_image_rel: &str,
 ) -> Option<String> {
-    if !is_taggable_image_path(source_image_rel) || !is_taggable_image_path(target_image_rel) {
+    if !is_taggable_media_path(source_image_rel) || !is_taggable_media_path(target_image_rel) {
         return None;
     }
     let (_, source_sidecar_abs, _) = resolve_existing_sidecar_for_image(files, source_image_rel)?;
@@ -868,12 +995,12 @@ pub(crate) fn copy_companion_sidecar_if_present(
     Some(target_sidecar_rel)
 }
 
-/// Best-effort companion `.xmp` sidecar deletion paired with a deleted taggable image.
+/// Best-effort companion `.xmp` sidecar deletion paired with a deleted taggable media file.
 pub(crate) fn delete_companion_sidecar_if_present(
     files: &FileStore,
     deleted_image_rel: &str,
 ) -> Option<String> {
-    if !is_taggable_image_path(deleted_image_rel) {
+    if !is_taggable_media_path(deleted_image_rel) {
         return None;
     }
     let (sidecar_rel, sidecar_abs, _) =

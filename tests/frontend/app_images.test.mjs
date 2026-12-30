@@ -25,8 +25,11 @@ import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
 import {
     APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_SETTINGS_SECTION_ID,
+    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
+    MEDIA_EXTENSIONS,
     StratomiconImageViewer,
+    VIDEO_EXTENSIONS,
     activate as activateAppImages,
     disposePluginRuntime,
     formatByteSize,
@@ -35,17 +38,28 @@ import {
 } from "../../plugins/core/app-images/ui/app-images.js";
 import {
     buildTransformCss,
+    collectVaultMediaFiles,
+    collectVaultVideoFiles,
     decodeBase64ToBytes,
     formatAspectRatio,
     formatDimensionsSummary,
+    formatDuration,
+    formatVideoDimensionsSummary,
+    getMediaKind,
     isSafeVaultImagePath,
+    isSafeVaultMediaPath,
+    isSafeVaultVideoPath,
     isValidNomStringScalar,
+    mimeTypeForImagePath,
     normalizeImagePreferences,
     stepZoomPercent,
 } from "../../plugins/core/app-images/ui/image_model.js";
 import { createManagedImageLoader } from "../../plugins/core/app-images/ui/image_source_loader.js";
 import { createImageViewerWorkspaceController } from "../../plugins/core/app-images/ui/image_viewer_workspace.js";
 import { createImageViewportController } from "../../plugins/core/app-images/ui/image_viewport.js";
+import { createManagedVideoLoader } from "../../plugins/core/app-images/ui/video_source_loader.js";
+import { createVideoViewportController } from "../../plugins/core/app-images/ui/video_viewport.js";
+import { VaultFilesClipboardData } from "../../frontend/shared/clipboard_model.js";
 import { createMockDocument, MockElement } from "./helpers/mock_dom.mjs";
 
 const PNG_HEADER_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -349,6 +363,9 @@ test("image_model pure helpers handle binary sizes, aspect ratios, zoom steps, s
             defaultBackdrop: "checkerboard",
             defaultFitMode: "width",
             pixelatedRendering: true,
+            videoAutoplay: false,
+            videoLoop: false,
+            videoMuted: false,
         }
     );
 
@@ -1338,8 +1355,9 @@ test("app-images registers insert-image-block clipboard action for vault and OS 
     };
     const handle = await activateAppImages(harness.context);
     try {
-        assert.equal(registeredActions.length, 1);
-        const action = registeredActions[0];
+        assert.equal(registeredActions.length, 2);
+        const action = registeredActions.find((entry) => entry.id === "insert-image-block");
+        assert.ok(action, "insert-image-block action must be registered");
         assert.equal(action.id, "insert-image-block");
         assert.deepEqual(action.surfaces, ["nom-editor"]);
         assert.deepEqual(action.whenHints, { allImages: true });
@@ -1994,4 +2012,558 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
         "stratomicon-plugin://localhost/vault/assets/dogfood-moved.png",
         "observeTileVisibility must restore visible tile"
     );
+});
+
+test("video model helpers, clipboard allVideos hint, and device-local video preferences normalize cleanly", () => {
+    assert.equal(APP_IMAGES_VIDEO_BLOCK_DIRECTIVE, "app-images::video");
+    assert.equal(VIDEO_EXTENSIONS.has(".mp4"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".webm"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".mov"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".m4v"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".ogv"), true);
+    assert.equal(VIDEO_EXTENSIONS.has(".mkv"), true);
+    assert.equal(MEDIA_EXTENSIONS.has(".mp4"), true);
+    assert.equal(MEDIA_EXTENSIONS.has(".png"), true);
+
+    assert.equal(getMediaKind("clips/demo.MP4"), "video");
+    assert.equal(getMediaKind("assets/photo.png"), "image");
+    assert.equal(getMediaKind("unknown-grant", "video/webm"), "video");
+    assert.equal(mimeTypeForImagePath("clips/demo.mp4"), "video/mp4");
+    assert.equal(mimeTypeForImagePath("clips/demo.mkv"), "video/x-matroska");
+
+    assert.equal(isSafeVaultVideoPath("clips/demo.mp4"), true);
+    assert.equal(isSafeVaultVideoPath("assets/photo.png"), false);
+    assert.equal(isSafeVaultVideoPath("../escape.mp4"), false);
+    assert.equal(isSafeVaultMediaPath("clips/demo.webm"), true);
+    assert.equal(isSafeVaultMediaPath("assets/photo.jpg"), true);
+
+    assert.equal(formatDuration(0), "");
+    assert.equal(formatDuration(42), "0:42");
+    assert.equal(formatDuration(125), "2:05");
+    assert.equal(formatDuration(3665), "1:01:05");
+    assert.equal(formatVideoDimensionsSummary(1920, 1080, 95), "1920 × 1080 · 16:9 · 1:35");
+
+    const normalizedPrefs = normalizeImagePreferences({
+        video_autoplay: true,
+        video_loop: true,
+        video_muted: true,
+    });
+    assert.equal(normalizedPrefs.videoAutoplay, true);
+    assert.equal(normalizedPrefs.videoLoop, true);
+    assert.equal(normalizedPrefs.videoMuted, true);
+
+    const mixedFiles = [
+        makeImageEntry("media/01-photo.png"),
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-clip.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-clip.mp4",
+            sizeBytes: 8192,
+        },
+        {
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-clip.mp4.xmp",
+            isHidden: false,
+            isNom: false,
+            isSidecar: true,
+            mimeType: "application/rdf+xml",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-clip.mp4.xmp",
+            sizeBytes: 512,
+        },
+    ];
+    assert.deepEqual(
+        collectVaultMediaFiles(mixedFiles).map((entry) => entry.relativePath),
+        ["media/01-photo.png", "media/02-clip.mp4"]
+    );
+    assert.deepEqual(
+        collectVaultVideoFiles(mixedFiles).map((entry) => entry.relativePath),
+        ["media/02-clip.mp4"]
+    );
+
+    const videoClip = VaultFilesClipboardData.fromRaw([
+        { isDir: false, mimeType: "video/mp4", name: "demo.mp4", relativePath: "clips/demo.mp4" },
+    ]);
+    assert.equal(videoClip?.toHints().allVideos, true);
+    assert.equal(videoClip?.toHints().allImages, false);
+});
+
+test("video_source_loader streams direct URLs, skips Blob fallback on decode errors or >32 MiB files, and restores timestamp after trim", async (t) => {
+    const doc = createMockDocument();
+    const videoEl = doc.createElement("video");
+    let pauseCount = 0;
+    let loadCount = 0;
+    videoEl.pause = () => {
+        pauseCount += 1;
+        videoEl.paused = true;
+    };
+    videoEl.load = () => {
+        loadCount += 1;
+    };
+    videoEl.currentTime = 0;
+    videoEl.duration = 95;
+    videoEl.videoWidth = 1920;
+    videoEl.videoHeight = 1080;
+
+    let base64Reads = 0;
+    let loadedMetrics = null;
+    const errors = [];
+    const loader = createManagedVideoLoader({
+        globalObject: { Blob, URL, atob: globalThis.atob, document: doc },
+        onError: (msg) => errors.push(msg),
+        onLoaded: (metrics) => {
+            loadedMetrics = metrics;
+        },
+        transport: {
+            async readVaultFileBase64() {
+                base64Reads += 1;
+                return { bytesBase64: PNG_HEADER_BASE64, mimeType: "video/mp4" };
+            },
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: videoEl,
+    });
+    t.after(() => loader.dispose());
+
+    loader.load({ kind: "vault", relativePath: "clips/demo.mp4", sizeBytes: 50 * 1024 * 1024 });
+    assert.equal(videoEl.src, "stratomicon-plugin://localhost/vault/clips/demo.mp4");
+    assert.equal(loadCount, 1);
+
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.deepEqual(loadedMetrics, {
+        durationSeconds: 95,
+        naturalHeight: 1080,
+        naturalWidth: 1920,
+    });
+
+    // Trim saves currentTime, pauses, clears src, and calls load() to release decoder buffers.
+    videoEl.currentTime = 37.5;
+    loader.trimMemory();
+    assert.equal(pauseCount, 1);
+    assert.equal(videoEl.getAttribute("src"), null);
+
+    // Restoring reloads direct URL and seeks back to saved timestamp on loadedmetadata.
+    loader.restoreIfTrimmed();
+    assert.equal(videoEl.src, "stratomicon-plugin://localhost/vault/clips/demo.mp4");
+    videoEl.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(videoEl.currentTime, 37.5);
+
+    // Oversized (> 32 MiB) video codec error must NOT read Base64 fallback.
+    videoEl.error = { code: 4 };
+    videoEl.dispatchEvent({ type: "error" });
+    await flushMicrotasks();
+    assert.equal(base64Reads, 0, "oversized video error must not trigger Base64 fallback");
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].includes("Open externally"), true);
+});
+
+test("app-images viewer switches seamlessly between images and videos, pauses on hide, edits Settings -> Images video prefs, and renders app-images::video block", async (t) => {
+    const mediaEntries = [
+        makeImageEntry("media/01-photo.png", 2048, 1000),
+        {
+            createdAtMs: 2000,
+            entityDirective: null,
+            entityId: null,
+            fileName: "02-clip.mp4",
+            isHidden: false,
+            isNom: false,
+            isSidecar: false,
+            mimeType: "video/mp4",
+            modifiedAtMs: 2000,
+            relativePath: "media/02-clip.mp4",
+            sizeBytes: 65_536,
+        },
+    ];
+    const harness = createFakeImagesShellHarness(mediaEntries);
+    const registeredClipboardActions = new Map();
+    harness.context.shell.clipboard = {
+        registerAction(spec) {
+            registeredClipboardActions.set(spec.id, spec);
+            return () => registeredClipboardActions.delete(spec.id);
+        },
+    };
+    const pluginHandle = await activateAppImages(harness.context);
+    t.after(() => pluginHandle.dispose());
+
+    // 1. Settings -> Images exposes video autoplay/loop/muted checkboxes.
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+    const loopCheckbox = settingsContainer.querySelector("#settings-images-video-loop");
+    assert.equal(loopCheckbox !== null, true);
+    loopCheckbox.checked = true;
+    loopCheckbox.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    assert.equal(harness.configStore.video_loop, true);
+
+    // 2. Opening a video mounts video viewport, switches cleanly to image sibling and back.
+    const paneContainer = harness.doc.createElement("div");
+    const winShell = harness.createWindowShell();
+    const unmountPane = harness.getRegisteredWindowType().mount({
+        container: paneContainer,
+        launchParams: { relativePath: "media/02-clip.mp4" },
+        restoredState: null,
+        windowId: "win-media-1",
+        windowShell: winShell.api,
+    });
+    t.after(() => unmountPane());
+    await flushMicrotasks();
+
+    assert.equal(winShell.meta.title, "02-clip.mp4");
+    assert.equal(winShell.meta.badge, "MP4");
+    const videoEl = paneContainer.querySelector("video.video-viewer-video");
+    assert.equal(videoEl !== null, true, "video file must mount <video> viewport");
+    assert.equal(videoEl.loop, true, "video viewport must inherit video_loop setting");
+
+    // Playing then hiding the tile immediately pauses playback.
+    let pausedOnHide = false;
+    videoEl.paused = false;
+    videoEl.pause = () => {
+        pausedOnHide = true;
+        videoEl.paused = true;
+    };
+    paneContainer.dispatchEvent({ detail: { visible: false }, type: "stratomicon:tile-visibility" });
+    assert.equal(pausedOnHide, true, "hidden tile must pause video playback immediately");
+
+    // Navigating Prev switches seamlessly from video viewport to image viewport.
+    const prevBtn = paneContainer.querySelector('[data-action="prev"]');
+    assert.equal(prevBtn !== null && !prevBtn.disabled, true);
+    prevBtn.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "01-photo.png");
+    assert.equal(paneContainer.querySelector("img.image-viewer-img") !== null, true);
+    assert.equal(paneContainer.querySelector("video.video-viewer-video") === null, true);
+
+    // Navigating Next switches back to video viewport.
+    const nextBtn = paneContainer.querySelector('[data-action="next"]');
+    assert.equal(nextBtn !== null && !nextBtn.disabled, true);
+    nextBtn.click();
+    await flushMicrotasks();
+    assert.equal(winShell.meta.title, "02-clip.mp4");
+    assert.equal(paneContainer.querySelector("video.video-viewer-video") !== null, true);
+
+    // 3. insert-video-block clipboard action inserts canonical app-images::video blocks.
+    const insertVideoAction = registeredClipboardActions.get("insert-video-block");
+    assert.equal(Boolean(insertVideoAction), true);
+    assert.deepEqual(insertVideoAction.whenHints, { allVideos: true });
+    let insertedBlocks = null;
+    const pasteResult = await insertVideoAction.run(
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "media/02-clip.mp4" }],
+                },
+            },
+        },
+        {
+            async insertBlocks(blocks) {
+                insertedBlocks = blocks;
+                return true;
+            },
+        }
+    );
+    assert.equal(pasteResult.accepted, true);
+    assert.equal(insertedBlocks?.[0]?.directive, "app-images::video");
+    assert.equal(insertedBlocks?.[0]?.fields?.src, "media/02-clip.mp4");
+
+    // 4. <stratomicon-video-block> renders Framed Block Card, edits AST losslessly preserving NOM-EXT-001.
+    const VideoBlockCtor = harness.context.globalObject.customElements.get("stratomicon-video-block");
+    assert.equal(typeof VideoBlockCtor, "function");
+    const blockEl = new VideoBlockCtor();
+    blockEl.ownerDocument = harness.doc;
+    const blockAst = {
+        children: [
+            { arguments: [{ kind: "quoted", value: "media/02-clip.mp4" }], kind: "field", name: "src" },
+            { arguments: [{ kind: "bare", value: "true" }], kind: "field", name: "loop" },
+            { arguments: [{ kind: "quoted", value: "keep-me" }], kind: "field", name: "x_custom" },
+        ],
+        directive: "app-images::video",
+        id: "vidBlk0001",
+        kind: "block",
+    };
+    let chromeMode = null;
+    blockEl.setPluginContext({
+        nom: {
+            block: blockAst,
+            globalObject: harness.context.globalObject,
+            isEditing: false,
+            onRegisterCardChrome: (mode) => {
+                chromeMode = mode;
+            },
+            readOnly: false,
+        },
+        transport: harness.context.transport,
+    });
+    assert.equal(chromeMode, "framed");
+    const restingVideo = blockEl.querySelector("video.video-block-video");
+    assert.equal(restingVideo !== null, true);
+    assert.equal(restingVideo.loop, true);
+    assert.equal(restingVideo.src, "stratomicon-plugin://localhost/vault/media/02-clip.mp4");
+
+    // Click Open in block header routes via shell.openVaultFile.
+    const openBtn = blockEl.querySelector(".image-block-action-btn");
+    assert.equal(openBtn?.textContent, "Open");
+    openBtn.click();
+    assert.equal(harness.openedVaultFiles.some((item) => item.relativePath === "media/02-clip.mp4"), true);
+
+    // Edit mode updates fields while keeping unknown NOM-EXT-001 x_custom intact.
+    blockEl.updateNomContext({
+        block: blockAst,
+        globalObject: harness.context.globalObject,
+        isEditing: true,
+        onInputBlock() {},
+        onRegisterCardChrome: (mode) => {
+            chromeMode = mode;
+        },
+        readOnly: false,
+    });
+    assert.equal(chromeMode, "default");
+    const checkboxes = blockEl.querySelectorAll('input[type="checkbox"]');
+    assert.equal(checkboxes.length, 2);
+    checkboxes[1].checked = true;
+    checkboxes[1].dispatchEvent({ type: "change" });
+    assert.equal(
+        blockAst.children.some((member) => member.name === "muted" && member.arguments[0].value === "true"),
+        true
+    );
+    assert.equal(
+        blockAst.children.some((member) => member.name === "x_custom" && member.arguments[0].value === "keep-me"),
+        true
+    );
+    blockEl.disconnectedCallback();
+});
+
+test("video_viewport handles playback controls, shortcuts, rotation, and hides Open externally on system grants", (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    const controller = createVideoViewportController({
+        container,
+        documentObject: doc,
+        file: {
+            displayPath: "/tmp/external-clip.webm",
+            fileName: "external-clip.webm",
+            fileUrl: "stratomicon-plugin://localhost/system-file/token123",
+            grantToken: "token123",
+            mimeType: "video/webm",
+            relativePath: "/tmp/external-clip.webm",
+            sizeBytes: 4096,
+            sourceKind: "system",
+        },
+        globalObject: { Blob, URL, document: doc },
+    });
+    t.after(() => controller.dispose());
+
+    const openExternalBtn = container.querySelector('[data-action="open-external"]');
+    assert.equal(openExternalBtn?.hidden, true, "system grant video must hide Open externally");
+
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "m",
+        preventDefault() {},
+        target: controller.elements.shell,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().muted, true);
+
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "l",
+        preventDefault() {},
+        target: controller.elements.shell,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().loop, true);
+
+    controller.elements.shell.dispatchEvent({
+        defaultPrevented: false,
+        key: "r",
+        preventDefault() {},
+        target: controller.elements.shell,
+        type: "keydown",
+    });
+    assert.equal(controller.getState().rotationDegrees, 90);
+});
+
+test("video_source_loader enforces URL scheme allowlist, >32 MiB fallback fast-fail, and per-document connected visibility restoration", async (t) => {
+    const docA = createMockDocument();
+    const docB = createMockDocument();
+    const videoA = docA.createElement("video");
+    const videoB = docB.createElement("video");
+    docA.body.appendChild(videoA);
+    docB.body.appendChild(videoB);
+
+    const errors = [];
+    let base64ReadCount = 0;
+    const loaderA = createManagedVideoLoader({
+        globalObject: { Blob, URL, document: docA },
+        onError: (msg) => errors.push(msg),
+        transport: {
+            async readVaultFileBase64() {
+                base64ReadCount += 1;
+                return { bytesBase64: "", mimeType: "video/mp4" };
+            },
+            resolveVaultFileUrl(path) {
+                if (path === "bad/xss.mp4") {
+                    return "javascript:alert(1)";
+                }
+                if (path === "bad/proto.mp4") {
+                    return "//evil.example/video.mp4";
+                }
+                if (path === "bad/auth.mp4") {
+                    return "https://user:pass@example.com/video.mp4";
+                }
+                if (path === "large/no-direct.mp4") {
+                    return null;
+                }
+                return `stratomicon-plugin://localhost/vault/${path}`;
+            },
+        },
+        videoElement: videoA,
+    });
+    const loaderB = createManagedVideoLoader({
+        globalObject: { Blob, URL, document: docB },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+        videoElement: videoB,
+    });
+    t.after(() => {
+        loaderA.dispose();
+        loaderB.dispose();
+    });
+
+    // Unsafe direct URLs fail closed immediately without assigning video.src.
+    for (const unsafeSource of [
+        { fileUrl: "javascript:alert(1)", kind: "system" },
+        { kind: "vault", relativePath: "bad/xss.mp4", sizeBytes: 1024 },
+        { kind: "vault", relativePath: "bad/proto.mp4", sizeBytes: 1024 },
+        { kind: "vault", relativePath: "bad/auth.mp4", sizeBytes: 1024 },
+    ]) {
+        const beforeCount = errors.length;
+        loaderA.load(unsafeSource);
+        assert.equal(videoA.src || "", "");
+        assert.equal(errors.length, beforeCount + 1);
+    }
+    assert.equal(base64ReadCount, 0);
+
+    // Oversized >32 MiB video without direct streaming URL fails fast without calling readVaultFileBase64.
+    loaderA.load({ kind: "vault", relativePath: "large/no-direct.mp4", sizeBytes: 40 * 1024 * 1024 });
+    assert.equal(base64ReadCount, 0);
+    assert.equal(
+        errors.some((message) => message.includes("32 MiB")),
+        true
+    );
+
+    // Visibility restoration is strictly scoped to matching ownerDocument and connected elements.
+    loaderA.load({ kind: "vault", relativePath: "media/a.mp4", sizeBytes: 1024 });
+    loaderB.load({ kind: "vault", relativePath: "media/b.mp4", sizeBytes: 1024 });
+    loaderA.trimMemory();
+    loaderB.trimMemory();
+    assert.equal(videoA.getAttribute("src"), null);
+    assert.equal(videoB.getAttribute("src"), null);
+
+    docA.visibilityState = "visible";
+    docA.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(videoA.src, "stratomicon-plugin://localhost/vault/media/a.mp4");
+    assert.equal(
+        videoB.getAttribute("src"),
+        null,
+        "visibilitychange on docA must not restore loader owned by docB"
+    );
+
+    // Detached element never reloads on visibilitychange.
+    videoB.remove();
+    docB.visibilityState = "visible";
+    docB.dispatchEvent({ type: "visibilitychange" });
+    assert.equal(videoB.getAttribute("src"), null, "detached video must not reload on visibilitychange");
+});
+
+test("video_viewport gates autoplay to fresh visible loads and rejects traversal paths in insert-video-block", async (t) => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    let visible = false;
+    let playCount = 0;
+    const controller = createVideoViewportController({
+        canRestore: () => visible,
+        container,
+        documentObject: doc,
+        file: {
+            fileName: "demo.mp4",
+            mimeType: "video/mp4",
+            relativePath: "media/demo.mp4",
+            sizeBytes: 4096,
+        },
+        globalObject: { Blob, URL, document: doc },
+        preferences: { videoAutoplay: true },
+        transport: {
+            resolveVaultFileUrl: (path) => `stratomicon-plugin://localhost/vault/${path}`,
+        },
+    });
+    t.after(() => controller.dispose());
+
+    controller.elements.video.paused = true;
+    controller.elements.video.play = () => {
+        playCount += 1;
+        controller.elements.video.paused = false;
+        return Promise.resolve();
+    };
+
+    // While hidden, loadedmetadata must not start audio playback.
+    controller.elements.video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(playCount, 0, "hidden video tile must not autoplay");
+
+    // Trimming and restoring while visible must not unexpectedly restart playback.
+    visible = true;
+    controller.trimMemory();
+    controller.restoreIfTrimmed();
+    controller.elements.video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(playCount, 0, "restoreIfTrimmed must not trigger fresh autoplay");
+
+    // Fresh visible load triggers explicit play once.
+    controller.loadFile({
+        fileName: "demo2.mp4",
+        mimeType: "video/mp4",
+        relativePath: "media/demo2.mp4",
+        sizeBytes: 4096,
+    });
+    controller.elements.video.dispatchEvent({ type: "loadedmetadata" });
+    assert.equal(playCount, 1, "fresh visible load with videoAutoplay must call play()");
+
+    // insert-video-block rejects unsafe traversal paths from clipboard payloads.
+    const registeredActions = new Map();
+    const harness = createFakeImagesShellHarness([]);
+    harness.context.shell.clipboard = {
+        registerAction(spec) {
+            registeredActions.set(spec.id, spec);
+            return () => registeredActions.delete(spec.id);
+        },
+    };
+    const handle = await activateAppImages(harness.context);
+    t.after(() => handle.dispose());
+    const insertVideo = registeredActions.get("insert-video-block");
+    let insertedCount = 0;
+    const rejected = await insertVideo.run(
+        {
+            dataByType: {
+                "stratomicon/vault-files": {
+                    entries: [{ isDir: false, relativePath: "../escape.mp4" }],
+                },
+            },
+        },
+        {
+            insertBlocks() {
+                insertedCount += 1;
+                return true;
+            },
+        }
+    );
+    assert.equal(rejected.accepted, false);
+    assert.equal(insertedCount, 0);
 });

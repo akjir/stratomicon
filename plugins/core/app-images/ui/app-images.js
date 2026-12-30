@@ -20,13 +20,17 @@ import {
     APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_PLUGIN_ID,
     APP_IMAGES_SETTINGS_SECTION_ID,
+    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_IMAGE_PREFERENCES,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
+    MEDIA_EXTENSIONS,
     MIN_ZOOM_PERCENT,
+    VIDEO_EXTENSIONS,
     formatByteSize,
+    isSafeVaultVideoPath,
     normalizeImagePreferences,
     normalizeZoomPercent,
     readPluginPreferences,
@@ -39,9 +43,15 @@ import {
     setViewerActiveShellHandle,
 } from "./image_viewer_element.js";
 import { createImageViewerWorkspaceController } from "./image_viewer_workspace.js";
+import {
+    registerVideoBlockElement,
+    setVideoBlockActiveShellHandle,
+} from "./video_block_element.js";
+import { disposeAllVideoLoaders, trimAllVideoMemory } from "./video_source_loader.js";
 
 registerImageViewerElement(globalThis);
 registerImageBlockElement(globalThis);
+registerVideoBlockElement(globalThis);
 
 let activeActivationCount = 0;
 
@@ -49,12 +59,15 @@ export {
     APP_IMAGES_BLOCK_DIRECTIVE,
     APP_IMAGES_PLUGIN_ID,
     APP_IMAGES_SETTINGS_SECTION_ID,
+    APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
     APP_IMAGES_VIEWER_WINDOW_TYPE_ID,
     DEFAULT_ZOOM_PERCENT,
     IMAGE_EXTENSIONS,
     MAX_ZOOM_PERCENT,
+    MEDIA_EXTENSIONS,
     MIN_ZOOM_PERCENT,
     StratomiconImageViewer,
+    VIDEO_EXTENSIONS,
     formatByteSize,
     normalizeZoomPercent,
 };
@@ -82,11 +95,13 @@ export async function activate(context) {
     activeActivationCount += 1;
     setViewerActiveShellHandle(shell);
     setBlockActiveShellHandle(shell);
+    setVideoBlockActiveShellHandle(shell);
     scope.add(() => {
         activeActivationCount = Math.max(0, activeActivationCount - 1);
         if (activeActivationCount === 0) {
             setViewerActiveShellHandle(null);
             setBlockActiveShellHandle(null);
+            setVideoBlockActiveShellHandle(null);
         }
     });
 
@@ -291,6 +306,101 @@ export async function activate(context) {
                 whenHints: { allImages: true },
             })
         );
+        scope.add(
+            shell.clipboard.registerAction({
+                accepts: ["stratomicon/vault-files", "stratomicon/system-fs-entries"],
+                icon: "image",
+                id: "insert-video-block",
+                label: "Insert video block",
+                priority: 220,
+                run: async (payload, surfaceContext) => {
+                    if (!scope.isAlive() || typeof surfaceContext?.insertBlocks !== "function") {
+                        return { accepted: false, consumeCut: false, effect: "none" };
+                    }
+                    /** @type {Array<string>} */
+                    let targetRelativePaths = [];
+                    const vaultEntries =
+                        payload?.dataByType?.["stratomicon/vault-files"]?.entries ?? null;
+                    const hasSupportedVideoExtension = (candidatePath) => {
+                        if (typeof candidatePath !== "string" || candidatePath.length === 0) {
+                            return false;
+                        }
+                        const lower = candidatePath.toLowerCase();
+                        const dotIndex = lower.lastIndexOf(".");
+                        return dotIndex >= 0 && VIDEO_EXTENSIONS.has(lower.slice(dotIndex));
+                    };
+                    if (Array.isArray(vaultEntries) && vaultEntries.length > 0) {
+                        targetRelativePaths = vaultEntries
+                            .filter(
+                                (entry) =>
+                                    entry &&
+                                    !entry.isDir &&
+                                    typeof entry.relativePath === "string" &&
+                                    isSafeVaultVideoPath(entry.relativePath)
+                            )
+                            .map((entry) => entry.relativePath);
+                    } else {
+                        const systemEntries =
+                            payload?.dataByType?.["stratomicon/system-fs-entries"]?.entries ?? null;
+                        if (
+                            Array.isArray(systemEntries) &&
+                            systemEntries.length > 0 &&
+                            typeof surfaceContext.importSystemFiles === "function"
+                        ) {
+                            const hostPaths = systemEntries
+                                .filter(
+                                    (entry) =>
+                                        entry &&
+                                        !entry.isDir &&
+                                        typeof entry.path === "string" &&
+                                        hasSupportedVideoExtension(entry.path)
+                                )
+                                .map((entry) => entry.path);
+                            if (hostPaths.length > 0) {
+                                const capturedEpoch = shell.getVaultEpoch?.() ?? null;
+                                const imported = await surfaceContext.importSystemFiles(hostPaths);
+                                if (
+                                    !scope.isAlive() ||
+                                    (capturedEpoch !== null &&
+                                        (shell.getVaultEpoch?.() ?? null) !== capturedEpoch)
+                                ) {
+                                    return { accepted: false, consumeCut: false, effect: "none" };
+                                }
+                                if (Array.isArray(imported)) {
+                                    targetRelativePaths = imported.filter((path) =>
+                                        isSafeVaultVideoPath(path)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if (!scope.isAlive() || targetRelativePaths.length === 0) {
+                        return { accepted: false, consumeCut: false, effect: "none" };
+                    }
+                    const blocks = targetRelativePaths.map((relativePath) => {
+                        const fileName = relativePath.split("/").pop() ?? relativePath;
+                        const lastDot = fileName.lastIndexOf(".");
+                        const stem = lastDot > 0 ? fileName.slice(0, lastDot) : fileName;
+                        return {
+                            children: [],
+                            directive: APP_IMAGES_VIDEO_BLOCK_DIRECTIVE,
+                            fields: {
+                                caption: stem,
+                                src: relativePath,
+                            },
+                        };
+                    });
+                    const inserted = await surfaceContext.insertBlocks(blocks);
+                    return {
+                        accepted: Boolean(inserted),
+                        consumeCut: false,
+                        effect: "copy",
+                    };
+                },
+                surfaces: ["nom-editor"],
+                whenHints: { allVideos: true },
+            })
+        );
     }
 
     if (typeof shell.watchVault === "function") {
@@ -298,7 +408,7 @@ export async function activate(context) {
             shell.watchVault(
                 {
                     debounceMs: 0,
-                    extensions: [...IMAGE_EXTENSIONS],
+                    extensions: [...MEDIA_EXTENSIONS],
                     signal: scope.signal,
                 },
                 (batch) => {
@@ -387,27 +497,34 @@ export async function activate(context) {
 export function disposePluginRuntime() {
     if (activeActivationCount > 0) {
         disposeAllImageLoaders("lazy");
+        disposeAllVideoLoaders("lazy");
         return;
     }
     setViewerActiveShellHandle(null);
     setBlockActiveShellHandle(null);
+    setVideoBlockActiveShellHandle(null);
     disposeAllImageLoaders(null);
+    disposeAllVideoLoaders(null);
 }
 
 /**
- * Registers `<stratomicon-image-viewer>` and `<stratomicon-image-block>` on `globalObject`.
+ * Registers `<stratomicon-image-viewer>`, `<stratomicon-image-block>`, and `<stratomicon-video-block>`
+ * on `globalObject`.
  * @param {StratomiconGlobalObject} [globalObject] Target window or test global scope.
  */
 export function registerNomComponents(globalObject = globalThis) {
     registerImageViewerElement(globalObject);
     registerImageBlockElement(globalObject);
+    registerVideoBlockElement(globalObject);
 }
 
 /**
- * Reclaims active Blob URLs and image decode buffers while preserving paths for visibility restore.
+ * Reclaims active Blob URLs, image decode buffers, and video player buffers while preserving
+ * paths and playback timestamps for visibility restore.
  */
 export function trimPluginMemory() {
     trimAllImageMemory();
+    trimAllVideoMemory();
 }
 
 /**

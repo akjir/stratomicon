@@ -22,7 +22,7 @@ mod tests {
     };
     use stratomicon_library::{
         crc32_ieee, extract_embedded_xmp, extract_tags_from_xmp_bytes, render_canonical_xmp_packet,
-        splice_embedded_xmp, ExtractedImageXmp,
+        splice_embedded_xmp, ExtractedImageXmp, ISO_BMFF_XMP_UUID,
     };
 
     use crate::common::unique_temp_vault;
@@ -450,6 +450,201 @@ mod tests {
         );
         assert_eq!(
             core_b.get_vault_file_tags("pic.jpg").expect("b final").tags,
+            expected
+        );
+
+        let _ = fs::remove_dir_all(&vault_dir);
+        let _ = fs::remove_dir_all(&vault_a);
+        let _ = fs::remove_dir_all(&vault_b);
+    }
+
+    fn make_mp4_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + payload.len()).expect("mp4 box size");
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_mp4_with_embedded_xmp(tags: &[&str], dummy_mdat_len: usize) -> Vec<u8> {
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&make_mp4_box(*b"ftyp", b"isom\x00\x00\x02\x00isommp41"));
+        mp4.extend_from_slice(&make_mp4_box(*b"mdat", &vec![0x55_u8; dummy_mdat_len]));
+        if !tags.is_empty() {
+            let owned: Vec<String> = tags.iter().map(|t| (*t).to_owned()).collect();
+            let packet = render_canonical_xmp_packet(&owned)
+                .expect("render video xmp")
+                .expect("xmp packet");
+            let mut uuid_payload = Vec::with_capacity(16 + packet.len());
+            uuid_payload.extend_from_slice(&ISO_BMFF_XMP_UUID);
+            uuid_payload.extend_from_slice(&packet);
+            mp4.extend_from_slice(&make_mp4_box(*b"uuid", &uuid_payload));
+        }
+        mp4
+    }
+
+    #[test]
+    fn video_xmp_sidecar_isobmff_streaming_embedded_fallback_lifecycle_and_sync_merge() {
+        let (vault_dir, mut core) = open_test_core("video-xmp-full");
+
+        // 1. Streaming ISO BMFF reader skips mdat (>64 KiB) to extract embedded MP4 XMP tags.
+        let mp4_bytes = minimal_mp4_with_embedded_xmp(&["Clips/Drone/Alps"], 128 * 1024);
+        let _ = core
+            .create_binary_vault_file_bytes("videos/alps.mp4", &mp4_bytes)
+            .expect("create mp4");
+        let embedded = core
+            .get_vault_file_tags("videos/alps.mp4")
+            .expect("read embedded mp4 tags");
+        assert_eq!(embedded.source, FileTagSource::Embedded);
+        assert_eq!(embedded.sidecar_path, None);
+        assert_eq!(embedded.tags, vec!["Clips/Drone/Alps".to_owned()]);
+
+        // 2. Clearing tags in sidecar mode writes an empty-tag override sidecar without mutating MP4.
+        let cleared = core
+            .set_vault_file_tags("videos/alps.mp4", &[])
+            .expect("clear embedded video tags");
+        assert_eq!(cleared.source, FileTagSource::Sidecar);
+        assert_eq!(cleared.sidecar_path.as_deref(), Some("videos/alps.mp4.xmp"));
+        assert_eq!(cleared.tags, Vec::<String>::new());
+        assert_eq!(
+            fs::read(vault_dir.join("videos/alps.mp4")).expect("read untouched mp4"),
+            mp4_bytes
+        );
+
+        // 3. Even when core.image_tag_storage = "embedded", video writes fall back cleanly to sidecar.
+        let core_scope = SettingsScope::global("core").expect("core scope");
+        let _ = core
+            .settings_set(
+                &core_scope,
+                "image_tag_storage",
+                SettingsValue::String("embedded".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set embedded mode");
+        let updated = core
+            .set_vault_file_tags(
+                "videos/alps.mp4",
+                &["Clips/Drone/Alps".to_owned(), "Trips/2026".to_owned()],
+            )
+            .expect("write video tags in embedded mode");
+        assert_eq!(updated.source, FileTagSource::Sidecar);
+        assert_eq!(updated.sidecar_path.as_deref(), Some("videos/alps.mp4.xmp"));
+        assert_eq!(
+            fs::read(vault_dir.join("videos/alps.mp4")).expect("mp4 still untouched"),
+            mp4_bytes
+        );
+
+        // Regression: SVGs with >64-byte XML prologs/comments still embed XMP cleanly in embedded mode.
+        let prolog_svg = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<!-- Long header comment padding exceeding sixty-four leading bytes before svg tag -->\n",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n"
+        );
+        let _ = core
+            .create_binary_vault_file_bytes("diagrams/prolog.svg", prolog_svg.as_bytes())
+            .expect("create svg with long prolog");
+        let svg_tags = core
+            .set_vault_file_tags("diagrams/prolog.svg", &["Diagrams/Prolog".to_owned()])
+            .expect("embed svg tags");
+        assert_eq!(svg_tags.source, FileTagSource::Embedded);
+        assert!(svg_tags.sidecar_path.is_none());
+
+        // 4. Vault file listing flags videos/alps.mp4.xmp as is_sidecar = true.
+        let files = core.list_vault_files().expect("list vault files");
+        let sidecar_entry = files
+            .iter()
+            .find(|entry| entry.relative_path == "videos/alps.mp4.xmp")
+            .expect("video sidecar must be listed");
+        assert!(sidecar_entry.is_sidecar);
+
+        // 5. Moving, copying, and deleting a tagged video carries its companion .xmp sidecar.
+        let _ = core
+            .move_vault_file("videos/alps.mp4", "archive/alps-final.mp4", None)
+            .expect("move video");
+        assert!(!vault_dir.join("videos/alps.mp4.xmp").exists());
+        assert!(vault_dir.join("archive/alps-final.mp4.xmp").exists());
+        assert_eq!(
+            core.get_vault_file_tags("archive/alps-final.mp4")
+                .expect("moved video tags")
+                .tags,
+            vec!["Clips/Drone/Alps".to_owned(), "Trips/2026".to_owned()]
+        );
+
+        let _ = core
+            .copy_vault_file("archive/alps-final.mp4", "archive/alps-copy.mp4")
+            .expect("copy video");
+        assert!(vault_dir.join("archive/alps-copy.mp4.xmp").exists());
+        assert_eq!(
+            core.get_vault_file_tags("archive/alps-copy.mp4")
+                .expect("copied video tags")
+                .tags,
+            vec!["Clips/Drone/Alps".to_owned(), "Trips/2026".to_owned()]
+        );
+
+        // 6. SQLite rebuild reproduces video tags identically from disk.
+        let _ = core.close_vault();
+        let _ = fs::remove_file(vault_dir.join(".stratomicon").join("index.sqlite3"));
+        let _ = core
+            .open_vault(vault_dir.to_str().expect("utf8"), false)
+            .expect("reopen vault for rebuild");
+        let rebuilt = core
+            .list_vault_file_tags(&VaultFileTagFilter {
+                folder_prefix: Some("archive".to_owned()),
+                include_untagged: false,
+                tag_prefix: Some("clips/drone".to_owned()),
+            })
+            .expect("list rebuilt video tags");
+        assert_eq!(rebuilt.files.len(), 2);
+
+        let _ = core
+            .delete_vault_file("archive/alps-copy.mp4", None)
+            .expect("delete copied video");
+        assert!(!vault_dir.join("archive/alps-copy.mp4.xmp").exists());
+
+        // 7. Three-way SyncEngine merges concurrent video .xmp sidecar edits commutatively.
+        let remote = SimulatedRemote::new(Arc::new(SystemClock));
+        let engine = SyncEngine::new();
+        let (vault_a, mut core_a) = open_test_core("video-sync-xmp-a");
+        let (vault_b, mut core_b) = open_test_core("video-sync-xmp-b");
+        let webm_bytes = b"\x1A\x45\xDF\xA3\x01\x00\x00\x00";
+        let _ = core_a
+            .create_binary_vault_file_bytes("clip.webm", webm_bytes)
+            .expect("a create webm");
+        let _ = core_a
+            .set_vault_file_tags("clip.webm", &["Video/Base".to_owned()])
+            .expect("a base tag");
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a push");
+        let _ = engine.sync_once(&mut core_b, &remote).expect("b pull");
+
+        let _ = core_a
+            .set_vault_file_tags("clip.webm", &["Video/Base".to_owned(), "Edit/A".to_owned()])
+            .expect("a tag");
+        let _ = core_b
+            .set_vault_file_tags("clip.webm", &["Video/Base".to_owned(), "Edit/B".to_owned()])
+            .expect("b tag");
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a sync 2");
+        let summary_b = engine.sync_once(&mut core_b, &remote).expect("b sync 2");
+        assert!(!summary_b.has_unresolved_conflicts());
+        let _ = engine.sync_once(&mut core_a, &remote).expect("a sync 3");
+
+        let expected = vec![
+            "Edit/A".to_owned(),
+            "Edit/B".to_owned(),
+            "Video/Base".to_owned(),
+        ];
+        assert_eq!(
+            core_a
+                .get_vault_file_tags("clip.webm")
+                .expect("a final")
+                .tags,
+            expected
+        );
+        assert_eq!(
+            core_b
+                .get_vault_file_tags("clip.webm")
+                .expect("b final")
+                .tags,
             expected
         );
 
