@@ -123,9 +123,9 @@ mod tests {
         (status, parsed)
     }
 
-    /// Creates a real multi-device sync conflict persisted in `device-b`'s vault directory and
-    /// returns `(device_b_vault_dir, conflict_id, entity_id)`.
-    fn seed_persisted_sync_conflict(sim_root: &Path) -> (PathBuf, String, String) {
+    /// Creates a real multi-device sync conflict persisted in `device-b`'s local state directory and
+    /// returns `(device_b_vault_dir, device_b_config_path, conflict_id, entity_id)`.
+    fn seed_persisted_sync_conflict(sim_root: &Path) -> (PathBuf, PathBuf, String, String) {
         let plugins_dir = core_plugins_dir();
         let strict_config = SyncEngineConfig {
             escalate_concurrent_block_edits: true,
@@ -232,20 +232,22 @@ mod tests {
         let cycle = simulator.sync_device("device-b").expect("conflict on B");
         assert_eq!(cycle.conflicts.len(), 1);
         let conflict_id = cycle.conflicts[0].conflict_id.clone();
-        let vault_dir = simulator
-            .device("device-b")
-            .expect("b")
-            .vault_dir()
-            .to_path_buf();
-        (vault_dir, conflict_id, entity_id)
+        let device_b = simulator.device("device-b").expect("b");
+        let vault_dir = device_b.vault_dir().to_path_buf();
+        let config_path = device_b.app_data_dir().join("config.nom");
+        (vault_dir, config_path, conflict_id, entity_id)
     }
 
     #[tokio::test]
     async fn http_and_mcp_sync_conflict_endpoints_enforce_occ_validation_and_mcp_boundaries() {
         let sim_root = unique_temp_root("http-mcp");
-        let (vault_dir, conflict_id, entity_id) = seed_persisted_sync_conflict(&sim_root);
+        let (vault_dir, config_path, conflict_id, entity_id) =
+            seed_persisted_sync_conflict(&sim_root);
 
         let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_config_path(&config_path)
+            .expect("configure device-b config path");
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins");

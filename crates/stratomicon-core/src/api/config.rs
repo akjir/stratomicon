@@ -5,10 +5,11 @@
 //! and coordinating post-config synchronization across logging, plugins, and workspace state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
-use stratomicon_library::PathExclusionSet;
+use stratomicon_library::{is_forbidden_control_or_bidi, PathExclusionSet};
 
 use crate::api::CoreApi;
 use crate::config::{
@@ -16,6 +17,7 @@ use crate::config::{
 };
 use crate::error::CoreError;
 use crate::events::CoreEvent;
+use crate::fs_util::ensure_dir_not_symlinked;
 use crate::logging::{LogLevel, LogSource, LogSubsystem, SessionStartContext};
 use crate::services::EventLogSink;
 use crate::sync::webdav_config::WebDavConfig;
@@ -87,6 +89,28 @@ impl CoreApi {
             sink.emit(CoreEvent::PluginsChanged);
         }
         Ok(snapshot)
+    }
+
+    /// Configures an explicit device-local application storage root for per-vault runtime state
+    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`), default diagnostic logs,
+    /// thumbnails, and custom context menus when no `device` `config.nom` path is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVaultPathSegment`] when `directory` is empty, contains null
+    /// bytes, parent traversal (`..`), control/`BiDi` characters, or points to an existing
+    /// non-directory file.
+    pub fn configure_local_data_dir(&mut self, directory: &Path) -> Result<(), CoreError> {
+        validate_local_data_dir_path(directory)?;
+        self.vault_session
+            .set_local_data_dir(directory.to_path_buf());
+        if self.config.config_path().is_none() {
+            self.logging.configure_default_directory_under(directory);
+            self.thumbnails
+                .set_cache_root(directory.join("caches").join("thumbnails"));
+            self.context_menus.configure_directory(directory);
+        }
+        Ok(())
     }
 
     /// Returns the complete active configuration snapshot and canonical `config.nom` text.
@@ -551,5 +575,33 @@ impl CoreApi {
                 }
             },
         );
+    }
+}
+
+/// Rejects empty, null-byte, traversal, control/`BiDi`, symlinked, or non-directory local data roots.
+fn validate_local_data_dir_path(directory: &Path) -> Result<(), CoreError> {
+    if directory.as_os_str().is_empty() || directory.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    if let Some(text) = directory.to_str() {
+        if text.trim().is_empty() || text.chars().any(is_forbidden_control_or_bidi) {
+            return Err(CoreError::InvalidVaultPathSegment);
+        }
+    }
+    if directory
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    match ensure_dir_not_symlinked(
+        directory,
+        "Local data directory must be a non-symlink directory.",
+    ) {
+        Ok(()) => Ok(()),
+        Err(CoreError::Io(error)) if error.kind() == ErrorKind::InvalidInput => {
+            Err(CoreError::InvalidVaultPathSegment)
+        }
+        Err(error) => Err(error),
     }
 }

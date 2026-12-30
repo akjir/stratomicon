@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -104,6 +105,42 @@ fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bo
     }
 }
 
+/// Resolves the default device-local application storage root for standalone server runs when
+/// neither `--config` nor `STRATOMICON_CONFIG_PATH` is set.
+fn resolve_standalone_local_data_dir<F>(explicit: Option<&Path>, env_lookup: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    if let Some(directory) = explicit {
+        return Some(directory.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = env_lookup("LOCALAPPDATA") {
+            let candidate = PathBuf::from(local_app_data);
+            if candidate.is_absolute() {
+                return Some(candidate.join("stratomicon"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg_data_home) = env_lookup("XDG_DATA_HOME") {
+            let candidate = PathBuf::from(xdg_data_home);
+            if candidate.is_absolute() {
+                return Some(candidate.join("stratomicon"));
+            }
+        }
+        if let Some(home) = env_lookup("HOME") {
+            let candidate = PathBuf::from(home);
+            if candidate.is_absolute() {
+                return Some(candidate.join(".local").join("share").join("stratomicon"));
+            }
+        }
+    }
+    None
+}
+
 /// Initializes [`ServerState`] from CLI/environment/`config.nom` and runs the selected transport.
 async fn try_run() -> Result<(), ServerError> {
     let config = match ServerConfig::parse_process()? {
@@ -121,6 +158,10 @@ async fn try_run() -> Result<(), ServerError> {
     if let Some(config_path) = config.config_path.as_deref() {
         let _ = state.configure_config_path(config_path)?;
         eprintln!("[info][core] Loaded configuration from config.nom.");
+    } else if let Some(local_data_dir) =
+        resolve_standalone_local_data_dir(config.data_dir.as_deref(), |key| env::var_os(key))
+    {
+        state.configure_local_data_dir(&local_data_dir)?;
     }
 
     if let Some(core_plugins_dir) = resolve_core_plugins_dir(config.core_plugins_dir.as_deref()) {
@@ -313,5 +354,55 @@ mod tests {
             ),
             "non-UTF-8 startup vault path must fail closed: {outcome:?}"
         );
+    }
+
+    #[test]
+    fn resolve_standalone_local_data_dir_prefers_explicit_then_platform_default() {
+        let explicit = PathBuf::from("/tmp/explicit-stratomicon-data");
+        assert_eq!(
+            resolve_standalone_local_data_dir(Some(&explicit), |_| None),
+            Some(explicit.clone())
+        );
+
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                resolve_standalone_local_data_dir(None, |key| {
+                    (key == "XDG_DATA_HOME").then(|| OsString::from("/tmp/xdg-data"))
+                }),
+                Some(PathBuf::from("/tmp/xdg-data/stratomicon"))
+            );
+            assert_eq!(
+                resolve_standalone_local_data_dir(None, |key| {
+                    (key == "XDG_DATA_HOME").then(|| OsString::from("relative/xdg"))
+                }),
+                None
+            );
+            assert_eq!(
+                resolve_standalone_local_data_dir(None, |key| {
+                    (key == "HOME").then(|| OsString::from("/home/tester"))
+                }),
+                Some(PathBuf::from("/home/tester/.local/share/stratomicon"))
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_standalone_local_data_dir(None, |key| {
+                    (key == "LOCALAPPDATA")
+                        .then(|| OsString::from("C:\\Users\\Tester\\AppData\\Local"))
+                }),
+                Some(PathBuf::from(
+                    "C:\\Users\\Tester\\AppData\\Local\\stratomicon"
+                ))
+            );
+            assert_eq!(
+                resolve_standalone_local_data_dir(None, |key| {
+                    (key == "LOCALAPPDATA").then(|| OsString::from("relative\\local"))
+                }),
+                None
+            );
+        }
     }
 }

@@ -887,3 +887,33 @@ test("app-sync settings renders OS keyring status and explicit session fallback 
         abortController.abort();
     }
 });
+
+test("app-sync settings view renders parallel cloud folder sync warning banner", async () => {
+    const abortController = new AbortController();
+    const harness = createAppSyncHarness();
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    let unmount = null;
+    try {
+        const container = harness.documentObject.createElement("div");
+        unmount = harness.getSettingsRegistration().mount(container, {});
+        await new Promise((resolve) => setTimeout(resolve, 10));
+
+        const warningBanner = container.querySelector('[data-sync-warning="parallel-cloud-sync"]');
+        assert.ok(warningBanner !== null, "parallel cloud sync warning banner must render");
+        const warningText = warningBanner.textContent ?? "";
+        assert.ok(
+            warningText.includes("OneDrive") && warningText.includes("WebDAV"),
+            "warning banner must explicitly warn against running OneDrive and WebDAV simultaneously"
+        );
+    } finally {
+        unmount?.();
+        activated.dispose();
+        abortController.abort();
+    }
+});

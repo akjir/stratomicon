@@ -16,19 +16,20 @@ use stratomicon_ruleset::CompiledRegistry;
 
 use crate::error::CoreError;
 use crate::fs_util::{is_symlink_or_reparse_point, remove_file_if_exists};
+use crate::index_health::INDEX_RECOVERY_LEDGER_FILE_NAME;
 use crate::nom::IndexStats;
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 
-use super::schema::ensure_safe_internal_metadata_dir;
+use super::schema::{ensure_safe_internal_metadata_dir, INDEX_FILE_NAME};
 use super::store::VaultIndex;
 
-/// Filename prefix used for off-lock `SQLite` staging rebuild databases in `.stratomicon/`.
+/// Filename prefix used for off-lock `SQLite` staging rebuild databases in the vault state directory.
 const REBUILD_STAGING_PREFIX: &str = "rebuild-staging-";
 
 /// Monotonic sequence counter disambiguating staging `SQLite` rebuild filenames within a process.
 static REBUILD_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Filename prefix used for transient live-database swap backups in `.stratomicon/`.
+/// Filename prefix used for transient live-database swap backups in the vault state directory.
 pub(super) const SWAP_BACKUP_PREFIX: &str = ".index-swap-backup-";
 
 /// Completed off-lock staging `SQLite` database ready for atomic commit onto [`crate::CoreApi`].
@@ -123,8 +124,11 @@ impl PreparedIndexRebuild {
     /// Returns [`CoreError`] when scanning, parsing, building, or finalizing the staging database fails,
     /// removing any temporary staging files before returning.
     pub fn build_staging(self) -> Result<BuiltIndexRebuild, CoreError> {
-        let metadata_dir = self.root_directory.join(INTERNAL_METADATA_DIRECTORY);
-        ensure_safe_internal_metadata_dir(&metadata_dir, true)?;
+        let state_dir = self
+            .staging_path
+            .parent()
+            .ok_or(CoreError::InvalidRelativeVaultPath)?;
+        ensure_safe_internal_metadata_dir(state_dir, true)?;
         cleanup_sqlite_files(&self.staging_path);
         let mut staging_index = VaultIndex::open_staging_bulk(&self.staging_path)?;
         let stats = match staging_index.rebuild_staging_bulk_from_vault_directory(
@@ -179,12 +183,14 @@ impl PreparedIndexRebuild {
         exclusions: Arc<PathExclusionSet>,
     ) -> Self {
         let sequence = next_staging_sequence();
-        let staging_path = root_directory
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(format!(
-                "{REBUILD_STAGING_PREFIX}{}-{sequence}.sqlite3",
-                process::id()
-            ));
+        let state_dir = database_path.parent().map_or_else(
+            || root_directory.join(INTERNAL_METADATA_DIRECTORY),
+            Path::to_path_buf,
+        );
+        let staging_path = state_dir.join(format!(
+            "{REBUILD_STAGING_PREFIX}{}-{sequence}.sqlite3",
+            process::id()
+        ));
         Self {
             content_revision,
             database_path,
@@ -198,14 +204,24 @@ impl PreparedIndexRebuild {
     }
 }
 
-/// Best-effort removes orphaned `rebuild-staging-*.sqlite3*` and `.index-swap-backup-*.sqlite3*`
-/// regular files left inside `<vault_root>/.stratomicon/` by an interrupted rebuild process.
-pub(super) fn cleanup_orphaned_staging_files(vault_root: &Path) {
-    let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
-    if ensure_safe_internal_metadata_dir(&metadata_dir, false).is_err() {
+/// Best-effort removes `index.sqlite3*`, `index-recovery.json`, and orphaned staging/backup
+/// regular files inside a verified non-symlink per-vault runtime state directory.
+pub(crate) fn cleanup_index_runtime_files(state_dir: &Path) {
+    if ensure_safe_internal_metadata_dir(state_dir, false).is_err() {
         return;
     }
-    let Ok(entries) = fs::read_dir(&metadata_dir) else {
+    cleanup_sqlite_files(&state_dir.join(INDEX_FILE_NAME));
+    let _ = remove_regular_file_if_exists(&state_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME));
+    cleanup_orphaned_staging_files(state_dir);
+}
+
+/// Best-effort removes orphaned `rebuild-staging-*.sqlite3*` and `.index-swap-backup-*.sqlite3*`
+/// regular files left inside `state_dir` by an interrupted rebuild process.
+pub(super) fn cleanup_orphaned_staging_files(state_dir: &Path) {
+    if ensure_safe_internal_metadata_dir(state_dir, false).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(state_dir) else {
         return;
     };
     for entry_result in entries {
@@ -334,7 +350,7 @@ mod tests {
             .expect("write orphan staging journal");
         fs::write(&orphan_backup_journal, b"backup-journal").expect("write orphan backup journal");
 
-        cleanup_orphaned_staging_files(&vault_root);
+        cleanup_orphaned_staging_files(&metadata_dir);
         assert!(
             !orphan_staging_journal.exists(),
             "orphaned rebuild-staging-*.sqlite3-journal must be cleaned up"
@@ -359,9 +375,10 @@ mod tests {
         fs::create_dir_all(&outside_dir).expect("create outside dir");
         let victim = outside_dir.join("rebuild-staging-1-0.sqlite3");
         fs::write(&victim, b"do not delete").expect("write victim file");
-        symlink(&outside_dir, vault_root.join(".stratomicon")).expect("symlink .stratomicon");
+        let linked_meta_dir = vault_root.join(".stratomicon");
+        symlink(&outside_dir, &linked_meta_dir).expect("symlink .stratomicon");
 
-        cleanup_orphaned_staging_files(&vault_root);
+        cleanup_orphaned_staging_files(&linked_meta_dir);
         assert!(
             victim.exists(),
             "cleanup_orphaned_staging_files must not delete files outside vault_root"

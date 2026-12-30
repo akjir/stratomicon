@@ -13,4 +13,4 @@ pub use self::registry::{
 };
 pub use crate::storage::index::{BuiltIndexRebuild, PreparedIndexRebuild};
 
-pub(crate) use self::open_vault::OpenVault;
+pub(crate) use self::open_vault::{OpenVault, VaultRuntimeStateTarget};

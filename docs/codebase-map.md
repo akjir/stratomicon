@@ -40,21 +40,21 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | `stratomicon-plugin` | `0.28.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.13.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
 | `stratomicon-plugin-cli` | `0.3.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
-| `stratomicon-core` | `0.48.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.30.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
-| `stratomicon-server` | `0.26.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.65.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-core` | `0.49.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.31.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-server` | `0.27.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
+| `stratomicon-app` | `0.66.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.12.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.44.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-docs` | Documents | `0.45.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
 | `app-gallery` | Gallery | `0.12.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
 | `app-graph` | Graph | `0.13.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
 | `app-images` | Images | `0.25.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
 | `app-log` | Diagnostic logs | `0.18.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
 | `app-pdf` | PDF viewer | `0.19.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
-| `app-sync` | Sync | `0.5.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
+| `app-sync` | Sync | `0.6.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
 | `app-table` | Tables | `0.5.0` | `core` | `false` | [`plugins/core/app-table/plugin.nom`](../plugins/core/app-table/plugin.nom) |
 | `mock-external` | Mock external plugin | `0.5.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |
 | `task-tracker` | Task tracker (Declarative) | `0.3.0` | `external` | `false` | [`plugins/examples/task-tracker/plugin.nom`](../plugins/examples/task-tracker/plugin.nom) |
@@ -64,12 +64,12 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | `nom-base-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-base-spec.md`](specs/nom-base-spec.md) |
 | `nom-sync-spec` | `category-1` | `1.0.0` | [`docs/specs/nom-sync-spec.md`](specs/nom-sync-spec.md) |
 | `strat-config-spec` | `category-2` | `0.16.0` | [`docs/specs/strat-config-spec.md`](specs/strat-config-spec.md) |
-| `strat-core-state-events-spec` | `category-3` | `0.15.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
-| `strat-document-spec` | `category-2` | `0.12.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
+| `strat-core-state-events-spec` | `category-3` | `0.16.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
+| `strat-document-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.11.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
 | `strat-plugin-spec` | `category-2` | `0.25.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
-| `strat-server-mcp-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
+| `strat-server-mcp-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.12.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |
 | `strat-ui-framework-spec` | `category-3` | `0.15.0` | [`docs/specs/strat-ui-framework-spec.md`](specs/strat-ui-framework-spec.md) |
 | `strat-ui-kit-spec` | `category-2` | `0.15.0` | [`docs/specs/strat-ui-kit-spec.md`](specs/strat-ui-kit-spec.md) |
@@ -113,7 +113,7 @@ Unidirectional DAG: `stratomicon-library` -> `stratomicon-plugin` / `stratomicon
 - `api/{mod,change_groups,vault,entities,files,file_handlers,history,config,context_menus,plugins,plugin_secrets,plugin_wasm,ruleset,logging,events,thumbnails,webdav_sync,workspace_state}.rs` + `api/sync/{mod,strategy_exec,baseline_reconcile}.rs`: Thin public `CoreApi` domain facades over internal services and `MutationCoordinator`.
 - `context_menus/{mod,types,store}.rs`: Bounded device-local custom radial context menu profiles store (`<app_local_data_dir>/context_menus.json`, `128 KiB`, `16` profiles, `8` slices/ring, depth `4`).
 - `query_engine/{mod,model,validate,compiler,view_compiler}.rs`: Entity-blind `VaultQuery` AST, bounded validator, parameterized `SQLite` SQL compiler, and `DeclarativeViewSpec -> VaultQuery` compiler.
-- `history/{mod,types,store}.rs`: Device-only `<vault_root>/.stratomicon/history/` compact single-line manifest + content-addressed blob store with deterministic retention pruning, bounded oldest-entry manifest eviction, and exclusions.
+- `history/{mod,types,store}.rs`: Device-only `<app_local_data_dir>/vaults/<vault_id>/history/` compact single-line manifest + content-addressed blob store with deterministic retention pruning, bounded oldest-entry manifest eviction, and exclusions.
 - `mutation/{mod,types,helpers,coordinator,entity_ops,patch_ops,history_ops,sync_ops,reconcile}.rs` + `mutation/file_ops/{mod,folder_ops,raw_text_ops,vault_file_ops}.rs`: 5-stage `MutationCoordinator` write pipeline (validate, OCC guard, atomic disk + fault-isolated history, SQLite update + recovery ledger, `EventBus`/log publish, `dry_run`).
 - `services/{mod,telemetry,change_group,logging,config,workspace,plugin_helpers,plugin,plugin_secrets,plugin_wasm,query,read_service,document,vault_session}.rs`: Acyclic domain services (including isolated per-plugin `PluginSecretService`) and parallel WAL `CoreReadHandle`/`CoreReadSession`.
 - `config/{mod,types,validation,raw_validation,codec,mutate,builders,legacy_migration,legacy_codec,store}.rs`: `STRAT-CONFIG` model, validators, lossless codec, AST mutators, pre-1.0 migration, `ConfigStore`.

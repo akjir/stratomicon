@@ -10,7 +10,7 @@ use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -282,7 +282,7 @@ where
 /// point, or non-directory, or the underlying I/O error if metadata cannot be queried.
 pub(crate) fn ensure_dir_not_symlinked(path: &Path, message: &str) -> Result<(), CoreError> {
     let normalized = normalize_directory_inspection_path(path);
-    match fs::symlink_metadata(&normalized) {
+    match retry_windows_transient_io(|| fs::symlink_metadata(&normalized)) {
         Ok(metadata) => verify_directory_metadata(&metadata, message),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(CoreError::Io(error)),
@@ -298,18 +298,88 @@ pub(crate) fn ensure_dir_not_symlinked(path: &Path, message: &str) -> Result<(),
 /// point, or non-directory, or the underlying I/O error if directory creation fails.
 pub(crate) fn ensure_non_symlink_directory(path: &Path, message: &str) -> Result<(), CoreError> {
     let normalized = normalize_directory_inspection_path(path);
-    match fs::symlink_metadata(&normalized) {
+    match retry_windows_transient_io(|| fs::symlink_metadata(&normalized)) {
         Ok(metadata) => verify_directory_metadata(&metadata, message),
         Err(error) if error.kind() == ErrorKind::NotFound => match fs::create_dir(&normalized) {
             Ok(()) => Ok(()),
             Err(create_error) if create_error.kind() == ErrorKind::AlreadyExists => {
-                let metadata = fs::symlink_metadata(&normalized)?;
+                let metadata = retry_windows_transient_io(|| fs::symlink_metadata(&normalized))?;
                 verify_directory_metadata(&metadata, message)
             }
             Err(create_error) => Err(CoreError::Io(create_error)),
         },
         Err(error) => Err(CoreError::Io(error)),
     }
+}
+
+/// Verifies that a per-vault runtime state directory (such as `<app_local_data_dir>/vaults/<vault_id>`
+/// or `<vault_root>/.stratomicon`) and any enclosing `vaults` parent directory are real non-symlink,
+/// non-reparse directories canonically contained inside their parent directory with exact segment parity.
+///
+/// When `allow_create` is `true`, creates missing directories safely without traversing existing
+/// symlinks. When `allow_create` is `false`, a missing directory returns `Ok(())`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] with [`ErrorKind::InvalidInput`] on symlink, reparse-point,
+/// non-directory, or containment failure, or the underlying I/O error.
+pub(crate) fn ensure_vault_state_dir_safe(
+    state_dir: &Path,
+    allow_create: bool,
+    message: &str,
+) -> Result<(), CoreError> {
+    let normalized = normalize_directory_inspection_path(state_dir);
+    let parent = normalized
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty());
+
+    if let Some(vaults_dir) =
+        parent.filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("vaults"))
+    {
+        let grandparent = vaults_dir
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty());
+        if let Some(gp) = grandparent {
+            let _ = ensure_ancestor_dir_ready(gp, allow_create, message)?;
+        }
+        ensure_dir_not_symlinked(vaults_dir, message)?;
+        let vaults_present = match retry_windows_transient_io(|| fs::symlink_metadata(vaults_dir)) {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if allow_create {
+                    ensure_non_symlink_directory(vaults_dir, message)?;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        if vaults_present {
+            if let Some(gp) = grandparent {
+                verify_canonical_child_containment(gp, vaults_dir, message)?;
+            }
+        }
+    } else if let Some(parent_dir) = parent {
+        let _ = ensure_ancestor_dir_ready(parent_dir, allow_create, message)?;
+    }
+
+    ensure_dir_not_symlinked(&normalized, message)?;
+    match retry_windows_transient_io(|| fs::symlink_metadata(&normalized)) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !allow_create {
+                return Ok(());
+            }
+            ensure_non_symlink_directory(&normalized, message)?;
+        }
+        Err(error) => return Err(CoreError::Io(error)),
+    }
+
+    if let Some(parent_dir) = parent {
+        verify_canonical_child_containment(parent_dir, &normalized, message)?;
+    }
+    Ok(())
 }
 
 /// Formats a lightweight weak HTTP `ETag` validator and total byte size from already-read
@@ -1484,6 +1554,77 @@ fn strip_windows_verbatim_unc_prefix(verbatim_rest: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Verifies an enclosing ancestor directory (such as `<app_local_data_dir>` or `<vault_root>`)
+/// is a real non-symlink, non-reparse directory, creating it only when `allow_create` is `true`.
+fn ensure_ancestor_dir_ready(
+    directory: &Path,
+    allow_create: bool,
+    message: &str,
+) -> Result<bool, CoreError> {
+    let normalized = normalize_directory_inspection_path(directory);
+    match retry_windows_transient_io(|| fs::symlink_metadata(&normalized)) {
+        Ok(metadata) => {
+            verify_directory_metadata(&metadata, message)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !allow_create {
+                return Ok(false);
+            }
+            fs::create_dir_all(&normalized)?;
+            let metadata = retry_windows_transient_io(|| fs::symlink_metadata(&normalized))?;
+            verify_directory_metadata(&metadata, message)?;
+            Ok(true)
+        }
+        Err(error) => Err(CoreError::Io(error)),
+    }
+}
+
+/// Verifies `child` resolves to an immediate direct child of `parent` with exact single-segment
+/// `Component::Normal` parity after canonicalization (rejecting escapes and sibling redirects).
+fn verify_canonical_child_containment(
+    parent: &Path,
+    child: &Path,
+    message: &str,
+) -> Result<(), CoreError> {
+    let expected_name = child
+        .file_name()
+        .ok_or_else(|| CoreError::Io(IoError::new(ErrorKind::InvalidInput, message)))?;
+    let canonical_parent = retry_windows_transient_io(|| fs::canonicalize(parent))?;
+    let canonical_child = retry_windows_transient_io(|| fs::canonicalize(child))?;
+    let Some(relative) =
+        strip_path_prefix_with_case(&canonical_child, &canonical_parent, cfg!(windows))
+    else {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            message,
+        )));
+    };
+    let mut components = relative.components();
+    let matches_single_child = match (components.next(), components.next()) {
+        (Some(Component::Normal(actual_name)), None) => {
+            if cfg!(windows) {
+                match (actual_name.to_str(), expected_name.to_str()) {
+                    (Some(actual), Some(expected)) => {
+                        segments_eq_case_insensitive(actual, expected)
+                    }
+                    _ => actual_name == expected_name,
+                }
+            } else {
+                actual_name == expected_name
+            }
+        }
+        _ => false,
+    };
+    if !matches_single_child {
+        return Err(CoreError::Io(IoError::new(
+            ErrorKind::InvalidInput,
+            message,
+        )));
+    }
+    Ok(())
 }
 
 /// Verifies that `metadata` belongs to a real directory and neither a symlink nor reparse point.
@@ -2688,6 +2829,51 @@ mod tests {
         .expect_err("symlink swap must fail closed immediately");
         assert!(matches!(swap_err, CoreError::InvalidRelativeVaultPath));
         assert_eq!(swap_pauses, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_vault_state_dir_safe_rejects_sibling_vault_symlink_and_symlinked_grandparent() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("state-dir-containment");
+        let app_data = root.join("app-data");
+        let vaults_dir = app_data.join("vaults");
+        let sibling_vault = vaults_dir.join("2bCdEfGhIj");
+        fs::create_dir_all(&sibling_vault).expect("create sibling vault dir");
+
+        // Intra-vaults sibling symlink redirect must fail containment parity even though it stays inside vaults/.
+        let linked_vault = vaults_dir.join("1aBcDeFgHi");
+        symlink(&sibling_vault, &linked_vault).expect("create intra-vaults symlink");
+        assert!(matches!(
+            verify_canonical_child_containment(&vaults_dir, &linked_vault, "rejected"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            ensure_vault_state_dir_safe(&linked_vault, false, "rejected"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+
+        // Symlinked <app_local_data_dir> grandparent must fail closed for both allow_create=false and true.
+        let victim = root.join("victim-app-data");
+        fs::create_dir_all(&victim).expect("create victim app data");
+        let linked_app_data = root.join("linked-app-data");
+        symlink(&victim, &linked_app_data).expect("symlink app data");
+        let under_linked = linked_app_data.join("vaults").join("3cDeFgHiJk");
+        assert!(matches!(
+            ensure_vault_state_dir_safe(&under_linked, false, "rejected"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(matches!(
+            ensure_vault_state_dir_safe(&under_linked, true, "rejected"),
+            Err(CoreError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+        ));
+        assert!(
+            !victim.join("vaults").exists(),
+            "rejected symlinked grandparent must never create vaults/ inside victim target"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

@@ -2822,7 +2822,8 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
         );
     }
 
-    /// Verifies `<vault_root>/.stratomicon/sync/` (`baseline.json`, `blobs/`, `conflicts.json`) is
+    /// Verifies device-local `<app_local_data_dir>/vaults/<vault_id>/sync/` (`baseline.json`,
+    /// `blobs/`, `conflicts.json`) is stored outside `<vault_root>/.stratomicon/` and remains
     /// strictly isolated from `list_entities`, `list_vault_files`, `list_folders`, and `SQLite` rebuilds.
     #[test]
     fn local_sync_store_is_strictly_isolated_from_vault_content_and_sqlite_index() {
@@ -2841,11 +2842,20 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
         let sync_dir = simulator
             .device("vault-a")
             .expect("a")
-            .vault_dir()
-            .join(".stratomicon")
+            .vault_state_dir()
             .join("sync");
         assert!(sync_dir.join("baseline.json").is_file());
         assert!(sync_dir.join("blobs").is_dir());
+        assert!(
+            !simulator
+                .device("vault-a")
+                .expect("a")
+                .vault_dir()
+                .join(".stratomicon")
+                .join("sync")
+                .exists(),
+            "device-local sync state must not be stored inside <vault_root>/.stratomicon/sync/"
+        );
 
         let status = simulator
             .device("vault-a")
@@ -2885,14 +2895,15 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
             1
         );
 
-        // Fresh CoreApi reopening the same vault reads the persisted baseline cleanly.
-        let vault_path = simulator
-            .device("vault-a")
-            .expect("a")
-            .vault_dir()
-            .to_string_lossy()
-            .into_owned();
+        // Fresh CoreApi configured with the same device app_data dir reopening the vault reads the
+        // persisted baseline cleanly from <app_local_data_dir>/vaults/<vault_id>/sync/.
+        let device_a = simulator.device("vault-a").expect("a");
+        let vault_path = device_a.vault_dir().to_string_lossy().into_owned();
+        let config_path = device_a.app_data_dir().join("config.nom");
         let mut reopened = CoreApi::new(RuntimeMode::LocalVault);
+        let _ = reopened
+            .configure_config_path(&config_path)
+            .expect("configure device config path");
         let _ = reopened
             .open_vault(&vault_path, false)
             .expect("reopen vault");
@@ -6513,8 +6524,7 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
         let conflicts_path = simulator
             .device("vault-a")
             .expect("vault-a")
-            .vault_dir()
-            .join(".stratomicon")
+            .vault_state_dir()
             .join("sync")
             .join("conflicts.json");
         fs::create_dir_all(conflicts_path.parent().expect("sync dir")).expect("mkdir sync dir");

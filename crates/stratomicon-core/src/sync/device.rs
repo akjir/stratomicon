@@ -188,15 +188,24 @@ impl From<SyncError> for SimulatorError {
     }
 }
 
+/// Isolated filesystem directories owned by one [`SimulatedDevice`].
+pub(crate) struct SimulatedDevicePaths {
+    pub(crate) app_data: PathBuf,
+    pub(crate) vault_root: PathBuf,
+    pub(crate) vault_state: PathBuf,
+}
+
 /// One isolated simulated vault device backed by a real [`CoreApi`], an injectable
 /// [`SimulatedClock`], a productive [`SyncEngine`], and a [`SimulatedDeviceRemote`].
 pub struct SimulatedDevice {
+    app_data_dir: PathBuf,
     clock: SimulatedClock,
     core: CoreApi,
     device_id: String,
     remote_client: SimulatedDeviceRemote,
     sync_engine: SyncEngine,
     vault_dir: PathBuf,
+    vault_state_dir: PathBuf,
 }
 
 impl SimulatedDevice {
@@ -208,16 +217,25 @@ impl SimulatedDevice {
         core: CoreApi,
         remote_client: SimulatedDeviceRemote,
         sync_config: SyncEngineConfig,
-        vault_dir: PathBuf,
+        paths: SimulatedDevicePaths,
     ) -> Self {
         Self {
+            app_data_dir: paths.app_data,
             clock,
             core,
             device_id,
             remote_client,
             sync_engine: SyncEngine::with_config(sync_config),
-            vault_dir,
+            vault_dir: paths.vault_root,
+            vault_state_dir: paths.vault_state,
         }
+    }
+
+    /// Returns this simulated device's device-local application data directory (holding `config.nom`
+    /// and per-vault runtime state under `vaults/<vault_id>/`).
+    #[must_use]
+    pub fn app_data_dir(&self) -> &Path {
+        self.app_data_dir.as_path()
     }
 
     /// Appends a new Top-Level Block to `entity_id` through [`CoreApi::append_block`] with live OCC.
@@ -240,7 +258,7 @@ impl SimulatedDevice {
         })
     }
 
-    /// Removes one resolved sync conflict from `.stratomicon/sync/conflicts.json`.
+    /// Removes one resolved sync conflict from this device's local sync conflict store.
     ///
     /// # Errors
     ///
@@ -514,6 +532,13 @@ impl SimulatedDevice {
     #[must_use]
     pub fn vault_dir(&self) -> &Path {
         self.vault_dir.as_path()
+    }
+
+    /// Returns this simulated device's per-vault local runtime state directory
+    /// (`<app_data_dir>/vaults/<vault_id>/`) holding `index.sqlite3`, `history/`, and `sync/`.
+    #[must_use]
+    pub fn vault_state_dir(&self) -> &Path {
+        self.vault_state_dir.as_path()
     }
 
     /// Atomically writes `bytes` to `relative_path` inside this device's vault and reconciles it

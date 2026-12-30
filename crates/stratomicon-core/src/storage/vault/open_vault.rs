@@ -4,9 +4,10 @@
 //! Active open-vault handle ([`OpenVault`]) pairing [`FileStore`] and [`IndexService`], plus
 //! the high-level [`VaultSnapshot`] response model.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use stratomicon_library::PathExclusionSet;
+use stratomicon_library::{PathExclusionSet, Sha256};
 use stratomicon_plugin::ActiveCoreVaultSeed;
 use stratomicon_ruleset::CompiledRegistry;
 
@@ -14,9 +15,27 @@ use crate::error::CoreError;
 use crate::history::HistoryStore;
 use crate::index_health::IndexHealthSnapshot;
 use crate::nom::{EntitySummary, IndexStats};
+use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 use crate::storage::files::{FileStore, VaultFileEntry};
 use crate::storage::index::{IndexService, StartupRecoveryOutcome};
 use crate::sync::store::SyncLocalStore;
+
+/// Prefix for deterministic per-vault state directory names when no persisted vault registry exists.
+const PATH_STATE_KEY_PREFIX: &str = "path-";
+
+/// Subdirectory under `<app_local_data_dir>` storing per-vault device-local state directories.
+const VAULTS_LOCAL_SUBDIRECTORY: &str = "vaults";
+
+/// Location strategy for per-vault device-local runtime state (`index.sqlite3`,
+/// `index-recovery.json`, `history/`, `sync/`).
+pub(crate) enum VaultRuntimeStateTarget {
+    /// Fixed per-vault directory `<config_parent>/vaults/<vault_id>` (never falls back into vault).
+    FixedDir(PathBuf),
+    /// Standalone device-local root `<local_data_dir>`, keyed deterministically by canonical vault root.
+    LocalDataRoot(PathBuf),
+    /// Fallback `<vault_root>/.stratomicon` for unconfigured in-memory library/test sessions only.
+    VaultInternal,
+}
 
 /// High-level vault snapshot returned after opening or switching a vault.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,6 +62,7 @@ pub(crate) struct OpenVault {
     files: Arc<FileStore>,
     history: HistoryStore,
     index: IndexService,
+    runtime_state_dir: PathBuf,
     sync_store: SyncLocalStore,
 }
 
@@ -62,6 +82,7 @@ impl OpenVault {
     ) -> Result<(Self, StartupRecoveryOutcome), CoreError> {
         Self::open_with_exclusions(
             raw_vault_path,
+            VaultRuntimeStateTarget::VaultInternal,
             core_seeds,
             registry,
             Arc::new(PathExclusionSet::empty()),
@@ -69,8 +90,9 @@ impl OpenVault {
     }
 
     /// Opens the vault root via [`FileStore`] with compiled vault-level path exclusions, seeds
-    /// optional starter `.nom` files when empty, and initializes the disposable `SQLite` cache
-    /// with automatic crash recovery.
+    /// optional starter `.nom` files when empty, and initializes the disposable `SQLite` cache,
+    /// local history store, and sync store under `runtime_state_target` (normally
+    /// `<app_local_data_dir>/vaults/<vault_id>/`).
     ///
     /// # Errors
     ///
@@ -78,6 +100,7 @@ impl OpenVault {
     /// index failures are recovered automatically or reported through [`StartupRecoveryOutcome`].
     pub(crate) fn open_with_exclusions(
         raw_vault_path: &str,
+        runtime_state_target: VaultRuntimeStateTarget,
         core_seeds: &[ActiveCoreVaultSeed],
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
@@ -87,10 +110,20 @@ impl OpenVault {
             core_seeds,
             Arc::clone(&exclusions),
         )?);
-        let history = HistoryStore::new(files.root_directory());
-        let sync_store = SyncLocalStore::new(files.root_directory());
+        let runtime_state_dir = match runtime_state_target {
+            VaultRuntimeStateTarget::FixedDir(dir) => dir,
+            VaultRuntimeStateTarget::LocalDataRoot(local_root) => local_root
+                .join(VAULTS_LOCAL_SUBDIRECTORY)
+                .join(deterministic_vault_path_state_key(files.canonical_root())),
+            VaultRuntimeStateTarget::VaultInternal => {
+                files.root_directory().join(INTERNAL_METADATA_DIRECTORY)
+            }
+        };
+        let history = HistoryStore::new(&runtime_state_dir);
+        let sync_store = SyncLocalStore::new(&runtime_state_dir);
         let (index, recovery) = IndexService::open_with_recovery_and_exclusions(
             files.root_directory(),
+            &runtime_state_dir,
             registry,
             exclusions,
         );
@@ -99,6 +132,7 @@ impl OpenVault {
                 files,
                 history,
                 index,
+                runtime_state_dir,
                 sync_store,
             },
             recovery,
@@ -158,9 +192,28 @@ impl OpenVault {
         (self.files.as_ref(), &mut self.index, &mut self.history)
     }
 
-    /// Borrows the encapsulated vault-local [`SyncLocalStore`] under `.stratomicon/sync/`.
+    /// Returns the device-local runtime state directory backing `SQLite`, history, and sync stores.
+    #[must_use]
+    pub(crate) fn runtime_state_dir(&self) -> &Path {
+        self.runtime_state_dir.as_path()
+    }
+
+    /// Borrows the encapsulated per-vault [`SyncLocalStore`] under `<runtime_state_dir>/sync/`.
     #[must_use]
     pub(crate) const fn sync_store(&self) -> &SyncLocalStore {
         &self.sync_store
     }
+}
+
+/// Computes a deterministic `path-<16-hex>` state directory name from a verified canonical vault root.
+fn deterministic_vault_path_state_key(canonical_root: &Path) -> String {
+    let mut normalized = canonical_root.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        normalized = normalized.to_lowercase();
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    let digest = hasher.finalize_hex();
+    let prefix = digest.get(..16).unwrap_or(&digest);
+    format!("{PATH_STATE_KEY_PREFIX}{prefix}")
 }

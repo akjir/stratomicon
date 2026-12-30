@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use stratomicon_core::VaultFileFilter;
 use stratomicon_core::{
     ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreVaultPhase, CreateEntityRequest,
-    EntityFilter, EntityNode, EventReplay, FileNode, IndexHealthStatus, NomUtcTimestamp,
-    PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus, VaultMutationResult,
+    EntityFilter, EntityNode, EventReplay, FileNode, HistoryListRequest, IndexHealthStatus,
+    NomUtcTimestamp, PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus,
+    SimulatedClock, SimulatedRemote, SyncEngine, VaultMutationResult,
 };
 
 fn seed_vault_v1_workspace(
@@ -424,6 +425,7 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         )
         .expect("create new empty vault");
     let created_root = PathBuf::from(&created.vault.path);
+    let created_state_dir = workspace.join("vaults").join(&created.vault.id);
     assert!(
         created_root.join(".stratomicon").is_dir(),
         "create_vault must initialize .stratomicon"
@@ -433,11 +435,15 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         "create_vault must initialize .stratomicon/plugins"
     );
     assert!(
-        created_root
+        !created_root
             .join(".stratomicon")
             .join("index.sqlite3")
-            .is_file(),
-        "create_vault must initialize disposable SQLite index"
+            .exists(),
+        "create_vault must not place SQLite index inside <vault_root>/.stratomicon/"
+    );
+    assert!(
+        created_state_dir.join("index.sqlite3").is_file(),
+        "create_vault must initialize disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/"
     );
     assert!(
         !created_root
@@ -453,9 +459,28 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         .open_existing_vault(existing_folder.to_str().expect("utf8 existing folder"))
         .expect("open existing folder as vault");
     let opened_root = PathBuf::from(&opened.vault_path);
+    let opened_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("opened vault must have registered vault_id");
     assert!(
         opened_root.join(".stratomicon").join("plugins").is_dir(),
         "open_existing_vault must initialize .stratomicon/plugins"
+    );
+    assert!(
+        !opened_root
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .exists(),
+        "open_existing_vault must not place SQLite index inside <vault_root>/.stratomicon/"
+    );
+    assert!(
+        workspace
+            .join("vaults")
+            .join(&opened_id)
+            .join("index.sqlite3")
+            .is_file(),
+        "open_existing_vault must place disposable SQLite index under <app_local_data_dir>/vaults/<vault_id>/"
     );
     assert!(
         !opened_root.join(".stratomicon").join("config.nom").exists(),
@@ -1536,11 +1561,40 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
     // Case 1: Symlinked `<state_dir>/vaults/<vault_id>` -> `victim_dir`.
     let local_vaults_root = state_dir.join("vaults");
     fs::create_dir_all(&local_vaults_root).expect("create vaults dir");
-    symlink(&victim_dir, local_vaults_root.join(&vault_id)).expect("symlink vault_id dir");
+    let vault_id_dir = local_vaults_root.join(&vault_id);
+    if vault_id_dir.exists() {
+        fs::remove_dir_all(&vault_id_dir)
+            .expect("remove initial vault_id state dir before symlink attack");
+    }
+    symlink(&victim_dir, &vault_id_dir).expect("symlink vault_id dir");
 
-    let _ = core
+    let reopened = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("reopen vault with symlinked vault_id dir");
+    assert_eq!(
+        reopened.index_health.status,
+        IndexHealthStatus::Degraded,
+        "symlinked <vault_id> state dir must enter Degraded instead of falling back to .stratomicon"
+    );
+    assert!(
+        !vault_dir
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .exists(),
+        "symlinked <vault_id> state dir must never fall back to <vault_root>/.stratomicon/index.sqlite3"
+    );
+    assert!(
+        !victim_dir.join("index.sqlite3").exists(),
+        "symlinked <vault_id> state dir must never create index.sqlite3 inside victim_dir"
+    );
+    assert!(
+        core.get_sync_status().is_err(),
+        "sync store must fail closed when <vault_id> state dir is symlinked"
+    );
+    assert!(
+        !victim_dir.join("sync").exists(),
+        "sync store must never write into symlinked victim_dir"
+    );
     assert_eq!(
         core.config_document()
             .get_module_bool("plugins", "allow_external"),
@@ -1591,6 +1645,10 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
     let external_ws = external_local_dir.join("workspace_state.json");
     fs::write(&external_config, "external config").expect("write external config");
     fs::write(&external_ws, "external workspace").expect("write external workspace");
+    if local_vaults_root.exists() {
+        fs::remove_dir_all(&local_vaults_root)
+            .expect("remove re-created vaults dir before symlink attack");
+    }
     symlink(&external_vaults_root, &local_vaults_root).expect("symlink vaults dir");
 
     let _ = core
@@ -1710,6 +1768,17 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
         .open_vault(valid_vault.to_str().expect("utf8 vault path"), false)
         .expect("open valid vault");
     let epoch_before = core.vault_epoch();
+    let mut parent_entries_before: Vec<String> = fs::read_dir(&parent_directory)
+        .expect("read parent directory before rejected attempts")
+        .map(|entry| {
+            entry
+                .expect("parent dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    parent_entries_before.sort();
 
     let set_result = core.set_vault_path("/   /");
     assert!(
@@ -1758,13 +1827,18 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
         .collect();
     parent_entries.sort();
     assert_eq!(
+        parent_entries, parent_entries_before,
+        "rejected open_vault must not create any entry inside parent_directory"
+    );
+    assert_eq!(
         parent_entries,
         vec![
             "app-config.nom".to_owned(),
             "parent-secret.txt".to_owned(),
             "real-vault".to_owned(),
+            "vaults".to_owned(),
         ],
-        "rejected open_vault must not create any entry inside parent_directory"
+        "only the configured device vaults state dir should exist alongside the original parent entries"
     );
 
     let _ = fs::remove_dir_all(&parent_directory);
@@ -2741,4 +2815,308 @@ fn list_entities_supports_case_insensitive_hierarchical_entity_field_prefix_matc
     );
 
     let _ = fs::remove_dir_all(&vault_dir);
+}
+
+#[test]
+fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_survives_relocation() {
+    let workspace = common::unique_temp_vault("onedrive-state-isolation");
+    let app_data_dir = workspace.join("app-local-data");
+    let config_file = app_data_dir.join("config.nom");
+    let vaults_parent = workspace.join("OneDrive");
+    let moved_parent = workspace.join("OneDriveMoved");
+    fs::create_dir_all(&vaults_parent).expect("create OneDrive parent");
+    fs::create_dir_all(&moved_parent).expect("create moved parent");
+
+    let mut core = common::core_with_app_plugins();
+    let _ = core
+        .configure_config_path(&config_file)
+        .expect("configure app local data config.nom");
+
+    let created = core
+        .create_vault(
+            vaults_parent.to_str().expect("utf8 parent"),
+            "SharedVault",
+            false,
+        )
+        .expect("create vault");
+    let vault_id = created.vault.id.clone();
+    let vault_root = PathBuf::from(&created.vault.path);
+    let state_dir = app_data_dir.join("vaults").join(&vault_id);
+
+    let entity = core
+        .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![stratomicon_core::FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![stratomicon_core::ArgumentToken::BareWord(
+                    "0.1.0".to_owned(),
+                )],
+                name: "doc_spec".to_owned(),
+                span: None,
+            }],
+            relative_path: Some("Notes/Alpha.nom".to_owned()),
+            title: String::new(),
+        })
+        .expect("create document");
+    let entity_id = entity.file.entity.id.clone();
+    let updated_raw = format!(
+        "NOM 1.0.0\n\ndocument {entity_id} 2026-12-30T12:00:00Z {{\n    doc_spec 0.1.0\n    tags \"v2\"\n}}\n"
+    );
+    let _ = core
+        .save_raw_nom(&entity_id, &updated_raw, &entity.revision)
+        .expect("save updated document to trigger history capture");
+
+    // Trigger a full off-lock staging rebuild to confirm staging & swap stay in state_dir.
+    let prepared = core.prepare_index_rebuild().expect("prepare rebuild");
+    let built = prepared.build_staging().expect("build staging");
+    let _ = core
+        .commit_index_rebuild(built)
+        .expect("commit staging rebuild");
+
+    // Run one sync cycle against SimulatedRemote so sync/ baseline + blobs are written.
+    let clock = std::sync::Arc::new(SimulatedClock::new(
+        NomUtcTimestamp::parse_strict("2026-12-30T12:05:00Z").expect("utc"),
+    ));
+    let remote = SimulatedRemote::new(clock);
+    let device_remote = remote.device_client("desktop".to_owned());
+    let sync_engine = SyncEngine::new();
+    let _ = sync_engine
+        .sync_once(&mut core, &device_remote)
+        .expect("sync once");
+
+    // Verify ALL device-local runtime artifacts live strictly under <app_local_data_dir>/vaults/<vault_id>/.
+    assert!(
+        state_dir.join("index.sqlite3").is_file(),
+        "index.sqlite3 must reside under <app_local_data_dir>/vaults/<vault_id>/"
+    );
+    assert!(
+        state_dir.join("history").join("manifest.json").is_file(),
+        "history/manifest.json must reside under <app_local_data_dir>/vaults/<vault_id>/"
+    );
+    assert!(
+        state_dir.join("sync").join("baseline.json").is_file(),
+        "sync/baseline.json must reside under <app_local_data_dir>/vaults/<vault_id>/"
+    );
+
+    // Verify ZERO SQLite, WAL/SHM, recovery ledger, history, or sync artifacts exist inside <vault_root>/.stratomicon/.
+    let dot_stratomicon = vault_root.join(".stratomicon");
+    let entries: Vec<String> = fs::read_dir(&dot_stratomicon)
+        .expect("read .stratomicon")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        entries,
+        vec!["plugins".to_owned()],
+        "<vault_root>/.stratomicon must contain only plugins/ (zero SQLite/WAL/history/sync), got {entries:?}"
+    );
+
+    // Rename and move the vault: stable vault_id preserves index, history, and sync baselines!
+    let renamed = core
+        .rename_vault(&vault_id, "RenamedVault")
+        .expect("rename vault");
+    assert_eq!(renamed.vault.id, vault_id);
+    let moved = core
+        .move_vault(&vault_id, moved_parent.to_str().expect("utf8 moved parent"))
+        .expect("move vault");
+    assert_eq!(moved.vault.id, vault_id);
+    let moved_root = PathBuf::from(&moved.vault.path);
+    assert!(
+        !moved_root
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .exists(),
+        "moved vault must never create index.sqlite3 inside .stratomicon"
+    );
+    assert_eq!(
+        core.list_document_history(&HistoryListRequest {
+            change_group_id: None,
+            entity_id: Some(entity_id.clone()),
+            limit: Some(10),
+            relative_path: None,
+        })
+        .expect("list preserved history")
+        .entries
+        .len(),
+        1,
+        "local history snapshots must survive vault rename and move"
+    );
+    assert_eq!(
+        core.get_sync_status()
+            .expect("sync status after move")
+            .baseline_entry_count,
+        1,
+        "sync baseline must survive vault rename and move"
+    );
+
+    // Removing the active vault from list defers runtime file cleanup until close_vault (Windows-safe).
+    let _ = core
+        .remove_vault_from_list(&vault_id)
+        .expect("remove active vault from list");
+    assert!(
+        state_dir.join("index.sqlite3").is_file(),
+        "active vault index.sqlite3 must stay intact while still open"
+    );
+    assert!(core.close_vault(), "close removed active vault");
+    assert!(
+        !state_dir.exists(),
+        "closing a removed vault must clean up <app_local_data_dir>/vaults/<vault_id>/"
+    );
+
+    // Removing an inactive vault cleans up <app_local_data_dir>/vaults/<vault_id>/ immediately.
+    let reopened = core
+        .open_existing_vault(moved_root.to_str().expect("utf8 moved root"))
+        .expect("reopen moved vault");
+    assert_eq!(reopened.stats.entity_count, 1);
+    let second_id = core
+        .list_vaults()
+        .active_vault_id
+        .expect("second registered vault id");
+    let second_state_dir = app_data_dir.join("vaults").join(&second_id);
+    assert!(second_state_dir.join("index.sqlite3").is_file());
+    assert!(core.close_vault());
+    let _ = core
+        .remove_vault_from_list(&second_id)
+        .expect("remove inactive vault");
+    assert!(
+        !second_state_dir.exists(),
+        "removing an inactive vault must immediately clean up its device-local state directory"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn configure_local_data_dir_without_config_path_persists_deterministic_state_outside_vault() {
+    let workspace = common::unique_temp_vault("standalone-local-data-dir");
+    let local_data_dir = workspace.join("local-data");
+    let vault_dir = workspace.join("CloudVault");
+    fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+    let mut first_core = common::core_with_app_plugins();
+    assert!(
+        matches!(
+            first_core.configure_local_data_dir(Path::new("../escape")),
+            Err(CoreError::InvalidVaultPathSegment)
+        ),
+        "traversal local_data_dir must be rejected"
+    );
+    first_core
+        .configure_local_data_dir(&local_data_dir)
+        .expect("configure local data dir");
+    let _ = first_core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let created = first_core
+        .create_entity(&CreateEntityRequest {
+            attributes: std::collections::BTreeMap::new(),
+            blocks: Vec::new(),
+            directive: "document".to_owned(),
+            fields: vec![stratomicon_core::FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![stratomicon_core::ArgumentToken::BareWord(
+                    "0.1.0".to_owned(),
+                )],
+                name: "doc_spec".to_owned(),
+                span: None,
+            }],
+            relative_path: Some("Note.nom".to_owned()),
+            title: String::new(),
+        })
+        .expect("create doc");
+    let _ = first_core
+        .save_raw_nom(
+            &created.file.entity.id,
+            &format!(
+                "NOM 1.0.0\n\ndocument {} 2026-12-30T12:10:00Z {{\n    doc_spec 0.1.0\n    tags \"persisted\"\n}}\n",
+                created.file.entity.id
+            ),
+            &created.revision,
+        )
+        .expect("save doc to write history");
+    assert!(first_core.close_vault());
+
+    assert!(
+        !vault_dir
+            .join(".stratomicon")
+            .join("index.sqlite3")
+            .exists()
+            && !vault_dir.join(".stratomicon").join("history").exists()
+            && !vault_dir.join(".stratomicon").join("sync").exists(),
+        "standalone local_data_dir must keep all runtime state out of <vault_root>/.stratomicon/"
+    );
+
+    // Reopening in a brand-new CoreApi instance without config.nom resolves the exact same path-<hash> directory.
+    let mut second_core = common::core_with_app_plugins();
+    second_core
+        .configure_local_data_dir(&local_data_dir)
+        .expect("configure same local data dir");
+    let _ = second_core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("reopen vault");
+    let history = second_core
+        .list_document_history(&HistoryListRequest {
+            change_group_id: None,
+            entity_id: Some(created.file.entity.id),
+            limit: Some(10),
+            relative_path: None,
+        })
+        .expect("list history after restart");
+    assert_eq!(
+        history.entries.len(),
+        1,
+        "deterministic path-<hash> state directory must preserve local history across config-less restarts"
+    );
+    let vault_state_dirs: Vec<String> = fs::read_dir(local_data_dir.join("vaults"))
+        .expect("read vaults dir")
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        vault_state_dirs.len(),
+        1,
+        "reopening must reuse the exact same path-<hash> state directory without leaking duplicates"
+    );
+    assert!(vault_state_dirs[0].starts_with("path-"));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[cfg(unix)]
+#[test]
+fn configure_local_data_dir_rejects_symlink_dangling_symlink_and_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = common::unique_temp_vault("local-data-dir-symlink-reject");
+    let target_dir = workspace.join("victim-dir");
+    let regular_file = workspace.join("not-a-dir.txt");
+    let dir_symlink = workspace.join("linked-data");
+    let trailing_slash_symlink = format!("{}/", dir_symlink.display());
+    let dangling_symlink = workspace.join("dangling-data");
+    fs::create_dir_all(&target_dir).expect("create victim dir");
+    fs::write(&regular_file, "file").expect("create regular file");
+    symlink(&target_dir, &dir_symlink).expect("symlink dir");
+    symlink(workspace.join("missing-target"), &dangling_symlink).expect("symlink dangling");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    assert!(matches!(
+        core.configure_local_data_dir(&regular_file),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+    assert!(matches!(
+        core.configure_local_data_dir(&dir_symlink),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+    assert!(matches!(
+        core.configure_local_data_dir(Path::new(&trailing_slash_symlink)),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+    assert!(matches!(
+        core.configure_local_data_dir(&dangling_symlink),
+        Err(CoreError::InvalidVaultPathSegment)
+    ));
+
+    let _ = fs::remove_dir_all(&workspace);
 }

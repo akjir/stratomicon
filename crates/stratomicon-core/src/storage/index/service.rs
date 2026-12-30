@@ -23,7 +23,9 @@ use crate::index_health::{IndexHealthSnapshot, IndexHealthStatus, IndexRepairAct
 use crate::nom::{BacklinkEntry, EntitySummary, IndexStats, OutgoingLinkEntry};
 use crate::query_engine::{QueryResult, VaultQuery};
 use crate::revision::Revision;
-use crate::runtime::{RelativeFolderPath, RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
+#[cfg(test)]
+use crate::runtime::INTERNAL_METADATA_DIRECTORY;
+use crate::runtime::{RelativeFolderPath, RelativeNomPath};
 use crate::storage::files::FileStore;
 
 use super::graph::{LinkGraph, LinkGraphRequest};
@@ -102,15 +104,18 @@ impl IndexService {
         vault_root: &Path,
         registry: &CompiledRegistry,
     ) -> (Self, StartupRecoveryOutcome) {
+        let state_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
         Self::open_with_recovery_and_exclusions(
             vault_root,
+            &state_dir,
             registry,
             Arc::new(PathExclusionSet::empty()),
         )
     }
 
-    /// Opens the disposable `SQLite` index for `vault_root` with compiled vault path exclusions
-    /// and automatic startup crash recovery:
+    /// Opens the disposable `SQLite` index for `vault_root` stored under `state_dir` (normally
+    /// `<app_local_data_dir>/vaults/<vault_id>/`) with compiled vault path exclusions and automatic
+    /// startup crash recovery:
     ///
     /// - **Case A (Clean):** No recovery ledger and intact `SQLite` -> normal incremental sync -> `Current`.
     /// - **Case B (Stage 3->4 Crash):** Recovery ledger holds dirty paths/prefixes with intact `SQLite`
@@ -122,24 +127,24 @@ impl IndexService {
     #[must_use]
     pub(crate) fn open_with_recovery_and_exclusions(
         vault_root: &Path,
+        state_dir: &Path,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
     ) -> (Self, StartupRecoveryOutcome) {
-        cleanup_orphaned_staging_files(vault_root);
-        let database_path = vault_root
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(INDEX_FILE_NAME);
-        let ledger_path = recovery_ledger_path(vault_root);
+        cleanup_orphaned_staging_files(state_dir);
+        let database_path = state_dir.join(INDEX_FILE_NAME);
+        let ledger_path = recovery_ledger_path(state_dir);
 
         match RecoveryLedgerState::load(&ledger_path) {
             RecoveryLedgerLoadOutcome::Clean => {
-                Self::open_case_a_clean(vault_root, database_path, registry, exclusions)
+                Self::open_case_a_clean(vault_root, state_dir, database_path, registry, exclusions)
             }
             RecoveryLedgerLoadOutcome::Loaded(ledger)
                 if !ledger.rebuilding && !ledger.full_rebuild_required =>
             {
                 Self::open_case_b_dirty_ledger(
                     vault_root,
+                    state_dir,
                     database_path,
                     ledger,
                     registry,
@@ -148,6 +153,7 @@ impl IndexService {
             }
             RecoveryLedgerLoadOutcome::Loaded(_) => Self::open_case_c_full_rebuild(
                 vault_root,
+                state_dir,
                 database_path,
                 registry,
                 exclusions,
@@ -155,6 +161,7 @@ impl IndexService {
             ),
             RecoveryLedgerLoadOutcome::Corrupt(reason) => Self::open_case_c_full_rebuild(
                 vault_root,
+                state_dir,
                 database_path,
                 registry,
                 exclusions,
@@ -1043,6 +1050,7 @@ impl IndexService {
     /// escalating automatically to Case C full staging rebuild on corruption or open failure.
     fn open_case_a_clean(
         vault_root: &Path,
+        state_dir: &Path,
         database_path: PathBuf,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
@@ -1058,7 +1066,7 @@ impl IndexService {
         });
         match open_result {
             Ok(index) => {
-                let health = IndexHealthTracker::new(vault_root);
+                let health = IndexHealthTracker::new(state_dir);
                 let snapshot = health.snapshot();
                 let read_pool = Arc::new(IndexReadPool::new(
                     database_path.clone(),
@@ -1087,6 +1095,7 @@ impl IndexService {
             Err(error) if is_unsafe_database_path_error(&error) => {
                 Self::open_degraded_without_rebuild(
                     vault_root,
+                    state_dir,
                     database_path,
                     exclusions,
                     sanitize_index_error(&error),
@@ -1094,6 +1103,7 @@ impl IndexService {
             }
             Err(error) => Self::open_case_c_full_rebuild(
                 vault_root,
+                state_dir,
                 database_path,
                 registry,
                 exclusions,
@@ -1107,6 +1117,7 @@ impl IndexService {
     /// or escalate cleanly to Case C full staging rebuild.
     fn open_case_b_dirty_ledger(
         vault_root: &Path,
+        state_dir: &Path,
         database_path: PathBuf,
         ledger: RecoveryLedgerState,
         registry: &CompiledRegistry,
@@ -1124,6 +1135,7 @@ impl IndexService {
             Err(error) if is_unsafe_database_path_error(&error) => {
                 return Self::open_degraded_without_rebuild(
                     vault_root,
+                    state_dir,
                     database_path,
                     exclusions,
                     sanitize_index_error(&error),
@@ -1132,6 +1144,7 @@ impl IndexService {
             Err(error) => {
                 return Self::open_case_c_full_rebuild(
                     vault_root,
+                    state_dir,
                     database_path,
                     registry,
                     exclusions,
@@ -1143,6 +1156,7 @@ impl IndexService {
             let _ = index.finalize_for_rename();
             return Self::open_case_c_full_rebuild(
                 vault_root,
+                state_dir,
                 database_path,
                 registry,
                 exclusions,
@@ -1151,7 +1165,7 @@ impl IndexService {
         }
 
         let health = IndexHealthTracker::from_loaded_ledger(
-            vault_root,
+            state_dir,
             ledger,
             IndexHealthStatus::Dirty,
             Some("Recovered pending index entries from previous session.".to_owned()),
@@ -1214,12 +1228,13 @@ impl IndexService {
     /// `Degraded` cleanly if rebuilding fails.
     fn open_case_c_full_rebuild(
         vault_root: &Path,
+        state_dir: &Path,
         database_path: PathBuf,
         registry: &CompiledRegistry,
         exclusions: Arc<PathExclusionSet>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
-        let health = IndexHealthTracker::new(vault_root);
+        let health = IndexHealthTracker::new(state_dir);
         let read_pool = Arc::new(IndexReadPool::new(
             database_path.clone(),
             false,
@@ -1253,11 +1268,12 @@ impl IndexService {
     /// Enters `Degraded` directly without touching unsafe non-regular/symlinked `SQLite` paths.
     fn open_degraded_without_rebuild(
         vault_root: &Path,
+        state_dir: &Path,
         database_path: PathBuf,
         exclusions: Arc<PathExclusionSet>,
         reason: String,
     ) -> (Self, StartupRecoveryOutcome) {
-        let mut health = IndexHealthTracker::new(vault_root);
+        let mut health = IndexHealthTracker::new(state_dir);
         let _ = health.mark_degraded(reason.clone());
         let snapshot = health.snapshot();
         let read_pool = Arc::new(IndexReadPool::new(
@@ -1721,7 +1737,9 @@ mod tests {
         let mut dirty_ledger = RecoveryLedgerState::default();
         dirty_ledger.dirty_paths.insert("Alpha.nom".to_owned());
         dirty_ledger
-            .persist(&recovery_ledger_path(&vault_root))
+            .persist(&recovery_ledger_path(
+                &vault_root.join(INTERNAL_METADATA_DIRECTORY),
+            ))
             .expect("persist dirty ledger");
 
         let ruleset_source = concat!(

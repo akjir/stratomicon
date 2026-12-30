@@ -14,10 +14,10 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Subdirectory inside `.stratomicon/` storing vault-local external plugins.
 pub const EXTERNAL_PLUGINS_SUBDIRECTORY: &str = "plugins";
 
-/// Subdirectory inside `.stratomicon/` storing local device-only document version history.
+/// Subdirectory inside the per-vault device-local state directory storing local version history.
 pub const HISTORY_SUBDIRECTORY: &str = "history";
 
-/// Reserved vault-local metadata directory storing the disposable `SQLite` index.
+/// Reserved vault-local metadata directory storing portable external plugins and optional `vault_shared` `config.nom`.
 pub const INTERNAL_METADATA_DIRECTORY: &str = ".stratomicon";
 
 /// Maximum permitted byte length for a relative `.nom` file path inside a vault.
@@ -29,7 +29,7 @@ pub const MAX_VAULT_PATH_BYTES: usize = 4096;
 /// Required file extension for canonical Stratomicon documents.
 pub const NOM_EXTENSION: &str = ".nom";
 
-/// Subdirectory inside `.stratomicon/` storing local synchronization baseline and conflict state.
+/// Subdirectory inside the per-vault device-local state directory storing local sync state.
 pub const SYNC_SUBDIRECTORY: &str = "sync";
 
 /// Pure in-memory session state machine coordinating Stratomicon core metadata and single-vault lifecycle.

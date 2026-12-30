@@ -185,6 +185,16 @@ impl ServerState {
         Ok(self.bridge.configure_config_path(path)?)
     }
 
+    /// Configures an explicit device-local data directory for per-vault runtime state (`index.sqlite3`,
+    /// `index-recovery.json`, `history/`, `sync/`) when no `device` `config.nom` path is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError`] when locking or path validation fails.
+    pub fn configure_local_data_dir(&self, directory: &Path) -> Result<(), ServerError> {
+        Ok(self.bridge.configure_local_data_dir(directory)?)
+    }
+
     /// Loads bundled Core plugins from `directory` into the managed core plugin registry.
     ///
     /// # Errors

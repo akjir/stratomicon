@@ -281,11 +281,13 @@ pub(crate) fn initialize_credentials(app_handle: &AppHandle) {
     }
 }
 
-/// Loads `config.nom` during startup and applies the configured desktop window frame.
+/// Loads `config.nom` during startup, ensures the device-local storage root is configured even if
+/// `config.nom` cannot be attached, and applies the configured desktop window frame.
 pub(crate) fn initialize_config(app_handle: &AppHandle) {
+    let storage_root = resolve_app_storage_root(app_handle);
     let config_path = resolve_config_path(app_handle);
     let state = app_handle.state::<AppState>();
-    if !initialize_config_at_path(state.inner(), &config_path) {
+    if !initialize_config_with_storage_root(state.inner(), &storage_root, &config_path) {
         return;
     }
 
@@ -576,6 +578,25 @@ fn configure_runtime_context(
 /// Pushes one core event DTO onto the bounded bridge queue, setting lag on overflow.
 fn enqueue_bridge_event(sender: &EventBridgeSender, envelope: &CoreEventEnvelope) {
     sender.enqueue(envelope);
+}
+
+/// Configures `storage_root` as the fallback device-local vault runtime storage root before
+/// attaching `config_path` so vaults never write `SQLite`, history, or sync state into
+/// `<vault_root>/.stratomicon/` even if `config.nom` fails to attach.
+fn initialize_config_with_storage_root(
+    state: &AppState,
+    storage_root: &Path,
+    config_path: &Path,
+) -> bool {
+    let effective_local_root = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(storage_root);
+    if let Err(error) = state.core().configure_local_data_dir(effective_local_root) {
+        let sanitized_error = sanitize_stderr_text(&error.to_string());
+        eprintln!("[warn][core] Failed to configure local data directory: {sanitized_error}");
+    }
+    initialize_config_at_path(state, config_path)
 }
 
 /// Attaches `config_path` to `state`, replacing a corrupt regular `config.nom` with a fresh
@@ -1733,6 +1754,41 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn initialize_config_with_storage_root_isolates_vault_runtime_state_even_if_config_fails() {
+        let root = unique_temp_dir("fallback-local-data-dir");
+        let storage_root = root.join("app-data");
+        let blocking_config_dir = storage_root.join("config.nom");
+        let vault_dir = root.join("onedrive-vault");
+        std::fs::create_dir_all(&blocking_config_dir).expect("create blocking config dir");
+        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+
+        let state = AppState::new(RuntimeMode::LocalVault);
+        assert!(
+            !initialize_config_with_storage_root(&state, &storage_root, &blocking_config_dir),
+            "directory at config.nom must fail config attachment"
+        );
+        let _ = state
+            .core()
+            .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
+            .expect("open vault after config failure");
+
+        assert!(
+            !vault_dir
+                .join(".stratomicon")
+                .join("index.sqlite3")
+                .exists(),
+            "SQLite index must never fall back into <vault_root>/.stratomicon/"
+        );
+        assert!(
+            storage_root.join("vaults").is_dir(),
+            "runtime state must be created under <app_local_data_dir>/vaults/"
+        );
+
+        let _ = state.core().close_vault();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

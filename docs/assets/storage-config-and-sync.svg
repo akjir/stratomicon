@@ -65,28 +65,27 @@
   <text x="510" y="120" class="mono-amber">Isolated from WebDAV sync, list_entities, and SQLite rebuilds</text>
 
   <!-- Sub-card B1: Vault-local dotdir -->
-  <rect x="510" y="134" width="318" height="178" rx="6" class="sub-card" />
+  <rect x="510" y="134" width="290" height="178" rx="6" class="sub-card" />
   <text x="524" y="156" class="title-sm">Inside &lt;vault_root&gt;/.stratomicon/</text>
-  <text x="524" y="178" class="mono">• index.sqlite3</text>
-  <text x="524" y="194" class="label-muted">  Disposable SQLite v7 WAL + FTS5 cache</text>
-  <text x="524" y="214" class="mono">• index-recovery.json</text>
-  <text x="524" y="230" class="label-muted">  Crash-safe dirty-path repair ledger</text>
-  <text x="524" y="250" class="mono-amber">• history/ (manifest.json + blobs/)</text>
-  <text x="524" y="266" class="label-muted">  Local content-addressed version history</text>
-  <text x="524" y="286" class="mono-amber">• sync/ (baseline.json, blobs/, conflicts)</text>
-  <text x="524" y="302" class="label-muted">  Confirmed ETag baselines &amp; conflict copies</text>
+  <text x="524" y="180" class="mono">• plugins/</text>
+  <text x="524" y="196" class="label-muted">  Portable vault external plugins</text>
+  <text x="524" y="218" class="mono-green">• Zero SQLite WAL/SHM locks</text>
+  <text x="524" y="234" class="label-muted">  Safe inside OneDrive / cloud folders</text>
+  <text x="524" y="256" class="mono-red">• Warning: never run WebDAV and</text>
+  <text x="524" y="272" class="mono-red">  OneDrive/Dropbox on same vault</text>
+  <text x="524" y="294" class="label-muted">  Prevents duplicate conflict copies</text>
 
   <!-- Sub-card B2: App local data dir -->
-  <rect x="840" y="134" width="316" height="178" rx="6" class="sub-card" />
-  <text x="854" y="156" class="title-sm">Inside &lt;app_local_data_dir&gt;/</text>
-  <text x="854" y="178" class="mono">• config.nom + context_menus.json</text>
-  <text x="854" y="194" class="label-muted">  Vault registry, theme, trust, server, radial pies</text>
-  <text x="854" y="214" class="mono">• vaults/&lt;vault_id&gt;/config.nom (vault_local)</text>
-  <text x="854" y="230" class="label-muted">  excluded_paths, restore, watch, bookmarks</text>
-  <text x="854" y="250" class="mono-purple">• vaults/&lt;id&gt;/workspace_state + thumbnails/</text>
-  <text x="854" y="266" class="label-muted">  Disposable BSP state &amp; LRU thumb cache</text>
-  <text x="854" y="286" class="mono-amber">• logs/ (7-day / 5-file) + OS Keyring</text>
-  <text x="854" y="302" class="label-muted">  Win/Linux/Android keyring + zero-disk RAM fallback</text>
+  <rect x="812" y="134" width="344" height="178" rx="6" class="sub-card" />
+  <text x="826" y="156" class="title-sm">Inside &lt;app_local_data_dir&gt;/</text>
+  <text x="826" y="176" class="mono">• config.nom + context_menus.json + logs/</text>
+  <text x="826" y="192" class="label-muted">  Registry, trust, logs, OS keyring + RAM fallback</text>
+  <text x="826" y="212" class="mono">• vaults/&lt;id&gt;/index.sqlite3 + index-recovery.json</text>
+  <text x="826" y="228" class="label-muted">  Disposable SQLite v7 WAL/SHM + crash ledger</text>
+  <text x="826" y="248" class="mono-amber">• vaults/&lt;id&gt;/history/ + vaults/&lt;id&gt;/sync/</text>
+  <text x="826" y="264" class="label-muted">  Version snapshots, ETag baselines &amp; conflicts</text>
+  <text x="826" y="284" class="mono-purple">• vaults/&lt;id&gt;/{config.nom,workspace_state} + thumbs</text>
+  <text x="826" y="300" class="label-muted">  vault_local overrides, BSP state &amp; LRU cache</text>
 
   <!-- ================= BAND 2: 6-LEVEL CONFIG PRECEDENCE ================= -->
   <rect x="28" y="346" width="1144" height="114" rx="8" class="panel" />
@@ -186,7 +185,7 @@
   <!-- Step 5 -->
   <rect x="952" y="520" width="204" height="196" rx="7" class="step-amber" />
   <text x="964" y="542" class="title-sm">5. Lossless Conflicts</text>
-  <text x="964" y="560" class="mono-amber">.stratomicon/sync/</text>
+  <text x="964" y="560" class="mono-amber">vaults/&lt;id&gt;/sync/</text>
   <text x="964" y="582" class="label-muted">• Updates baseline.json &amp;</text>
   <text x="964" y="598" class="label-muted">  deduped SHA-256 blobs</text>
   <text x="964" y="616" class="label-muted">• Unresolved conflicts save</text>

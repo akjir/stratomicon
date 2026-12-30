@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Encapsulated on-disk local version history store under `<vault_root>/.stratomicon/history/`.
+//! Encapsulated on-disk local version history store under `<state_dir>/history/` (normally
+//! `<app_local_data_dir>/vaults/<vault_id>/history/`).
 //!
 //! Layout:
-//! - `<vault_root>/.stratomicon/history/manifest.json`: Atomic JSON manifest of [`HistoryEntryMeta`].
-//! - `<vault_root>/.stratomicon/history/blobs/<64-hex>.blob`: Immutable content-addressed raw bytes
+//! - `<state_dir>/history/manifest.json`: Atomic JSON manifest of [`HistoryEntryMeta`].
+//! - `<state_dir>/history/blobs/<64-hex>.blob`: Immutable content-addressed raw bytes
 //!   deduplicated by `sha256` content digest.
 //!
 //! All reads reject symlinks and special files and enforce bounded limits. All writes use atomic
@@ -24,12 +25,13 @@ use stratomicon_library::{
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, ensure_non_symlink_directory, hash_regular_file_bounded_revision,
-    is_symlink_or_reparse_point, read_regular_file_bounded_bytes, remove_file_if_exists,
-    write_bytes_atomically, write_utf8_atomically,
+    ensure_dir_not_symlinked, ensure_non_symlink_directory, ensure_vault_state_dir_safe,
+    hash_regular_file_bounded_revision, is_symlink_or_reparse_point,
+    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
+    write_utf8_atomically,
 };
 use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
-use crate::runtime::{HISTORY_SUBDIRECTORY, INTERNAL_METADATA_DIRECTORY};
+use crate::runtime::HISTORY_SUBDIRECTORY;
 
 use super::types::{
     validate_history_entry_id, HistoryEntryMeta, HistoryOrigin, HistoryPurgeResult,
@@ -54,7 +56,7 @@ const HISTORY_MANIFEST_FILE_ERROR: &str =
 const HISTORY_STORAGE_DIR_ERROR: &str =
     "History storage directory must be a non-symlink directory.";
 
-/// Canonical manifest filename inside `<vault_root>/.stratomicon/history/`.
+/// Canonical manifest filename inside `<state_dir>/history/`.
 const MANIFEST_FILE_NAME: &str = "manifest.json";
 
 /// Input describing one pre-write snapshot captured immediately around a committed mutation.
@@ -78,28 +80,28 @@ pub(crate) struct HistoryCaptureInput {
     pub(crate) resulting_revision: Option<String>,
 }
 
-/// Encapsulated local version history store bound to `<vault_root>/.stratomicon/history/`.
+/// Encapsulated local version history store bound to `<state_dir>/history/`.
 pub(crate) struct HistoryStore {
     blobs_dir: PathBuf,
     history_dir: PathBuf,
     manifest_path: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl HistoryStore {
-    /// Creates a lazy [`HistoryStore`] handle rooted under `<vault_root>/.stratomicon/history/`.
+    /// Creates a lazy [`HistoryStore`] handle rooted under `<state_dir>/history/`.
     ///
     /// Does not create directories or files until the first snapshot is captured.
     #[must_use]
-    pub(crate) fn new(vault_root: &Path) -> Self {
-        let history_dir = vault_root
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(HISTORY_SUBDIRECTORY);
+    pub(crate) fn new(state_dir: &Path) -> Self {
+        let history_dir = state_dir.join(HISTORY_SUBDIRECTORY);
         let blobs_dir = history_dir.join(BLOBS_SUBDIRECTORY);
         let manifest_path = history_dir.join(MANIFEST_FILE_NAME);
         Self {
             blobs_dir,
             history_dir,
             manifest_path,
+            state_dir: state_dir.to_path_buf(),
         }
     }
 
@@ -387,12 +389,10 @@ impl HistoryStore {
         self.blobs_dir.join(format!("{sha256_hex}{BLOB_EXTENSION}"))
     }
 
-    /// Verifies that `<vault_root>/.stratomicon`, `history/`, and optionally `blobs/` are real
-    /// non-symlink directories whenever present on disk.
+    /// Verifies that `<state_dir>`, any enclosing `vaults/` parent, `history/`, and optionally
+    /// `blobs/` are real non-symlink directories whenever present on disk.
     fn ensure_ancestors_not_symlinked(&self, include_blobs_dir: bool) -> Result<(), CoreError> {
-        if let Some(internal_dir) = self.history_dir.parent() {
-            ensure_dir_not_symlinked(internal_dir, HISTORY_STORAGE_DIR_ERROR)?;
-        }
+        ensure_vault_state_dir_safe(&self.state_dir, false, HISTORY_STORAGE_DIR_ERROR)?;
         ensure_dir_not_symlinked(&self.history_dir, HISTORY_STORAGE_DIR_ERROR)?;
         if include_blobs_dir {
             ensure_dir_not_symlinked(&self.blobs_dir, HISTORY_STORAGE_DIR_ERROR)?;
@@ -400,16 +400,9 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Ensures `<vault_root>/.stratomicon/history/blobs/` exists without traversing symlinks.
+    /// Ensures `<state_dir>/history/blobs/` exists without traversing symlinks.
     fn ensure_storage_directories(&self) -> Result<(), CoreError> {
-        if let Some(internal_dir) = self.history_dir.parent() {
-            if let Some(vault_root) = internal_dir.parent() {
-                if !vault_root.as_os_str().is_empty() {
-                    fs::create_dir_all(vault_root)?;
-                }
-            }
-            ensure_non_symlink_directory(internal_dir, HISTORY_STORAGE_DIR_ERROR)?;
-        }
+        ensure_vault_state_dir_safe(&self.state_dir, true, HISTORY_STORAGE_DIR_ERROR)?;
         ensure_non_symlink_directory(&self.history_dir, HISTORY_STORAGE_DIR_ERROR)?;
         ensure_non_symlink_directory(&self.blobs_dir, HISTORY_STORAGE_DIR_ERROR)?;
         Ok(())
@@ -1192,9 +1185,10 @@ mod tests {
     fn symlinked_dot_stratomicon_must_not_read_write_or_delete_external_history() {
         use std::os::unix::fs::symlink;
 
-        let vault_root = unique_temp_dir("vault-symlink-dot-stratomicon");
+        let vault_root = unique_temp_dir("vault-symlink-state-dir");
         let outside = unique_temp_dir("outside-target");
-        let mut external_store = HistoryStore::new(&outside);
+        let outside_state = outside.join("state");
+        let mut external_store = HistoryStore::new(&outside_state);
         let timestamp = "2026-12-26T12:00:00Z"
             .parse::<NomUtcTimestamp>()
             .expect("parse timestamp");
@@ -1207,14 +1201,13 @@ mod tests {
             .expect("seed external history")
             .expect("captured external entry");
 
-        // Link <vault_root>/.stratomicon -> <outside>/.stratomicon.
-        symlink(
-            outside.join(INTERNAL_METADATA_DIRECTORY),
-            vault_root.join(INTERNAL_METADATA_DIRECTORY),
-        )
-        .expect("create internal metadata symlink");
+        // Link <vault_root>/vaults/8pQr2mK4nV -> <outside>/state.
+        let vaults_dir = vault_root.join("vaults");
+        fs::create_dir_all(&vaults_dir).expect("create vaults dir");
+        let linked_state_dir = vaults_dir.join("8pQr2mK4nV");
+        symlink(&outside_state, &linked_state_dir).expect("create state dir symlink");
 
-        let mut store = HistoryStore::new(&vault_root);
+        let mut store = HistoryStore::new(&linked_state_dir);
         assert!(
             matches!(
                 store.list_entries(None, None, None, 10),
@@ -1269,8 +1262,7 @@ mod tests {
             "prune_orphan_blobs must reject symlinked .stratomicon"
         );
         assert!(
-            outside
-                .join(INTERNAL_METADATA_DIRECTORY)
+            outside_state
                 .join(HISTORY_SUBDIRECTORY)
                 .join(MANIFEST_FILE_NAME)
                 .is_file(),
@@ -1360,9 +1352,7 @@ mod tests {
     #[test]
     fn sequence_crossing_one_million_in_same_second_preserves_chronology_and_pruning() {
         let directory = unique_temp_dir("seq-1m-order");
-        let history_dir = directory
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(HISTORY_SUBDIRECTORY);
+        let history_dir = directory.join(HISTORY_SUBDIRECTORY);
         fs::create_dir_all(&history_dir).expect("create history dir");
         fs::write(
             history_dir.join(MANIFEST_FILE_NAME),
@@ -1429,9 +1419,7 @@ mod tests {
 
         // Also verify legacy 6-digit sequence entry sorts older than newly formatted 20-digit entry.
         let legacy_directory = unique_temp_dir("seq-legacy-6digit");
-        let legacy_history_dir = legacy_directory
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(HISTORY_SUBDIRECTORY);
+        let legacy_history_dir = legacy_directory.join(HISTORY_SUBDIRECTORY);
         let legacy_blobs_dir = legacy_history_dir.join(BLOBS_SUBDIRECTORY);
         fs::create_dir_all(&legacy_blobs_dir).expect("create legacy blobs dir");
         let legacy_revision = Revision::from_bytes(b"legacy-v1");
@@ -1538,9 +1526,7 @@ mod tests {
         fs::write(&outside_file, b"keep-me").expect("write outside target");
 
         let vault_root = directory.join("vault");
-        let history_dir = vault_root
-            .join(INTERNAL_METADATA_DIRECTORY)
-            .join(HISTORY_SUBDIRECTORY);
+        let history_dir = vault_root.join(HISTORY_SUBDIRECTORY);
         fs::create_dir_all(&history_dir).expect("create history dir");
         symlink(&outside_file, history_dir.join(MANIFEST_FILE_NAME))
             .expect("create manifest symlink");

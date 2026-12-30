@@ -5,7 +5,7 @@
 //! Layer 2 validation diagnostics), DDL, filter/record types, and `.nom` directory discovery helpers.
 
 use std::fs::{self, DirEntry, FileType, Metadata};
-use std::io::{Error as IoError, ErrorKind};
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(windows)]
@@ -21,14 +21,14 @@ use crate::error::CoreError;
 #[cfg(unix)]
 use crate::fs_util::segments_eq_case_insensitive;
 use crate::fs_util::{
-    canonicalize_contained_regular_file_retrying, ensure_dir_not_symlinked,
-    ensure_non_symlink_directory, is_symlink_or_reparse_point, retry_windows_transient_io,
-    strip_path_prefix_with_case, FileStatSignature,
+    canonicalize_contained_regular_file_retrying, ensure_vault_state_dir_safe,
+    is_symlink_or_reparse_point, retry_windows_transient_io, strip_path_prefix_with_case,
+    FileStatSignature,
 };
 use crate::nom::{EntityLink, EntitySummary};
 use crate::runtime::{strip_nom_extension, RelativeFolderPath, RelativeNomPath};
 
-/// Canonical filename of the disposable `SQLite` database inside `.stratomicon/`.
+/// Canonical filename of the disposable `SQLite` database inside the per-vault runtime state directory.
 pub const INDEX_FILE_NAME: &str = "index.sqlite3";
 
 /// Maximum block field argument rows indexed per `.nom` file to prevent pathological bloat.
@@ -741,53 +741,21 @@ pub(super) fn discover_nom_files_under(
     Ok(discovered)
 }
 
-/// Verifies that an internal metadata directory (such as `<vault_root>/.stratomicon`) is a real
-/// non-symlink, non-reparse directory canonically contained inside its parent directory.
+/// Verifies that a per-vault runtime state directory (such as `<app_local_data_dir>/vaults/<vault_id>`
+/// or `<vault_root>/.stratomicon`) and any enclosing `vaults` directory are real non-symlink,
+/// non-reparse directories canonically contained inside their parent directory.
 ///
-/// When `allow_create` is true, creates a missing metadata directory safely without following
-/// existing symlinks. When `allow_create` is false, a missing directory returns `Ok(())`.
+/// When `allow_create` is true, creates missing directories safely without following existing
+/// symlinks. When `allow_create` is false, a missing directory returns `Ok(())`.
 pub(super) fn ensure_safe_internal_metadata_dir(
     metadata_dir: &Path,
     allow_create: bool,
 ) -> Result<(), CoreError> {
-    const MESSAGE: &str = "Vault metadata directory must be a non-symlink directory.";
-
-    ensure_dir_not_symlinked(metadata_dir, MESSAGE)?;
-    match fs::symlink_metadata(metadata_dir) {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            if !allow_create {
-                return Ok(());
-            }
-            if let Some(parent) = metadata_dir
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-            ensure_non_symlink_directory(metadata_dir, MESSAGE)?;
-        }
-        Err(error) => return Err(CoreError::Io(error)),
-    }
-
-    if let Some(parent) = metadata_dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        let canonical_parent = fs::canonicalize(parent)?;
-        let canonical_metadata = fs::canonicalize(metadata_dir)?;
-        if canonical_metadata == canonical_parent
-            || !canonical_metadata.starts_with(&canonical_parent)
-        {
-            return Err(CoreError::Io(IoError::new(
-                ErrorKind::InvalidInput,
-                "Vault metadata directory must remain contained inside its parent directory.",
-            )));
-        }
-    }
-    Ok(())
+    ensure_vault_state_dir_safe(
+        metadata_dir,
+        allow_create,
+        "Vault metadata directory must be a non-symlink directory.",
+    )
 }
 
 /// Resolves an existing vault-relative folder path, verifying every ancestor segment is a real

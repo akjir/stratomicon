@@ -48,6 +48,6 @@ document 4wElC0mE1a 2026-12-06T12:00:00Z {
     callout b5cAl1 2026-12-06T12:00:00Z {
         tone info
         heading "Disposable SQLite cache"
-        body "Click Rebuild SQLite index in the Explorer toolbar at any time to delete `.stratomicon/index.sqlite3` and reconstruct it purely from `.nom` files."
+        body "Use Rebuild SQLite index in Settings at any time to delete the local disposable `index.sqlite3` cache and reconstruct it purely from `.nom` files."
     }
 }

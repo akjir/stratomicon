@@ -24,6 +24,9 @@ pub const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
 /// Environment variable overriding the bundled Core plugins directory path.
 pub const CORE_PLUGINS_DIR_ENV_VAR: &str = "STRATOMICON_CORE_PLUGINS_DIR";
 
+/// Environment variable overriding the local device data directory for per-vault runtime state.
+pub const DATA_DIR_ENV_VAR: &str = "STRATOMICON_DATA_DIR";
+
 /// Default local loopback socket address used by the HTTP API and Streamable HTTP MCP server.
 pub const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:3847";
 
@@ -74,6 +77,8 @@ pub struct ServerConfig {
     pub config_path: Option<PathBuf>,
     /// Optional directory containing bundled Core plugins.
     pub core_plugins_dir: Option<PathBuf>,
+    /// Optional explicit device-local data directory for per-vault runtime state (`SQLite`, history, sync).
+    pub data_dir: Option<PathBuf>,
     /// Static Core plugin exclusion patterns (such as `&[EXCLUDE_REQUIRED_CORE_PLUGINS]` when `STRATOMICON_DISABLE_APP_PLUGINS` is set).
     pub excluded_core_plugins: &'static [&'static str],
     /// True when `--bind` or `STRATOMICON_SERVER_BIND` was explicitly provided.
@@ -202,6 +207,7 @@ impl ServerConfig {
             bind_address,
             config_path: optional_path_from_env(env_lookup, CONFIG_PATH_ENV_VAR)?,
             core_plugins_dir: optional_path_from_env(env_lookup, CORE_PLUGINS_DIR_ENV_VAR)?,
+            data_dir: optional_path_from_env(env_lookup, DATA_DIR_ENV_VAR)?,
             excluded_core_plugins,
             explicit_bind_address,
             explicit_seed_flag,
@@ -226,6 +232,7 @@ impl Debug for ServerConfig {
             .field("bind_address", &self.bind_address)
             .field("config_path", &self.config_path)
             .field("core_plugins_dir", &self.core_plugins_dir)
+            .field("data_dir", &self.data_dir)
             .field("excluded_core_plugins", &self.excluded_core_plugins)
             .field("explicit_bind_address", &self.explicit_bind_address)
             .field("explicit_seed_flag", &self.explicit_seed_flag)
@@ -344,6 +351,7 @@ pub const fn usage_text() -> &'static str {
      Options:\n\
        --bind <ADDR>              HTTP bind address (default: 127.0.0.1:3847 or config.nom)\n\
        --config <PATH>            Explicit config.nom file path\n\
+       --data-dir <PATH>          Local device data directory for vault index, history, and sync\n\
        --vault <PATH>             Vault directory to open at startup\n\
        --core-plugins-dir <PATH>  Directory containing bundled Core plugins\n\
        --frontend-dir <PATH>      Optional static frontend directory for local browser debug\n\
@@ -483,6 +491,7 @@ fn apply_valued_cli_flag(
         }
         "--config" => config.config_path = Some(parse_non_empty_os_path(value)?),
         "--core-plugins-dir" => config.core_plugins_dir = Some(parse_non_empty_os_path(value)?),
+        "--data-dir" => config.data_dir = Some(parse_non_empty_os_path(value)?),
         "--frontend-dir" => config.frontend_dir = Some(parse_non_empty_os_path(value)?),
         "--transport" => {
             let transport_text = require_utf8_value(value)?;
@@ -533,6 +542,7 @@ fn is_valued_cli_flag(flag: &str) -> bool {
             | "--bind"
             | "--config"
             | "--core-plugins-dir"
+            | "--data-dir"
             | "--frontend-dir"
             | "--transport"
             | "--vault"
@@ -883,5 +893,27 @@ mod tests {
         })
         .expect("strictly empty token env must disable auth");
         assert_eq!(empty.auth_token, None);
+    }
+
+    #[test]
+    fn data_dir_parses_from_env_and_cli_override() {
+        let from_env = ServerConfig::parse_args_and_env(["stratomicon-server"], |name| {
+            (name == DATA_DIR_ENV_VAR).then(|| "/var/lib/stratomicon-env".to_owned())
+        })
+        .expect("parse STRATOMICON_DATA_DIR");
+        assert_eq!(
+            from_env.data_dir,
+            Some(PathBuf::from("/var/lib/stratomicon-env"))
+        );
+
+        let from_cli = ServerConfig::parse_args_and_env(
+            ["stratomicon-server", "--data-dir", "/tmp/stratomicon-cli"],
+            |name| (name == DATA_DIR_ENV_VAR).then(|| "/var/lib/stratomicon-env".to_owned()),
+        )
+        .expect("CLI --data-dir overrides env");
+        assert_eq!(
+            from_cli.data_dir,
+            Some(PathBuf::from("/tmp/stratomicon-cli"))
+        );
     }
 }

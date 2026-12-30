@@ -33,6 +33,7 @@ pub use self::service::IndexRepairReport;
 pub(crate) use self::extract::prepare_entity_rows;
 pub(crate) use self::ledger::{sanitize_index_error, IndexHealthTracker, PendingCommitToken};
 pub(crate) use self::read_pool::{IndexReadPool, VaultReadCheckout};
+pub(crate) use self::rebuild::cleanup_index_runtime_files;
 pub(crate) use self::schema::{
     encode_offset_cursor, resolve_pagination_offset, PreparedEntityRows,
 };

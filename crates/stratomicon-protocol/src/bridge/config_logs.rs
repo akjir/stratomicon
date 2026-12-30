@@ -46,6 +46,19 @@ impl CoreBridge {
         .map(ConfigSnapshotDto::from)
     }
 
+    /// Configures an explicit device-local application storage root for per-vault runtime state
+    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`) when no `device` `config.nom`
+    /// path is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking or path validation fails.
+    pub fn configure_local_data_dir(&self, directory: &Path) -> Result<(), CoreBridgeError> {
+        self.mutate_core("configure_local_data_dir", |api| {
+            api.configure_local_data_dir(directory)
+        })
+    }
+
     /// Returns the complete active `config.nom` snapshot across module and plugin scopes.
     ///
     /// # Errors

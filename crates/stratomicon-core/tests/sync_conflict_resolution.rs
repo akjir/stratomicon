@@ -1266,13 +1266,18 @@ mod tests {
             .expect("device-b")
             .vault_dir()
             .to_path_buf();
+        let device_b_state_dir = sim_degraded
+            .device("device-b")
+            .expect("device-b")
+            .vault_state_dir()
+            .to_path_buf();
         let device_b_vault_str = device_b_vault.to_str().expect("utf8").to_owned();
         let _ = sim_degraded
             .device_mut("device-b")
             .expect("device-b")
             .core_mut()
             .close_vault();
-        let db_path = device_b_vault.join(".stratomicon").join("index.sqlite3");
+        let db_path = device_b_state_dir.join("index.sqlite3");
         let _ = fs::remove_file(&db_path);
         let _ = fs::remove_file(db_path.with_extension("sqlite3-wal"));
         let _ = fs::remove_file(db_path.with_extension("sqlite3-shm"));
@@ -1344,12 +1349,12 @@ mod tests {
             .expect("dirty detail");
 
         // Simulate Dirty index where Notes/DirtyPlan.nom is missing from SQLite (e.g., failed Stage 4).
-        let dirty_vault = sim_dirty
+        let dirty_state_dir = sim_dirty
             .device("device-b")
             .expect("device-b")
-            .vault_dir()
+            .vault_state_dir()
             .to_path_buf();
-        let dirty_db = dirty_vault.join(".stratomicon").join("index.sqlite3");
+        let dirty_db = dirty_state_dir.join("index.sqlite3");
         {
             let connection = Connection::open(&dirty_db).expect("open dirty sqlite");
             connection

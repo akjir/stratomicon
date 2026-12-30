@@ -19,8 +19,8 @@ use crate::api::CoreApi;
 use crate::clock::SimulatedClock;
 use crate::config::{ConfigScope, ConfigValue};
 use crate::fs_util::{ensure_non_symlink_directory, segments_eq_case_insensitive};
-use crate::runtime::{RuntimeMode, VaultPath};
-use crate::sync::device::{DeviceConfig, SimulatedDevice, SimulatorError};
+use crate::runtime::{RuntimeMode, VaultPath, INTERNAL_METADATA_DIRECTORY};
+use crate::sync::device::{DeviceConfig, SimulatedDevice, SimulatedDevicePaths, SimulatorError};
 use crate::sync::engine::SyncCycleSummary;
 use crate::sync::remote::RemoteError;
 use crate::sync::simulated_remote::{RemoteSnapshot, SimulatedRemote};
@@ -445,6 +445,10 @@ impl SyncSimulator {
             )?;
         }
 
+        let vault_state_dir = core.list_vaults().active_vault_id.map_or_else(
+            || vault_dir.join(INTERNAL_METADATA_DIRECTORY),
+            |vault_id| app_data_dir.join("vaults").join(vault_id),
+        );
         let remote_client = self.remote.device_client(config.device_id.clone());
         let key = config.device_id;
         let device = SimulatedDevice::new(
@@ -453,7 +457,11 @@ impl SyncSimulator {
             core,
             remote_client,
             config.sync_config,
-            vault_dir,
+            SimulatedDevicePaths {
+                app_data: app_data_dir,
+                vault_root: vault_dir,
+                vault_state: vault_state_dir,
+            },
         );
         self.devices.insert(key.clone(), device);
         self.devices

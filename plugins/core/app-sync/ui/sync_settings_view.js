@@ -666,8 +666,17 @@ export function createSyncSettingsViewController(options) {
         formActions.className = "sync-settings-actions";
         formActions.append(saveButton, testButton, clearCredsButton);
 
+        const cloudSyncWarningBanner = ui.components.createBanner(documentObject, {
+            message:
+                "Do not enable WebDAV sync on a vault folder already synced by OneDrive, Dropbox, iCloud, or Google Drive. Running two sync engines on the same folder causes duplicate conflict copies and data loss.",
+            title: "Avoid parallel cloud folder sync",
+            tone: "warn",
+        });
+        cloudSyncWarningBanner.dataset.syncWarning = "parallel-cloud-sync";
+
         const configSection = ui.components.createSection(documentObject, {
             children: [
+                cloudSyncWarningBanner,
                 enabledToggle.root,
                 urlField.root,
                 basePathField.root,

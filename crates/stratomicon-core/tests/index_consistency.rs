@@ -69,7 +69,11 @@ fn ledger_path(vault_dir: &Path) -> PathBuf {
 }
 
 fn exec_sqlite_batch(vault_dir: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let connection = Connection::open(sqlite_path(vault_dir))?;
+    exec_sqlite_batch_at(&sqlite_path(vault_dir), sql)
+}
+
+fn exec_sqlite_batch_at(database_path: &Path, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let connection = Connection::open(database_path)?;
     connection.execute_batch(sql)?;
     Ok(())
 }
@@ -1136,8 +1140,12 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
         .set_allow_external_plugins(true)
         .expect("enable external plugins");
 
+    let vault_id = core.list_vaults().active_vault_id.expect("active vault id");
     let prepared = core.begin_index_rebuild().expect("begin off-lock rebuild");
-    let recovery_ledger = ledger_path(&vault_dir);
+    let recovery_ledger = workspace
+        .join("vaults")
+        .join(&vault_id)
+        .join(INDEX_RECOVERY_LEDGER_FILE_NAME);
     assert_eq!(
         core.get_index_health().expect("health").status,
         IndexHealthStatus::Rebuilding
@@ -1145,6 +1153,10 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
     assert!(
         recovery_ledger.is_file(),
         "rebuilding crash marker must exist on disk"
+    );
+    assert!(
+        !ledger_path(&vault_dir).exists(),
+        "rebuilding crash marker must not be written inside <vault_root>/.stratomicon/"
     );
     let cursor = core.current_event_seq();
 
@@ -1279,6 +1291,14 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core.configure_config_path(&config_file)?;
     let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 vault")?, false)?;
+    let vault_id = core
+        .list_vaults()
+        .active_vault_id
+        .ok_or("active vault id")?;
+    let state_sqlite = workspace
+        .join("vaults")
+        .join(&vault_id)
+        .join("index.sqlite3");
     let created = core.create_entity(&CreateEntityRequest {
         attributes: std::collections::BTreeMap::new(),
         blocks: Vec::new(),
@@ -1288,15 +1308,15 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
         title: "Alpha".into(),
     })?;
 
-    exec_sqlite_batch(
-        &vault_dir,
+    exec_sqlite_batch_at(
+        &state_sqlite,
         "CREATE TRIGGER fail_upsert_dirty BEFORE INSERT ON entities BEGIN SELECT RAISE(ABORT, 'injected'); END;",
     )?;
     let saved = core.save_entity(&created.file, &created.revision)?;
     assert_eq!(saved.index_status, IndexHealthStatus::Dirty);
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Dirty);
 
-    exec_sqlite_batch(&vault_dir, "DROP TRIGGER fail_upsert_dirty;")?;
+    exec_sqlite_batch_at(&state_sqlite, "DROP TRIGGER fail_upsert_dirty;")?;
     let cursor = core.current_event_seq();
     let _ = core.set_allow_external_plugins(true)?;
     assert_eq!(core.get_index_health()?.status, IndexHealthStatus::Current);

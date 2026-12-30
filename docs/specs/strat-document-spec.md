@@ -1,6 +1,6 @@
 # Stratomicon Document and Template Entity Specification
 
-**Version:** 0.12.0
+**Version:** 0.13.0
 **Status:** Active (delivered by mandatory Core plugin `app-docs` on top of [NOM Base 1.0.0](nom-base-spec.md), [NOM Sync 1.0.0](nom-sync-spec.md), [STRAT-RULESET](strat-ruleset-spec.md), and [STRAT-PLUGIN](strat-plugin-spec.md); wire headers `doc_spec 0.1.0` and `template_spec 0.1.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directives:** `document`, `template`
@@ -372,7 +372,7 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 
 ### 5.2 Universal Disposable `SQLite` Index Parity (`STRAT-DOC-010`)
 
-`stratomicon-core` indexes `document`, `template`, and all other Layer-1-valid `.nom` files identically into disposable `<vault>/.stratomicon/index.sqlite3` (`INDEX_SCHEMA_VERSION = 7`, bounded by `MAX_VAULT_FILES = 250_000` and `MAX_SEARCH_RESULTS = 200`) using chunked `rayon` parallel scanning:
+`stratomicon-core` indexes `document`, `template`, and all other Layer-1-valid `.nom` files identically into disposable `<app_local_data_dir>/vaults/<vault_id>/index.sqlite3` (`INDEX_SCHEMA_VERSION = 7`, bounded by `MAX_VAULT_FILES = 250_000` and `MAX_SEARCH_RESULTS = 200`) using chunked `rayon` parallel scanning:
 
 - **`entities`:** `(id, relative_path, relative_path_lower, directive, title_plain, modified, block_count, file_mtime_ns, file_size_bytes)` enforcing vault-wide Base62 `<entity_id>` uniqueness (`NOM-ID-002`) and backed by the covering `idx_entities_relative_path_lower` index for case-insensitive path lookups.
 - **`entity_fields`:** Direct Entity fields (`doc_spec`, `template`, `tags`, `aliases`, `template_spec`, `target_entity`, `description`, `default_folder`, `title_pattern`, and any external plugin Entity field), bounded per file (`MAX_INDEXED_ENTITY_FIELDS = 256`).
@@ -381,7 +381,7 @@ Every save of a `document` or `template` (or any other vault entity) passes thro
 - **`links`:** Outgoing links and incoming backlinks (`MAX_INDEXED_LINKS_PER_FILE = 2_048`) extracted uniformly without hardcoding block names:
   1. `Inline` links: every `[[<node_address>[|<label>]]]` in any `QuotedString` field across Entity, Top-Level Blocks, and Nested Sub-Blocks (performed rule-blindly across all blocks at Layer 1, independent of UI verbatim rendering of `code.body`);
   2. `FieldRef` links: every `BareWord` argument whose active `STRAT-RULESET 0.5.0` slot type is `entity_id` or `node_address` (automatically indexing `document.template`, `acme_card.related`, etc.).
-- **WAL-coherent caches, subgraph queries, and safe off-lock rebuilds:** Stats and vault link-graph totals use `PRAGMA data_version`-keyed WAL-coherent caches, global and local `N`-hop link-graph queries filter and limit edges directly in `SQLite`, and `CoreBridge::repair_index` full-rebuild escalations execute staging rebuilds off the writer lock with RAII panic-unwind cleanup guards. Deleting `.stratomicon/index.sqlite3` and rebuilding from `.nom` files on disk MUST reproduce identical index state.
+- **WAL-coherent caches, subgraph queries, and safe off-lock rebuilds:** Stats and vault link-graph totals use `PRAGMA data_version`-keyed WAL-coherent caches, global and local `N`-hop link-graph queries filter and limit edges directly in `SQLite`, and `CoreBridge::repair_index` full-rebuild escalations execute staging rebuilds off the writer lock with RAII panic-unwind cleanup guards. Deleting `index.sqlite3` and rebuilding from `.nom` files on disk MUST reproduce identical index state.
 
 ### 5.3 Layered Validation Policy and Schema Introspection (`STRAT-DOC-011`)
 
@@ -775,7 +775,7 @@ document 4wElC0mE1a 2026-12-27T12:00:00Z {
     callout b6cAl1 2026-12-06T12:00:00Z {
         tone info
         heading "Disposable SQLite cache"
-        body "Delete and rebuild `.stratomicon/index.sqlite3` from `.nom` files at any time."
+        body "Delete and rebuild local `index.sqlite3` from `.nom` files at any time."
     }
 }
 ```

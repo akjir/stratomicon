@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Lightweight durable recovery ledger (`<vault_root>/.stratomicon/index-recovery.json`) and
-//! in-memory [`IndexHealthTracker`] for the `SQLite` consistency state machine.
+//! Lightweight durable recovery ledger (`<state_dir>/index-recovery.json`, under
+//! `<app_local_data_dir>/vaults/<vault_id>/`) and in-memory [`IndexHealthTracker`] for the
+//! `SQLite` consistency state machine.
 //!
 //! The ledger is persisted strictly outside `SQLite` and outside tracked vault content so pending
 //! dirty paths and active rebuild markers survive crashes between Stage 3 (disk commit) and
@@ -24,14 +25,14 @@ use crate::index_health::{
     DirtyLedgerScope, IndexHealthSnapshot, IndexHealthStatus, INDEX_RECOVERY_LEDGER_FILE_NAME,
     MAX_RECOVERY_LEDGER_BYTES, MAX_RECOVERY_LEDGER_ENTRIES,
 };
-use crate::runtime::{RelativeFolderPath, RelativeNomPath, INTERNAL_METADATA_DIRECTORY};
+use crate::runtime::{RelativeFolderPath, RelativeNomPath};
 
 use super::schema::ensure_safe_internal_metadata_dir;
 
 /// Schema version tag written to `index-recovery.json`.
 const RECOVERY_LEDGER_SCHEMA_VERSION: u64 = 1;
 
-/// Durable recovery state serialized to `<vault_root>/.stratomicon/index-recovery.json`.
+/// Durable recovery state serialized to `<state_dir>/index-recovery.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RecoveryLedgerState {
     /// Vault-relative `.nom` file paths pending targeted `SQLite` synchronization.
@@ -208,7 +209,7 @@ impl RecoveryLedgerState {
     }
 }
 
-/// Outcome of reading `<vault_root>/.stratomicon/index-recovery.json` on vault startup.
+/// Outcome of reading `<state_dir>/index-recovery.json` on vault startup.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RecoveryLedgerLoadOutcome {
     /// No ledger file existed or it contained no pending work.
@@ -250,12 +251,12 @@ pub(crate) struct IndexHealthTracker {
 }
 
 impl IndexHealthTracker {
-    /// Creates a new clean tracker bound to `<vault_root>/.stratomicon/index-recovery.json`.
+    /// Creates a new clean tracker bound to `<state_dir>/index-recovery.json`.
     #[must_use]
-    pub(crate) fn new(vault_root: &Path) -> Self {
+    pub(crate) fn new(state_dir: &Path) -> Self {
         Self {
             ledger: RecoveryLedgerState::default(),
-            ledger_path: recovery_ledger_path(vault_root),
+            ledger_path: recovery_ledger_path(state_dir),
             observable_dirty_paths: BTreeSet::new(),
             observable_dirty_prefixes: BTreeSet::new(),
             snapshot: IndexHealthSnapshot::current(),
@@ -265,12 +266,12 @@ impl IndexHealthTracker {
     /// Creates a tracker initialized from a pre-existing [`RecoveryLedgerState`] loaded on startup.
     #[must_use]
     pub(crate) fn from_loaded_ledger(
-        vault_root: &Path,
+        state_dir: &Path,
         ledger: RecoveryLedgerState,
         initial_status: IndexHealthStatus,
         last_error: Option<String>,
     ) -> Self {
-        let mut tracker = Self::new(vault_root);
+        let mut tracker = Self::new(state_dir);
         tracker.observable_dirty_paths = ledger.dirty_paths.clone();
         tracker.observable_dirty_prefixes = ledger.dirty_prefixes.clone();
         tracker.ledger = ledger;
@@ -797,12 +798,10 @@ impl IndexHealthTracker {
     }
 }
 
-/// Computes `<vault_root>/.stratomicon/index-recovery.json`.
+/// Computes `<state_dir>/index-recovery.json`.
 #[must_use]
-pub(crate) fn recovery_ledger_path(vault_root: &Path) -> PathBuf {
-    vault_root
-        .join(INTERNAL_METADATA_DIRECTORY)
-        .join(INDEX_RECOVERY_LEDGER_FILE_NAME)
+pub(crate) fn recovery_ledger_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(INDEX_RECOVERY_LEDGER_FILE_NAME)
 }
 
 /// Produces a sanitized Sentence-case diagnostic message safe for wire snapshots and logs.
@@ -1143,7 +1142,7 @@ mod tests {
         fs::create_dir_all(&outside_dir).expect("create outside dir");
         symlink(&outside_dir, vault_root.join(".stratomicon")).expect("symlink .stratomicon");
 
-        let ledger_path = recovery_ledger_path(&vault_root);
+        let ledger_path = recovery_ledger_path(&vault_root.join(".stratomicon"));
         let mut state = RecoveryLedgerState::default();
         state.dirty_paths.insert("Alpha.nom".to_owned());
         assert!(

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Durable vault-local synchronization store under `<vault_root>/.stratomicon/sync/`.
+//! Durable per-vault local synchronization store under `<state_dir>/sync/` (normally
+//! `<app_local_data_dir>/vaults/<vault_id>/sync/`).
 //!
 //! Layout:
-//! - `<vault_root>/.stratomicon/sync/baseline.json`: Atomic JSON manifest of synchronized
+//! - `<state_dir>/sync/baseline.json`: Atomic JSON manifest of synchronized
 //!   baselines (`source_digest`, strong remote `ETag`, bounded prior-`ETag` ring, `<entity_id>`,
 //!   monotonic `.nom` revision watermarks, and remote sync generation).
-//! - `<vault_root>/.stratomicon/sync/blobs/<64-hex>.blob`: Immutable content-addressed baseline
+//! - `<state_dir>/sync/blobs/<64-hex>.blob`: Immutable content-addressed baseline
 //!   bytes `B`, deduplicated by SHA-256 digest and garbage-collected when unreferenced.
-//! - `<vault_root>/.stratomicon/sync/conflicts.json`: Atomic JSON manifest of unresolved
+//! - `<state_dir>/sync/conflicts.json`: Atomic JSON manifest of unresolved
 //!   [`SyncConflictReport`] records queried by UI/protocol layers.
 //!
 //! Strictly separated from vault user content and from the disposable `SQLite` index. All reads
@@ -29,12 +30,12 @@ use stratomicon_plugin::has_nom_extension;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    hash_regular_file_bounded_revision, is_symlink_or_reparse_point,
-    read_regular_file_bounded_bytes, remove_file_if_exists, write_bytes_atomically,
-    write_utf8_atomically,
+    ensure_non_symlink_directory, ensure_vault_state_dir_safe, hash_regular_file_bounded_revision,
+    is_symlink_or_reparse_point, read_regular_file_bounded_bytes, remove_file_if_exists,
+    write_bytes_atomically, write_utf8_atomically,
 };
 use crate::revision::{Revision, CONTENT_REVISION_PREFIX};
-use crate::runtime::{INTERNAL_METADATA_DIRECTORY, SYNC_SUBDIRECTORY};
+use crate::runtime::SYNC_SUBDIRECTORY;
 use crate::sync::conflict::{ConflictKind, SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::error::SyncError;
 use crate::sync::remote::{validate_remote_path, RemoteEtag};
@@ -64,7 +65,7 @@ pub const MAX_STORED_SYNC_CONFLICTS: usize = 4_096;
 /// Maximum number of affected `<block_id>` entries permitted in one persisted conflict record.
 pub const MAX_SYNC_CONFLICT_BLOCK_IDS: usize = MAX_BLOCKS_PER_FILE;
 
-/// Canonical filename for the baseline manifest under `.stratomicon/sync/`.
+/// Canonical filename for the baseline manifest under `<state_dir>/sync/`.
 const BASELINE_FILE_NAME: &str = "baseline.json";
 
 /// Subdirectory storing content-addressed baseline byte blobs `B`.
@@ -73,8 +74,11 @@ const BLOBS_SUBDIRECTORY: &str = "blobs";
 /// File extension for content-addressed baseline byte blobs.
 const BLOB_EXTENSION: &str = ".blob";
 
-/// Canonical filename for the unresolved conflict manifest under `.stratomicon/sync/`.
+/// Canonical filename for the unresolved conflict manifest under `<state_dir>/sync/`.
 const CONFLICTS_FILE_NAME: &str = "conflicts.json";
+
+/// Standardized error message when sync storage directories are symlinked or invalid.
+const SYNC_STORAGE_DIR_ERROR: &str = "Sync metadata directory must be a non-symlink directory.";
 
 /// Last cleanly synchronized baseline record persisted for one tracked vault path.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,7 +143,7 @@ impl PersistentBaselineEntry {
     }
 }
 
-/// Complete vault-local baseline manifest persisted in `<vault_root>/.stratomicon/sync/baseline.json`.
+/// Complete vault-local baseline manifest persisted in `<state_dir>/sync/baseline.json`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PersistentBaselineState {
     /// Tracked baseline entries keyed by normalized vault-relative path.
@@ -167,7 +171,7 @@ impl PersistentBaselineState {
     }
 }
 
-/// Encapsulated on-disk local synchronization store bound to `<vault_root>/.stratomicon/sync/`.
+/// Encapsulated on-disk local synchronization store bound to `<state_dir>/sync/`.
 pub(crate) struct SyncLocalStore {
     baseline_path: PathBuf,
     blobs_dir: PathBuf,
@@ -177,12 +181,12 @@ pub(crate) struct SyncLocalStore {
 }
 
 impl SyncLocalStore {
-    /// Creates a lazy [`SyncLocalStore`] rooted at `<vault_root>/.stratomicon/sync/`.
+    /// Creates a lazy [`SyncLocalStore`] rooted at `<state_dir>/sync/`.
     ///
     /// Does not create directories or files until the first sync persistence write executes.
     #[must_use]
-    pub(crate) fn new(vault_root: &Path) -> Self {
-        let metadata_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
+    pub(crate) fn new(state_dir: &Path) -> Self {
+        let metadata_dir = state_dir.to_path_buf();
         let sync_dir = metadata_dir.join(SYNC_SUBDIRECTORY);
         let blobs_dir = sync_dir.join(BLOBS_SUBDIRECTORY);
         let baseline_path = sync_dir.join(BASELINE_FILE_NAME);
@@ -231,8 +235,7 @@ impl SyncLocalStore {
     ///
     /// Returns [`SyncError`] when any path component is symlinked or `baseline.json` is corrupt/oversized.
     pub(crate) fn load_baseline_state(&self) -> Result<PersistentBaselineState, SyncError> {
-        ensure_dir_not_symlinked(&self.metadata_dir)?;
-        ensure_dir_not_symlinked(&self.sync_dir)?;
+        self.ensure_ancestors_not_symlinked(false)?;
         if !path_exists_via_lstat(&self.baseline_path)? {
             return Ok(PersistentBaselineState::default());
         }
@@ -261,8 +264,7 @@ impl SyncLocalStore {
     pub(crate) fn load_conflict_map(
         &self,
     ) -> Result<BTreeMap<String, SyncConflictReport>, SyncError> {
-        ensure_dir_not_symlinked(&self.metadata_dir)?;
-        ensure_dir_not_symlinked(&self.sync_dir)?;
+        self.ensure_ancestors_not_symlinked(false)?;
         if !path_exists_via_lstat(&self.conflicts_path)? {
             return Ok(BTreeMap::new());
         }
@@ -283,7 +285,24 @@ impl SyncLocalStore {
         conflicts_map_from_json(&parsed)
     }
 
-    /// Reads and SHA-256-verifies any content-addressed blob under `.stratomicon/sync/blobs/`
+    /// Permanently removes regular `baseline.json`, `conflicts.json`, content-addressed `.blob`
+    /// files, and empty `blobs/` and `sync/` directories without traversing symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] when any sync storage directory or manifest file is symlinked or
+    /// deletion fails.
+    pub(crate) fn purge_all_files(&self) -> Result<(), SyncError> {
+        self.ensure_ancestors_not_symlinked(true)?;
+        remove_regular_sync_file_if_exists(&self.baseline_path)?;
+        remove_regular_sync_file_if_exists(&self.conflicts_path)?;
+        self.gc_unreferenced_blobs(&PersistentBaselineState::default(), &BTreeMap::new())?;
+        let _ = fs::remove_dir(&self.blobs_dir);
+        let _ = fs::remove_dir(&self.sync_dir);
+        Ok(())
+    }
+
+    /// Reads and SHA-256-verifies any content-addressed blob under `<state_dir>/sync/blobs/`
     /// identified by canonical `revision` (`sha256:<64-lowercase-hex>`).
     ///
     /// Returns `Ok(None)` when the blob file is absent; returns [`SyncError::InvalidStoreData`]
@@ -301,9 +320,7 @@ impl SyncLocalStore {
                 detail: "Blob revision token is not a valid sha256 digest.".to_owned(),
             });
         };
-        ensure_dir_not_symlinked(&self.metadata_dir)?;
-        ensure_dir_not_symlinked(&self.sync_dir)?;
-        ensure_dir_not_symlinked(&self.blobs_dir)?;
+        self.ensure_ancestors_not_symlinked(true)?;
         let blob_path = self.blob_path(hex);
         if !path_exists_via_lstat(&blob_path)? {
             return Ok(None);
@@ -640,11 +657,26 @@ impl SyncLocalStore {
         self.blobs_dir.join(format!("{sha256_hex}{BLOB_EXTENSION}"))
     }
 
-    /// Ensures `.stratomicon/`, `.stratomicon/sync/`, and `.stratomicon/sync/blobs/` exist without symlinks.
+    /// Verifies `<state_dir>`, any enclosing `vaults/` directory, `sync/`, and optionally `blobs/`
+    /// are real non-symlink directories whenever present on disk.
+    fn ensure_ancestors_not_symlinked(&self, include_blobs_dir: bool) -> Result<(), SyncError> {
+        ensure_vault_state_dir_safe(&self.metadata_dir, false, SYNC_STORAGE_DIR_ERROR)
+            .map_err(map_state_dir_error)?;
+        ensure_dir_not_symlinked(&self.sync_dir)?;
+        if include_blobs_dir {
+            ensure_dir_not_symlinked(&self.blobs_dir)?;
+        }
+        Ok(())
+    }
+
+    /// Ensures `<state_dir>`, `<state_dir>/sync/`, and `<state_dir>/sync/blobs/` exist without symlinks.
     fn ensure_sync_directories(&self) -> Result<(), SyncError> {
-        ensure_dir_exists_not_symlinked(&self.metadata_dir)?;
-        ensure_dir_exists_not_symlinked(&self.sync_dir)?;
-        ensure_dir_exists_not_symlinked(&self.blobs_dir)?;
+        ensure_vault_state_dir_safe(&self.metadata_dir, true, SYNC_STORAGE_DIR_ERROR)
+            .map_err(map_state_dir_error)?;
+        ensure_non_symlink_directory(&self.sync_dir, SYNC_STORAGE_DIR_ERROR)
+            .map_err(map_state_dir_error)?;
+        ensure_non_symlink_directory(&self.blobs_dir, SYNC_STORAGE_DIR_ERROR)
+            .map_err(map_state_dir_error)?;
         Ok(())
     }
 
@@ -1351,11 +1383,12 @@ fn ensure_dir_not_symlinked(path: &Path) -> Result<(), SyncError> {
     }
 }
 
-/// Creates `path` if missing and verifies it is a non-symlink directory.
-fn ensure_dir_exists_not_symlinked(path: &Path) -> Result<(), SyncError> {
-    ensure_dir_not_symlinked(path)?;
-    fs::create_dir_all(path)?;
-    ensure_dir_not_symlinked(path)
+/// Maps a `CoreError` from shared directory checks into [`SyncError`], preserving `Io` errors.
+fn map_state_dir_error(error: CoreError) -> SyncError {
+    match error {
+        CoreError::Io(io_error) => SyncError::Io(io_error),
+        other => SyncError::Core(other),
+    }
 }
 
 /// Checks whether `path` exists without following symlinks.
@@ -1363,6 +1396,23 @@ fn path_exists_via_lstat(path: &Path) -> Result<bool, SyncError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(SyncError::Io(error)),
+    }
+}
+
+/// Removes `path` only when it is a regular non-symlink, non-reparse file, failing closed on symlinks.
+fn remove_regular_sync_file_if_exists(path: &Path) -> Result<(), SyncError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
+                return Err(SyncError::Io(IoError::new(
+                    ErrorKind::InvalidInput,
+                    "Sync store file must be a regular non-symlink file.",
+                )));
+            }
+            remove_file_if_exists(path).map_err(map_state_dir_error)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(SyncError::Io(error)),
     }
 }
@@ -1470,7 +1520,7 @@ mod tests {
             .save_baseline_state_reporting_gc_warning(&state)
             .expect("save v2");
 
-        let v1_blob_count = fs::read_dir(vault_root.join(".stratomicon/sync/blobs"))
+        let v1_blob_count = fs::read_dir(vault_root.join("sync/blobs"))
             .expect("read blobs dir")
             .count();
         assert_eq!(
@@ -1939,5 +1989,87 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[test]
+    fn purge_all_files_removes_manifests_blobs_and_empty_sync_directories() {
+        let state_dir = unique_temp_vault("purge-all");
+        let store = SyncLocalStore::new(&state_dir);
+        let bytes = b"NOM 1.0.0\n\ndocument 1aBcDeFgHi 2026-06-01T10:00:00Z {\n}\n";
+        let rev = store.write_baseline_blob(bytes).expect("write blob");
+
+        let mut baseline = PersistentBaselineState::default();
+        baseline.entries.insert(
+            "Note.nom".to_owned(),
+            PersistentBaselineEntry {
+                byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                entity_id: Some("1aBcDeFgHi".to_owned()),
+                entity_modified: Some(utc("2026-06-01T10:00:00Z")),
+                max_block_modified: Some(utc("2026-06-01T10:00:00Z")),
+                previous_remote_etags: Vec::new(),
+                relative_path: "Note.nom".to_owned(),
+                remote_etag: RemoteEtag::new("\"e1\"").expect("etag"),
+                resolved_remote_path: None,
+                source_digest: rev,
+                sync_generation: 1,
+                synced_at: utc("2026-06-01T10:00:00Z"),
+            },
+        );
+        let _ = store
+            .save_baseline_state_reporting_gc_warning(&baseline)
+            .expect("save baseline");
+        let _ = store
+            .save_conflict_map_reporting_gc_warning(&BTreeMap::new())
+            .expect("save conflicts");
+        assert!(store.sync_dir.is_dir());
+
+        store.purge_all_files().expect("purge sync store");
+        assert!(!store.baseline_path.exists());
+        assert!(!store.conflicts_path.exists());
+        assert!(!store.blobs_dir.exists());
+        assert!(!store.sync_dir.exists());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_vaults_parent_and_manifest_are_rejected_by_sync_store() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_vault("sync-symlink-vaults");
+        let outside = base.join("outside");
+        let outside_state = outside.join("8pQr2mK4nV");
+        fs::create_dir_all(&outside_state).expect("create outside state");
+        let seeded = SyncLocalStore::new(&outside_state);
+        let _ = seeded
+            .write_baseline_blob(b"keep-outside-blob")
+            .expect("seed outside blob");
+
+        let linked_root = base.join("app-data");
+        fs::create_dir_all(&linked_root).expect("create app-data");
+        symlink(&outside, linked_root.join("vaults")).expect("symlink vaults dir");
+
+        let linked_store = SyncLocalStore::new(&linked_root.join("vaults").join("8pQr2mK4nV"));
+        assert!(
+            matches!(
+                linked_store.load_baseline_state(),
+                Err(SyncError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "load_baseline_state must reject symlinked vaults/ parent"
+        );
+        assert!(
+            matches!(
+                linked_store.purge_all_files(),
+                Err(SyncError::Io(ref error)) if error.kind() == ErrorKind::InvalidInput
+            ),
+            "purge_all_files must reject symlinked vaults/ parent"
+        );
+        assert!(
+            outside_state.join("sync").join("blobs").is_dir(),
+            "outside sync blobs must stay untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

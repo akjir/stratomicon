@@ -336,8 +336,12 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         .expect("remove open vault from list");
     assert!(!state_file.exists(), "workspace_state.json must be removed");
     assert!(
-        !vault_local_dir.exists(),
-        "empty local vault directory must be removed"
+        !vault_local_dir.join(CONFIG_FILE_NAME).exists(),
+        "vault_local config.nom must be removed"
+    );
+    assert!(
+        vault_local_dir.join("index.sqlite3").is_file(),
+        "still-open vault retains its active SQLite index until close_vault"
     );
 
     // Subsequent saves while removed vault remains open must no-op and never recreate deleted files.
@@ -366,8 +370,15 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         .save_shell_workspace_state(1, json!({ "activeViewportId": "nom-workspace" }), None)
         .expect("detached shell save must no-op cleanly"));
     assert!(
-        !vault_local_dir.exists() && !state_file.exists(),
-        "detached vault saves must not recreate removed vault local directory or workspace_state.json"
+        !state_file.exists(),
+        "detached vault saves must not recreate removed workspace_state.json"
+    );
+
+    // Closing the removed open vault releases SQLite handles and removes all remaining local state.
+    assert!(core.close_vault());
+    assert!(
+        !vault_local_dir.exists(),
+        "local vault directory and runtime files must be removed once the removed open vault closes"
     );
 
     let _ = fs::remove_dir_all(&root);
