@@ -7,17 +7,20 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{Error as IoError, ErrorKind};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use stratomicon_library::{constant_time_eq_bytes, sha256_bytes, SHA256_DIGEST_BYTES};
 
 use crate::error::PluginError;
+use crate::manifest::paths;
 use crate::manifest::types::PluginOrigin;
 
 /// Maximum bounded retries when a concurrent atomic rename swaps a contained regular file
@@ -501,6 +504,110 @@ where
     }
 }
 
+/// Verifies that `canonical_path` resides strictly inside `canonical_root`, passes runtime plugin
+/// path rules after canonical expansion (blocking Windows 8.3 short-name aliases for excluded dev
+/// directories, hidden entries, and `.nomp` archives), and matches `expected_relative`.
+pub(crate) fn verify_canonical_runtime_relative_path(
+    canonical_root: &Path,
+    canonical_path: &Path,
+    expected_relative: &str,
+    is_directory: bool,
+) -> Result<(), PluginError> {
+    let relative = canonical_path
+        .strip_prefix(canonical_root)
+        .map_err(|_| PluginError::InvalidRelativePath)?;
+    let canonical_relative = collect_canonical_relative_segments(relative)?;
+    if is_directory {
+        let _ = paths::validate_plugin_relative_path(&canonical_relative)?;
+        let top_segment = canonical_relative.split('/').next().unwrap_or("");
+        if paths::is_excluded_top_dir(top_segment) {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    } else {
+        let _ = paths::validate_runtime_asset_path_str(&canonical_relative)?;
+    }
+
+    let matches_expected = {
+        #[cfg(windows)]
+        {
+            canonical_relative.eq_ignore_ascii_case(expected_relative)
+        }
+        #[cfg(not(windows))]
+        {
+            canonical_relative == expected_relative
+        }
+    };
+    if !matches_expected {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(())
+}
+
+/// On Linux and Android, queries `/proc/self/fd/<fd>` for an already-opened descriptor and verifies
+/// its kernel-resolved path remains strictly inside `canonical_root`, passes runtime asset path
+/// validation (ignoring a trailing `" (deleted)"` suffix from benign atomic renames), and matches
+/// `expected_relative`.
+pub(crate) fn verify_opened_fd_contained(
+    file: &File,
+    canonical_root: &Path,
+    expected_relative: &str,
+) -> Result<(), PluginError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let fd_path = fs::read_link(&fd_link).map_err(|_| PluginError::InvalidRelativePath)?;
+        let relative = fd_path
+            .strip_prefix(canonical_root)
+            .map_err(|_| PluginError::InvalidRelativePath)?;
+        let raw_relative = collect_canonical_relative_segments(relative)?;
+        let effective_relative = if raw_relative == expected_relative {
+            raw_relative.as_str()
+        } else {
+            raw_relative
+                .strip_suffix(" (deleted)")
+                .unwrap_or(raw_relative.as_str())
+        };
+        let _ = paths::validate_runtime_asset_path_str(effective_relative)?;
+        if effective_relative != expected_relative {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        if !canonical_root.is_absolute() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+        let _ = paths::validate_runtime_asset_path_str(expected_relative)?;
+        let metadata = file.metadata().map_err(map_fd_lookup_io_error)?;
+        if is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(PluginError::InvalidRelativePath);
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that `path` is an existing real non-symlink directory and returns its canonical path.
+///
+/// Rejects symlinks, reparse points, and non-directory paths both before and after canonicalization
+/// so explicit desktop `--dev-plugin` roots fail closed without following symlinked roots.
+///
+/// # Errors
+///
+/// Returns [`PluginError::Io`] when metadata or canonicalization fails, or
+/// [`PluginError::InvalidRelativePath`] when the path is a symlink, reparse point, or non-directory.
+pub fn verify_dev_plugin_root(path: &Path) -> Result<PathBuf, PluginError> {
+    let metadata = retry_windows_transient_io(|| fs::symlink_metadata(path))?;
+    if is_symlink_or_reparse_point(&metadata) || !metadata.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    let canonical = retry_windows_transient_io(|| fs::canonicalize(path))?;
+    let canonical_meta = retry_windows_transient_io(|| fs::symlink_metadata(&canonical))?;
+    if is_symlink_or_reparse_point(&canonical_meta) || !canonical_meta.is_dir() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(canonical)
+}
+
 /// Verifies `bytes` against `integrity` in constant time when pinning is enforced.
 pub(crate) fn verify_pinned_bytes(
     bytes: &[u8],
@@ -612,6 +719,37 @@ where
         }
         Err(error) => Err(PluginError::Io(error)),
     }
+}
+
+/// Converts a stripped canonical relative [`Path`] into a `/`-delimited UTF-8 relative path string,
+/// rejecting empty paths, non-normal components, and non-UTF-8 segments.
+fn collect_canonical_relative_segments(relative: &Path) -> Result<String, PluginError> {
+    let mut joined = String::new();
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return Err(PluginError::InvalidRelativePath);
+        };
+        let Some(segment_text) = segment.to_str() else {
+            return Err(PluginError::InvalidRelativePath);
+        };
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(segment_text);
+    }
+    if joined.is_empty() {
+        return Err(PluginError::InvalidRelativePath);
+    }
+    Ok(joined)
+}
+
+/// Maps low-level descriptor metadata errors so missing paths produce [`PluginError::AssetNotFound`].
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn map_fd_lookup_io_error(error: IoError) -> PluginError {
+    if error.kind() == ErrorKind::NotFound {
+        return PluginError::AssetNotFound;
+    }
+    PluginError::Io(error)
 }
 
 /// Returns true when an I/O error reflects a transient Windows sharing or access lock.

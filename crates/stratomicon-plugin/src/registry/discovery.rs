@@ -22,13 +22,14 @@ use crate::manifest::types::{
     PluginManifest, PluginOrigin, MAX_MANIFEST_BYTES, PLUGIN_MANIFEST_FILE_NAME,
 };
 use crate::package::archive::{self, NompArchive};
-use crate::package::directory::{self, PluginPackageFormat, PluginPackageSource};
+use crate::package::directory::{PluginPackageFormat, PluginPackageSource};
 use crate::package::safe_fs::{
     self, FileIdentity, PackageHashSummary, RegularFileOpenPolicy, VerifiedPackageFile,
 };
 use crate::package::whitelist::{
     self, CorePluginLoadReport, CorePluginWhitelist, RejectedCorePlugin,
 };
+use crate::package::zip_writer::{self, ManifestRuntimeAllowlist};
 use crate::registry::assets;
 use crate::registry::types::{
     DiscoveredPlugin, ExternalPluginLoadReport, RegisteredPlugin, RegisteredPluginInit,
@@ -130,9 +131,17 @@ pub(crate) fn load_external_plugins_dir_resilient(
             true,
         ) {
             Ok(Some(candidate)) => {
-                if plugins.contains_key(&candidate.manifest.id)
-                    || excluded_core_ids.contains(&candidate.manifest.id)
-                {
+                if let Some(existing) = plugins.get(&candidate.manifest.id) {
+                    if existing.dev_mode {
+                        continue;
+                    }
+                    skipped.push(SkippedPluginCandidate {
+                        candidate_name,
+                        reason: PluginError::DuplicatePluginId.to_string(),
+                    });
+                    continue;
+                }
+                if excluded_core_ids.contains(&candidate.manifest.id) {
                     skipped.push(SkippedPluginCandidate {
                         candidate_name,
                         reason: PluginError::DuplicatePluginId.to_string(),
@@ -344,6 +353,78 @@ pub(crate) fn prepare_core_plugins_reload_verified(
     stage_verified_core_plugins(plugins, directory, whitelist, excluded_ids, true)
 }
 
+/// Scans explicit desktop `--dev-plugin` root directories with canonical-runtime filtering and
+/// stages validated dev-mode external plugins without mutating `plugins`.
+pub(crate) fn prepare_dev_plugins_reload(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: &BTreeSet<String>,
+    dirs: &[PathBuf],
+) -> Result<StagedExternalPlugins, PluginError> {
+    let mut entries = Vec::with_capacity(dirs.len());
+    let mut seen_ids = BTreeSet::new();
+
+    for dir in dirs {
+        let entry = discover_dev_plugin_directory(dir)?;
+        if !seen_ids.insert(entry.manifest.id.clone())
+            || excluded_core_ids.contains(&entry.manifest.id)
+            || plugins
+                .get(&entry.manifest.id)
+                .is_some_and(|existing| existing.origin != PluginOrigin::External)
+        {
+            return Err(PluginError::DuplicatePluginId);
+        }
+        entries.push(entry);
+    }
+
+    let retained_count = plugins
+        .iter()
+        .filter(|(plugin_id, entry)| !entry.dev_mode && !seen_ids.contains(*plugin_id))
+        .count();
+    if retained_count.saturating_add(entries.len()) > MAX_REGISTERED_PLUGINS {
+        return Err(PluginError::RegistryLimitExceeded {
+            max_plugins: MAX_REGISTERED_PLUGINS,
+        });
+    }
+    Ok(StagedExternalPlugins { entries })
+}
+
+/// Scans an optional vault external plugins directory together with explicit desktop `--dev-plugin`
+/// directories without mutating `plugins`, letting dev plugins override matching vault IDs.
+pub(crate) fn prepare_external_and_dev_plugins_reload(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: &BTreeSet<String>,
+    external_dir: Option<&Path>,
+    dev_dirs: &[PathBuf],
+) -> Result<StagedExternalPlugins, PluginError> {
+    let staged_dev = prepare_dev_plugins_reload(plugins, excluded_core_ids, dev_dirs)?;
+    let dev_ids: BTreeSet<String> = staged_dev
+        .entries
+        .iter()
+        .map(|entry| entry.manifest.id.clone())
+        .collect();
+
+    let mut merged = match external_dir {
+        Some(directory) => prepare_external_plugins_reload(plugins, excluded_core_ids, directory)?
+            .entries
+            .into_iter()
+            .filter(|entry| !dev_ids.contains(&entry.manifest.id))
+            .collect(),
+        None => Vec::new(),
+    };
+    merged.extend(staged_dev.entries);
+
+    let retained_non_external_count = plugins
+        .values()
+        .filter(|plugin| plugin.origin != PluginOrigin::External)
+        .count();
+    if retained_non_external_count.saturating_add(merged.len()) > MAX_REGISTERED_PLUGINS {
+        return Err(PluginError::RegistryLimitExceeded {
+            max_plugins: MAX_REGISTERED_PLUGINS,
+        });
+    }
+    Ok(StagedExternalPlugins { entries: merged })
+}
+
 /// Scans `directory` and stages validated external plugins without mutating `plugins`.
 pub(crate) fn prepare_external_plugins_reload(
     plugins: &BTreeMap<String, RegisteredPlugin>,
@@ -513,6 +594,47 @@ fn compare_package_precedence(left: &DiscoveredPlugin, right: &DiscoveredPlugin)
     let left_is_directory = left.package_source.format() == PluginPackageFormat::Directory;
     let right_is_directory = right.package_source.format() == PluginPackageFormat::Directory;
     left_is_directory.cmp(&right_is_directory)
+}
+
+/// Validates and loads one explicit desktop `--dev-plugin` checkout root directory with strict
+/// canonical-runtime filtering, zero-symlink containment, and full `plugin_spec 0.5.0` validation.
+fn discover_dev_plugin_directory(dev_dir: &Path) -> Result<RegisteredPlugin, PluginError> {
+    let canonical_root = safe_fs::canonicalize_verified_directory(dev_dir)?;
+    let (manifest, version, manifest_file) =
+        zip_writer::read_and_validate_root_manifest_verified(&canonical_root)?;
+    if manifest.origin != PluginOrigin::External || manifest.uses_core_only_features() {
+        return Err(PluginError::OriginMismatch);
+    }
+    let allowlist = Arc::new(ManifestRuntimeAllowlist::from_manifest(&manifest));
+    let package_source = PluginPackageSource::DevDirectory {
+        allowlist,
+        canonical_root,
+    };
+    let discovered = finalize_candidate_assets(
+        RawDiscoveredManifest {
+            manifest,
+            manifest_file,
+            package_source,
+            version,
+        },
+        None,
+    )?;
+    let hash_summary = discovered.package_source.compute_sha256_summary()?;
+    verify_parsed_files_match_summary(
+        hash_summary.as_ref(),
+        &discovered.parsed_file_digests,
+        PluginOrigin::External,
+    )?;
+    Ok(RegisteredPlugin::new(RegisteredPluginInit {
+        declarative_view_diagnostics: discovered.declarative_view_diagnostics,
+        declarative_views: discovered.declarative_views,
+        hash_summary,
+        inline_wasm_bytes: None,
+        manifest: discovered.manifest,
+        origin: PluginOrigin::External,
+        package_source: discovered.package_source,
+        whitelist_verified: false,
+    }))
 }
 
 /// Inspects one direct child path and loads a plugin candidate when it is a folder or `.nomp` archive.
@@ -725,7 +847,7 @@ fn load_directory_raw_manifest(
         Some(expected_identity),
         RegularFileOpenPolicy::DirectoryAsset,
     )?;
-    directory::verify_opened_fd_contained(&file, &canonical_root, PLUGIN_MANIFEST_FILE_NAME)?;
+    safe_fs::verify_opened_fd_contained(&file, &canonical_root, PLUGIN_MANIFEST_FILE_NAME)?;
     let post_canonical_root = verify_child_directory_contained(
         canonical_plugins_dir,
         plugin_directory,

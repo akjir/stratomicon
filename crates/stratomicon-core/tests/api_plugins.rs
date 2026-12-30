@@ -17,7 +17,7 @@ use stratomicon_core::{
     EntityValidationStatus, EventReplay, LogLevel, OpenedVaultFile, PluginCodeAuditability,
     PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPermission,
     PluginStatus, PluginTrustRequirement, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion,
-    WasmMode,
+    WasmMode, MAX_DEV_PLUGIN_DIRS,
 };
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -3265,6 +3265,497 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         )
         .expect("clear ribbon_order");
     assert!(!empty_snapshot.raw_nom.contains("ribbon_order"));
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_session_trust() {
+    let workspace = common::unique_temp_vault("dev-mode-reload-trust");
+    let config_path = workspace.join("app").join("config.nom");
+    let vault_dir = workspace.join("vault");
+    let dev_root = workspace.join("dev-sample-checkout");
+
+    fs::create_dir_all(dev_root.join("ui")).expect("create dev ui dir");
+    fs::create_dir_all(dev_root.join("rulesets")).expect("create dev rulesets dir");
+    fs::create_dir_all(dev_root.join(".git")).expect("create dev .git dir");
+    fs::create_dir_all(dev_root.join("docs")).expect("create dev docs dir");
+    fs::write(
+        dev_root.join(".git").join("HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .expect("write .git/HEAD");
+    fs::write(dev_root.join("docs").join("notes.md"), b"# Notes\n").expect("write docs/notes.md");
+
+    let dev_manifest = concat!(
+        "NOM 1.0.0\n\n",
+        "plugin 9dEvCoRe01 2026-12-30T00:00:00Z {\n",
+        "    plugin_spec 0.5.0\n",
+        "    id dev-sample\n",
+        "    name \"Dev sample\"\n",
+        "    version 0.1.0\n",
+        "    origin external\n",
+        "    permissions file:read clipboard:read system_fs:read wasm:execute\n",
+        "    ui ui-main 2026-12-30T00:00:00Z {\n",
+        "        entry \"ui/entry.js\"\n",
+        "    }\n",
+        "    ruleset_file rs-main 2026-12-30T00:00:00Z {\n",
+        "        path \"rulesets/dev_sample.nom\"\n",
+        "    }\n",
+        "    wasm wasm-main 2026-12-30T00:00:00Z {\n",
+        "        path \"tool.wasm\"\n",
+        "        mode optional\n",
+        "        commands run\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(dev_root.join("plugin.nom"), dev_manifest).expect("write dev plugin.nom");
+    fs::write(
+        dev_root.join("ui").join("entry.js"),
+        b"export const version = 1;\n",
+    )
+    .expect("write dev entry v1");
+    fs::write(dev_root.join("tool.wasm"), b"\0asm\x01\0\0\0").expect("write dev wasm");
+    fs::write(
+        dev_root.join("rulesets").join("dev_sample.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "ruleset 9dEvRs0001 2026-12-30T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    namespace dev-sample\n",
+            "    version 0.1.0\n",
+            "}\n",
+        ),
+    )
+    .expect("write dev ruleset v1");
+
+    // Seed vault with a conflicting external plugin ID (v9.9.9) plus an unrelated regular external plugin.
+    let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+    let vault_conflict_dir = vault_plugins_dir.join("dev-sample-vault");
+    fs::create_dir_all(vault_conflict_dir.join("ui")).expect("create vault conflict dir");
+    fs::write(
+        vault_conflict_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9vLtCnFl01 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id dev-sample\n",
+            "    name \"Vault sample\"\n",
+            "    version 9.9.9\n",
+            "    origin external\n",
+            "    permissions file:read clipboard:read system_fs:read wasm:execute\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "    wasm wasm-main 2026-12-30T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode optional\n",
+            "        commands run\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write vault conflict manifest");
+    fs::write(
+        vault_conflict_dir.join("ui").join("entry.js"),
+        b"export const version = 'vault';\n",
+    )
+    .expect("write vault conflict entry");
+    fs::write(vault_conflict_dir.join("tool.wasm"), b"\0asm\x01\0\0\0")
+        .expect("write vault conflict wasm");
+
+    let regular_ext_dir = vault_plugins_dir.join("regular-ext");
+    fs::create_dir_all(regular_ext_dir.join("ui")).expect("create regular-ext dir");
+    fs::write(
+        regular_ext_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9rEgExT001 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id regular-ext\n",
+            "    name \"Regular external\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read clipboard:read wasm:execute\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "    wasm wasm-main 2026-12-30T00:00:00Z {\n",
+            "        path \"tool.wasm\"\n",
+            "        mode optional\n",
+            "        commands run\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write regular-ext manifest");
+    fs::write(
+        regular_ext_dir.join("ui").join("entry.js"),
+        b"export const regular = true;\n",
+    )
+    .expect("write regular-ext entry");
+    fs::write(regular_ext_dir.join("tool.wasm"), b"\0asm\x01\0\0\0")
+        .expect("write regular-ext wasm");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("attach config.nom");
+
+    // 1. Validation caps: > MAX_DEV_PLUGIN_DIRS, non-directory file, and Unix symlink root fail closed.
+    let too_many = vec![dev_root.clone(); MAX_DEV_PLUGIN_DIRS + 1];
+    assert!(matches!(
+        core.configure_dev_plugin_dirs(&too_many, false),
+        Err(CoreError::Plugin(PluginError::RegistryLimitExceeded { .. }))
+    ));
+    let non_dir_file = workspace.join("not-a-dir.txt");
+    fs::write(&non_dir_file, b"file").expect("write file");
+    assert!(matches!(
+        core.configure_dev_plugin_dirs(&[non_dir_file], false),
+        Err(CoreError::Plugin(PluginError::InvalidRelativePath))
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let linked_root = workspace.join("dev-root-symlink");
+        symlink(&dev_root, &linked_root).expect("create symlink root");
+        assert!(matches!(
+            core.configure_dev_plugin_dirs(&[linked_root], false),
+            Err(CoreError::Plugin(PluginError::InvalidRelativePath))
+        ));
+    }
+
+    // 2. Configure dev plugin before any vault is open and while allow_external == false.
+    let initial_plugins = core
+        .configure_dev_plugin_dirs(std::slice::from_ref(&dev_root), false)
+        .expect("configure dev plugin");
+    let dev_initial = initial_plugins
+        .iter()
+        .find(|entry| entry.id == "dev-sample")
+        .expect("dev-sample must be registered");
+    assert!(dev_initial.dev_mode);
+    assert!(!dev_initial.dev_trust_active);
+    assert!(dev_initial.active);
+    assert_eq!(dev_initial.approved_host_permissions, Vec::new());
+    assert!(!dev_initial.wasm_approved);
+    let sha_v1 = dev_initial
+        .package_sha256
+        .clone()
+        .expect("dev plugin sha v1");
+    assert_eq!(
+        core.read_plugin_asset("dev-sample", "ui/entry.js")
+            .expect("read dev asset v1")
+            .0
+            .as_slice(),
+        b"export const version = 1;\n"
+    );
+    assert!(core
+        .ruleset_registry()
+        .rulesets()
+        .iter()
+        .any(|meta| meta.namespace == "dev-sample" && meta.version == "0.1.0"));
+
+    // 3. Grant host permissions + WASM approval -> strictly in-memory, zero config.nom persistence.
+    let after_host = core
+        .set_plugin_host_permissions(
+            "dev-sample",
+            &[
+                PluginPermission::ClipboardRead,
+                PluginPermission::SystemFsRead,
+            ],
+        )
+        .expect("grant dev host permissions");
+    assert!(after_host.dev_mode);
+    assert!(after_host.dev_trust_active);
+    assert_eq!(
+        after_host.approved_host_permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::SystemFsRead
+        ]
+    );
+    let after_wasm = core
+        .set_plugin_wasm_approval("dev-sample", true)
+        .expect("grant dev wasm approval");
+    assert!(after_wasm.dev_trust_active);
+    assert!(after_wasm.wasm_approved);
+    assert!(after_wasm.wasm_enabled);
+
+    let config_raw_after_dev_trust = if config_path.exists() {
+        fs::read_to_string(&config_path).expect("read config.nom")
+    } else {
+        String::new()
+    };
+    assert!(
+        !config_raw_after_dev_trust.contains("dev-sample")
+            && !config_raw_after_dev_trust.contains("approved_permissions")
+            && !config_raw_after_dev_trust.contains("wasm_approved"),
+        "dev session trust must NEVER persist to config.nom: {config_raw_after_dev_trust}"
+    );
+
+    // 4. Edit JS + ruleset -> reload_external_plugins() updates digest/assets/rulesets,
+    //    emits PluginsChanged, and preserves in-memory dev trust across package_sha256 changes.
+    fs::write(
+        dev_root.join("ui").join("entry.js"),
+        b"export const version = 2;\n",
+    )
+    .expect("write dev entry v2");
+    fs::write(
+        dev_root.join("rulesets").join("dev_sample.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "ruleset 9dEvRs0001 2026-12-30T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    namespace dev-sample\n",
+            "    version 0.2.0\n",
+            "}\n",
+        ),
+    )
+    .expect("write dev ruleset v2");
+
+    let reload_cursor = core.current_event_seq();
+    let reloaded_plugins = core
+        .reload_external_plugins()
+        .expect("reload dev plugin v2");
+    let dev_v2 = reloaded_plugins
+        .iter()
+        .find(|entry| entry.id == "dev-sample")
+        .expect("dev-sample after reload");
+    let sha_v2 = dev_v2.package_sha256.clone().expect("dev plugin sha v2");
+    assert_ne!(
+        sha_v2, sha_v1,
+        "editing ui/entry.js must update package_sha256"
+    );
+    assert!(
+        dev_v2.dev_trust_active,
+        "dev session trust must survive package_sha256 change"
+    );
+    assert!(dev_v2.wasm_approved);
+    assert_eq!(
+        dev_v2.approved_host_permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::SystemFsRead
+        ]
+    );
+    assert_eq!(
+        core.read_plugin_asset("dev-sample", "ui/entry.js")
+            .expect("read dev asset v2")
+            .0
+            .as_slice(),
+        b"export const version = 2;\n"
+    );
+    assert!(core
+        .ruleset_registry()
+        .rulesets()
+        .iter()
+        .any(|meta| meta.namespace == "dev-sample" && meta.version == "0.2.0"));
+    let reload_events = match core.events_since(reload_cursor) {
+        EventReplay::Events(list) => Some(list),
+        EventReplay::ResyncRequired { .. } => None,
+    }
+    .expect("events since reload");
+    assert!(reload_events
+        .iter()
+        .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
+
+    // 5. Broken manifest edit during reload fails cleanly and preserves previous state intact.
+    fs::write(dev_root.join("plugin.nom"), "NOM 1.0.0\nbroken {").expect("write broken manifest");
+    assert!(
+        core.reload_external_plugins().is_err(),
+        "broken manifest must fail reload"
+    );
+    let after_broken = core.list_plugins();
+    let preserved_dev = after_broken
+        .iter()
+        .find(|entry| entry.id == "dev-sample")
+        .expect("previous dev-sample state must survive failed reload");
+    assert_eq!(
+        preserved_dev.package_sha256.as_deref(),
+        Some(sha_v2.as_str())
+    );
+    assert!(preserved_dev.dev_trust_active);
+    assert_eq!(
+        core.read_plugin_asset("dev-sample", "ui/entry.js")
+            .expect("v2 asset must remain intact")
+            .0
+            .as_slice(),
+        b"export const version = 2;\n"
+    );
+    fs::write(dev_root.join("plugin.nom"), dev_manifest).expect("restore valid manifest");
+
+    // 6. Opening vault + enabling allow_external keeps dev override and isolates trust from regular plugins.
+    let vault_str = vault_dir.to_str().expect("utf8 vault path");
+    let _ = core.open_vault(vault_str, false).expect("open vault");
+    let after_enable = core
+        .set_allow_external_plugins(true)
+        .expect("enable allow_external");
+    let dev_over_vault = after_enable
+        .iter()
+        .find(|entry| entry.id == "dev-sample")
+        .expect("dev-sample after vault open");
+    assert!(dev_over_vault.dev_mode);
+    assert!(dev_over_vault.dev_trust_active);
+    assert_eq!(dev_over_vault.version, "0.1.0");
+    assert_eq!(
+        core.read_plugin_asset("dev-sample", "ui/entry.js")
+            .expect("dev asset overrides vault copy")
+            .0
+            .as_slice(),
+        b"export const version = 2;\n"
+    );
+
+    let regular = after_enable
+        .iter()
+        .find(|entry| entry.id == "regular-ext")
+        .expect("regular-ext listed");
+    assert!(!regular.dev_mode);
+    assert!(!regular.dev_trust_active);
+    assert_eq!(regular.approved_host_permissions, Vec::new());
+    assert!(!regular.wasm_approved);
+
+    // Persisting an unrelated plugin policy must NEVER serialize dev-sample's in-memory trust.
+    let _ = core
+        .set_plugin_enabled("regular-ext", false)
+        .expect("disable unrelated regular-ext");
+    let config_after_unrelated_persist =
+        fs::read_to_string(&config_path).expect("read config.nom after unrelated policy change");
+    assert!(
+        !config_after_unrelated_persist.contains("dev-sample"),
+        "persisting unrelated plugin policy must not leak dev-mode trust into config.nom: {config_after_unrelated_persist}"
+    );
+
+    // Closing vault clears regular-ext while keeping dev-sample active.
+    assert!(core.close_vault());
+    let after_close = core.list_plugins();
+    assert!(after_close
+        .iter()
+        .any(|entry| entry.id == "dev-sample" && entry.dev_mode && entry.active));
+    assert!(!after_close.iter().any(|entry| entry.id == "regular-ext"));
+
+    // 7. Clearing dev dirs and opening the vault loads regular vault `dev-sample` (v9.9.9)
+    //    with ZERO leaked dev trust!
+    let _ = core
+        .configure_dev_plugin_dirs(&[], false)
+        .expect("clear dev plugin dirs");
+    let _ = core
+        .open_vault(vault_str, false)
+        .expect("reopen vault without dev dirs");
+    let non_dev_same_id = core
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "dev-sample")
+        .expect("vault dev-sample must load once dev override is cleared");
+    assert!(!non_dev_same_id.dev_mode);
+    assert!(!non_dev_same_id.dev_trust_active);
+    assert_eq!(non_dev_same_id.version, "9.9.9");
+    assert!(
+        non_dev_same_id.approved_host_permissions.is_empty(),
+        "in-memory dev trust must NEVER leak to non-dev external plugin with same ID"
+    );
+    assert!(
+        !non_dev_same_id.wasm_approved,
+        "in-memory dev WASM trust must NEVER leak to non-dev external plugin with same ID"
+    );
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn dev_plugin_auto_trust_host_permissions_survives_reload_and_respects_revocation() {
+    let workspace = common::unique_temp_vault("dev-mode-auto-trust");
+    let config_path = workspace.join("app").join("config.nom");
+    let dev_root = workspace.join("dev-auto");
+    fs::create_dir_all(dev_root.join("ui")).expect("create ui dir");
+    fs::write(
+        dev_root.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9aUtOtRs01 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id dev-auto\n",
+            "    name \"Dev auto trust\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions clipboard:read system_fs:read\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        dev_root.join("ui").join("entry.js"),
+        b"export const n = 1;\n",
+    )
+    .expect("write entry v1");
+
+    let mut core = CoreApi::new(RuntimeMode::LocalVault);
+    let _ = core
+        .configure_config_path(&config_path)
+        .expect("attach config.nom");
+
+    let configured = core
+        .configure_dev_plugin_dirs(std::slice::from_ref(&dev_root), true)
+        .expect("configure dev plugin with auto-trust");
+    let dev = configured
+        .iter()
+        .find(|entry| entry.id == "dev-auto")
+        .expect("dev-auto must exist");
+    assert!(dev.dev_mode);
+    assert!(dev.dev_trust_active);
+    assert_eq!(
+        dev.approved_host_permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::SystemFsRead
+        ]
+    );
+    assert!(
+        !config_path.exists()
+            || !fs::read_to_string(&config_path)
+                .expect("read config.nom")
+                .contains("dev-auto"),
+        "auto-trust must stay strictly in-memory and never write to config.nom"
+    );
+
+    // Reload after editing entry.js keeps auto-trust active.
+    fs::write(
+        dev_root.join("ui").join("entry.js"),
+        b"export const n = 2;\n",
+    )
+    .expect("write entry v2");
+    let reloaded = core.reload_external_plugins().expect("reload after edit");
+    let dev_reloaded = reloaded
+        .iter()
+        .find(|entry| entry.id == "dev-auto")
+        .expect("dev-auto after reload");
+    assert!(dev_reloaded.dev_trust_active);
+    assert_eq!(
+        dev_reloaded.approved_host_permissions,
+        vec![
+            PluginPermission::ClipboardRead,
+            PluginPermission::SystemFsRead
+        ]
+    );
+
+    // Explicit in-session revocation clears trust and stays revoked across reloads.
+    let revoked = core
+        .set_plugin_host_permissions("dev-auto", &[])
+        .expect("revoke dev host permissions");
+    assert!(!revoked.dev_trust_active);
+    assert_eq!(revoked.approved_host_permissions, Vec::new());
+
+    let after_revoke_reload = core
+        .reload_external_plugins()
+        .expect("reload after revocation");
+    let dev_after_revoke = after_revoke_reload
+        .iter()
+        .find(|entry| entry.id == "dev-auto")
+        .expect("dev-auto after revoke reload");
+    assert!(!dev_after_revoke.dev_trust_active);
+    assert_eq!(dev_after_revoke.approved_host_permissions, Vec::new());
 
     let _ = fs::remove_dir_all(&workspace);
 }

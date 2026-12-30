@@ -54,6 +54,276 @@
     gap: 5px;
 }
 
+.log-view-mode-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-alt);
+}
+
+.log-view-mode-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-weight: 500;
+}
+
+.log-view-mode-btn-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+}
+
+.log-bridge-inspector {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: auto;
+}
+
+.log-bridge-inspector[hidden] {
+    display: none;
+}
+
+.log-bridge-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    flex-shrink: 0;
+}
+
+.log-bridge-controls,
+.log-bridge-actions,
+.log-bridge-filter-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.log-bridge-plugin-select {
+    height: 26px;
+    padding: 2px 8px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+}
+
+.log-bridge-filter-btn-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.log-bridge-summary-stats {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+}
+
+.log-bridge-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.log-bridge-stream-section {
+    flex: 1;
+    min-height: 140px;
+}
+
+.log-bridge-section-title {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.log-bridge-plugin-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 8px;
+}
+
+.log-bridge-plugin-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+}
+
+.log-bridge-plugin-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.log-bridge-plugin-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.log-bridge-plugin-id {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.log-bridge-dev-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+
+.log-bridge-frames-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+
+.log-bridge-plugin-metrics {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.log-bridge-metric-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+}
+
+.log-bridge-metric-key {
+    color: var(--text-muted);
+}
+
+.log-bridge-metric-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+    text-align: right;
+}
+
+.log-bridge-event-list {
+    flex: 1;
+    min-height: 100px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+}
+
+.log-bridge-event-row {
+    display: grid;
+    grid-template-columns: auto minmax(90px, 140px) minmax(120px, 1fr) auto minmax(80px, 180px) auto;
+    align-items: baseline;
+    gap: 8px;
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-alt);
+    color: var(--text);
+}
+
+.log-bridge-event-time,
+.log-bridge-event-metrics {
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.log-bridge-event-plugin {
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.log-bridge-event-method,
+.log-bridge-event-reason {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.log-bridge-status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.log-bridge-status-pill-ok {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+}
+
+.log-bridge-status-pill-denied,
+.log-bridge-status-pill-error,
+.log-bridge-status-pill-timeout {
+    border-color: var(--danger);
+    background: var(--danger-soft);
+    color: var(--danger);
+}
+
+.log-bridge-status-pill-rate_limited {
+    border-color: var(--warn);
+    background: var(--warn-soft);
+    color: var(--warn);
+}
+
+.log-bridge-status-pill-lifecycle {
+    border-color: var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+}
+
+.log-bridge-empty {
+    margin: 0;
+    padding: 8px 4px;
+    font-size: 12px;
+}
+
 .log-follow-pill {
     border-radius: 999px;
     font-variant-numeric: tabular-nums;

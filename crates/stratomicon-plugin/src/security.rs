@@ -210,6 +210,27 @@ impl PluginStatus {
     }
 }
 
+/// Provenance channel through which a plugin package was loaded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PluginLoadMode {
+    /// Explicit desktop `--dev-plugin` checkout activated independently of vault external policy.
+    Dev,
+    /// Standard Core or vault external package discovery.
+    Standard,
+}
+
+/// Input parameters describing one registered plugin during lifecycle policy evaluation.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PluginLifecycleInput<'a> {
+    pub(crate) has_wasm_permission: bool,
+    pub(crate) load_mode: PluginLoadMode,
+    pub(crate) origin: PluginOrigin,
+    pub(crate) plugin_id: &'a str,
+    pub(crate) required: bool,
+    pub(crate) wasm_artifact_available: bool,
+    pub(crate) wasm_mode: WasmMode,
+}
+
 /// Trust policy controlling external plugins, per-plugin enablement, global WASM execution,
 /// external WASM opt-in approvals, hash-pinned desktop host-permission approvals, and sandbox caps.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,6 +238,7 @@ pub struct PluginTrustPolicy {
     allow_external_plugins: bool,
     approved_external_wasm: BTreeSet<String>,
     approved_host_permissions: BTreeMap<String, BTreeSet<PluginPermission>>,
+    dev_trusted_plugins: BTreeSet<String>,
     disabled_plugins: BTreeSet<String>,
     global_wasm_enabled: bool,
     sandbox_limits: WasmSandboxLimits,
@@ -231,6 +253,7 @@ impl PluginTrustPolicy {
             allow_external_plugins: false,
             approved_external_wasm: BTreeSet::new(),
             approved_host_permissions: BTreeMap::new(),
+            dev_trusted_plugins: BTreeSet::new(),
             disabled_plugins: BTreeSet::new(),
             global_wasm_enabled: true,
             sandbox_limits: WasmSandboxLimits::default(),
@@ -287,13 +310,32 @@ impl PluginTrustPolicy {
         has_wasm_permission: bool,
         wasm_artifact_available: bool,
     ) -> PluginLifecycleState {
-        let enabled = self.is_plugin_enabled(plugin_id, required);
-        let wasm_access = self.evaluate_wasm_access(
-            plugin_id,
-            origin,
-            wasm_mode != WasmMode::None,
+        self.evaluate_lifecycle_for_mode(PluginLifecycleInput {
             has_wasm_permission,
+            load_mode: PluginLoadMode::Standard,
+            origin,
+            plugin_id,
+            required,
             wasm_artifact_available,
+            wasm_mode,
+        })
+    }
+
+    /// Evaluates full runtime activation, enablement, status, and WASM access for a plugin,
+    /// allowing explicit desktop `--dev-plugin` loads ([`PluginLoadMode::Dev`]) to activate even
+    /// while vault-wide `allow_external_plugins` is disabled.
+    #[must_use]
+    pub(crate) fn evaluate_lifecycle_for_mode(
+        &self,
+        input: PluginLifecycleInput<'_>,
+    ) -> PluginLifecycleState {
+        let enabled = self.is_plugin_enabled(input.plugin_id, input.required);
+        let wasm_access = self.evaluate_wasm_access(
+            input.plugin_id,
+            input.origin,
+            input.wasm_mode != WasmMode::None,
+            input.has_wasm_permission,
+            input.wasm_artifact_available,
         );
         if !enabled {
             return PluginLifecycleState {
@@ -303,7 +345,10 @@ impl PluginTrustPolicy {
                 wasm_access,
             };
         }
-        if origin == PluginOrigin::External && !self.allow_external_plugins {
+        if input.origin == PluginOrigin::External
+            && input.load_mode != PluginLoadMode::Dev
+            && !self.allow_external_plugins
+        {
             return PluginLifecycleState {
                 active: false,
                 enabled: true,
@@ -311,7 +356,7 @@ impl PluginTrustPolicy {
                 wasm_access,
             };
         }
-        let (active, status) = match wasm_mode {
+        let (active, status) = match input.wasm_mode {
             WasmMode::None => (true, PluginStatus::Active),
             WasmMode::Optional => (true, wasm_access.to_plugin_status()),
             WasmMode::Required => match wasm_access {
@@ -363,6 +408,12 @@ impl PluginTrustPolicy {
     #[must_use]
     pub const fn global_wasm_enabled(&self) -> bool {
         self.global_wasm_enabled
+    }
+
+    /// Returns true when `plugin_id` has an active in-memory per-session dev trust override.
+    #[must_use]
+    pub fn is_dev_trust_active(&self, plugin_id: &str) -> bool {
+        self.dev_trusted_plugins.contains(plugin_id)
     }
 
     /// Returns true when an external plugin ID has explicit WASM execution approval.
@@ -418,6 +469,18 @@ impl PluginTrustPolicy {
         }
     }
 
+    /// Replaces the set of dev-mode plugin identifiers with active in-memory session trust overrides.
+    pub fn replace_dev_trusted_plugins<I, S>(&mut self, plugin_ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.dev_trusted_plugins.clear();
+        for plugin_id in plugin_ids {
+            self.dev_trusted_plugins.insert(plugin_id.into());
+        }
+    }
+
     /// Replaces the set of explicitly disabled plugin IDs.
     pub fn replace_disabled_plugins<I, S>(&mut self, plugin_ids: I)
     where
@@ -449,6 +512,15 @@ impl PluginTrustPolicy {
     /// Enables or disables external plugin activation globally.
     pub fn set_allow_external_plugins(&mut self, allowed: bool) {
         self.allow_external_plugins = allowed;
+    }
+
+    /// Marks whether an in-memory per-session dev trust override is active for `plugin_id`.
+    pub fn set_dev_trust_active(&mut self, plugin_id: &str, active: bool) {
+        if active {
+            self.dev_trusted_plugins.insert(plugin_id.to_owned());
+        } else {
+            self.dev_trusted_plugins.remove(plugin_id);
+        }
     }
 
     /// Enables or disables WASM execution globally (including for Core plugins).

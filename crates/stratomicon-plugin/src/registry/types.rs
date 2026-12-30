@@ -4,6 +4,7 @@
 //! Public and internal data types and capacity bounds for [`crate::registry::PluginRegistry`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,12 @@ pub struct PluginDescriptor {
     pub declarative_views: Vec<DeclarativeViewSpec>,
     /// Human-readable description from `plugin.nom`.
     pub description: String,
+    /// True when this plugin was loaded from an explicit desktop `--dev-plugin` directory.
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// True when an in-memory per-session dev trust override is active for this dev plugin.
+    #[serde(default)]
+    pub dev_trust_active: bool,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
     pub enabled: bool,
     /// Declared `.nom` root Entity Web Component handlers.
@@ -428,6 +435,10 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
     /// Validated declarative `.nom` views loaded from disk, archive, or inline registration.
     pub(crate) declarative_views: Vec<DeclarativeViewSpec>,
+    /// True when this plugin was loaded from an explicit desktop `--dev-plugin` directory.
+    pub(crate) dev_mode: bool,
+    /// Canonical root directory when loaded as a dev-mode directory plugin (`dev_mode == true`).
+    pub(crate) dev_root: Option<PathBuf>,
     /// In-memory `STRAT-RULESET 0.5.0` sources registered for synthetic inline plugins.
     pub(crate) inline_rulesets: BTreeMap<String, String>,
     /// In-memory starter vault seed sources registered for synthetic inline Core plugins.
@@ -484,6 +495,14 @@ impl RegisteredPlugin {
         });
         let inline_wasm_bytes: Option<Arc<[u8]>> = init.inline_wasm_bytes.map(Arc::from);
         let inline_wasm_sha256 = inline_wasm_bytes.as_deref().map(sha256_bytes);
+        let (dev_mode, dev_root) = match &init.package_source {
+            PluginPackageSource::DevDirectory { canonical_root, .. } => {
+                (true, Some(canonical_root.clone()))
+            }
+            PluginPackageSource::Archive(_)
+            | PluginPackageSource::Directory(_)
+            | PluginPackageSource::Inline => (false, None),
+        };
         let wasm_artifact_available = init.manifest.wasm.as_ref().is_some_and(|wasm_spec| {
             inline_wasm_bytes.is_some()
                 || verified_wasm_sha256.is_some()
@@ -492,6 +511,8 @@ impl RegisteredPlugin {
         Self {
             declarative_view_diagnostics: init.declarative_view_diagnostics,
             declarative_views: init.declarative_views,
+            dev_mode,
+            dev_root,
             inline_rulesets: BTreeMap::new(),
             inline_vault_seeds: BTreeMap::new(),
             inline_views: BTreeMap::new(),

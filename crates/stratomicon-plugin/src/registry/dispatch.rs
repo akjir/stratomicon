@@ -26,7 +26,8 @@ use crate::routing::nom::{
 };
 use crate::routing::thumbnail::{self, ResolvedThumbnailProvider, ThumbnailProviderMatchRef};
 use crate::security::{
-    self, PluginLifecycleState, PluginStatus, PluginTrustPolicy, WasmAccessState, WasmSandboxLimits,
+    self, PluginLifecycleInput, PluginLifecycleState, PluginLoadMode, PluginStatus,
+    PluginTrustPolicy, WasmAccessState, WasmSandboxLimits,
 };
 use crate::sync_contract::{ResolvedSyncRules, SyncDecision, SyncHookContext, SyncRuleSpec};
 use crate::wasm_runtime::{WasmEngine, WasmFileInput, WasmModuleCacheKey, WasmPluginInfo};
@@ -112,6 +113,8 @@ pub(crate) fn describe_plugin_with_active_set(
         declarative_view_diagnostics: entry.declarative_view_diagnostics.clone(),
         declarative_views: entry.declarative_views.clone(),
         description: entry.manifest.description.clone(),
+        dev_mode: entry.dev_mode,
+        dev_trust_active: entry.dev_mode && policy.is_dev_trust_active(&entry.manifest.id),
         enabled: lifecycle.enabled,
         entity_handlers: entry.manifest.entity_handlers.clone(),
         execution_model: profile.execution_model,
@@ -223,14 +226,19 @@ pub(crate) fn evaluate_plugin_lifecycle(
     policy: &PluginTrustPolicy,
     entry: &RegisteredPlugin,
 ) -> PluginLifecycleState {
-    policy.evaluate_lifecycle(
-        &entry.manifest.id,
-        entry.origin,
-        entry.manifest.required,
-        entry.manifest.wasm_mode(),
-        entry.manifest.has_permission(PluginPermission::WasmExecute),
-        entry.wasm_artifact_available,
-    )
+    policy.evaluate_lifecycle_for_mode(PluginLifecycleInput {
+        has_wasm_permission: entry.manifest.has_permission(PluginPermission::WasmExecute),
+        load_mode: if entry.dev_mode {
+            PluginLoadMode::Dev
+        } else {
+            PluginLoadMode::Standard
+        },
+        origin: entry.origin,
+        plugin_id: &entry.manifest.id,
+        required: entry.manifest.required,
+        wasm_artifact_available: entry.wasm_artifact_available,
+        wasm_mode: entry.manifest.wasm_mode(),
+    })
 }
 
 /// Returns true when at least one currently active plugin handles normalized `extension`.

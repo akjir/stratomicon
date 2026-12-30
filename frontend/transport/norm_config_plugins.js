@@ -120,6 +120,8 @@ export function normalizePluginDescriptor(payload, transportKind) {
             ? record.declarativeViewDiagnostics
             : [],
         declarativeViews: Array.isArray(record.declarativeViews) ? record.declarativeViews : [],
+        devMode: Boolean(record.devMode),
+        devTrustActive: Boolean(record.devTrustActive),
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
         executionModel: trustProfile.executionModel,

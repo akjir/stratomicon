@@ -318,6 +318,14 @@
     color: var(--accent);
 }
 
+.plugin-dev-badge {
+    background: var(--warn-soft);
+    border-color: var(--warn);
+    color: var(--warn);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+
 .plugin-trust-notice {
     margin: 0;
     padding: 7px 9px;

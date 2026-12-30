@@ -12,9 +12,9 @@
 | Schema version | `1.0.0` |
 | Contract version | `0.3.0` |
 | MCP protocol version | `2026-07-28` |
-| Total public RPC commands | `195` |
-| Tauri IPC commands (`tauri.enabled`) | `195` |
-| HTTP RPC commands (`http.enabled`) | `135` |
+| Total public RPC commands | `196` |
+| Tauri IPC commands (`tauri.enabled`) | `196` |
+| HTTP RPC commands (`http.enabled`) | `136` |
 | MCP tools (`mcp.enabled`, strict opt-in) | `44` |
 | Auxiliary HTTP/streaming endpoints | `6` |
 | OCC preconditions (`required` / `optional`) | `12` / `8` |
@@ -183,6 +183,7 @@
 | `read_system_file_grant_base64` | `system_fs` | `read` | `none` | `read_system_file_grant_base64` | off | off | `readSystemFileGrantBase64` | `SystemFileBinaryDto` | `desktop_host_only` |
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
+| `reload_external_plugins` | `plugins` | `write` | `none` | `reload_external_plugins` | `POST /api/plugins/reload` | off | `reloadExternalPlugins` | `PluginDescriptorDto[]` | `privileged_trust_mutation` |
 | `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
 | `remove_entity_field` | `entities` | `write` | `required` | `remove_entity_field` | `POST /api/entities/fields/remove` | `remove_entity_field` | `removeEntityField` | `EntityMutationResultDto` | `core_write` |
 | `remove_vault_from_list` | `vault` | `write` | `none` | `remove_vault_from_list` | `POST /api/vaults/remove` | off | `removeVaultFromList` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |

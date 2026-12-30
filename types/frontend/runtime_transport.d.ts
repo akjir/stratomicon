@@ -635,6 +635,7 @@ interface StratomiconTransport {
     readClipboardSnapshot?: () => Promise<OsClipboardSnapshot | null>;
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
+    reloadExternalPlugins: () => Promise<PluginDescriptor[]>;
     removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     removeVaultFromList: (vaultId: string) => Promise<VaultRegistrySnapshot>;

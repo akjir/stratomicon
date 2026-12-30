@@ -362,6 +362,7 @@ function createHttpCoreExecutors(sendJson) {
         queryVault: (args) => sendJson("POST", "/api/query", args),
         readVaultFileBase64: (args) => sendJson("POST", "/api/files/read-base64", args),
         rebuildIndex: () => sendJson("POST", "/api/index/rebuild", {}),
+        reloadExternalPlugins: () => sendJson("POST", "/api/plugins/reload", {}),
         removeConfigOption: (args) => sendJson("POST", "/api/config/remove", args),
         removeEntityField: (args) => sendJson("POST", "/api/entities/fields/remove", args),
         removeVaultFromList: (args) => sendJson("POST", "/api/vaults/remove", args),

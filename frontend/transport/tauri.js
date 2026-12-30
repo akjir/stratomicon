@@ -330,6 +330,7 @@ function createTauriCoreExecutors(invoke) {
         queryVault: (args) => invoke("query_vault", args),
         readVaultFileBase64: (args) => invoke("read_vault_file_base64", args),
         rebuildIndex: () => invoke("rebuild_index"),
+        reloadExternalPlugins: () => invoke("reload_external_plugins"),
         removeConfigOption: (args) => invoke("remove_config_option", args),
         removeEntityField: (args) => invoke("remove_entity_field", args),
         removeVaultFromList: (args) => invoke("remove_vault_from_list", args),

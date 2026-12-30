@@ -3,13 +3,14 @@
 
 //! Plugin loading, trust policy, asset reading, and WASM execution on [`CoreBridge`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::Value as JsonValue;
 use stratomicon_core::{
-    ConditionalPluginAssetRead, CoreError, CorePluginLoadReport, CorePluginWhitelist, LogLevel,
-    LogSubsystem, PluginError, PluginPermission, ResolvedPluginAsset, MAX_PLUGIN_ASSET_BYTES,
+    ConditionalPluginAssetRead, CoreApi, CoreError, CorePluginLoadReport, CorePluginWhitelist,
+    LogLevel, LogSubsystem, PluginError, PluginPermission, ResolvedPluginAsset,
+    MAX_PLUGIN_ASSET_BYTES,
 };
 
 use crate::bridge::{CoreBridge, CoreBridgeError};
@@ -65,6 +66,25 @@ impl CoreBridge {
         self.mutate_core("configure_core_plugins_verified", |api| {
             api.configure_core_plugins_dir_verified(directory, whitelist, excluded_ids)
         })
+    }
+
+    /// Configures explicit desktop `--dev-plugin` root directories and activates them immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking, directory validation, or staging dev plugins fails.
+    pub fn configure_dev_plugin_dirs(
+        &self,
+        dirs: &[PathBuf],
+        auto_trust_host_permissions: bool,
+    ) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
+        let descriptors = self.mutate_core("configure_dev_plugin_dirs", |api| {
+            api.configure_dev_plugin_dirs(dirs, auto_trust_host_permissions)
+        })?;
+        Ok(descriptors
+            .into_iter()
+            .map(PluginDescriptorDto::from)
+            .collect())
     }
 
     /// Resolves a validated plugin asset off-lock for `HEAD` requests with zero body reads,
@@ -276,6 +296,21 @@ impl CoreBridge {
         self.read_core("is_plugin_active", |core| {
             Ok(core.is_plugin_active(plugin_id))
         })
+    }
+
+    /// Atomically rescans active vault `.stratomicon/plugins` (when open and allowed) and
+    /// configured desktop `--dev-plugin` directories, returning the refreshed plugin list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when staging plugins fails or internal state locks are poisoned.
+    pub fn reload_external_plugins(&self) -> Result<Vec<PluginDescriptorDto>, CoreBridgeError> {
+        let descriptors =
+            self.mutate_core("reload_external_plugins", CoreApi::reload_external_plugins)?;
+        Ok(descriptors
+            .into_iter()
+            .map(PluginDescriptorDto::from)
+            .collect())
     }
 
     /// Verifies that `plugin_id` is active and holds an explicit hash-pinned approval for `permission`.

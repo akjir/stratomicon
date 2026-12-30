@@ -18,6 +18,7 @@ import {
     WASM_MODE_LABELS,
     appendSummaryStatusBadges,
     buildPluginBadgesRow,
+    buildPluginDevModeNotice,
     buildPluginTrustNotice,
     collectDeclaredHostPermissions,
     collectHandlerExtensions,
@@ -82,9 +83,15 @@ export function buildPluginRowCard(documentObject, plugin, cardOptions) {
                 )
               : [];
 
+    const devModeNotice = buildPluginDevModeNotice(documentObject, plugin);
     details.append(
         buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustProfile),
-        buildPluginTrustNotice(documentObject, plugin, trustProfile),
+        buildPluginTrustNotice(documentObject, plugin, trustProfile)
+    );
+    if (devModeNotice !== null) {
+        details.appendChild(devModeNotice);
+    }
+    details.appendChild(
         buildPluginDetailGrid(
             documentObject,
             plugin,
@@ -357,6 +364,16 @@ function buildPluginDetailGrid(
     const detailGrid = documentObject.createElement("div");
     detailGrid.className = "plugin-detail-grid";
     appendDetailRow(documentObject, detailGrid, "Plugin ID", `${plugin.id} (v${plugin.version || "0.0.0"})`, true);
+    if (plugin.devMode === true) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "Development mode",
+            plugin.devTrustActive === true
+                ? "Active (in-memory session trust)"
+                : "Active (session trust not yet approved)"
+        );
+    }
     const requiresList = Array.isArray(plugin.requires)
         ? plugin.requires.filter((entry) => typeof entry === "string" && entry.length > 0)
         : [];

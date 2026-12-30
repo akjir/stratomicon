@@ -18,7 +18,7 @@ use crate::security;
 use crate::state::{run_blocking, ServerState};
 
 use super::binary::{self, IfRangeHeader};
-use super::middleware::{self, BoundedJson};
+use super::middleware::{self, BoundedJson, BoundedOptionalJson, EmptyJsonObject};
 
 /// Request wrapper for `POST /api/plugins/invoke`.
 #[derive(Deserialize)]
@@ -72,6 +72,7 @@ pub(super) fn router() -> Router<ServerState> {
     Router::new()
         .route("/api/plugins", get(handle_list_plugins))
         .route("/api/plugins/invoke", post(handle_invoke_plugin_command))
+        .route("/api/plugins/reload", post(handle_reload_external_plugins))
         .route("/api/plugins/enabled", post(handle_set_plugin_enabled))
         .route(
             "/api/plugins/external-allowed",
@@ -175,6 +176,16 @@ async fn handle_plugin_asset(
     .await?;
     middleware::log_debug("plugin", "Handled GET /api/plugins/{plugin_id}/assets.");
     Ok(binary::build_plugin_asset_binary_response(outcome))
+}
+
+/// Handles `POST /api/plugins/reload`.
+async fn handle_reload_external_plugins(
+    State(state): State<ServerState>,
+    BoundedOptionalJson(_): BoundedOptionalJson<EmptyJsonObject>,
+) -> Result<Response, ServerError> {
+    let plugins = run_blocking(move || Ok(state.core().reload_external_plugins()?)).await?;
+    middleware::log_debug("plugin", "Handled POST /api/plugins/reload.");
+    Ok(Json(plugins).into_response())
 }
 
 /// Handles `POST /api/plugins/external-allowed`.

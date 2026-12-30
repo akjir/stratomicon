@@ -63,7 +63,7 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
  *   }) | null,
  * }) => SandboxedIframeMountHandle & { getCapturedCloseState?: () => unknown, requestCaptureCloseState?: (timeoutMs?: number) => Promise<unknown> }} mountIframe Sandboxed iframe mount function.
  * @param {HostWindowTypeRegistrar | null} [registerWindowType] Optional host-internal window type registrar.
- * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle>, trimMemory: () => void }}
+ * @returns {{ dispose: () => void, getSandboxDiagnostics: () => PluginSandboxDiagnostics, handles: Set<SandboxedIframeMountHandle>, trimMemory: () => void }}
  */
 export function activateSandboxedExternalPluginWithMount(
     context,
@@ -328,6 +328,7 @@ export function activateSandboxedExternalPluginWithMount(
             isModalOpen,
             isPluginActive: () => isPluginActive(state.pluginDescriptors.get(plugin.id)),
             launchParams: sanitizeLaunchParamsForSandbox(extraOptions.launchParams ?? null),
+            onBridgeDiagnostic: context.bridgeDiagnostics ?? null,
             onCustomShellEvent: (eventName, payload) => {
                 for (const siblingHandle of activeHandles) {
                     siblingHandle.sendEvent("plugin:custom-event", { eventName, payload });
@@ -445,8 +446,58 @@ export function activateSandboxedExternalPluginWithMount(
             }
         }
     };
+    const getSandboxDiagnostics = () => {
+        const snapshotHandles = [...activeHandles].filter(
+            (handle) => typeof handle?.isDisposed !== "function" || !handle.isDisposed()
+        );
+        const activeFrames = snapshotHandles.map((handle) =>
+            typeof handle.getDiagnosticsMeta === "function"
+                ? handle.getDiagnosticsMeta()
+                : Object.freeze({
+                      frameId: null,
+                      initialized: Boolean(handle.isInitialized),
+                      pluginId: plugin.id,
+                      slotId: null,
+                      surface: "unknown",
+                      windowId: null,
+                  })
+        );
+        const probeBlobCounts = async (timeoutMs) => {
+            if (snapshotHandles.length === 0) {
+                return { moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 };
+            }
+            const results = await Promise.all(
+                snapshotHandles.map((handle) =>
+                    typeof handle.probeBlobCounts === "function"
+                        ? handle.probeBlobCounts(timeoutMs).catch(() => ({
+                              moduleBlobUrls: 0,
+                              thumbnailBlobUrls: 0,
+                              thumbnailPoolEntries: 0,
+                          }))
+                        : Promise.resolve({
+                              moduleBlobUrls: 0,
+                              thumbnailBlobUrls: 0,
+                              thumbnailPoolEntries: 0,
+                          })
+                )
+            );
+            let moduleBlobUrls = 0;
+            let thumbnailBlobUrls = 0;
+            let thumbnailPoolEntries = 0;
+            for (const item of results) {
+                moduleBlobUrls += item.moduleBlobUrls;
+                thumbnailBlobUrls += item.thumbnailBlobUrls;
+                thumbnailPoolEntries += item.thumbnailPoolEntries;
+            }
+            return { moduleBlobUrls, thumbnailBlobUrls, thumbnailPoolEntries };
+        };
+        return {
+            activeFrames: Object.freeze(activeFrames),
+            probeBlobCounts,
+        };
+    };
     registrationDisposers.add(disposeAll);
-    return { dispose: disposeAll, handles: activeHandles, trimMemory };
+    return { dispose: disposeAll, getSandboxDiagnostics, handles: activeHandles, trimMemory };
 }
 
 /**

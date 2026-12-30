@@ -4,6 +4,8 @@
 //! Tauri IPC state management composing [`CoreBridge`] with desktop server and `SystemFsRuntime`.
 
 use std::collections::BTreeSet;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -16,6 +18,8 @@ use stratomicon_protocol::{
     ConditionalBinaryResponse, CoreBridge, FilePreviewDto, ThumbnailResolutionDto,
 };
 
+#[cfg(not(target_os = "android"))]
+use crate::dev_plugin_watcher::DevPluginWatcher;
 use crate::dto::{
     PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
     SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
@@ -38,6 +42,8 @@ pub use crate::error::IpcError;
 pub struct AppState {
     allow_window_close: Arc<AtomicBool>,
     bridge: CoreBridge,
+    #[cfg(not(target_os = "android"))]
+    dev_plugin_watcher: Arc<Mutex<Option<DevPluginWatcher>>>,
     server: Arc<Mutex<EmbeddedServerManager>>,
     system_fs: Arc<SystemFsRuntime>,
     thumbnail_grants: Arc<SystemThumbnailGrantRegistry>,
@@ -61,6 +67,8 @@ impl AppState {
         Self {
             allow_window_close: Arc::new(AtomicBool::new(false)),
             bridge,
+            #[cfg(not(target_os = "android"))]
+            dev_plugin_watcher: Arc::new(Mutex::new(None)),
             server: Arc::new(Mutex::new(EmbeddedServerManager::new())),
             system_fs,
             thumbnail_grants,
@@ -598,6 +606,18 @@ impl AppState {
         Ok(watch_id)
     }
 
+    /// Atomically rescans active vault `.stratomicon/plugins` (when open and allowed) and
+    /// configured desktop `--dev-plugin` directories, reconciling any revoked `system_fs` handles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IpcError`] when staging plugins fails or internal state locks are poisoned.
+    pub fn reload_external_plugins(&self) -> Result<Vec<PluginDescriptorDto>, IpcError> {
+        let descriptors = self.bridge.reload_external_plugins()?;
+        self.reconcile_system_fs_for_descriptors(&descriptors);
+        Ok(descriptors)
+    }
+
     /// Enables or disables external plugin activation globally, stopping watchers and cancelling
     /// active `system_fs` jobs for deactivated or unauthorized plugins.
     ///
@@ -951,7 +971,7 @@ impl AppState {
     }
 
     /// Tears down the embedded server, active `system_fs` jobs and directory watches, capability
-    /// grants, live vault watcher, and thumbnail workers cleanly on process exit.
+    /// grants, live vault watcher, dev plugin watcher, and thumbnail workers cleanly on process exit.
     pub fn shutdown_for_exit(&self) {
         if let Ok(mut server) = self.server.lock() {
             let _ = server.stop();
@@ -961,8 +981,35 @@ impl AppState {
         self.system_fs.revoke_all_grants();
         self.thumbnail_grants.revoke_all();
         #[cfg(not(target_os = "android"))]
+        if let Some(mut watcher) = self
+            .dev_plugin_watcher
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            watcher.shutdown();
+        }
+        #[cfg(not(target_os = "android"))]
         self.vault_watcher.shutdown();
         self.bridge.shutdown_thumbnail_workers();
+    }
+
+    /// Starts (or replaces) the desktop live `--dev-plugin` filesystem watcher for `dirs`.
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn start_dev_plugin_watcher(&self, dirs: &[PathBuf]) {
+        let next = if dirs.is_empty() {
+            None
+        } else {
+            DevPluginWatcher::start(self.bridge.clone(), dirs)
+        };
+        let previous = self
+            .dev_plugin_watcher
+            .lock()
+            .ok()
+            .and_then(|mut slot| std::mem::replace(&mut *slot, next));
+        if let Some(mut old_watcher) = previous {
+            old_watcher.shutdown();
+        }
     }
 
     /// Reconciles active `system_fs` watches, device watches, jobs, single-file grants, and

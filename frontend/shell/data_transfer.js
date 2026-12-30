@@ -1129,6 +1129,35 @@ export function createShellDataTransferController(options) {
             void commitDrop(session, hostX, hostY, Boolean(payload?.ctrlKey));
         },
 
+        getDiagnosticsSnapshot() {
+            /** @type {Map<string, { dropTargets: number }>} */
+            const countsByPlugin = new Map();
+            const addCount = (pluginId, delta) => {
+                if (typeof pluginId !== "string" || pluginId.length === 0 || delta <= 0) {
+                    return;
+                }
+                const existing = countsByPlugin.get(pluginId);
+                if (existing) {
+                    existing.dropTargets += delta;
+                } else {
+                    countsByPlugin.set(pluginId, { dropTargets: delta });
+                }
+            };
+            const tilingStage = getTilingStage?.() ?? null;
+            for (const record of workspaceStore.getAllWindows()) {
+                if (externalAcceptedTypesByWindowId.has(record.windowId)) {
+                    addCount(record.pluginId, 1);
+                    continue;
+                }
+                const shell = tilingStage?.getWindowShell?.(record.windowId) ?? null;
+                const coreTargets = shell?.getDropTargets?.() ?? null;
+                if (Array.isArray(coreTargets) && coreTargets.length > 0) {
+                    addCount(record.pluginId, coreTargets.length);
+                }
+            }
+            return countsByPlugin;
+        },
+
         handleExternalWindowDisconnected(windowId) {
             externalAcceptedTypesByWindowId.delete(windowId);
             if (activeSession === null) {

@@ -4,7 +4,7 @@
 //! Deterministic pure-Rust `.nomp` PKWARE ZIP archive writer and canonical runtime file scanner
 //! matching [`crate::NompArchive`] reader invariants.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirEntry, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,17 +14,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
 use serde::Serialize;
+use stratomicon_library::semver::SemVer;
 use stratomicon_library::{CanonicalDigestHasher, PLUGIN_PACKAGE_HASH_DOMAIN};
 
 use crate::error::PluginError;
-use crate::manifest::parse_plugin_manifest;
+use crate::manifest::parser;
 use crate::manifest::paths;
 use crate::manifest::types::{PluginManifest, MAX_MANIFEST_BYTES, PLUGIN_MANIFEST_FILE_NAME};
 use crate::package::archive::{
     self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
-use crate::package::directory;
-use crate::package::safe_fs::{self, FileIdentity, RegularFileOpenPolicy};
+use crate::package::safe_fs::{
+    self, FileIdentity, PackageHashSummary, RegularFileOpenPolicy, VerifiedPackageFile,
+};
 
 /// Canonical top-level runtime asset directories retained when `PackOptions::canonical_runtime_only` is set.
 const CANONICAL_RUNTIME_TOP_DIRS: &[&str] =
@@ -110,14 +112,15 @@ pub struct PluginPackReport {
 }
 
 /// Manifest-referenced runtime files and top-level directories allowed under canonical filtering.
-struct ManifestRuntimeAllowlist {
+#[derive(Clone, Debug)]
+pub(crate) struct ManifestRuntimeAllowlist {
     referenced_root_files: BTreeSet<String>,
     referenced_top_dirs: BTreeSet<String>,
 }
 
 impl ManifestRuntimeAllowlist {
     /// Extracts all runtime paths declared in `manifest` into root-file and top-directory allowlists.
-    fn from_manifest(manifest: &PluginManifest) -> Self {
+    pub(crate) fn from_manifest(manifest: &PluginManifest) -> Self {
         let mut referenced_root_files = BTreeSet::new();
         let mut referenced_top_dirs = BTreeSet::new();
         let mut record = |raw_path: &str| {
@@ -158,6 +161,15 @@ impl ManifestRuntimeAllowlist {
         Self {
             referenced_root_files,
             referenced_top_dirs,
+        }
+    }
+
+    /// Returns true when a validated normalized relative path belongs to the canonical runtime tree.
+    pub(crate) fn allows_relative_path(&self, normalized_relative_path: &str) -> bool {
+        if let Some((top_dir, _)) = normalized_relative_path.split_once('/') {
+            self.allows_top_dir(top_dir)
+        } else {
+            self.allows_top_file(normalized_relative_path)
         }
     }
 
@@ -328,11 +340,26 @@ pub fn compute_plugin_package_sha256_with_options(
     source_dir: &Path,
     options: PackOptions,
 ) -> Result<(String, Vec<String>), PluginError> {
+    let summary = compute_package_sha256_summary_with_options(source_dir, options)?;
+    let paths = summary.file_digests.into_keys().collect();
+    Ok((summary.package_sha256, paths))
+}
+
+/// Scans `source_dir` under `options`, verifies all packaging security and size invariants, and
+/// returns the canonical package SHA-256 digest paired with per-file digests in one bounded pass.
+///
+/// # Errors
+///
+/// Returns [`PluginError`] when scanning, manifest validation, bounded reads, or archive bounds fail.
+pub(crate) fn compute_package_sha256_summary_with_options(
+    source_dir: &Path,
+    options: PackOptions,
+) -> Result<PackageHashSummary, PluginError> {
     let (canonical_root, _, files) = scan_plugin_directory(source_dir, options)?;
     let mut hasher = CanonicalDigestHasher::new(PLUGIN_PACKAGE_HASH_DOMAIN);
     let mut scratch = Vec::new();
     let mut total_bytes: usize = 0;
-    let mut paths = Vec::with_capacity(files.len());
+    let mut file_digests = BTreeMap::new();
 
     for entry in files {
         let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_bytes);
@@ -345,10 +372,16 @@ pub fn compute_plugin_package_sha256_with_options(
             });
         }
         hasher.add_entry(&entry.relative_path, &scratch);
-        paths.push(entry.relative_path);
+        file_digests.insert(
+            entry.relative_path,
+            VerifiedPackageFile::from_bytes(&scratch),
+        );
     }
 
-    Ok((hasher.finalize_hex(), paths))
+    Ok(PackageHashSummary {
+        file_digests,
+        package_sha256: hasher.finalize_hex(),
+    })
 }
 
 /// Packs an unpacked plugin directory into a deterministic, round-trip verified `.nomp` archive
@@ -548,7 +581,7 @@ fn process_pack_directory_entry(
         }
         let _ = paths::validate_plugin_relative_path(&relative)?;
         let canonical_dir = safe_fs::canonicalize_verified_directory(&entry_path)?;
-        directory::verify_canonical_runtime_relative_path(
+        safe_fs::verify_canonical_runtime_relative_path(
             canonical_root,
             &canonical_dir,
             &relative,
@@ -583,7 +616,7 @@ fn process_pack_directory_entry(
     let entry_identity = FileIdentity::from_metadata(&entry_meta);
     let (canonical_entry, canonical_meta) =
         safe_fs::canonicalize_verified_regular_file(&entry_path, entry_identity)?;
-    directory::verify_canonical_runtime_relative_path(
+    safe_fs::verify_canonical_runtime_relative_path(
         canonical_root,
         &canonical_entry,
         &relative,
@@ -636,8 +669,11 @@ fn publish_temp_archive(temp_path: &Path, output_path: &Path) -> Result<(), Plug
     }
 }
 
-/// Reads and validates root `plugin.nom` inside `canonical_root` with strict symlink and size bounds.
-fn read_and_validate_root_manifest(canonical_root: &Path) -> Result<PluginManifest, PluginError> {
+/// Reads and validates root `plugin.nom` inside `canonical_root` with strict symlink, descriptor
+/// containment, and size bounds, returning the parsed manifest, `SemVer`, and verified digest.
+pub(crate) fn read_and_validate_root_manifest_verified(
+    canonical_root: &Path,
+) -> Result<(PluginManifest, SemVer, VerifiedPackageFile), PluginError> {
     let manifest_path = canonical_root.join(PLUGIN_MANIFEST_FILE_NAME);
     let metadata =
         match safe_fs::retry_windows_transient_io(|| fs::symlink_metadata(&manifest_path)) {
@@ -657,7 +693,7 @@ fn read_and_validate_root_manifest(canonical_root: &Path) -> Result<PluginManife
     let identity = FileIdentity::from_metadata(&metadata);
     let (canonical_manifest, _) =
         safe_fs::canonicalize_verified_regular_file(&manifest_path, identity)?;
-    directory::verify_canonical_runtime_relative_path(
+    safe_fs::verify_canonical_runtime_relative_path(
         canonical_root,
         &canonical_manifest,
         PLUGIN_MANIFEST_FILE_NAME,
@@ -668,7 +704,7 @@ fn read_and_validate_root_manifest(canonical_root: &Path) -> Result<PluginManife
         Some(identity),
         RegularFileOpenPolicy::DirectoryAsset,
     )?;
-    directory::verify_opened_fd_contained(&file, canonical_root, PLUGIN_MANIFEST_FILE_NAME)?;
+    safe_fs::verify_opened_fd_contained(&file, canonical_root, PLUGIN_MANIFEST_FILE_NAME)?;
     let open_length = usize::try_from(open_meta.len()).unwrap_or(usize::MAX);
     if open_length > MAX_MANIFEST_BYTES {
         return Err(PluginError::ManifestFileTooLarge {
@@ -688,12 +724,18 @@ fn read_and_validate_root_manifest(canonical_root: &Path) -> Result<PluginManife
             max_length: MAX_MANIFEST_BYTES,
         });
     }
+    let manifest_file = VerifiedPackageFile::from_bytes(&raw_bytes);
     let source = String::from_utf8(raw_bytes).map_err(|_| PluginError::InvalidArchive {
         reason: "plugin.nom must be valid UTF-8".into(),
     })?;
-    let manifest = parse_plugin_manifest(&source)?;
+    let (manifest, version) = parser::parse_plugin_manifest_with_version(&source)?;
     manifest.validate()?;
-    Ok(manifest)
+    Ok((manifest, version, manifest_file))
+}
+
+/// Reads and validates root `plugin.nom` inside `canonical_root` with strict symlink and size bounds.
+fn read_and_validate_root_manifest(canonical_root: &Path) -> Result<PluginManifest, PluginError> {
+    read_and_validate_root_manifest_verified(canonical_root).map(|(manifest, _, _)| manifest)
 }
 
 /// Reads one verified regular file into `output` with identity pinning, descriptor containment,
@@ -709,7 +751,7 @@ fn read_verified_pack_file(
         Some(entry.identity),
         RegularFileOpenPolicy::DirectoryAsset,
     )?;
-    directory::verify_opened_fd_contained(&file, canonical_root, &entry.relative_path)?;
+    safe_fs::verify_opened_fd_contained(&file, canonical_root, &entry.relative_path)?;
     let open_length = usize::try_from(open_meta.len()).unwrap_or(usize::MAX);
     if open_length > entry_max {
         return Err(map_pack_size_error(PluginError::AssetTooLarge {

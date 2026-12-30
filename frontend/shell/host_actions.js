@@ -695,7 +695,12 @@ export function createShellHostActions(context) {
     };
 
     const reloadPlugins = async () => {
-        if (state.disposed || !state.transport || typeof state.transport.listPlugins !== "function") {
+        if (
+            state.disposed ||
+            !state.transport ||
+            (typeof state.transport.reloadExternalPlugins !== "function" &&
+                typeof state.transport.listPlugins !== "function")
+        ) {
             return [];
         }
         const capturedTransitionGeneration = state.vaultTransitionGeneration ?? 0;
@@ -705,7 +710,10 @@ export function createShellHostActions(context) {
             state.activeVaultEpoch !== capturedVaultEpoch;
         const settingsController = getSettingsController();
         const pluginManager = getPluginManager();
-        const nextPlugins = await state.transport.listPlugins();
+        const nextPlugins =
+            typeof state.transport.reloadExternalPlugins === "function"
+                ? await state.transport.reloadExternalPlugins()
+                : await state.transport.listPlugins();
         if (isStale()) {
             return [];
         }

@@ -118,6 +118,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         isModalOpen: explicitModalCheck = null,
         loadPluginModule = null,
         nomCallbacks = null,
+        onBridgeDiagnostic = null,
         onCustomShellEvent = null,
         plugin,
         requestClipboardAction = null,
@@ -135,6 +136,7 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         sharedCommandState = null,
         sharedModalState = null,
         shellApi = null,
+        slotId = null,
         surface = "background",
         surfaceCallbacks = null,
         windowId: hostWindowId = null,
@@ -209,14 +211,42 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
 
     const requireExternalLaunchActivation = (methodLabel) => {
         if (!isInteractiveAuthorized()) {
-            throw bridgeError("permission_denied", `Plugin ${pluginId} requires active focus to invoke ${methodLabel}.`);
+            throw bridgeError(
+                "permission_denied",
+                `Plugin ${pluginId} requires active focus to invoke ${methodLabel}.`,
+                "not_interactive"
+            );
         }
         const userActivation = globalObject?.navigator?.userActivation;
         if (userActivation && !userActivation.isActive) {
             throw bridgeError(
                 "permission_denied",
-                `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`
+                `Plugin ${pluginId} requires active user interaction to invoke ${methodLabel}.`,
+                "missing_user_activation"
             );
+        }
+    };
+
+    const recordSilentDenial = (methodLabel, reason) => {
+        if (!onBridgeDiagnostic) {
+            return;
+        }
+        const denialEvent = {
+            method: methodLabel,
+            pluginId,
+            reason,
+            slotId: typeof slotId === "string" ? slotId : null,
+            surface,
+            windowId: typeof hostWindowId === "string" ? hostWindowId : null,
+        };
+        try {
+            if (typeof onBridgeDiagnostic === "function") {
+                onBridgeDiagnostic({ ...denialEvent, kind: "denial" });
+            } else if (typeof onBridgeDiagnostic.recordDenial === "function") {
+                onBridgeDiagnostic.recordDenial(denialEvent);
+            }
+        } catch {
+            // Isolate diagnostics observer failures.
         }
     };
 
@@ -462,7 +492,13 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         requireExternalLaunchActivation,
         requestClipboardAction
     );
-    attachWindowShellRpcMethods(table, windowShellCallbacks, isInteractiveAuthorized, isModalOpen);
+    attachWindowShellRpcMethods(
+        table,
+        windowShellCallbacks,
+        isInteractiveAuthorized,
+        isModalOpen,
+        recordSilentDenial
+    );
     attachSurfaceRpcMethods(
         table,
         nomCallbacks,
@@ -869,7 +905,8 @@ function attachShellRpcMethods(
         if (!isInteractiveAuthorized()) {
             throw bridgeError(
                 "permission_denied",
-                `Plugin ${pluginId} requires active focus to invoke shell.openContextMenu.`
+                `Plugin ${pluginId} requires active focus to invoke shell.openContextMenu.`,
+                "not_interactive"
             );
         }
         if (typeof shellRecord.openContextMenu !== "function") {
@@ -930,7 +967,8 @@ function attachShellRpcMethods(
         if (!isInteractiveAuthorized()) {
             throw bridgeError(
                 "permission_denied",
-                `Plugin ${pluginId} requires active focus to invoke shell.openSystemFile.`
+                `Plugin ${pluginId} requires active focus to invoke shell.openSystemFile.`,
+                "not_interactive"
             );
         }
         const pluginPermissions = getLivePluginPermissions();
@@ -1246,7 +1284,8 @@ function attachWindowShellRpcMethods(
     table,
     windowShellCallbacks,
     isInteractiveAuthorized,
-    isModalOpen
+    isModalOpen,
+    recordSilentDenial
 ) {
     if (!windowShellCallbacks) {
         return;
@@ -1256,6 +1295,7 @@ function attachWindowShellRpcMethods(
     setAction("windowShell.close", () => windowShellCallbacks.close?.());
     table.set("windowShell.focus", () => {
         if (isModalOpen() || !isInteractiveAuthorized()) {
+            recordSilentDenial?.("windowShell.focus", "not_interactive");
             return false;
         }
         windowShellCallbacks.focus?.();
@@ -1307,7 +1347,11 @@ function attachWindowShellRpcMethods(
     setAction("windowShell.setTitle", (params) => windowShellCallbacks.setTitle?.(clampString(String(params.title ?? ""), MAX_TITLE_CHARS)));
     table.set("windowShell.startTransferDrag", (params) => {
         if (isModalOpen() || !isInteractiveAuthorized()) {
-            throw bridgeError("permission_denied", "Window requires active focus to start a transfer drag.");
+            throw bridgeError(
+                "permission_denied",
+                "Window requires active focus to start a transfer drag.",
+                "not_interactive"
+            );
         }
         if (typeof windowShellCallbacks.startTransferDrag !== "function") {
             throw bridgeError("transport_unavailable", "Cross-window transfer drag is unavailable in this environment.");
@@ -1333,8 +1377,18 @@ function attachWindowShellRpcMethods(
     setAction("windowShell.syncDrawers", (params) => windowShellCallbacks.syncDrawers?.(params));
 }
 
-function bridgeError(code, message) {
-    return new TransportError(code, message, PLUGIN_BRIDGE_PROTOCOL);
+/**
+ * @param {string} code
+ * @param {string} message
+ * @param {string | null} [denialReason]
+ * @returns {TransportError}
+ */
+function bridgeError(code, message, denialReason = null) {
+    const error = new TransportError(code, message, PLUGIN_BRIDGE_PROTOCOL);
+    if (typeof denialReason === "string" && denialReason.length > 0) {
+        /** @type {any} */ (error).denialReason = denialReason;
+    }
+    return error;
 }
 
 function clampOptionalString(rawValue, maxLength) {

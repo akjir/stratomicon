@@ -88,6 +88,27 @@ impl PluginRegistry {
         self.engine.cached_module_count()
     }
 
+    /// Removes all non-dev [`PluginOrigin::External`] plugins (preserving active `--dev-plugin`
+    /// entries across vault close/open transitions) and evicts removed WASM cache entries.
+    pub fn clear_non_dev_external_plugins(&mut self) -> bool {
+        let removed_ids: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|(_, plugin)| plugin.origin == PluginOrigin::External && !plugin.dev_mode)
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect();
+        if removed_ids.is_empty() {
+            return false;
+        }
+        self.plugins
+            .retain(|_, plugin| plugin.origin != PluginOrigin::External || plugin.dev_mode);
+        for plugin_id in removed_ids {
+            self.engine.evict_plugin(&plugin_id);
+        }
+        self.evict_inactive_wasm_plugins();
+        true
+    }
+
     /// Removes all plugins with the specified [`PluginOrigin`] and evicts their cached WASM modules.
     pub fn clear_origin(&mut self, origin: PluginOrigin) {
         let removed_ids: Vec<String> = self
@@ -115,6 +136,34 @@ impl PluginRegistry {
     #[must_use]
     pub fn contains_plugin(&self, plugin_id: &str) -> bool {
         self.plugins.contains_key(plugin_id)
+    }
+
+    /// Returns the canonical root directory for a registered dev-mode plugin, or `None` for
+    /// non-dev or unknown plugins.
+    #[must_use]
+    pub fn dev_plugin_root(&self, plugin_id: &str) -> Option<&Path> {
+        self.plugins
+            .get(plugin_id)
+            .filter(|entry| entry.dev_mode)
+            .and_then(|entry| entry.dev_root.as_deref())
+    }
+
+    /// Returns all `(plugin_id, canonical_root)` pairs for currently registered dev-mode plugins.
+    #[must_use]
+    pub fn dev_plugin_roots(&self) -> BTreeMap<String, PathBuf> {
+        self.plugins
+            .iter()
+            .filter_map(|(plugin_id, entry)| {
+                if entry.dev_mode {
+                    entry
+                        .dev_root
+                        .as_ref()
+                        .map(|root| (plugin_id.clone(), root.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Returns true when at least one currently active plugin handles normalized `extension`.
@@ -237,6 +286,14 @@ impl PluginRegistry {
         self.plugins
             .get(plugin_id)
             .is_some_and(|entry| entry.origin == PluginOrigin::Core)
+    }
+
+    /// Returns true when `plugin_id` is registered as an explicit desktop `--dev-plugin`.
+    #[must_use]
+    pub fn is_dev_plugin(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|entry| entry.dev_mode)
     }
 
     /// Returns true when `plugin_id` is either a loaded verified Core plugin or a discovered Core
@@ -400,6 +457,19 @@ impl PluginRegistry {
             .map_or(ConfigTierPolicy::Portable, |spec| spec.tier_policy)
     }
 
+    /// Returns true when registered `plugin_id` declares `permission` in its manifest, regardless
+    /// of current activation state.
+    #[must_use]
+    pub fn plugin_declares_permission(
+        &self,
+        plugin_id: &str,
+        permission: PluginPermission,
+    ) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|entry| entry.manifest.has_permission(permission))
+    }
+
     /// Returns a read-only reference to the active [`PluginTrustPolicy`].
     #[must_use]
     pub const fn policy(&self) -> &PluginTrustPolicy {
@@ -447,6 +517,42 @@ impl PluginRegistry {
             &self.engine,
             plugin_id,
             command,
+        )
+    }
+
+    /// Scans explicit desktop `--dev-plugin` root directories with canonical-runtime filtering and
+    /// stages validated dev-mode external plugins without mutating this registry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when any dev directory is missing, symlinked, violates canonical
+    /// package bounds, fails `plugin_spec 0.5.0` validation, duplicates another dev or Core plugin
+    /// ID, or exceeds [`MAX_REGISTERED_PLUGINS`].
+    pub fn prepare_dev_plugins_reload(
+        &self,
+        dirs: &[PathBuf],
+    ) -> Result<StagedExternalPlugins, PluginError> {
+        discovery::prepare_dev_plugins_reload(&self.plugins, &self.excluded_core_ids, dirs)
+    }
+
+    /// Scans an optional vault external plugins directory together with explicit desktop
+    /// `--dev-plugin` directories without mutating this registry, letting dev plugins override
+    /// matching IDs from the vault external plugins directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when any scanned package violates manifest, security, origin,
+    /// duplicate Core ID, or registry capacity bounds.
+    pub fn prepare_external_and_dev_plugins_reload(
+        &self,
+        external_dir: Option<&Path>,
+        dev_dirs: &[PathBuf],
+    ) -> Result<StagedExternalPlugins, PluginError> {
+        discovery::prepare_external_and_dev_plugins_reload(
+            &self.plugins,
+            &self.excluded_core_ids,
+            external_dir,
+            dev_dirs,
         )
     }
 
@@ -923,8 +1029,77 @@ impl PluginRegistry {
         dispatch::sync_rules_for(&self.plugins, &self.policy, relative_path)
     }
 
-    /// Re-verifies staged external entries against the current registry state and atomically
-    /// replaces all [`PluginOrigin::External`] entries only when every invariant holds.
+    /// Re-verifies staged dev-mode plugins against the current registry state and atomically
+    /// replaces existing `dev_mode == true` entries (overriding any matching non-dev external IDs)
+    /// while preserving unrelated non-dev external plugins and selectively evicting changed WASM caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::OriginMismatch`], [`PluginError::DuplicatePluginId`], or
+    /// [`PluginError::RegistryLimitExceeded`] without mutating the registry when validation fails.
+    pub fn try_apply_staged_dev_plugins(
+        &mut self,
+        staged: StagedExternalPlugins,
+    ) -> Result<(), PluginError> {
+        let mut seen_ids = BTreeSet::new();
+        for entry in &staged.entries {
+            if !entry.dev_mode
+                || entry.origin != PluginOrigin::External
+                || entry.manifest.origin != PluginOrigin::External
+                || entry.manifest.uses_core_only_features()
+            {
+                return Err(PluginError::OriginMismatch);
+            }
+            if !seen_ids.insert(entry.manifest.id.as_str())
+                || self.excluded_core_ids.contains(&entry.manifest.id)
+                || self
+                    .plugins
+                    .get(&entry.manifest.id)
+                    .is_some_and(|existing| existing.origin != PluginOrigin::External)
+            {
+                return Err(PluginError::DuplicatePluginId);
+            }
+        }
+        let retained_count = self
+            .plugins
+            .iter()
+            .filter(|(plugin_id, entry)| !entry.dev_mode && !seen_ids.contains(plugin_id.as_str()))
+            .count();
+        if retained_count.saturating_add(staged.entries.len()) > MAX_REGISTERED_PLUGINS {
+            return Err(PluginError::RegistryLimitExceeded {
+                max_plugins: MAX_REGISTERED_PLUGINS,
+            });
+        }
+
+        let previous_digests: BTreeMap<String, Option<String>> = self
+            .plugins
+            .iter()
+            .filter(|(plugin_id, entry)| entry.dev_mode || seen_ids.contains(plugin_id.as_str()))
+            .map(|(plugin_id, entry)| (plugin_id.clone(), entry.package_sha256.clone()))
+            .collect();
+        self.plugins
+            .retain(|plugin_id, entry| !entry.dev_mode && !seen_ids.contains(plugin_id.as_str()));
+        drop(seen_ids);
+        let mut next_digests: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for entry in staged.entries {
+            next_digests.insert(entry.manifest.id.clone(), entry.package_sha256.clone());
+            self.plugins.insert(entry.manifest.id.clone(), entry);
+        }
+        for (plugin_id, old_digest) in previous_digests {
+            let unchanged = next_digests
+                .get(&plugin_id)
+                .is_some_and(|new_digest| *new_digest == old_digest);
+            if !unchanged {
+                self.engine.evict_plugin(&plugin_id);
+            }
+        }
+        self.evict_inactive_wasm_plugins();
+        Ok(())
+    }
+
+    /// Re-verifies staged external and dev-mode plugin entries against the current registry state
+    /// and atomically replaces all [`PluginOrigin::External`] entries only when every invariant
+    /// holds, evicting cached WASM modules for removed or changed packages.
     ///
     /// # Errors
     ///
@@ -933,7 +1108,7 @@ impl PluginRegistry {
     /// entry or collides with a retained or excluded Core plugin, or
     /// [`PluginError::RegistryLimitExceeded`] when retained Core plus staged external entries
     /// exceed [`MAX_REGISTERED_PLUGINS`].
-    pub fn try_apply_staged_external_plugins(
+    pub fn try_apply_staged_external_and_dev_plugins(
         &mut self,
         staged: StagedExternalPlugins,
     ) -> Result<(), PluginError> {
@@ -955,6 +1130,7 @@ impl PluginRegistry {
                 return Err(PluginError::DuplicatePluginId);
             }
         }
+        drop(seen_ids);
         let retained_non_external_count = self
             .plugins
             .values()
@@ -966,11 +1142,46 @@ impl PluginRegistry {
                 max_plugins: MAX_REGISTERED_PLUGINS,
             });
         }
-        self.clear_origin(PluginOrigin::External);
+        let previous_digests: BTreeMap<String, Option<String>> = self
+            .plugins
+            .iter()
+            .filter(|(_, entry)| entry.origin == PluginOrigin::External)
+            .map(|(plugin_id, entry)| (plugin_id.clone(), entry.package_sha256.clone()))
+            .collect();
+        self.plugins
+            .retain(|_, entry| entry.origin != PluginOrigin::External);
+        let mut next_digests: BTreeMap<String, Option<String>> = BTreeMap::new();
         for entry in staged.entries {
+            next_digests.insert(entry.manifest.id.clone(), entry.package_sha256.clone());
             self.plugins.insert(entry.manifest.id.clone(), entry);
         }
+        for (plugin_id, old_digest) in previous_digests {
+            let unchanged = next_digests
+                .get(&plugin_id)
+                .is_some_and(|new_digest| *new_digest == old_digest);
+            if !unchanged {
+                self.engine.evict_plugin(&plugin_id);
+            }
+        }
+        self.evict_inactive_wasm_plugins();
         Ok(())
+    }
+
+    /// Re-verifies staged external entries against the current registry state and atomically
+    /// replaces all [`PluginOrigin::External`] entries only when every invariant holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::OriginMismatch`] if a staged entry is not external or uses Core-only
+    /// features, [`PluginError::DuplicatePluginId`] if a staged entry duplicates another staged
+    /// entry or collides with a retained or excluded Core plugin, or
+    /// [`PluginError::RegistryLimitExceeded`] when retained Core plus staged external entries
+    /// exceed [`MAX_REGISTERED_PLUGINS`].
+    pub fn try_apply_staged_external_plugins(
+        &mut self,
+        staged: StagedExternalPlugins,
+    ) -> Result<(), PluginError> {
+        self.try_apply_staged_external_and_dev_plugins(staged)
     }
 
     /// Verifies without cloning that `plugin_id` remains active, permitted to execute `command`,

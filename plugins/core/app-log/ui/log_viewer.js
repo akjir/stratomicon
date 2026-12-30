@@ -7,6 +7,7 @@
  * error jump navigation, context menu, keyboard shortcuts, and clipboard/file export.
  */
 
+import { renderBridgeInspectorView } from "./log_bridge_inspector_view.js";
 import {
     buildLogDiagnosticsDrawerDom,
     renderLogDiagnosticsDrawer,
@@ -57,7 +58,12 @@ const SEARCH_DEBOUNCE_MS = 100;
 
 /**
  * @typedef {{
+ *   activeViewMode: "bridge" | "logs",
  *   autoFollow: boolean,
+ *   bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
+ *   bridgeFilterMode: "all" | "denials" | "errors",
+ *   bridgePluginFilter: string,
+ *   bridgeRequestGeneration: number,
  *   caseSensitive: boolean,
  *   detailElements: LogDetailElements | null,
  *   diagnosticsElements: LogDiagnosticsElements | null,
@@ -68,6 +74,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  *   isTileHidden: boolean,
  *   knownPluginIds: Set<string>,
  *   lastDiagnosticsSignature: {
+ *     bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
  *     indexHealth: IndexHealthSnapshot | null,
  *     lineCount: number,
  *     lockTelemetry: LockTelemetrySnapshot | null,
@@ -106,6 +113,7 @@ const SEARCH_DEBOUNCE_MS = 100;
  * for the core `app-log` plugin (`0.10.0`).
  * @param {{
  *   documentObject: Document,
+ *   getBridgeDiagnostics?: () => Readonly<BridgeDiagnosticsSnapshot> | null,
  *   getIndexHealth?: () => IndexHealthSnapshot | null,
  *   getKnownPlugins?: () => ReadonlyArray<PluginDescriptor>,
  *   getLockTelemetry?: () => LockTelemetrySnapshot | null,
@@ -136,6 +144,11 @@ export function createLogViewerController(options) {
     /** @type {LogViewerState} */
     const viewerState = {
         ...createInitialFilterState(),
+        activeViewMode: "logs",
+        bridgeDiagnostics: null,
+        bridgeFilterMode: "all",
+        bridgePluginFilter: "",
+        bridgeRequestGeneration: 0,
         detailElements: null,
         diagnosticsElements: null,
         dirtyWhileHidden: false,
@@ -367,6 +380,103 @@ export function createLogViewerController(options) {
         }
     };
 
+    const resolveBridgeDiagnostics = () =>
+        viewerState.bridgeDiagnostics ?? options.getBridgeDiagnostics?.() ?? null;
+
+    const syncBridgeInspectorView = () => {
+        const surface = viewerState.surfaceElements;
+        if (!surface) {
+            return;
+        }
+        const isBridgeMode = viewerState.activeViewMode === "bridge";
+        surface.logsModeButton.setAttribute("aria-selected", String(!isBridgeMode));
+        surface.logsModeButton.className = !isBridgeMode
+            ? "btn btn-xs log-view-mode-btn log-view-mode-btn-active"
+            : "btn btn-xs log-view-mode-btn";
+        surface.bridgeModeButton.setAttribute("aria-selected", String(isBridgeMode));
+        surface.bridgeModeButton.className = isBridgeMode
+            ? "btn btn-xs log-view-mode-btn log-view-mode-btn-active"
+            : "btn btn-xs log-view-mode-btn";
+
+        surface.metadataStrip.hidden = isBridgeMode;
+        surface.consolePanel.hidden = isBridgeMode;
+        surface.bridgeInspector.root.hidden = !isBridgeMode;
+
+        const logOnlyControls = [
+            surface.followPillButton,
+            surface.captureLevelSelect,
+            surface.fileSelect,
+            surface.prevErrorButton,
+            surface.nextErrorButton,
+            surface.markerButton,
+            surface.copyFilteredButton,
+            surface.copyAllButton,
+            surface.exportButton,
+            surface.scrollBottomButton,
+            surface.clearButton,
+        ];
+        for (const control of logOnlyControls) {
+            control.hidden = isBridgeMode;
+        }
+        if (isBridgeMode) {
+            surface.revealFolderButton.hidden = true;
+            renderBridgeInspectorView(options.documentObject, surface.bridgeInspector, {
+                filterMode: viewerState.bridgeFilterMode,
+                pluginFilter: viewerState.bridgePluginFilter,
+                snapshot: resolveBridgeDiagnostics(),
+                unavailable:
+                    typeof options.shell?.getBridgeDiagnosticsSnapshot !== "function" &&
+                    typeof options.getBridgeDiagnostics !== "function",
+            });
+        }
+    };
+
+    const refreshBridgeDiagnostics = async () => {
+        if (!viewerState.viewportMounted) {
+            return;
+        }
+        if (typeof options.shell?.getBridgeDiagnosticsSnapshot !== "function") {
+            syncBridgeInspectorView();
+            syncDiagnosticsDrawer();
+            return;
+        }
+        const requestGen = ++viewerState.bridgeRequestGeneration;
+        try {
+            const snapshot = await options.shell.getBridgeDiagnosticsSnapshot();
+            if (!viewerState.viewportMounted || requestGen !== viewerState.bridgeRequestGeneration) {
+                return;
+            }
+            viewerState.bridgeDiagnostics = snapshot ?? null;
+            syncBridgeInspectorView();
+            syncDiagnosticsDrawer();
+        } catch {
+            // Keep prior bridge diagnostics snapshot if probe fails transiently.
+        }
+    };
+
+    const clearBridgeDiagnostics = () => {
+        if (typeof options.shell?.clearBridgeDiagnostics !== "function") {
+            return;
+        }
+        if (options.shell.clearBridgeDiagnostics()) {
+            options.shell.notify?.("Cleared plugin bridge diagnostics.", "info");
+            void refreshBridgeDiagnostics();
+        }
+    };
+
+    const setActiveViewMode = (nextMode) => {
+        const normalized = nextMode === "bridge" ? "bridge" : "logs";
+        if (viewerState.activeViewMode !== normalized) {
+            viewerState.activeViewMode = normalized;
+        }
+        syncBridgeInspectorView();
+        if (normalized === "bridge") {
+            void refreshBridgeDiagnostics();
+        } else {
+            render();
+        }
+    };
+
     const syncDiagnosticsDrawer = () => {
         const diag = viewerState.diagnosticsElements;
         if (!diag) {
@@ -375,6 +485,7 @@ export function createLogViewerController(options) {
         const snapshot = options.getSnapshot();
         const indexHealth = options.getIndexHealth?.() ?? null;
         const lockTelemetry = options.getLockTelemetry?.() ?? null;
+        const bridgeDiagnostics = resolveBridgeDiagnostics();
         const retainedFileCount = (options.getRetainedFiles?.() ?? []).length;
         const revealSupported = Boolean(options.isRevealSupported?.());
         const revision = snapshot?.revision ?? null;
@@ -386,12 +497,14 @@ export function createLogViewerController(options) {
             previous.lineCount === lineCount &&
             previous.indexHealth === indexHealth &&
             previous.lockTelemetry === lockTelemetry &&
+            previous.bridgeDiagnostics === bridgeDiagnostics &&
             previous.retainedFileCount === retainedFileCount &&
             previous.revealSupported === revealSupported
         ) {
             return;
         }
         viewerState.lastDiagnosticsSignature = {
+            bridgeDiagnostics,
             indexHealth,
             lineCount,
             lockTelemetry,
@@ -400,6 +513,7 @@ export function createLogViewerController(options) {
             revision,
         };
         renderLogDiagnosticsDrawer(options.documentObject, diag, {
+            bridgeDiagnostics,
             indexHealth,
             lockTelemetry,
             onFilterEvent: (eventName) => applyFilterByEvent(eventName),
@@ -602,6 +716,7 @@ export function createLogViewerController(options) {
             options.globalObject
         );
         syncDetailDrawer();
+        syncBridgeInspectorView();
         syncDiagnosticsDrawer();
     };
 
@@ -683,12 +798,16 @@ export function createLogViewerController(options) {
         viewerState.lastVirtualRange = null;
 
         bindViewerToolbarListeners({
+            clearBridgeDiagnostics,
             disposers,
             elements: surface,
             flushSearchDebounce,
             jumpToError,
             notifyStateChanged,
             options,
+            refreshBridgeDiagnostics,
+            setActiveViewMode,
+            syncBridgeInspectorView,
             syncFollowPill,
             viewerState,
         });
@@ -1019,6 +1138,12 @@ export function createLogViewerController(options) {
                     registerDomListener(diagDisposers, diag.revealFolderButton, "click", () => {
                         void options.onRevealLogsDirectory?.();
                     });
+                    registerDomListener(diagDisposers, diag.bridgeRefreshButton, "click", () => {
+                        void refreshBridgeDiagnostics();
+                    });
+                    registerDomListener(diagDisposers, diag.bridgeOpenButton, "click", () => {
+                        setActiveViewMode("bridge");
+                    });
                     registerDomListener(diagDisposers, diag.indexRefreshButton, "click", () => {
                         void options.onRefreshDiagnostics?.();
                     });
@@ -1033,6 +1158,7 @@ export function createLogViewerController(options) {
                     });
                     syncDiagnosticsDrawer();
                     void options.onRefreshDiagnostics?.();
+                    void refreshBridgeDiagnostics();
                     return () => {
                         disposeListenerList(diagDisposers);
                         viewerState.diagnosticsElements = null;
@@ -1041,6 +1167,7 @@ export function createLogViewerController(options) {
                 },
                 onActivate: () => {
                     void options.onRefreshDiagnostics?.();
+                    void refreshBridgeDiagnostics();
                 },
                 order: 20,
                 title: "Diagnostics",
@@ -1061,6 +1188,11 @@ export function createLogViewerController(options) {
             viewerState.pillAbortController = null;
             options.onUnmounted();
             viewerState.viewportMounted = false;
+            viewerState.bridgeRequestGeneration += 1;
+            viewerState.bridgeDiagnostics = null;
+            viewerState.activeViewMode = "logs";
+            viewerState.bridgeFilterMode = "all";
+            viewerState.bridgePluginFilter = "";
             viewerState.isTileHidden = false;
             viewerState.dirtyWhileHidden = false;
             viewerState.surfaceElements = null;
@@ -1200,15 +1332,42 @@ function bindViewerFilterListeners(params) {
 
 function bindViewerToolbarListeners(params) {
     const {
+        clearBridgeDiagnostics,
         disposers,
         elements,
         flushSearchDebounce,
         jumpToError,
         notifyStateChanged,
         options,
+        refreshBridgeDiagnostics,
+        setActiveViewMode,
+        syncBridgeInspectorView,
         syncFollowPill,
         viewerState,
     } = params;
+
+    registerDomListener(disposers, elements.logsModeButton, "click", () => {
+        setActiveViewMode("logs");
+    });
+    registerDomListener(disposers, elements.bridgeModeButton, "click", () => {
+        setActiveViewMode("bridge");
+    });
+    registerDomListener(disposers, elements.bridgeInspector.refreshButton, "click", () => {
+        void refreshBridgeDiagnostics();
+    });
+    registerDomListener(disposers, elements.bridgeInspector.clearButton, "click", () => {
+        clearBridgeDiagnostics();
+    });
+    registerDomListener(disposers, elements.bridgeInspector.pluginFilterSelect, "change", () => {
+        viewerState.bridgePluginFilter = elements.bridgeInspector.pluginFilterSelect.value ?? "";
+        syncBridgeInspectorView();
+    });
+    for (const [mode, button] of elements.bridgeInspector.filterButtons.entries()) {
+        registerDomListener(disposers, button, "click", () => {
+            viewerState.bridgeFilterMode = mode;
+            syncBridgeInspectorView();
+        });
+    }
 
     registerDomListener(disposers, elements.followPillButton, "click", () => {
         if (options.getSelectedFileName?.()) {
@@ -1249,7 +1408,14 @@ function bindViewerToolbarListeners(params) {
         jumpToError(1);
     });
     registerDomListener(disposers, elements.refreshButton, "click", () => {
+        if (viewerState.activeViewMode === "bridge") {
+            void refreshBridgeDiagnostics();
+            return;
+        }
         options.onRefresh();
+        if (viewerState.diagnosticsElements !== null) {
+            void refreshBridgeDiagnostics();
+        }
     });
     registerDomListener(disposers, elements.copyFilteredButton, "click", () => {
         flushSearchDebounce();

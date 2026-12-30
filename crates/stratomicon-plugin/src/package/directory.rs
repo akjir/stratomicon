@@ -6,9 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, DirEntry, File, Metadata};
 use std::io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom};
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::os::fd::AsRawFd;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
@@ -25,9 +23,11 @@ use crate::package::archive::{
     self, NompArchive, MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
 use crate::package::safe_fs::{
-    self, AssetIntegrityCheck, CanonicalizeRegularFileOutcome, FileIdentity,
-    OpenRegularFileOutcome, PackageHashSummary, RegularFileOpenPolicy, VerifiedPackageFile,
+    self, verify_canonical_runtime_relative_path, verify_opened_fd_contained, AssetIntegrityCheck,
+    CanonicalizeRegularFileOutcome, FileIdentity, OpenRegularFileOutcome, PackageHashSummary,
+    RegularFileOpenPolicy, VerifiedPackageFile,
 };
+use crate::package::zip_writer::{self, ManifestRuntimeAllowlist, PackOptions};
 
 /// Maximum initial buffer reservation when reading an unpacked regular file (64 KiB).
 const INITIAL_FILE_RESERVE_BYTES: usize = 64 * 1024;
@@ -131,6 +131,11 @@ pub(crate) struct ConditionalAssetRequest<'a> {
 pub(crate) enum PluginPackageSource {
     /// Shared read-only `.nomp` ZIP archive backend cloned in `O(1)` via [`Arc`].
     Archive(Arc<NompArchive>),
+    /// Canonicalized read-only unpacked dev-plugin directory filtered strictly to canonical runtime paths.
+    DevDirectory {
+        allowlist: Arc<ManifestRuntimeAllowlist>,
+        canonical_root: PathBuf,
+    },
     /// Canonicalized read-only unpacked directory backend.
     Directory(PathBuf),
     /// In-memory synthetic plugin with no backing files.
@@ -195,33 +200,26 @@ impl PluginPackageSource {
                     u64::from(uncompressed_size),
                 ))
             }
-            Self::Directory(canonical_root) => {
-                if matches!(integrity, AssetIntegrityCheck::Pinned { .. }) {
-                    let (file, open_metadata) =
-                        open_contained_directory_file(canonical_root, raw_relative_path)?;
-                    let (etag, total_size) = format_directory_asset_etag_and_size(
-                        raw_relative_path,
-                        package_sha256,
-                        &open_metadata,
-                        max_bytes,
-                        integrity,
-                    )?;
-                    let bytes = read_opened_directory_file_bounded(file, &open_metadata, max_bytes)
-                        .map_err(|error| {
-                            safe_fs::map_pinned_size_error(error, max_bytes, integrity)
-                        })?;
-                    safe_fs::verify_pinned_bytes(&bytes, integrity)?;
-                    return Ok((etag, total_size));
-                }
-                let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
-                format_directory_asset_etag_and_size(
+            Self::DevDirectory {
+                allowlist,
+                canonical_root,
+            } => {
+                verify_dev_directory_asset_allowed(allowlist, raw_relative_path)?;
+                compute_directory_asset_etag_and_size(
+                    canonical_root,
                     raw_relative_path,
                     package_sha256,
-                    &target.metadata,
                     max_bytes,
                     integrity,
                 )
             }
+            Self::Directory(canonical_root) => compute_directory_asset_etag_and_size(
+                canonical_root,
+                raw_relative_path,
+                package_sha256,
+                max_bytes,
+                integrity,
+            ),
             Self::Inline => Err(PluginError::AssetNotFound),
         }
     }
@@ -238,6 +236,17 @@ impl PluginPackageSource {
     pub(crate) fn compute_sha256_summary(&self) -> Result<Option<PackageHashSummary>, PluginError> {
         match self {
             Self::Archive(archive) => archive.compute_sha256_summary().map(Some),
+            Self::DevDirectory { canonical_root, .. } => {
+                verify_canonical_directory_root_unchanged(canonical_root)?;
+                let summary = zip_writer::compute_package_sha256_summary_with_options(
+                    canonical_root,
+                    PackOptions {
+                        canonical_runtime_only: true,
+                    },
+                )?;
+                verify_canonical_directory_root_unchanged(canonical_root)?;
+                Ok(Some(summary))
+            }
             Self::Directory(canonical_root) => {
                 verify_canonical_directory_root_unchanged(canonical_root)?;
                 let summary =
@@ -254,7 +263,7 @@ impl PluginPackageSource {
     pub(crate) const fn format(&self) -> PluginPackageFormat {
         match self {
             Self::Archive(_) => PluginPackageFormat::Archive,
-            Self::Directory(_) => PluginPackageFormat::Directory,
+            Self::DevDirectory { .. } | Self::Directory(_) => PluginPackageFormat::Directory,
             Self::Inline => PluginPackageFormat::Inline,
         }
     }
@@ -264,6 +273,13 @@ impl PluginPackageSource {
     pub(crate) fn has_file(&self, relative_path: &str) -> bool {
         match self {
             Self::Archive(archive) => archive.has_entry(relative_path),
+            Self::DevDirectory {
+                allowlist,
+                canonical_root,
+            } => {
+                verify_dev_directory_asset_allowed(allowlist, relative_path).is_ok()
+                    && resolve_contained_directory_file(canonical_root, relative_path).is_ok()
+            }
             Self::Directory(canonical_root) => {
                 resolve_contained_directory_file(canonical_root, relative_path).is_ok()
             }
@@ -308,6 +324,13 @@ impl PluginPackageSource {
                 )?;
                 read_archive_asset_conditional(archive, request, etag, total_size)
             }
+            Self::DevDirectory {
+                allowlist,
+                canonical_root,
+            } => {
+                verify_dev_directory_asset_allowed(allowlist, request.raw_relative_path)?;
+                read_directory_asset_conditional(canonical_root, request)
+            }
             Self::Directory(canonical_root) => {
                 read_directory_asset_conditional(canonical_root, request)
             }
@@ -327,6 +350,15 @@ impl PluginPackageSource {
     ) -> Result<Vec<u8>, PluginError> {
         match self {
             Self::Archive(archive) => archive.read_entry(raw_relative_path, max_bytes),
+            Self::DevDirectory {
+                allowlist,
+                canonical_root,
+            } => {
+                verify_dev_directory_asset_allowed(allowlist, raw_relative_path)?;
+                let (file, open_metadata) =
+                    open_contained_directory_file(canonical_root, raw_relative_path)?;
+                read_opened_directory_file_bounded(file, &open_metadata, max_bytes)
+            }
             Self::Directory(canonical_root) => {
                 let (file, open_metadata) =
                     open_contained_directory_file(canonical_root, raw_relative_path)?;
@@ -361,25 +393,26 @@ impl PluginPackageSource {
                 let bytes = archive.read_entry(raw_relative_path, max_bytes)?;
                 Ok(slice_verified_range(bytes, start, length))
             }
-            Self::Directory(canonical_root) => {
-                let (mut file, open_metadata) =
-                    open_contained_directory_file(canonical_root, raw_relative_path)?;
-                let file_len = open_metadata.len();
-                let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
-                if open_length > max_bytes {
-                    return Err(PluginError::AssetTooLarge {
-                        length: open_length,
-                        max_length: max_bytes,
-                    });
-                }
-                if length == 0 || start >= file_len {
-                    return Ok(Vec::new());
-                }
-                let remaining =
-                    usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
-                let to_read = length.min(remaining).min(max_bytes);
-                read_opened_directory_file_range(&mut file, start, to_read)
+            Self::DevDirectory {
+                allowlist,
+                canonical_root,
+            } => {
+                verify_dev_directory_asset_allowed(allowlist, raw_relative_path)?;
+                read_unpinned_directory_file_range(
+                    canonical_root,
+                    raw_relative_path,
+                    start,
+                    length,
+                    max_bytes,
+                )
             }
+            Self::Directory(canonical_root) => read_unpinned_directory_file_range(
+                canonical_root,
+                raw_relative_path,
+                start,
+                length,
+                max_bytes,
+            ),
             Self::Inline => Err(PluginError::AssetNotFound),
         }
     }
@@ -436,49 +469,6 @@ pub fn compute_directory_package_sha256(plugin_directory: &Path) -> Result<Strin
         .map(|summary| summary.package_sha256)
 }
 
-/// On Linux and Android, queries `/proc/self/fd/<fd>` for an already-opened descriptor and verifies
-/// its kernel-resolved path remains strictly inside `canonical_root`, passes runtime asset path
-/// validation (ignoring a trailing `" (deleted)"` suffix from benign atomic renames), and matches
-/// `expected_relative`.
-pub(crate) fn verify_opened_fd_contained(
-    file: &File,
-    canonical_root: &Path,
-    expected_relative: &str,
-) -> Result<(), PluginError> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let fd_link = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        let fd_path = fs::read_link(&fd_link).map_err(|_| PluginError::InvalidRelativePath)?;
-        let relative = fd_path
-            .strip_prefix(canonical_root)
-            .map_err(|_| PluginError::InvalidRelativePath)?;
-        let raw_relative = collect_canonical_relative_segments(relative)?;
-        let effective_relative = if raw_relative == expected_relative {
-            raw_relative.as_str()
-        } else {
-            raw_relative
-                .strip_suffix(" (deleted)")
-                .unwrap_or(raw_relative.as_str())
-        };
-        let _ = paths::validate_runtime_asset_path_str(effective_relative)?;
-        if effective_relative != expected_relative {
-            return Err(PluginError::InvalidRelativePath);
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        if !canonical_root.is_absolute() {
-            return Err(PluginError::InvalidRelativePath);
-        }
-        let _ = paths::validate_runtime_asset_path_str(expected_relative)?;
-        let metadata = file.metadata().map_err(map_directory_lookup_io_error)?;
-        if safe_fs::is_symlink_or_reparse_point(&metadata) || !metadata.is_file() {
-            return Err(PluginError::InvalidRelativePath);
-        }
-    }
-    Ok(())
-}
-
 /// Slices a verified full asset payload into a bounded [`ConditionalPluginAssetRead::Partial`] response.
 fn build_partial_asset_read_from_bytes(
     bytes: Vec<u8>,
@@ -511,28 +501,6 @@ fn build_partial_asset_read_from_bytes(
     }
 }
 
-/// Converts a stripped canonical relative [`Path`] into a `/`-delimited UTF-8 relative path string,
-/// rejecting empty paths, non-normal components, and non-UTF-8 segments.
-fn collect_canonical_relative_segments(relative: &Path) -> Result<String, PluginError> {
-    let mut joined = String::new();
-    for component in relative.components() {
-        let Component::Normal(segment) = component else {
-            return Err(PluginError::InvalidRelativePath);
-        };
-        let Some(segment_text) = segment.to_str() else {
-            return Err(PluginError::InvalidRelativePath);
-        };
-        if !joined.is_empty() {
-            joined.push('/');
-        }
-        joined.push_str(segment_text);
-    }
-    if joined.is_empty() {
-        return Err(PluginError::InvalidRelativePath);
-    }
-    Ok(joined)
-}
-
 /// Collects all runtime regular files under `canonical_root` sorted by normalized relative path.
 fn collect_sorted_runtime_directory_files(
     canonical_root: &Path,
@@ -553,6 +521,39 @@ fn collect_sorted_runtime_directory_files(
         .collected
         .sort_unstable_by(|left, right| left.0.cmp(&right.0));
     Ok(state.collected)
+}
+
+/// Computes both the quoted HTTP `ETag` validator and byte size for a directory asset under `canonical_root`.
+fn compute_directory_asset_etag_and_size(
+    canonical_root: &Path,
+    raw_relative_path: &str,
+    package_sha256: Option<&str>,
+    max_bytes: usize,
+    integrity: AssetIntegrityCheck,
+) -> Result<(String, u64), PluginError> {
+    if matches!(integrity, AssetIntegrityCheck::Pinned { .. }) {
+        let (file, open_metadata) =
+            open_contained_directory_file(canonical_root, raw_relative_path)?;
+        let (etag, total_size) = format_directory_asset_etag_and_size(
+            raw_relative_path,
+            package_sha256,
+            &open_metadata,
+            max_bytes,
+            integrity,
+        )?;
+        let bytes = read_opened_directory_file_bounded(file, &open_metadata, max_bytes)
+            .map_err(|error| safe_fs::map_pinned_size_error(error, max_bytes, integrity))?;
+        safe_fs::verify_pinned_bytes(&bytes, integrity)?;
+        return Ok((etag, total_size));
+    }
+    let target = resolve_contained_directory_file(canonical_root, raw_relative_path)?;
+    format_directory_asset_etag_and_size(
+        raw_relative_path,
+        package_sha256,
+        &target.metadata,
+        max_bytes,
+        integrity,
+    )
 }
 
 /// Computes the canonical SHA-256 hex digest and bounded per-file digest map of a canonicalized
@@ -1076,6 +1077,32 @@ fn read_opened_directory_file_range(
     Ok(output)
 }
 
+/// Seeks and reads up to `length` bytes starting at `start` from an unpinned contained directory file.
+fn read_unpinned_directory_file_range(
+    canonical_root: &Path,
+    raw_relative_path: &str,
+    start: u64,
+    length: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>, PluginError> {
+    let (mut file, open_metadata) =
+        open_contained_directory_file(canonical_root, raw_relative_path)?;
+    let file_len = open_metadata.len();
+    let open_length = usize::try_from(file_len).unwrap_or(usize::MAX);
+    if open_length > max_bytes {
+        return Err(PluginError::AssetTooLarge {
+            length: open_length,
+            max_length: max_bytes,
+        });
+    }
+    if length == 0 || start >= file_len {
+        return Ok(Vec::new());
+    }
+    let remaining = usize::try_from(file_len.saturating_sub(start)).unwrap_or(max_bytes);
+    let to_read = length.min(remaining).min(max_bytes);
+    read_opened_directory_file_range(&mut file, start, to_read)
+}
+
 /// Resolves `raw_relative_path` under `canonical_root`, walking every segment with `symlink_metadata`,
 /// re-validating the canonical relative path (blocking Windows 8.3 short-name bypasses), and pinning
 /// the regular file identity.
@@ -1229,41 +1256,15 @@ fn verify_canonical_directory_root_unchanged(canonical_root: &Path) -> Result<()
     Ok(())
 }
 
-/// Verifies that `canonical_path` resides strictly inside `canonical_root`, passes runtime plugin
-/// path rules after canonical expansion (blocking Windows 8.3 short-name aliases for excluded dev
-/// directories, hidden entries, and `.nomp` archives), and matches `expected_relative`.
-pub(crate) fn verify_canonical_runtime_relative_path(
-    canonical_root: &Path,
-    canonical_path: &Path,
-    expected_relative: &str,
-    is_directory: bool,
+/// Enforces canonical runtime path filtering for dev-mode plugin directory asset lookups so
+/// repository trees outside the canonical runtime allowlist behave identically to `.nomp` archives.
+fn verify_dev_directory_asset_allowed(
+    allowlist: &ManifestRuntimeAllowlist,
+    raw_relative_path: &str,
 ) -> Result<(), PluginError> {
-    let relative = canonical_path
-        .strip_prefix(canonical_root)
-        .map_err(|_| PluginError::InvalidRelativePath)?;
-    let canonical_relative = collect_canonical_relative_segments(relative)?;
-    if is_directory {
-        let _ = paths::validate_plugin_relative_path(&canonical_relative)?;
-        let top_segment = canonical_relative.split('/').next().unwrap_or("");
-        if paths::is_excluded_top_dir(top_segment) {
-            return Err(PluginError::InvalidRelativePath);
-        }
-    } else {
-        let _ = paths::validate_runtime_asset_path_str(&canonical_relative)?;
-    }
-
-    let matches_expected = {
-        #[cfg(windows)]
-        {
-            canonical_relative.eq_ignore_ascii_case(expected_relative)
-        }
-        #[cfg(not(windows))]
-        {
-            canonical_relative == expected_relative
-        }
-    };
-    if !matches_expected {
-        return Err(PluginError::InvalidRelativePath);
+    let normalized = paths::validate_runtime_asset_path_str(raw_relative_path)?;
+    if !allowlist.allows_relative_path(normalized) {
+        return Err(PluginError::AssetNotFound);
     }
     Ok(())
 }

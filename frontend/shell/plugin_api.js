@@ -135,6 +135,62 @@ export function createShellApiForPlugin(
         return !userActivation || Boolean(userActivation.isActive);
     };
 
+    const recordBridgeDenial = (method, reason) => {
+        const collector = context.bridgeDiagnostics ?? null;
+        if (!collector || typeof collector.recordDenial !== "function") {
+            return;
+        }
+        try {
+            collector.recordDenial({
+                method,
+                pluginId,
+                reason,
+                surface: isCore ? "core" : "external",
+            });
+        } catch {
+            // Isolate diagnostics reporting errors from shell API execution.
+        }
+    };
+
+    const requireInteractive = (method) => {
+        if (!isAlive()) {
+            return false;
+        }
+        if (!isAuthorizedInteractive()) {
+            recordBridgeDenial(method, "not_interactive");
+            return false;
+        }
+        return true;
+    };
+
+    const requireExternalActivation = (method) => {
+        if (!hasExternalUserActivation()) {
+            recordBridgeDenial(method, "missing_user_activation");
+            return false;
+        }
+        return true;
+    };
+
+    const requirePermissionCheck = (allowed, method) => {
+        if (!allowed) {
+            recordBridgeDenial(method, "permission_denied");
+            return false;
+        }
+        return true;
+    };
+
+    const hasLiveCoreLogPermission = (permission) => {
+        if (!isCore || !isAlive()) {
+            return false;
+        }
+        const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
+        return (
+            latestDescriptor?.origin === "core" &&
+            Array.isArray(latestDescriptor.permissions) &&
+            latestDescriptor.permissions.includes(permission)
+        );
+    };
+
     const clipboardCallerContext = Object.freeze({
         callerIsCore: isCore,
         callerPluginId: pluginId,
@@ -146,12 +202,13 @@ export function createShellApiForPlugin(
 
     const clipboardApi = Object.freeze({
         clear() {
+            if (!isAlive() || !scopedClipboardController) {
+                return false;
+            }
             if (
-                !isAlive() ||
-                !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:write") ||
-                !isAuthorizedInteractive() ||
-                !hasExternalUserActivation()
+                !requirePermissionCheck(hasClipboardPermission("clipboard:write"), "shell.clipboard.clear") ||
+                !requireInteractive("shell.clipboard.clear") ||
+                !requireExternalActivation("shell.clipboard.clear")
             ) {
                 return false;
             }
@@ -159,11 +216,15 @@ export function createShellApiForPlugin(
         },
         /** @param {string | null} [expectedItemId] */
         consumeCut(expectedItemId = null) {
+            if (!isAlive() || !scopedClipboardController) {
+                return false;
+            }
             if (
-                !isAlive() ||
-                !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:read") ||
-                !isAuthorizedInteractive()
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.consumeCut"
+                ) ||
+                !requireInteractive("shell.clipboard.consumeCut")
             ) {
                 return false;
             }
@@ -173,9 +234,12 @@ export function createShellApiForPlugin(
             if (
                 !isAlive() ||
                 !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:read") ||
-                !isAuthorizedInteractive() ||
-                !hasExternalUserActivation()
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.executeAction"
+                ) ||
+                !requireInteractive("shell.clipboard.executeAction") ||
+                !requireExternalActivation("shell.clipboard.executeAction")
             ) {
                 return Promise.resolve(
                     Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
@@ -188,7 +252,14 @@ export function createShellApiForPlugin(
             );
         },
         getInfo() {
-            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.getInfo"
+                )
+            ) {
                 return Object.freeze({
                     createdAtMs: 0,
                     effect: /** @type {"copy"} */ ("copy"),
@@ -210,7 +281,11 @@ export function createShellApiForPlugin(
             const canObserveCut =
                 hasClipboardPermission("clipboard:write") ||
                 hasClipboardPermission("clipboard:read");
-            if (!isAlive() || !scopedClipboardController || !canObserveCut) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(canObserveCut, "shell.clipboard.getCutState")
+            ) {
                 return Object.freeze({
                     active: false,
                     itemId: null,
@@ -261,9 +336,12 @@ export function createShellApiForPlugin(
             if (
                 !isAlive() ||
                 !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:read") ||
-                !isAuthorizedInteractive() ||
-                !hasExternalUserActivation()
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.paste"
+                ) ||
+                !requireInteractive("shell.clipboard.paste") ||
+                !requireExternalActivation("shell.clipboard.paste")
             ) {
                 return Promise.resolve(
                     Object.freeze({ accepted: false, consumeCut: false, effect: "none", message: null })
@@ -278,22 +356,39 @@ export function createShellApiForPlugin(
             if (
                 !isAlive() ||
                 !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:read") ||
-                !isAuthorizedInteractive() ||
-                !hasExternalUserActivation()
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.read"
+                ) ||
+                !requireInteractive("shell.clipboard.read") ||
+                !requireExternalActivation("shell.clipboard.read")
             ) {
                 return Promise.resolve(null);
             }
             return scopedClipboardController.read(pluginId);
         },
         registerAction(spec) {
-            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.registerAction"
+                )
+            ) {
                 return () => {};
             }
             return trackDisposer(scopedClipboardController.registerAction(pluginId, isCore, spec));
         },
         resolvePasteMenu(surfaceContext = {}) {
-            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.resolvePasteMenu"
+                )
+            ) {
                 return Promise.resolve(Object.freeze([]));
             }
             return scopedClipboardController.resolvePasteMenu(
@@ -302,7 +397,14 @@ export function createShellApiForPlugin(
             );
         },
         resolvePasteMenuSync(surfaceContext = {}) {
-            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.resolvePasteMenuSync"
+                )
+            ) {
                 return Object.freeze([]);
             }
             return scopedClipboardController.resolvePasteMenuSync(
@@ -311,7 +413,14 @@ export function createShellApiForPlugin(
             );
         },
         syncFromOs() {
-            if (!isAlive() || !scopedClipboardController || !hasClipboardPermission("clipboard:read")) {
+            if (
+                !isAlive() ||
+                !scopedClipboardController ||
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:read"),
+                    "shell.clipboard.syncFromOs"
+                )
+            ) {
                 return Promise.resolve(clipboardApi.getInfo());
             }
             return scopedClipboardController.syncFromOs();
@@ -320,9 +429,12 @@ export function createShellApiForPlugin(
             if (
                 !isAlive() ||
                 !scopedClipboardController ||
-                !hasClipboardPermission("clipboard:write") ||
-                !isAuthorizedInteractive() ||
-                !hasExternalUserActivation()
+                !requirePermissionCheck(
+                    hasClipboardPermission("clipboard:write"),
+                    "shell.clipboard.write"
+                ) ||
+                !requireInteractive("shell.clipboard.write") ||
+                !requireExternalActivation("shell.clipboard.write")
             ) {
                 return Promise.resolve(null);
             }
@@ -335,6 +447,19 @@ export function createShellApiForPlugin(
     });
 
     return Object.freeze({
+        clearBridgeDiagnostics() {
+            if (!hasLiveCoreLogPermission("log:manage")) {
+                if (isAlive()) {
+                    recordBridgeDenial("shell.clearBridgeDiagnostics", "permission_denied");
+                }
+                return false;
+            }
+            if (!context.bridgeDiagnostics || typeof context.bridgeDiagnostics.clear !== "function") {
+                return false;
+            }
+            context.bridgeDiagnostics.clear();
+            return true;
+        },
         clipboard: clipboardApi,
         closeSettings() {
             if (!isAlive()) {
@@ -342,7 +467,9 @@ export function createShellApiForPlugin(
             }
             if (isCore || isSettingsTabActive()) {
                 settingsController.closeSettings();
+                return;
             }
+            recordBridgeDenial("shell.closeSettings", "not_interactive");
         },
         closeWindow(windowId) {
             if (!isAlive() || typeof windowId !== "string") {
@@ -356,9 +483,9 @@ export function createShellApiForPlugin(
         },
         copyText(text) {
             if (
-                !isAuthorizedInteractive() ||
-                !hasClipboardPermission("clipboard:write") ||
-                !hasExternalUserActivation() ||
+                !requireInteractive("shell.copyText") ||
+                !requirePermissionCheck(hasClipboardPermission("clipboard:write"), "shell.copyText") ||
+                !requireExternalActivation("shell.copyText") ||
                 typeof copyText !== "function"
             ) {
                 return Promise.resolve(false);
@@ -387,7 +514,7 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof windowId !== "string") {
                 return false;
             }
-            if (!isCore && !isAuthorizedInteractive()) {
+            if (!isCore && !requireInteractive("shell.focusWindow")) {
                 return false;
             }
             const record = workspaceStore.getWindow(windowId);
@@ -402,7 +529,10 @@ export function createShellApiForPlugin(
             }
             if (
                 !isCore &&
-                (!Array.isArray(plugin.permissions) || !plugin.permissions.includes("file:read"))
+                !requirePermissionCheck(
+                    Array.isArray(plugin.permissions) && plugin.permissions.includes("file:read"),
+                    "shell.getActiveEntity"
+                )
             ) {
                 return null;
             }
@@ -410,6 +540,15 @@ export function createShellApiForPlugin(
                 return getActiveEntity();
             }
             return state.activeEntity ? Object.freeze({ ...state.activeEntity }) : null;
+        },
+        getBridgeDiagnosticsSnapshot() {
+            if (!hasLiveCoreLogPermission("log:read")) {
+                if (isAlive()) {
+                    recordBridgeDenial("shell.getBridgeDiagnosticsSnapshot", "permission_denied");
+                }
+                return null;
+            }
+            return buildAggregatedBridgeDiagnosticsSnapshot(context);
         },
         getFocusedWindowId() {
             if (!isAlive()) {
@@ -452,7 +591,10 @@ export function createShellApiForPlugin(
             }
             if (
                 !isCore &&
-                (!Array.isArray(plugin.permissions) || !plugin.permissions.includes("file:read"))
+                !requirePermissionCheck(
+                    Array.isArray(plugin.permissions) && plugin.permissions.includes("file:read"),
+                    "shell.getVaultSnapshot"
+                )
             ) {
                 return null;
             }
@@ -485,7 +627,7 @@ export function createShellApiForPlugin(
          * @param {(() => void) | null} [undoHandler]
          */
         notify(message, tone = "info", undoHandler = null) {
-            if (!isAuthorizedInteractive()) {
+            if (!requireInteractive("shell.notify")) {
                 return;
             }
             const safeUndoHandler =
@@ -628,7 +770,7 @@ export function createShellApiForPlugin(
             return trackDisposer(on(eventName, handler));
         },
         openContextMenu(spec) {
-            if (!isAuthorizedInteractive() || !spec || typeof spec !== "object") {
+            if (!requireInteractive("shell.openContextMenu") || !spec || typeof spec !== "object") {
                 return;
             }
             const clientX = Number.isFinite(spec.clientX) ? spec.clientX : 0;
@@ -659,13 +801,17 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof entityId !== "string" || entityId.trim().length === 0) {
                 return false;
             }
-            if (
-                !isCore &&
-                (!isAuthorizedInteractive() ||
-                    !Array.isArray(plugin.permissions) ||
-                    !plugin.permissions.includes("file:read"))
-            ) {
-                return false;
+            if (!isCore) {
+                if (
+                    !requireInteractive("shell.openEntity") ||
+                    !requirePermissionCheck(
+                        Array.isArray(plugin.permissions) &&
+                            plugin.permissions.includes("file:read"),
+                        "shell.openEntity"
+                    )
+                ) {
+                    return false;
+                }
             }
             return openEntity(entityId.trim(), blockId ?? null, openOptions);
         },
@@ -680,8 +826,10 @@ export function createShellApiForPlugin(
                 return Promise.resolve(false);
             }
             if (!isCore) {
-                const userActivation = globalObject?.navigator?.userActivation;
-                if (!isAuthorizedInteractive() || (userActivation && !userActivation.isActive)) {
+                if (
+                    !requireInteractive("shell.openExternalLink") ||
+                    !requireExternalActivation("shell.openExternalLink")
+                ) {
                     return Promise.resolve(false);
                 }
             }
@@ -707,7 +855,7 @@ export function createShellApiForPlugin(
             ) {
                 return Promise.resolve(false);
             }
-            if (!isAuthorizedInteractive()) {
+            if (!requireInteractive("shell.openSystemFile")) {
                 return Promise.resolve(false);
             }
             const latestDescriptor = state.pluginDescriptors?.get(pluginId) ?? plugin;
@@ -717,7 +865,12 @@ export function createShellApiForPlugin(
             const approved = Array.isArray(latestDescriptor?.approvedHostPermissions)
                 ? latestDescriptor.approvedHostPermissions
                 : [];
-            if (!declared.includes("system_fs:read") || !approved.includes("system_fs:read")) {
+            if (
+                !requirePermissionCheck(
+                    declared.includes("system_fs:read") && approved.includes("system_fs:read"),
+                    "shell.openSystemFile"
+                )
+            ) {
                 return Promise.resolve(false);
             }
             const userActivation = globalObject?.navigator?.userActivation;
@@ -737,21 +890,26 @@ export function createShellApiForPlugin(
             ) {
                 return Promise.resolve(false);
             }
-            if (
-                !isCore &&
-                (!isAuthorizedInteractive() ||
-                    !Array.isArray(plugin.permissions) ||
-                    !plugin.permissions.includes("file:read"))
-            ) {
-                return Promise.resolve(false);
+            if (!isCore) {
+                if (
+                    !requireInteractive("shell.openVaultFile") ||
+                    !requirePermissionCheck(
+                        Array.isArray(plugin.permissions) &&
+                            plugin.permissions.includes("file:read"),
+                        "shell.openVaultFile"
+                    )
+                ) {
+                    return Promise.resolve(false);
+                }
             }
             return Promise.resolve(openVaultFile(relativePath.trim(), openOptions));
         },
         openSettings(tabId) {
-            if (!isAuthorizedInteractive()) {
+            if (!requireInteractive("shell.openSettings")) {
                 return;
             }
             if (tabId !== undefined && !isCore && !ownedSettingsSectionIds.has(tabId)) {
+                recordBridgeDenial("shell.openSettings", "permission_denied");
                 return;
             }
             settingsController.openSettings(tabId);
@@ -865,30 +1023,30 @@ export function createShellApiForPlugin(
             return setWindowActiveEntity(windowId, entityInfo);
         },
         showConfirm(spec) {
-            if (!isAuthorizedInteractive() || !overlayController) {
+            if (!requireInteractive("shell.showConfirm") || !overlayController) {
                 return Promise.resolve(false);
             }
             return overlayController.showConfirm(spec, pluginId);
         },
         showContextMenu(clientX, clientY, items) {
-            if (isAuthorizedInteractive()) {
+            if (requireInteractive("shell.showContextMenu")) {
                 contextMenu.open(clientX, clientY, items, pluginId);
             }
         },
         showDialog(spec) {
-            if (!isAuthorizedInteractive() || !overlayController) {
+            if (!requireInteractive("shell.showDialog") || !overlayController) {
                 return { close() {} };
             }
             return overlayController.showDialog(spec, pluginId);
         },
         showPopover(spec) {
-            if (!isAuthorizedInteractive() || !overlayController) {
+            if (!requireInteractive("shell.showPopover") || !overlayController) {
                 return { close() {} };
             }
             return overlayController.showPopover(spec, pluginId);
         },
         showPrompt(spec) {
-            if (!isAuthorizedInteractive() || !overlayController) {
+            if (!requireInteractive("shell.showPrompt") || !overlayController) {
                 return Promise.resolve(null);
             }
             return overlayController.showPrompt(spec, pluginId);
@@ -897,7 +1055,7 @@ export function createShellApiForPlugin(
             if (!isAlive() || typeof typeId !== "string") {
                 return null;
             }
-            if (!isCore && !isAuthorizedInteractive()) {
+            if (!isCore && !requireInteractive("shell.spawnWindow")) {
                 return null;
             }
             const typeSpec = workspaceStore.getWindowType(typeId);
@@ -929,6 +1087,197 @@ export function createShellApiForPlugin(
             requireCoreShellAction("toggleTheme");
             toggleTheme();
         },
+    });
+}
+
+/**
+ * Aggregates live `plugin-bridge/1` collector metrics, workspace-state byte usage, registered
+ * commands/actions/clipboard/drop targets, and active sandbox frame + `blob:` handle counts into
+ * a frozen Bridge Inspector snapshot for privileged Core log consumers.
+ * @param {ShellPluginManagerContext} context Shell plugin manager context.
+ * @returns {Promise<Readonly<BridgeDiagnosticsSnapshot>>}
+ */
+async function buildAggregatedBridgeDiagnosticsSnapshot(context) {
+    const baseSnapshot =
+        typeof context.bridgeDiagnostics?.getSnapshot === "function"
+            ? context.bridgeDiagnostics.getSnapshot()
+            : Object.freeze({
+                  entries: Object.freeze([]),
+                  generatedAtMs: Date.now(),
+                  plugins: Object.freeze([]),
+                  totals: Object.freeze({
+                      activeFrames: 0,
+                      denialCount: 0,
+                      entryCount: 0,
+                      errorCount: 0,
+                      inflightCount: 0,
+                      maxEntries: 256,
+                      moduleBlobUrls: 0,
+                      pluginCount: 0,
+                      rateLimitHits: 0,
+                      reqPerSec: 0,
+                      stateBytes: 0,
+                      stateQuotaBytes: 262_144,
+                      thumbnailBlobUrls: 0,
+                      thumbnailPoolEntries: 0,
+                      totalCalls: 0,
+                  }),
+              });
+
+    const sessionStateDiag =
+        typeof context.sessionStateController?.getDiagnosticsSnapshot === "function"
+            ? context.sessionStateController.getDiagnosticsSnapshot()
+            : {
+                  perPluginQuotaBytes: 65_536,
+                  plugins: new Map(),
+                  totalBytes: 0,
+                  totalQuotaBytes: 262_144,
+              };
+
+    /** @type {Map<string, number>} */
+    const commandCountsByPlugin = new Map();
+    const allActions =
+        typeof context.commandRegistry?.listAllActions === "function"
+            ? context.commandRegistry.listAllActions()
+            : [];
+    for (const action of allActions) {
+        if (typeof action?.pluginId === "string" && action.pluginId.length > 0) {
+            commandCountsByPlugin.set(
+                action.pluginId,
+                (commandCountsByPlugin.get(action.pluginId) ?? 0) + 1
+            );
+        }
+    }
+
+    const clipboardDiag =
+        typeof context.clipboardController?.getDiagnosticsSnapshot === "function"
+            ? context.clipboardController.getDiagnosticsSnapshot()
+            : new Map();
+    const dropDiag =
+        typeof context.dataTransferBridge?.getDiagnosticsSnapshot === "function"
+            ? context.dataTransferBridge.getDiagnosticsSnapshot()
+            : new Map();
+    const pluginManager =
+        typeof context.getPluginManager === "function" ? context.getPluginManager() : null;
+    const sandboxDiag =
+        typeof pluginManager?.getSandboxDiagnosticsSnapshot === "function"
+            ? await pluginManager.getSandboxDiagnosticsSnapshot()
+            : new Map();
+
+    /** @type {Map<string, Readonly<BridgeDiagnosticsPluginSummary>>} */
+    const baseByPluginId = new Map();
+    for (const entry of baseSnapshot.plugins) {
+        baseByPluginId.set(entry.pluginId, entry);
+    }
+
+    /** @type {Set<string>} */
+    const allPluginIds = new Set();
+    if (context.state?.pluginDescriptors instanceof Map) {
+        for (const [id, descriptor] of context.state.pluginDescriptors.entries()) {
+            if (
+                descriptor?.origin !== "core" ||
+                baseByPluginId.has(id) ||
+                sessionStateDiag.plugins.has(id) ||
+                commandCountsByPlugin.has(id) ||
+                clipboardDiag.has(id) ||
+                dropDiag.has(id) ||
+                sandboxDiag.has(id)
+            ) {
+                allPluginIds.add(id);
+            }
+        }
+    }
+    for (const mapSource of [
+        baseByPluginId,
+        sessionStateDiag.plugins,
+        commandCountsByPlugin,
+        clipboardDiag,
+        dropDiag,
+        sandboxDiag,
+    ]) {
+        for (const id of mapSource.keys()) {
+            if (typeof id === "string" && id.length > 0) {
+                allPluginIds.add(id);
+            }
+        }
+    }
+
+    let totalActiveFrames = 0;
+    let totalModuleBlobUrls = 0;
+    let totalThumbnailBlobUrls = 0;
+    let totalThumbnailPoolEntries = 0;
+
+    const sortedIds = [...allPluginIds].sort((left, right) => left.localeCompare(right));
+    /** @type {Array<Readonly<BridgeDiagnosticsPluginSummary>>} */
+    const mergedPlugins = sortedIds.map((id) => {
+        const descriptor =
+            context.state?.pluginDescriptors instanceof Map
+                ? (context.state.pluginDescriptors.get(id) ?? null)
+                : null;
+        const base = baseByPluginId.get(id) ?? null;
+        const sandbox = sandboxDiag.get(id) ?? null;
+        const clip = clipboardDiag.get(id) ?? null;
+        const drop = dropDiag.get(id) ?? null;
+        const stateBytes = sessionStateDiag.plugins.get(id) ?? 0;
+        const activeFrames = sandbox?.activeFrames ?? 0;
+        const moduleBlobUrls = sandbox?.moduleBlobUrls ?? 0;
+        const thumbnailBlobUrls = sandbox?.thumbnailBlobUrls ?? 0;
+        const thumbnailPoolEntries = sandbox?.thumbnailPoolEntries ?? 0;
+
+        totalActiveFrames += activeFrames;
+        totalModuleBlobUrls += moduleBlobUrls;
+        totalThumbnailBlobUrls += thumbnailBlobUrls;
+        totalThumbnailPoolEntries += thumbnailPoolEntries;
+
+        return Object.freeze({
+            activeFrames,
+            clipboardActions: clip?.clipboardActions ?? 0,
+            clipboardTargets: clip?.clipboardTargets ?? 0,
+            commands: commandCountsByPlugin.get(id) ?? 0,
+            denialCount: base?.denialCount ?? 0,
+            devMode: Boolean(descriptor?.devMode),
+            devTrustActive: Boolean(descriptor?.devTrustActive),
+            dropTargets: drop?.dropTargets ?? 0,
+            errorCount: base?.errorCount ?? 0,
+            inflightCount: base?.inflightCount ?? 0,
+            lastActivityMs: base?.lastActivityMs ?? 0,
+            maxInflight: base?.maxInflight ?? 32,
+            moduleBlobUrls,
+            origin: descriptor?.origin ?? base?.origin ?? "external",
+            peakReqPerSec: base?.peakReqPerSec ?? 0,
+            pluginId: id,
+            rateLimit: base?.rateLimit ?? 120,
+            rateLimitHits: base?.rateLimitHits ?? 0,
+            reqPerSec: base?.reqPerSec ?? 0,
+            stateBytes,
+            stateQuotaBytes: sessionStateDiag.perPluginQuotaBytes,
+            thumbnailBlobUrls,
+            thumbnailPoolEntries,
+            totalCalls: base?.totalCalls ?? 0,
+        });
+    });
+
+    return Object.freeze({
+        entries: baseSnapshot.entries,
+        generatedAtMs: Date.now(),
+        plugins: Object.freeze(mergedPlugins),
+        totals: Object.freeze({
+            activeFrames: totalActiveFrames,
+            denialCount: baseSnapshot.totals.denialCount,
+            entryCount: baseSnapshot.totals.entryCount,
+            errorCount: baseSnapshot.totals.errorCount,
+            inflightCount: baseSnapshot.totals.inflightCount,
+            maxEntries: baseSnapshot.totals.maxEntries,
+            moduleBlobUrls: totalModuleBlobUrls,
+            pluginCount: mergedPlugins.length,
+            rateLimitHits: baseSnapshot.totals.rateLimitHits,
+            reqPerSec: baseSnapshot.totals.reqPerSec,
+            stateBytes: sessionStateDiag.totalBytes,
+            stateQuotaBytes: sessionStateDiag.totalQuotaBytes,
+            thumbnailBlobUrls: totalThumbnailBlobUrls,
+            thumbnailPoolEntries: totalThumbnailPoolEntries,
+            totalCalls: baseSnapshot.totals.totalCalls,
+        }),
     });
 }
 

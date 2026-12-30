@@ -13,6 +13,9 @@ const MAX_DISPLAYED_LOCK_OPERATIONS = 8;
 /**
  * @typedef {{
  *   breakdownBody: HTMLDivElement,
+ *   bridgeBody: HTMLDivElement,
+ *   bridgeOpenButton: HTMLButtonElement,
+ *   bridgeRefreshButton: HTMLButtonElement,
  *   indexBody: HTMLDivElement,
  *   indexRebuildButton: HTMLButtonElement,
  *   indexRefreshButton: HTMLButtonElement,
@@ -82,9 +85,34 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
     lockResetButton.textContent = "Reset";
     lockCard.actions.append(lockRefreshButton, lockResetButton);
 
-    root.append(runtimeCard.section, breakdownCard.section, indexCard.section, lockCard.section);
+    const bridgeCard = buildDiagnosticSection(documentObject, {
+        title: "Plugin bridge",
+    });
+    const bridgeRefreshButton = documentObject.createElement("button");
+    bridgeRefreshButton.className = "btn btn-xs";
+    bridgeRefreshButton.id = "log-diag-bridge-refresh-button";
+    bridgeRefreshButton.type = "button";
+    bridgeRefreshButton.textContent = "Refresh";
+
+    const bridgeOpenButton = documentObject.createElement("button");
+    bridgeOpenButton.className = "btn btn-xs";
+    bridgeOpenButton.id = "log-diag-bridge-open-button";
+    bridgeOpenButton.type = "button";
+    bridgeOpenButton.textContent = "Inspect";
+    bridgeCard.actions.append(bridgeRefreshButton, bridgeOpenButton);
+
+    root.append(
+        runtimeCard.section,
+        bridgeCard.section,
+        breakdownCard.section,
+        indexCard.section,
+        lockCard.section
+    );
     return {
         breakdownBody: breakdownCard.body,
+        bridgeBody: bridgeCard.body,
+        bridgeOpenButton,
+        bridgeRefreshButton,
         indexBody: indexCard.body,
         indexRebuildButton,
         indexRefreshButton,
@@ -102,6 +130,7 @@ export function buildLogDiagnosticsDrawerDom(documentObject) {
  * @param {Document} documentObject DOM factory.
  * @param {LogDiagnosticsDrawerElements} elements Mounted drawer elements.
  * @param {{
+ *   bridgeDiagnostics?: Readonly<BridgeDiagnosticsSnapshot> | null,
  *   indexHealth: IndexHealthSnapshot | null,
  *   lockTelemetry: LockTelemetrySnapshot | null,
  *   onFilterEvent?: (eventName: string) => void,
@@ -118,6 +147,11 @@ export function renderLogDiagnosticsDrawer(documentObject, elements, data) {
         elements.runtimeBody,
         data.snapshot,
         data.retainedFileCount
+    );
+    renderPluginBridgeSection(
+        documentObject,
+        elements.bridgeBody,
+        data.bridgeDiagnostics ?? null
     );
     renderBreakdownSection(
         documentObject,
@@ -427,6 +461,47 @@ function renderBreakdownSection(
         fragment.appendChild(list);
     }
 
+    container.replaceChildren(fragment);
+}
+
+function renderPluginBridgeSection(documentObject, container, bridgeDiagnostics) {
+    if (!bridgeDiagnostics) {
+        const note = documentObject.createElement("p");
+        note.className = "muted-note log-diag-empty";
+        note.textContent = "Bridge telemetry has not been loaded yet.";
+        container.replaceChildren(note);
+        return;
+    }
+    const totals = bridgeDiagnostics.totals;
+    const totalBlobs = (totals.moduleBlobUrls ?? 0) + (totals.thumbnailBlobUrls ?? 0);
+    const stateQuota = totals.stateQuotaBytes > 0 ? totals.stateQuotaBytes : 262_144;
+    const fragment = documentObject.createDocumentFragment();
+    fragment.append(
+        createMetricRow(documentObject, "Active sandboxes", String(totals.activeFrames ?? 0)),
+        createMetricRow(
+            documentObject,
+            "RPC calls",
+            `${totals.totalCalls ?? 0} (${totals.reqPerSec ?? 0}/s)`
+        ),
+        createMetricRow(
+            documentObject,
+            "Denials",
+            String(totals.denialCount ?? 0),
+            (totals.denialCount ?? 0) > 0 ? "log-diag-tone-error" : ""
+        ),
+        createMetricRow(
+            documentObject,
+            "Rate-limit hits",
+            String(totals.rateLimitHits ?? 0),
+            (totals.rateLimitHits ?? 0) > 0 ? "log-diag-tone-warn" : ""
+        ),
+        createMetricRow(documentObject, "Open blob handles", String(totalBlobs)),
+        createMetricRow(
+            documentObject,
+            "Plugin state",
+            `${formatByteSize(totals.stateBytes ?? 0)} / ${formatByteSize(stateQuota)}`
+        )
+    );
     container.replaceChildren(fragment);
 }
 

@@ -4,7 +4,7 @@
 //! Thin [`CoreApi`] facade delegating plugin registry loading, trust policy toggles, and active
 //! ruleset synchronization to [`crate::services::PluginService`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{
     ConfigTierPolicy, CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginPermission,
@@ -81,6 +81,39 @@ impl CoreApi {
         )
     }
 
+    /// Configures explicit desktop `--dev-plugin` root directories (at most
+    /// [`crate::MAX_DEV_PLUGIN_DIRS`]), staging and activating them immediately even before a
+    /// vault is open or alongside an open vault.
+    ///
+    /// When `auto_trust_host_permissions` is `true`, populates strictly in-memory per-session dev
+    /// trust for those exact `(plugin_id, canonical_root)` pairs without persisting to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the directory limit is exceeded, any root is missing, symlinked,
+    /// or non-directory, or staging dev plugins fails, leaving prior registry state intact.
+    pub fn configure_dev_plugin_dirs(
+        &mut self,
+        dirs: &[PathBuf],
+        auto_trust_host_permissions: bool,
+    ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.optional_open_vault_mut();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        self.plugins.configure_dev_plugin_dirs(
+            dirs,
+            auto_trust_host_permissions,
+            &self.config,
+            open_vault,
+            &mut sink,
+        )
+    }
+
     /// Returns true when `plugin_id` is registered and currently active.
     #[must_use]
     pub fn is_plugin_active(&self, plugin_id: &str) -> bool {
@@ -98,6 +131,27 @@ impl CoreApi {
     #[must_use]
     pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
         self.plugins.plugin_config_tier_policy(plugin_id, section)
+    }
+
+    /// Atomically rescans active vault `.stratomicon/plugins` (when open and
+    /// `allow_external_plugins` is `true`) and configured `--dev-plugin` directories, re-applying
+    /// in-memory dev session trust, syncing active rulesets, invalidating changed WASM cache
+    /// entries, and emitting [`crate::CoreEvent::PluginsChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] without mutating existing registered plugins when staging fails.
+    pub fn reload_external_plugins(&mut self) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let vault_epoch = self.vault_session.vault_epoch();
+        let open_vault = self.vault_session.optional_open_vault_mut();
+        let mut sink = EventLogSink::new(
+            &mut self.events,
+            self.logging.store_mut(),
+            vault_epoch,
+            self.active_source,
+        );
+        self.plugins
+            .reload_external_plugins(&self.config, open_vault, &mut sink)
     }
 
     /// Enables or disables external plugin activation globally, atomically rescanning the active

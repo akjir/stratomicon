@@ -100,6 +100,13 @@ export const WASM_MODE_LABELS = new Map([
  * @param {{ executionModel: string }} trustProfile Resolved trust profile.
  */
 export function appendSummaryStatusBadges(documentObject, titleLine, plugin, trustProfile) {
+    if (plugin.devMode === true) {
+        const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
+        devBadge.setAttribute("data-role", "plugin-dev-badge");
+        devBadge.title =
+            "Development mode: in-memory dev session trust survives live code reloads without writing to config.nom.";
+        titleLine.appendChild(devBadge);
+    }
     const summaryHintLabel = SUMMARY_HINT_LABELS.get(plugin.status);
     if (plugin.required) {
         titleLine.appendChild(createStyledSpan(documentObject, "plugin-badge plugin-badge-required", "Required"));
@@ -138,6 +145,13 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
     if (plugin.required) {
         badges.appendChild(createStyledSpan(documentObject, "plugin-badge plugin-badge-required", "Required"));
     }
+    if (plugin.devMode === true) {
+        const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
+        devBadge.setAttribute("data-role", "plugin-dev-badge");
+        devBadge.title =
+            "Development mode: in-memory dev session trust survives live code reloads without writing to config.nom.";
+        badges.appendChild(devBadge);
+    }
     const isolationBadge = createStyledSpan(
         documentObject,
         ISOLATION_BADGE_CLASSES.get(trustProfile.isolationLevel) ?? "plugin-badge plugin-badge-status",
@@ -152,6 +166,27 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
         createStyledSpan(documentObject, wasmClass, WASM_MODE_LABELS.get(wasmModeKey) ?? "WASM: None")
     );
     return badges;
+}
+
+/**
+ * Builds an informative dev-mode notice explaining that in-memory dev session trust survives
+ * live code reloads without modifying `config.nom`. Returns `null` when `plugin.devMode` is false.
+ * @param {Document} documentObject DOM document factory.
+ * @param {PluginDescriptor} plugin Plugin descriptor DTO.
+ * @returns {HTMLParagraphElement | null}
+ */
+export function buildPluginDevModeNotice(documentObject, plugin) {
+    if (plugin.devMode !== true) {
+        return null;
+    }
+    const notice = documentObject.createElement("p");
+    notice.className = "plugin-trust-notice plugin-trust-notice-warn";
+    notice.setAttribute("data-role", "plugin-dev-notice");
+    notice.textContent =
+        plugin.devTrustActive === true
+            ? "Development mode: dev session trust is active in memory only and survives live code reloads without writing to config.nom."
+            : "Development mode: dev session trust is in-memory only and survives live code reloads without writing to config.nom.";
+    return notice;
 }
 
 /**

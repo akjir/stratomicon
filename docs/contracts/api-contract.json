@@ -6436,6 +6436,53 @@
       }
     },
     {
+      "category": "plugins",
+      "coreBridge": {
+        "exposed": true,
+        "method": "reload_external_plugins"
+      },
+      "errorCodes": [
+        "duplicate_plugin_id",
+        "invalid_plugin_archive",
+        "invalid_plugin_identifier",
+        "invalid_plugin_relative_path",
+        "invalid_plugin_version",
+        "io_error",
+        "manifest_nom_base_error",
+        "plugin_io_error",
+        "plugin_not_found",
+        "plugin_origin_mismatch",
+        "plugin_registry_limit_exceeded",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "reloadExternalPlugins",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "reload_external_plugins",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "{}",
+      "responseType": "PluginDescriptorDto[]",
+      "securityBoundary": "privileged_trust_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/reload"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "reload_external_plugins",
+          "enabled": true
+        }
+      }
+    },
+    {
       "category": "config",
       "coreBridge": {
         "exposed": true,

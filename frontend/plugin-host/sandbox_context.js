@@ -40,6 +40,7 @@
  *     activeWindowId: string | null,
  *     activeWorkspaceId: number,
  *     disposed: boolean,
+ *     getThumbnailDiagnostics?: (() => { thumbnailBlobUrls: number, thumbnailPoolEntries: number }) | null,
  *     stateDirty: boolean,
  *     stateSaveTimerId: any,
  *     trimThumbnailsMemory?: (() => void) | null,
@@ -1680,7 +1681,7 @@ export function createSandboxPluginContext(runtimeDeps) {
     const activeSandboxBlobUrls = new Set();
     /** @type {Set<{ dispose: () => void, isRestorableOnVisibility: () => boolean, restoreIfTrimmed: () => void, trimMemory: () => void }>} */
     const activeSandboxThumbnailBindings = new Set();
-    /** @type {Set<{ dispose: () => void, trimMemory: () => void }>} */
+    /** @type {Set<{ dispose: () => void, getCacheSize?: () => number, trimMemory: () => void }>} */
     const activeSandboxThumbnailPools = new Set();
     /** @type {(() => void) | null} */
     let sandboxVisibilityCleanup = null;
@@ -2849,7 +2850,11 @@ export function createSandboxPluginContext(runtimeDeps) {
             }
         };
 
-        const poolRegistryEntry = { dispose: disposePool, trimMemory: trimPoolMemory };
+        const poolRegistryEntry = {
+            dispose: disposePool,
+            getCacheSize: () => cache.size,
+            trimMemory: trimPoolMemory,
+        };
         if (!poolDisposed) {
             activeSandboxThumbnailPools.add(poolRegistryEntry);
             if (lifecycleSignal && typeof lifecycleSignal.addEventListener === "function") {
@@ -2884,6 +2889,18 @@ export function createSandboxPluginContext(runtimeDeps) {
         }
     };
     runtime.trimThumbnailsMemory = trimSandboxThumbnailsMemory;
+    runtime.getThumbnailDiagnostics = () => {
+        let thumbnailPoolEntries = 0;
+        for (const poolEntry of activeSandboxThumbnailPools) {
+            if (typeof poolEntry.getCacheSize === "function") {
+                thumbnailPoolEntries += poolEntry.getCacheSize();
+            }
+        }
+        return {
+            thumbnailBlobUrls: activeSandboxBlobUrls.size,
+            thumbnailPoolEntries,
+        };
+    };
 
     const previews = Object.freeze({
         inspect: (request) =>

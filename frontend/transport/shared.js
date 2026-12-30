@@ -506,6 +506,7 @@ const SHARED_RPC_SPECS = Object.freeze({
         normalize: normalizeVaultBinaryFile,
     },
     rebuildIndex: { normalize: normalizeIndexStats },
+    reloadExternalPlugins: { normalize: normalizePluginList },
     removeConfigOption: {
         buildArgs: (scope, key) => ({ key, scope }),
         normalize: normalizeConfigSnapshot,

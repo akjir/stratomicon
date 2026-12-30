@@ -209,6 +209,8 @@ interface PluginDescriptor {
     declarativeViewDiagnostics?: DeclarativeViewDiagnostic[];
     declarativeViews?: DeclarativeViewSpec[];
     description?: string;
+    devMode?: boolean;
+    devTrustActive?: boolean;
     enabled: boolean;
     entityHandlers?: EntityHandlerSpec[];
     executionModel?: PluginExecutionModel | string;
@@ -1073,6 +1075,10 @@ interface ShellClipboardController {
         actionId: string,
         surfaceContext?: Record<string, any>
     ) => Promise<Readonly<ClipboardPasteResult>>;
+    getDiagnosticsSnapshot?: () => Map<
+        string,
+        { clipboardActions: number; clipboardTargets: number }
+    >;
     getInfo: () => Readonly<ClipboardInfo>;
     onVaultEpochChanged: (nextVaultEpoch: number) => void;
     read: (requestingPluginId?: string | null) => Promise<Readonly<ClipboardReadResult> | null>;
@@ -1378,6 +1384,7 @@ interface TileWorkspaceStore {
             ) => boolean;
             preserveHeaderVisibility?: boolean;
             preserveLastDrawerOpenState?: boolean;
+            preserveLiveWindowMeta?: boolean;
         }
     ) => boolean;
     launchFromRibbon: (
@@ -1654,6 +1661,153 @@ interface PluginBridgeResponse {
     type: "rpc:response";
 }
 
+/** Single metadata-only `plugin-bridge/1` RPC, denial, or lifecycle telemetry entry. */
+interface BridgeDiagnosticsEntry {
+    durationMs: number;
+    errorCode: string | null;
+    inflightCount: number;
+    kind: "denial" | "lifecycle" | "rpc";
+    method: string;
+    payloadBytes: number;
+    pluginId: string;
+    rateCount: number;
+    rateLimit: number;
+    reason: string | null;
+    seq: number;
+    slotId: string | null;
+    status: "denied" | "error" | "lifecycle" | "ok" | "rate_limited" | "timeout";
+    surface: string;
+    timestampMs: number;
+    windowId: string | null;
+}
+
+/** Per-plugin aggregated bridge, resource, registration, and sandbox telemetry summary. */
+interface BridgeDiagnosticsPluginSummary {
+    activeFrames: number;
+    clipboardActions: number;
+    clipboardTargets: number;
+    commands: number;
+    denialCount: number;
+    devMode: boolean;
+    devTrustActive: boolean;
+    dropTargets: number;
+    errorCount: number;
+    inflightCount: number;
+    lastActivityMs: number;
+    maxInflight: number;
+    moduleBlobUrls: number;
+    origin: string;
+    peakReqPerSec: number;
+    pluginId: string;
+    rateLimit: number;
+    rateLimitHits: number;
+    reqPerSec: number;
+    stateBytes: number;
+    stateQuotaBytes: number;
+    thumbnailBlobUrls: number;
+    thumbnailPoolEntries: number;
+    totalCalls: number;
+}
+
+/** Aggregate totals across all tracked plugins inside a Bridge Inspector snapshot. */
+interface BridgeDiagnosticsTotals {
+    activeFrames: number;
+    denialCount: number;
+    entryCount: number;
+    errorCount: number;
+    inflightCount: number;
+    maxEntries: number;
+    moduleBlobUrls: number;
+    pluginCount: number;
+    rateLimitHits: number;
+    reqPerSec: number;
+    stateBytes: number;
+    stateQuotaBytes: number;
+    thumbnailBlobUrls: number;
+    thumbnailPoolEntries: number;
+    totalCalls: number;
+}
+
+/** Frozen point-in-time snapshot returned by `shell.getBridgeDiagnosticsSnapshot()`. */
+interface BridgeDiagnosticsSnapshot {
+    entries: ReadonlyArray<Readonly<BridgeDiagnosticsEntry>>;
+    generatedAtMs: number;
+    plugins: ReadonlyArray<Readonly<BridgeDiagnosticsPluginSummary>>;
+    totals: Readonly<BridgeDiagnosticsTotals>;
+}
+
+/** Metadata-only RPC telemetry payload accepted by `PluginBridgeDiagnosticsCollector.recordRpc`. */
+interface PluginBridgeDiagnosticRpcEvent {
+    durationMs?: number;
+    errorCode?: string | null;
+    inflightCount?: number;
+    maxInflight?: number;
+    method: string;
+    payloadBytes?: number;
+    pluginId: string;
+    rateCount?: number;
+    rateLimit?: number;
+    reason?: string | null;
+    slotId?: string | null;
+    status?: "denied" | "error" | "ok" | "rate_limited" | "timeout";
+    surface?: string;
+    timestampMs?: number;
+    windowId?: string | null;
+}
+
+/** Metadata-only denial payload accepted by `PluginBridgeDiagnosticsCollector.recordDenial`. */
+interface PluginBridgeDiagnosticDenialEvent {
+    method: string;
+    pluginId: string;
+    reason: string;
+    slotId?: string | null;
+    surface?: string;
+    timestampMs?: number;
+    windowId?: string | null;
+}
+
+/** Metadata-only lifecycle payload accepted by `PluginBridgeDiagnosticsCollector.recordLifecycle`. */
+interface PluginBridgeDiagnosticLifecycleEvent {
+    detail?: string | null;
+    event: string;
+    pluginId: string;
+    slotId?: string | null;
+    surface?: string;
+    timestampMs?: number;
+    windowId?: string | null;
+}
+
+/** Bounded circular-buffer collector returned by `createPluginBridgeDiagnosticsCollector`. */
+interface PluginBridgeDiagnosticsCollector {
+    clear: () => void;
+    getSnapshot: () => Readonly<BridgeDiagnosticsSnapshot>;
+    recordDenial: (event: PluginBridgeDiagnosticDenialEvent) => void;
+    recordLifecycle: (event: PluginBridgeDiagnosticLifecycleEvent) => void;
+    recordRpc: (event: PluginBridgeDiagnosticRpcEvent) => void;
+}
+
+/** Live `blob:` object URL and thumbnail pool counts reported by one sandboxed iframe. */
+interface SandboxBlobCounts {
+    moduleBlobUrls: number;
+    thumbnailBlobUrls: number;
+    thumbnailPoolEntries: number;
+}
+
+/** Sandbox frame inventory and live blob-handle probe returned per loaded external plugin. */
+interface PluginSandboxDiagnostics {
+    activeFrames: ReadonlyArray<
+        Readonly<{
+            frameId: string | null;
+            initialized: boolean;
+            pluginId: string;
+            slotId: string | null;
+            surface: string;
+            windowId: string | null;
+        }>
+    >;
+    probeBlobCounts: (timeoutMs?: number) => Promise<SandboxBlobCounts>;
+}
+
 /** Host options passed to `mountSandboxedPluginIframe`. */
 interface MountSandboxedPluginIframeOptions {
     beforeCloseTimeoutMs?: number;
@@ -1684,6 +1838,7 @@ interface MountSandboxedPluginIframeOptions {
     nomCallbacks?: Record<string, unknown> | null;
     nomContext?: NomHandlerViewContext | null;
     now?: () => number;
+    onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | null;
     onCustomShellEvent?: (eventName: string, payload: unknown) => void;
     onFocusFromSandbox?: () => void;
     onIframeMounted?: (info: {
@@ -1778,8 +1933,17 @@ interface SandboxedIframeMountHandle {
     dispose: (disposeOptions?: { immediate?: boolean; reason?: string }) => void;
     disposeAsync: (disposeOptions?: { immediate?: boolean; reason?: string }) => Promise<void>;
     element: HTMLIFrameElement;
+    getDiagnosticsMeta?: () => Readonly<{
+        frameId: string | null;
+        initialized: boolean;
+        pluginId: string;
+        slotId: string | null;
+        surface: string;
+        windowId: string | null;
+    }>;
     isDisposed: () => boolean;
     readonly isInitialized: boolean;
+    probeBlobCounts?: (timeoutMs?: number) => Promise<SandboxBlobCounts>;
     ready: Promise<boolean>;
     requestBeforeClose: (timeoutMs?: number) => Promise<boolean>;
     requestClipboardAction?: (
@@ -2287,6 +2451,7 @@ interface ShellActiveEntityInfo {
 
 /** Uniform Tile Shell capability API granted to every UI plugin via `context.shell`. */
 interface ShellPluginApi {
+    clearBridgeDiagnostics?: () => boolean;
     clipboard?: Readonly<ShellClipboardApi>;
     closeSettings: () => void;
     closeWindow: (windowId: string) => Promise<boolean>;
@@ -2296,6 +2461,7 @@ interface ShellPluginApi {
     fileViews: Readonly<ShellFileViewsApi>;
     focusWindow: (windowId: string) => boolean;
     getActiveEntity?: () => Readonly<ShellActiveEntityInfo> | null;
+    getBridgeDiagnosticsSnapshot?: () => Promise<Readonly<BridgeDiagnosticsSnapshot> | null> | null;
     getFocusedWindowId: () => string | null;
     getOpenWindows: () => ReadonlyArray<Readonly<ShellOpenWindowInfo>>;
     getPlatformCapabilities: () => PlatformCapabilities | null;
@@ -2446,6 +2612,7 @@ interface ShellTopBarItemEntry {
 interface ShellLoadedPluginHandle {
     abortController?: AbortController;
     dispose: (() => void) | { dispose: () => void } | null;
+    getSandboxDiagnostics?: (() => PluginSandboxDiagnostics) | null;
     hostPermissionsKey?: string;
     origin: string;
     packageSha256?: string | null;
@@ -2580,6 +2747,17 @@ interface ShellPluginManager {
         registrationDisposers?: Set<(() => void) & { isRevocation?: boolean }>,
         signal?: AbortSignal | null
     ) => Readonly<ShellPluginApi>;
+    getSandboxDiagnosticsSnapshot?: () => Promise<
+        Map<
+            string,
+            {
+                activeFrames: number;
+                moduleBlobUrls: number;
+                thumbnailBlobUrls: number;
+                thumbnailPoolEntries: number;
+            }
+        >
+    >;
     loadUiPlugins: (
         plugins: PluginDescriptor[],
         loadOptions?: { prefetchCoreModules?: boolean; skipDefaultWindow?: boolean }
@@ -2597,6 +2775,7 @@ interface ShellPluginManager {
 /** Internal context passed from `createShellHost` to `createShellPluginManager`. */
 interface ShellPluginManagerContext {
     autoSaveDebounceMs?: number;
+    bridgeDiagnostics?: PluginBridgeDiagnosticsCollector | null;
     clipboardController?: ShellClipboardController | null;
     closeWindowById: (windowId: string) => Promise<boolean>;
     commandRegistry?: ShellCommandRegistry;
@@ -2612,6 +2791,7 @@ interface ShellPluginManagerContext {
         ) => { reason?: string; sessionId: number | null };
         cancelExternalDrag: (windowId: string, payload: Record<string, any>) => void;
         finishExternalDrag: (windowId: string, payload: Record<string, any>) => void;
+        getDiagnosticsSnapshot?: () => Map<string, { dropTargets: number }>;
         handleExternalWindowDisconnected: (windowId: string) => void;
         registerExternalWindow: (
             windowId: string,
@@ -2633,6 +2813,7 @@ interface ShellPluginManagerContext {
     focusWindowFromSandbox?: (windowId: string) => void;
     getActiveEntity?: () => Readonly<ShellActiveEntityInfo> | null;
     getFocusedPluginId: () => string | null;
+    getPluginManager?: () => ShellPluginManager | null;
     getWindowShell?: (windowId: string) => MountedWindowShell | null;
     globalObject: StratomiconGlobalObject;
     importPluginModule: (url: string) => Promise<unknown>;
@@ -2685,6 +2866,17 @@ interface ShellPluginManagerContext {
             registrationDisposers: Set<(() => void) & { isRevocation?: boolean }>,
             isAlive: () => boolean
         ) => Readonly<PluginStateApi>;
+        flush?: (flushOptions?: {
+            captureAll?: boolean;
+            immediate?: boolean;
+            keepalive?: boolean;
+        }) => Promise<boolean>;
+        getDiagnosticsSnapshot?: () => {
+            perPluginQuotaBytes: number;
+            plugins: Map<string, number>;
+            totalBytes: number;
+            totalQuotaBytes: number;
+        };
         loadWindowState: (
             pluginId: string,
             windowId: string

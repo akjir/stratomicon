@@ -19,6 +19,7 @@ pub use self::archive::{
 pub use self::directory::{
     compute_directory_package_sha256, ConditionalPluginAssetRead, PluginPackageFormat,
 };
+pub use self::safe_fs::verify_dev_plugin_root;
 pub use self::version::{PluginVersion, MAX_VERSION_BYTES};
 pub use self::whitelist::{
     CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry, RejectedCorePlugin,

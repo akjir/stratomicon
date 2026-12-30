@@ -94,6 +94,7 @@ const RATE_WINDOW_MS = 1_000;
  *   maxRequestsPerSecond?: number,
  *   nomCallbacks?: Record<string, any> | null,
  *   now?: () => number,
+ *   onBridgeDiagnostic?: PluginBridgeDiagnosticsCollector | ((record: Record<string, unknown>) => void) | null,
  *   onCustomShellEvent?: (eventName: string, payload: unknown) => void,
  *   plugin: PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> },
  *   requestClipboardAction?: ((actionId: string, payload: unknown, surfaceContext: Record<string, any>) => Promise<unknown>) | null,
@@ -112,6 +113,7 @@ const RATE_WINDOW_MS = 1_000;
  *   sharedCommandState?: Record<string, any> | null,
  *   sharedModalState?: { activeCount: number } | null,
  *   shellApi?: Readonly<ShellPluginApi> | null,
+ *   slotId?: string | null,
  *   surface?: string,
  *   surfaceCallbacks?: { onReportHeight?: (heightPx: number) => void } | null,
  *   windowId?: string | null,
@@ -145,6 +147,14 @@ export function createPluginBridgeRpcDispatcher(options) {
             ? options.rpcTimeoutMs
             : DEFAULT_RPC_TIMEOUT_MS;
     const nowFunction = typeof options.now === "function" ? options.now : () => Date.now();
+    const diagnosticSink = options.onBridgeDiagnostic ?? null;
+    const pluginId = String(options.plugin?.id ?? "unknown");
+    const slotId = typeof options.slotId === "string" && options.slotId.length > 0 ? options.slotId : null;
+    const surface = typeof options.surface === "string" && options.surface.length > 0 ? options.surface : "background";
+    const windowId =
+        typeof options.windowId === "string" && options.windowId.length > 0
+            ? options.windowId
+            : null;
     /** @type {Set<() => void>} */
     const activeModalReleasers = new Set();
     const methodTable = buildRpcMethodTable(options, activeModalReleasers);
@@ -160,6 +170,38 @@ export function createPluginBridgeRpcDispatcher(options) {
         RATE_WINDOW_MS,
         nowFunction
     );
+
+    const reportRpcDiagnostic = (record) => {
+        if (diagnosticSink === null) {
+            return;
+        }
+        const payload = {
+            durationMs: record.durationMs ?? 0,
+            errorCode: record.errorCode ?? null,
+            inflightCount,
+            maxInflight,
+            method: record.method || "unknown",
+            payloadBytes: record.payloadBytes ?? 0,
+            pluginId,
+            rateCount: rateLimiter.getCount(),
+            rateLimit: maxRequestsPerSecond,
+            reason: record.reason ?? null,
+            slotId,
+            status: record.status,
+            surface,
+            timestampMs: nowFunction(),
+            windowId,
+        };
+        try {
+            if (typeof diagnosticSink === "function") {
+                diagnosticSink({ ...payload, kind: "rpc" });
+            } else if (typeof diagnosticSink.recordRpc === "function") {
+                diagnosticSink.recordRpc(payload);
+            }
+        } catch {
+            // Isolate diagnostics observer failures from RPC execution.
+        }
+    };
 
     const abortInflightAndModals = () => {
         for (const releaseModal of [...activeModalReleasers]) {
@@ -189,11 +231,26 @@ export function createPluginBridgeRpcDispatcher(options) {
     };
 
     const handleRequest = async (rawMessage) => {
+        const startMs = nowFunction();
         const topLevelId = isPlainObject(rawMessage)
             ? extractValidRequestId(/** @type {Record<string, any>} */ (rawMessage).id)
             : null;
+        const candidateMethod =
+            isPlainObject(rawMessage) &&
+            typeof (/** @type {Record<string, any>} */ (rawMessage).method) === "string" &&
+            /** @type {Record<string, any>} */ (rawMessage).method.trim().length > 0
+                ? /** @type {Record<string, any>} */ (rawMessage).method.trim()
+                : "unknown";
 
         if (disposed || unmounting || !options.isAlive()) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: "plugin_unloaded",
+                method: candidateMethod,
+                payloadBytes: 0,
+                reason: "plugin_unloaded",
+                status: "error",
+            });
             return buildErrorResponse(
                 topLevelId,
                 "plugin_unloaded",
@@ -202,9 +259,25 @@ export function createPluginBridgeRpcDispatcher(options) {
         }
         const prePolicyError = checkSessionPolicy(topLevelId, false);
         if (prePolicyError !== null) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: prePolicyError.error?.code ?? "rpc_error",
+                method: candidateMethod,
+                payloadBytes: 0,
+                reason: prePolicyError.error?.code ?? "rpc_error",
+                status: "error",
+            });
             return prePolicyError;
         }
         if (!rateLimiter.allow()) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: "rate_limit_exceeded",
+                method: candidateMethod,
+                payloadBytes: 0,
+                reason: "rate_limit_exceeded",
+                status: "rate_limited",
+            });
             return buildErrorResponse(
                 topLevelId,
                 "rate_limit_exceeded",
@@ -212,6 +285,14 @@ export function createPluginBridgeRpcDispatcher(options) {
             );
         }
         if (inflightCount >= maxInflight) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: "too_many_requests",
+                method: candidateMethod,
+                payloadBytes: 0,
+                reason: "too_many_requests",
+                status: "rate_limited",
+            });
             return buildErrorResponse(
                 topLevelId,
                 "too_many_requests",
@@ -221,6 +302,14 @@ export function createPluginBridgeRpcDispatcher(options) {
 
         const validated = validatePluginBridgeRequest(rawMessage, maxPayloadBytes);
         if (!validated.ok) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: validated.code ?? "invalid_request",
+                method: candidateMethod,
+                payloadBytes: validated.payloadBytes ?? 0,
+                reason: validated.code ?? "invalid_request",
+                status: "error",
+            });
             return buildErrorResponse(
                 validated.id,
                 validated.code ?? "invalid_request",
@@ -230,9 +319,18 @@ export function createPluginBridgeRpcDispatcher(options) {
         const id = validated.id;
         const method = validated.method ?? "";
         const params = validated.params ?? {};
+        const payloadBytes = validated.payloadBytes ?? 0;
 
         const handler = methodTable.get(method);
         if (handler === undefined) {
+            reportRpcDiagnostic({
+                durationMs: 0,
+                errorCode: "unknown_method",
+                method,
+                payloadBytes,
+                reason: "unknown_method",
+                status: "error",
+            });
             return buildErrorResponse(
                 id,
                 "unknown_method",
@@ -249,6 +347,14 @@ export function createPluginBridgeRpcDispatcher(options) {
             const resultPromise = Promise.resolve(rawResult);
             if (disposed || unmounting || !options.isAlive()) {
                 resultPromise.catch(() => {});
+                reportRpcDiagnostic({
+                    durationMs: Math.max(0, nowFunction() - startMs),
+                    errorCode: "plugin_unloaded",
+                    method,
+                    payloadBytes,
+                    reason: "plugin_unloaded",
+                    status: "error",
+                });
                 return buildErrorResponse(
                     id,
                     "plugin_unloaded",
@@ -261,6 +367,14 @@ export function createPluginBridgeRpcDispatcher(options) {
                 activeInflightAborters
             );
             if (disposed || unmounting || !options.isAlive()) {
+                reportRpcDiagnostic({
+                    durationMs: Math.max(0, nowFunction() - startMs),
+                    errorCode: "plugin_unloaded",
+                    method,
+                    payloadBytes,
+                    reason: "plugin_unloaded",
+                    status: "error",
+                });
                 return buildErrorResponse(
                     id,
                     "plugin_unloaded",
@@ -269,8 +383,24 @@ export function createPluginBridgeRpcDispatcher(options) {
             }
             const postPolicyError = checkSessionPolicy(id, true);
             if (postPolicyError !== null) {
+                reportRpcDiagnostic({
+                    durationMs: Math.max(0, nowFunction() - startMs),
+                    errorCode: postPolicyError.error?.code ?? "rpc_error",
+                    method,
+                    payloadBytes,
+                    reason: postPolicyError.error?.code ?? "rpc_error",
+                    status: "error",
+                });
                 return postPolicyError;
             }
+            reportRpcDiagnostic({
+                durationMs: Math.max(0, nowFunction() - startMs),
+                errorCode: null,
+                method,
+                payloadBytes,
+                reason: null,
+                status: "ok",
+            });
             return /** @type {PluginBridgeResponse} */ ({
                 id,
                 ok: true,
@@ -279,7 +409,30 @@ export function createPluginBridgeRpcDispatcher(options) {
                 type: "rpc:response",
             });
         } catch (error) {
-            return buildErrorResponseFromException(id, error);
+            const response = buildErrorResponseFromException(id, error);
+            const errorCode = response.error?.code ?? "rpc_error";
+            const explicitReason =
+                typeof (/** @type {any} */ (error)?.denialReason) === "string" &&
+                /** @type {any} */ (error).denialReason.length > 0
+                    ? /** @type {any} */ (error).denialReason
+                    : null;
+            const status =
+                errorCode === "rpc_timeout"
+                    ? "timeout"
+                    : errorCode === "rate_limit_exceeded" || errorCode === "too_many_requests"
+                      ? "rate_limited"
+                      : errorCode === "permission_denied"
+                        ? "denied"
+                        : "error";
+            reportRpcDiagnostic({
+                durationMs: Math.max(0, nowFunction() - startMs),
+                errorCode,
+                method,
+                payloadBytes,
+                reason: explicitReason ?? errorCode,
+                status,
+            });
+            return response;
         } finally {
             inflightCount = Math.max(0, inflightCount - 1);
         }
@@ -365,7 +518,7 @@ export function createPluginBridgeRpcDispatcher(options) {
  * @param {number} maxCount Maximum permitted events inside one sliding window.
  * @param {number} [windowMs] Sliding window duration in milliseconds.
  * @param {() => number} [nowFunction] Clock source returning milliseconds.
- * @returns {{ allow: () => boolean, reset: () => void }}
+ * @returns {{ allow: () => boolean, getCount: () => number, reset: () => void }}
  */
 export function createSlidingWindowRateLimiter(
     maxCount,
@@ -381,13 +534,17 @@ export function createSlidingWindowRateLimiter(
     let head = 0;
     let count = 0;
 
+    const pruneExpired = (nowMs) => {
+        while (count > 0 && nowMs - timestamps[head] >= effectiveWindowMs) {
+            head = (head + 1) % capacity;
+            count -= 1;
+        }
+    };
+
     return {
         allow() {
             const nowMs = nowFunction();
-            while (count > 0 && nowMs - timestamps[head] >= effectiveWindowMs) {
-                head = (head + 1) % capacity;
-                count -= 1;
-            }
+            pruneExpired(nowMs);
             if (count >= capacity) {
                 return false;
             }
@@ -395,6 +552,10 @@ export function createSlidingWindowRateLimiter(
             timestamps[tail] = nowMs;
             count += 1;
             return true;
+        },
+        getCount() {
+            pruneExpired(nowFunction());
+            return count;
         },
         reset() {
             head = 0;
@@ -516,7 +677,7 @@ export function inspectUntrustedPayloadBounds(value, maxBytes) {
  * of one incoming `plugin-bridge/1` `rpc:request` message.
  * @param {unknown} rawMessage Raw message payload received on the host `MessagePort`.
  * @param {number} [maxPayloadBytes] Maximum permitted payload size in UTF-8 bytes.
- * @returns {{ code?: string, id: number | string | null, message?: string, method?: string, ok: boolean, params?: Record<string, any> }}
+ * @returns {{ code?: string, id: number | string | null, message?: string, method?: string, ok: boolean, params?: Record<string, any>, payloadBytes?: number }}
  */
 export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RPC_PAYLOAD_BYTES) {
     if (!isPlainObject(rawMessage)) {
@@ -584,6 +745,7 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
                     ? "RPC payload exceeds maximum permitted byte size."
                     : "RPC payload failed structural security validation.",
             ok: false,
+            payloadBytes: inspection.bytes,
         };
     }
     return {
@@ -591,6 +753,7 @@ export function validatePluginBridgeRequest(rawMessage, maxPayloadBytes = MAX_RP
         method: messageRecord.method,
         ok: true,
         params: /** @type {Record<string, any>} */ (rawParams),
+        payloadBytes: inspection.bytes,
     };
 }
 

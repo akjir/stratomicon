@@ -6,8 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod bootstrap;
+mod cli;
 mod commands;
 mod core_plugins;
+#[cfg(not(target_os = "android"))]
+mod dev_plugin_watcher;
 mod dto;
 mod error;
 mod fs_open_flags;
@@ -45,6 +48,7 @@ use crate::protocol::{
 #[cfg(not(target_os = "android"))]
 use crate::window_state::{DebouncedFlushAction, LiveWindowSample};
 
+pub use crate::cli::{parse_cli_args, parse_cli_args_from, AppCliOptions, MAX_DEV_PLUGIN_DIRS};
 pub use crate::error::IpcError;
 
 /// Canonical Tauri IPC event channel carrying normalized [`crate::dto::CoreEventEnvelopeDto`] payloads.
@@ -88,6 +92,13 @@ pub fn run() {
 /// Returns [`tauri::Error`] if Tauri fails to initialize the runtime or main webview window.
 pub fn try_run() -> Result<(), tauri::Error> {
     commands::log_debug("transport", "Starting Stratomicon Tauri v2 shell.");
+    let cli_options = cli::parse_cli_args().map_err(|message| {
+        eprintln!("[error][transport] Invalid command-line arguments: {message}");
+        tauri::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ))
+    })?;
     #[cfg(not(target_os = "android"))]
     let _desktop_async_runtime = install_bounded_desktop_async_runtime();
     let context = bootstrap::build_runtime_context();
@@ -107,12 +118,13 @@ pub fn try_run() -> Result<(), tauri::Error> {
     let builder = builder
         .manage(app_state)
         .on_window_event(handle_window_event)
-        .setup(|app| {
+        .setup(move |app| {
             bootstrap::initialize_core_event_bridge(app.handle());
             bootstrap::initialize_system_fs_job_progress_bridge(app.handle());
             bootstrap::initialize_config(app.handle());
             bootstrap::initialize_window_state(app.handle());
             bootstrap::initialize_core_plugins(app.handle());
+            bootstrap::initialize_dev_plugins(app.handle(), &cli_options);
             bootstrap::initialize_embedded_server(app.handle());
             Ok(())
         })

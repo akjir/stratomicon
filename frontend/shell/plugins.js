@@ -228,10 +228,48 @@ export function createShellPluginManager(context) {
         }
     };
 
+    const collectHotReloadPluginIds = (nextMeta) => {
+        /** @type {Set<string>} */
+        const hotReloadIds = new Set();
+        for (const [pluginId, handle] of state.loadedPlugins.entries()) {
+            const nextPermKey = nextMeta.hostPermKeysById.get(pluginId) ?? null;
+            const permissionsChanged =
+                nextPermKey !== null &&
+                typeof handle.hostPermissionsKey === "string" &&
+                handle.hostPermissionsKey !== nextPermKey;
+            const nextPackageSha = nextMeta.packageShaById.get(pluginId) ?? null;
+            const packageChanged =
+                nextMeta.activeUiIds.has(pluginId) &&
+                (handle.packageSha256 ?? null) !== nextPackageSha;
+            if (packageChanged && !permissionsChanged && handle.origin !== "core") {
+                hotReloadIds.add(pluginId);
+            }
+        }
+        return hotReloadIds;
+    };
+
     const executeReconcilePass = async (pluginList, reconcileOptions) => {
         if (runtimeState.disposed) {
             return;
         }
+        const capturedVaultEpoch = state.activeVaultEpoch;
+        const nextMeta = collectActivePluginMetadata(documentObject, pluginList);
+        const hotReloadPluginIds = collectHotReloadPluginIds(nextMeta);
+
+        if (hotReloadPluginIds.size > 0) {
+            // Immediately apply revocations/disablements for non-hot-reloading plugins while
+            // keeping the outgoing packageSha256 alive for hot-reloading plugins during state flush.
+            syncPluginDescriptorsPreservingIds(state, pluginList, hotReloadPluginIds);
+            await context.sessionStateController?.flush?.({
+                captureAll: true,
+                immediate: true,
+            });
+            if (runtimeState.disposed || state.activeVaultEpoch !== capturedVaultEpoch) {
+                return;
+            }
+        }
+
+        syncPluginDescriptors(state, pluginList);
         const activeDescriptors = [...state.pluginDescriptors.values()];
         const {
             activeAnyIds,
@@ -240,6 +278,43 @@ export function createShellPluginManager(context) {
             hostPermKeysById,
             packageShaById,
         } = collectActivePluginMetadata(documentObject, activeDescriptors);
+
+        const activeHotReloadPluginIds = new Set();
+        for (const pluginId of hotReloadPluginIds) {
+            const handle = state.loadedPlugins.get(pluginId);
+            const nextPackageSha = packageShaById.get(pluginId) ?? null;
+            if (
+                handle &&
+                handle.origin !== "core" &&
+                activeUiIds.has(pluginId) &&
+                (handle.packageSha256 ?? null) !== nextPackageSha
+            ) {
+                activeHotReloadPluginIds.add(pluginId);
+            }
+        }
+
+        /** @type {Record<string, any> | null} */
+        let hotReloadLayoutSnapshot = null;
+        if (activeHotReloadPluginIds.size > 0) {
+            const openHotReloadWindows = workspaceStore
+                .getAllWindows()
+                .filter((record) => activeHotReloadPluginIds.has(record.pluginId));
+            if (openHotReloadWindows.length > 0) {
+                hotReloadLayoutSnapshot = workspaceStore.serializeState();
+                /** @type {Map<string, unknown>} */
+                const restoredStates = new Map();
+                for (const record of openHotReloadWindows) {
+                    const capturedCloseState =
+                        context.getWindowShell?.(record.windowId)?.captureCloseState?.() ?? null;
+                    if (capturedCloseState !== null && capturedCloseState !== undefined) {
+                        restoredStates.set(record.windowId, capturedCloseState);
+                    }
+                }
+                if (restoredStates.size > 0) {
+                    hotReloadLayoutSnapshot.__restoredStates = restoredStates;
+                }
+            }
+        }
 
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             const nextPermKey = hostPermKeysById.get(pluginId) ?? null;
@@ -270,7 +345,30 @@ export function createShellPluginManager(context) {
             }
         }
         removeOrphanPluginStylesheets(documentObject, activeAnyIds);
-        await loadUiPluginsInternal(pluginList, reconcileOptions, false);
+        const loadOptionsForReconcile =
+            hotReloadLayoutSnapshot !== null
+                ? { ...reconcileOptions, skipDefaultWindow: true }
+                : reconcileOptions;
+        await loadUiPluginsInternal(pluginList, loadOptionsForReconcile, false);
+        if (
+            hotReloadLayoutSnapshot !== null &&
+            !runtimeState.disposed &&
+            state.activeVaultEpoch === capturedVaultEpoch
+        ) {
+            workspaceStore.hydrateState(hotReloadLayoutSnapshot, {
+                preserveHeaderVisibility: true,
+                preserveLastDrawerOpenState: true,
+                preserveLiveWindowMeta: true,
+            });
+            if (
+                !reconcileOptions?.skipDefaultWindow &&
+                state.vaultSnapshot !== null &&
+                workspaceStore.getAllWindows().length === 0
+            ) {
+                ensureDefaultWindowOpen();
+            }
+            reconcileShellView();
+        }
     };
 
     const enqueuePluginPass = (mode, plugins, passOptions = {}) => {
@@ -281,9 +379,18 @@ export function createShellPluginManager(context) {
         const skipDefaultWindow = Boolean(passOptions?.skipDefaultWindow);
         const prefetchCoreModules =
             mode === "load" && Boolean(passOptions?.prefetchCoreModules);
-        syncPluginDescriptors(state, pluginList);
 
         if (activeReconcilePromise !== null) {
+            if (mode === "reconcile") {
+                const queuedMeta = collectActivePluginMetadata(documentObject, pluginList);
+                syncPluginDescriptorsPreservingIds(
+                    state,
+                    pluginList,
+                    collectHotReloadPluginIds(queuedMeta)
+                );
+            } else {
+                syncPluginDescriptors(state, pluginList);
+            }
             const nextMode =
                 queuedReconcile?.mode === "reconcile" || mode === "reconcile"
                     ? "reconcile"
@@ -297,6 +404,9 @@ export function createShellPluginManager(context) {
                 skipDefaultWindow,
             };
             return activeReconcilePromise;
+        }
+        if (mode === "load") {
+            syncPluginDescriptors(state, pluginList);
         }
 
         const runLoop = async () => {
@@ -349,8 +459,50 @@ export function createShellPluginManager(context) {
         }
     };
 
+    const getSandboxDiagnosticsSnapshot = async () => {
+        /** @type {Map<string, { activeFrames: number, moduleBlobUrls: number, thumbnailBlobUrls: number, thumbnailPoolEntries: number }>} */
+        const snapshotByPlugin = new Map();
+        /** @type {Array<Promise<void>>} */
+        const probes = [];
+        for (const [pluginId, handle] of state.loadedPlugins.entries()) {
+            if (typeof handle?.getSandboxDiagnostics !== "function") {
+                continue;
+            }
+            const diagnostics = handle.getSandboxDiagnostics();
+            const activeFrames = Array.isArray(diagnostics?.activeFrames)
+                ? diagnostics.activeFrames.length
+                : 0;
+            const probePromise = (
+                typeof diagnostics?.probeBlobCounts === "function"
+                    ? diagnostics.probeBlobCounts().catch(() => ({
+                          moduleBlobUrls: 0,
+                          thumbnailBlobUrls: 0,
+                          thumbnailPoolEntries: 0,
+                      }))
+                    : Promise.resolve({
+                          moduleBlobUrls: 0,
+                          thumbnailBlobUrls: 0,
+                          thumbnailPoolEntries: 0,
+                      })
+            ).then((counts) => {
+                snapshotByPlugin.set(pluginId, {
+                    activeFrames,
+                    moduleBlobUrls: counts.moduleBlobUrls ?? 0,
+                    thumbnailBlobUrls: counts.thumbnailBlobUrls ?? 0,
+                    thumbnailPoolEntries: counts.thumbnailPoolEntries ?? 0,
+                });
+            });
+            probes.push(probePromise);
+        }
+        if (probes.length > 0) {
+            await Promise.all(probes);
+        }
+        return snapshotByPlugin;
+    };
+
     return {
         createShellApiForPlugin,
+        getSandboxDiagnosticsSnapshot,
         loadUiPlugins,
         reconcileUiPlugins,
         trimLazyPluginRuntimes: trimAllPluginRuntimes,
@@ -607,12 +759,16 @@ async function loadSingleUiPlugin(
                     registrationDisposers, null
                 );
             } else {
-                const activatedRecord = /** @type {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle>, trimMemory?: () => void }} */ (
+                const activatedRecord = /** @type {{ dispose: () => void, getSandboxDiagnostics?: () => PluginSandboxDiagnostics, handles: Set<SandboxedIframeMountHandle>, trimMemory?: () => void }} */ (
                     activated
                 );
                 state.loadedPlugins.set(plugin.id, {
                     abortController,
                     dispose: activated.dispose,
+                    getSandboxDiagnostics:
+                        typeof activatedRecord?.getSandboxDiagnostics === "function"
+                            ? activatedRecord.getSandboxDiagnostics
+                            : null,
                     hostPermissionsKey: captured.initialHostPermissionsKey,
                     origin: plugin.origin ?? "external",
                     packageSha256: plugin.packageSha256 ?? null,
@@ -965,6 +1121,37 @@ function syncPluginDescriptors(state, plugins) {
         if (descriptor && typeof descriptor.id === "string" && descriptor.id.length > 0) {
             state.pluginDescriptors.set(descriptor.id, descriptor);
         }
+    }
+}
+
+/**
+ * Updates `state.pluginDescriptors` from `plugins` while retaining the existing live descriptor
+ * for `preservedIds` during a pre-unload hot-reload state flush.
+ * @param {ShellHostState} state Shared shell host state.
+ * @param {Array<PluginDescriptor>} plugins Next plugin descriptor list.
+ * @param {Set<string>} preservedIds Hot-reloading plugin IDs whose outgoing descriptors remain active during flush.
+ */
+function syncPluginDescriptorsPreservingIds(state, plugins, preservedIds) {
+    if (!Array.isArray(plugins)) {
+        return;
+    }
+    /** @type {Map<string, PluginDescriptor>} */
+    const preserved = new Map();
+    for (const pluginId of preservedIds) {
+        const existing = state.pluginDescriptors.get(pluginId);
+        if (existing) {
+            preserved.set(pluginId, existing);
+        }
+    }
+    state.pluginDescriptors.clear();
+    for (const descriptor of plugins) {
+        if (!descriptor || typeof descriptor.id !== "string" || descriptor.id.length === 0) {
+            continue;
+        }
+        state.pluginDescriptors.set(
+            descriptor.id,
+            preserved.get(descriptor.id) ?? descriptor
+        );
     }
 }
 

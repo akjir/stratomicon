@@ -59,6 +59,7 @@ const DEFAULT_BEFORE_CLOSE_TIMEOUT_MS = 2_000;
 const DEFAULT_CAPTURE_CLOSE_STATE_TIMEOUT_MS = 500;
 const DEFAULT_CLIPBOARD_ACTION_TIMEOUT_MS = 15_000;
 const DEFAULT_CLIPBOARD_PROBE_TIMEOUT_MS = 250;
+const DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS = 150;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_TRANSFER_DROP_TIMEOUT_MS = 15_000;
 const DEFAULT_TRANSFER_OVER_TIMEOUT_MS = 250;
@@ -97,7 +98,7 @@ export { SANDBOX_IFRAME_ATTRIBUTE, serializeNomContextSnapshot };
  * @param {AbortController} abortController Per-activation abort controller.
  * @param {() => boolean} isContextAlive Live revocation predicate.
  * @param {HostWindowTypeRegistrar | null} [registerWindowType] Optional host-internal window type registrar.
- * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle> }}
+ * @returns {{ dispose: () => void, getSandboxDiagnostics: () => PluginSandboxDiagnostics, handles: Set<SandboxedIframeMountHandle>, trimMemory: () => void }}
  */
 export function activateSandboxedExternalPlugin(
     context,
@@ -204,12 +205,15 @@ export function mountSandboxedPluginIframe(container, options) {
     let nextBeforeCloseRequestId = 1;
     let nextCaptureCloseStateRequestId = 1;
     let nextClipboardRequestId = 1;
+    let nextDiagnosticsProbeRequestId = 1;
     let nextStateFlushRequestId = 1;
     let nextTransferRequestId = 1;
     /** @type {Map<number, { resolve: (allowed: boolean) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingBeforeCloseChecks = new Map();
     /** @type {Map<number, { resolve: (captured: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingCaptureCloseStateChecks = new Map();
+    /** @type {Map<number, { resolve: (counts: SandboxBlobCounts) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
+    const pendingDiagnosticsProbes = new Map();
     /** @type {Map<number, { resolve: () => void, timerId: ReturnType<typeof setTimeout> | null }>} */
     const pendingStateFlushChecks = new Map();
     /** @type {Map<number, { resolve: (result: unknown) => void, timerId: ReturnType<typeof setTimeout> | null }>} */
@@ -354,6 +358,43 @@ export function mountSandboxedPluginIframe(container, options) {
               ? undefined
               : () => canAcceptSandboxFocus(documentObject, currentIframe, isModalOpen);
 
+    /**
+     * @param {string} eventName
+     * @param {string | null} [detail]
+     */
+    const recordLifecycleDiagnostic = (eventName, detail = null) => {
+        const sink = options.onBridgeDiagnostic ?? null;
+        if (!sink) {
+            return;
+        }
+        try {
+            if (typeof sink === "function") {
+                /** @type {any} */ (sink)({
+                    detail,
+                    event: eventName,
+                    kind: "lifecycle",
+                    pluginId,
+                    slotId,
+                    surface,
+                    timestampMs: nowFunction(),
+                    windowId,
+                });
+            } else if (typeof sink.recordLifecycle === "function") {
+                sink.recordLifecycle({
+                    detail,
+                    event: eventName,
+                    pluginId,
+                    slotId,
+                    surface,
+                    timestampMs: nowFunction(),
+                    windowId,
+                });
+            }
+        } catch {
+            // Isolate diagnostics observer failures from iframe lifecycle.
+        }
+    };
+
     const createSessionRpcDispatcher = (sessionId, loadPluginModule) =>
         createPluginBridgeRpcDispatcher({
             fileCallbacks: options.fileCallbacks ?? null,
@@ -379,6 +420,7 @@ export function mountSandboxedPluginIframe(container, options) {
             maxRequestsPerSecond: options.maxRequestsPerSecond,
             nomCallbacks,
             now: options.now,
+            onBridgeDiagnostic: options.onBridgeDiagnostic ?? null,
             onCustomShellEvent: options.onCustomShellEvent,
             plugin,
             requestClipboardAction: (actionId, payload, surfaceContext) =>
@@ -401,6 +443,7 @@ export function mountSandboxedPluginIframe(container, options) {
             sharedCommandState: options.sharedCommandState ?? null,
             sharedModalState: options.sharedModalState ?? null,
             shellApi: options.shellApi ?? null,
+            slotId,
             surface,
             surfaceCallbacks,
             windowId,
@@ -451,6 +494,13 @@ export function mountSandboxedPluginIframe(container, options) {
                 clearTimeout(pending.timerId);
             }
             pending.resolve();
+        }
+        for (const [checkId, pending] of [...pendingDiagnosticsProbes.entries()]) {
+            pendingDiagnosticsProbes.delete(checkId);
+            if (pending.timerId !== null) {
+                clearTimeout(pending.timerId);
+            }
+            pending.resolve({ moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 });
         }
     };
 
@@ -542,6 +592,7 @@ export function mountSandboxedPluginIframe(container, options) {
         const alreadySentUnmount = unmounting;
         disposed = true;
         unmounting = true;
+        recordLifecycleDiagnostic("frame_disposed");
         sandboxUnmountedReceived = false;
         pendingUnmountStateSaves.clear();
         stopActiveChannel(!alreadySentUnmount);
@@ -585,6 +636,7 @@ export function mountSandboxedPluginIframe(container, options) {
             return;
         }
         const safeMessage = sanitizeHostPluginErrorMessage(reasonMessage, "Plugin error.");
+        recordLifecycleDiagnostic("frame_error", safeMessage);
         const shouldLog = errorLogRateLimiter.allow();
         stopActiveChannel();
         if (shouldLog) {
@@ -1203,6 +1255,39 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             if (
                 payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
+                payload.type === "sandbox:diagnostics-report"
+            ) {
+                const pending = pendingDiagnosticsProbes.get(payload.requestId);
+                if (pending) {
+                    pendingDiagnosticsProbes.delete(payload.requestId);
+                    if (pending.timerId !== null) {
+                        clearTimeout(pending.timerId);
+                    }
+                    pending.resolve({
+                        moduleBlobUrls:
+                            typeof payload.moduleBlobUrls === "number" &&
+                            Number.isSafeInteger(payload.moduleBlobUrls) &&
+                            payload.moduleBlobUrls >= 0
+                                ? payload.moduleBlobUrls
+                                : 0,
+                        thumbnailBlobUrls:
+                            typeof payload.thumbnailBlobUrls === "number" &&
+                            Number.isSafeInteger(payload.thumbnailBlobUrls) &&
+                            payload.thumbnailBlobUrls >= 0
+                                ? payload.thumbnailBlobUrls
+                                : 0,
+                        thumbnailPoolEntries:
+                            typeof payload.thumbnailPoolEntries === "number" &&
+                            Number.isSafeInteger(payload.thumbnailPoolEntries) &&
+                            payload.thumbnailPoolEntries >= 0
+                                ? payload.thumbnailPoolEntries
+                                : 0,
+                    });
+                }
+                return;
+            }
+            if (
+                payload.protocol === PLUGIN_BRIDGE_PROTOCOL &&
                 payload.type === "sandbox:state-flush-done"
             ) {
                 const pending = pendingStateFlushChecks.get(payload.requestId);
@@ -1324,6 +1409,7 @@ export function mountSandboxedPluginIframe(container, options) {
             }
             if (payload.protocol === PLUGIN_BRIDGE_PROTOCOL && payload.type === "sandbox:mounted") {
                 initialized = true;
+                recordLifecycleDiagnostic("frame_mounted");
                 if (pendingNomSync && latestNomContext !== null) {
                     pendingNomSync = false;
                     sendEvent("nom:update", latestNomContext);
@@ -1516,6 +1602,59 @@ export function mountSandboxedPluginIframe(container, options) {
         return startSession(true);
     };
 
+    const probeBlobCounts = (explicitTimeoutMs = DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS) => {
+        const empty = { moduleBlobUrls: 0, thumbnailBlobUrls: 0, thumbnailPoolEntries: 0 };
+        const port = activePort;
+        if (disposed || unmounting || !initialized || port === null) {
+            return Promise.resolve(empty);
+        }
+        const effectiveTimeoutMs = resolvePositiveMs(
+            explicitTimeoutMs,
+            DEFAULT_DIAGNOSTICS_PROBE_TIMEOUT_MS
+        );
+        const requestId = nextDiagnosticsProbeRequestId;
+        nextDiagnosticsProbeRequestId += 1;
+        return new Promise((resolve) => {
+            const entry = {
+                resolve,
+                timerId: /** @type {ReturnType<typeof setTimeout> | null} */ (null),
+            };
+            entry.timerId = setTimeout(() => {
+                if (!pendingDiagnosticsProbes.has(requestId)) {
+                    return;
+                }
+                pendingDiagnosticsProbes.delete(requestId);
+                entry.timerId = null;
+                resolve(empty);
+            }, effectiveTimeoutMs);
+            /** @type {any} */ (entry.timerId)?.unref?.();
+            pendingDiagnosticsProbes.set(requestId, entry);
+            try {
+                port.postMessage({
+                    protocol: PLUGIN_BRIDGE_PROTOCOL,
+                    requestId,
+                    type: "host:diagnostics-probe",
+                });
+            } catch {
+                pendingDiagnosticsProbes.delete(requestId);
+                if (entry.timerId !== null) {
+                    clearTimeout(entry.timerId);
+                }
+                resolve(empty);
+            }
+        });
+    };
+
+    const getDiagnosticsMeta = () =>
+        Object.freeze({
+            frameId: typeof options.frameId === "string" ? options.frameId : null,
+            initialized,
+            pluginId,
+            slotId,
+            surface,
+            windowId,
+        });
+
     startSession(false);
 
     return {
@@ -1525,10 +1664,12 @@ export function mountSandboxedPluginIframe(container, options) {
             return currentIframe;
         },
         getCapturedCloseState: () => latestCapturedCloseState,
+        getDiagnosticsMeta,
         get isInitialized() {
             return initialized;
         },
         isDisposed: () => disposed,
+        probeBlobCounts,
         get ready() {
             return currentReady;
         },

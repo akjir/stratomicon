@@ -1059,3 +1059,75 @@ fn core_bridge_logs_plugin_command_failures_thumbnail_operations_and_webdav_prob
     let _ = bridge.close_vault();
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn plugin_descriptor_dto_serializes_dev_mode_and_dev_trust_active_and_reloads() {
+    let temp_root = unique_test_dir("dev-dto-contract").expect("create temp dir");
+    let dev_dir = temp_root.join("dev-dto");
+    fs::create_dir_all(dev_dir.join("ui")).expect("create ui dir");
+    fs::write(
+        dev_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9dEvDtO001 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id dev-dto\n",
+            "    name \"Dev DTO\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions clipboard:read\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        dev_dir.join("ui").join("entry.js"),
+        b"export const v = 1;\n",
+    )
+    .expect("write entry v1");
+
+    let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+    let initial = bridge
+        .configure_dev_plugin_dirs(std::slice::from_ref(&dev_dir), false)
+        .expect("configure dev plugin");
+    let initial_dto = initial
+        .iter()
+        .find(|entry| entry.id == "dev-dto")
+        .expect("dev-dto listed");
+    let initial_json = serde_json::to_value(initial_dto).expect("serialize dev dto");
+    assert_eq!(initial_json["devMode"], json!(true));
+    assert_eq!(initial_json["devTrustActive"], json!(false));
+    let initial_sha = initial_dto.package_sha256.clone().expect("initial sha");
+
+    let trusted = bridge
+        .set_plugin_host_permissions("dev-dto", &["clipboard:read".to_owned()])
+        .expect("grant dev host permission");
+    let trusted_json = serde_json::to_value(&trusted).expect("serialize trusted dev dto");
+    assert_eq!(trusted_json["devMode"], json!(true));
+    assert_eq!(trusted_json["devTrustActive"], json!(true));
+
+    fs::write(
+        dev_dir.join("ui").join("entry.js"),
+        b"export const v = 2;\n",
+    )
+    .expect("write entry v2");
+    let reloaded = bridge
+        .reload_external_plugins()
+        .expect("reload dev plugins");
+    let reloaded_dto = reloaded
+        .iter()
+        .find(|entry| entry.id == "dev-dto")
+        .expect("dev-dto after reload");
+    let reloaded_json = serde_json::to_value(reloaded_dto).expect("serialize reloaded dev dto");
+    assert_eq!(reloaded_json["devMode"], json!(true));
+    assert_eq!(reloaded_json["devTrustActive"], json!(true));
+    assert_ne!(
+        reloaded_dto.package_sha256.as_deref(),
+        Some(initial_sha.as_str())
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}

@@ -4301,6 +4301,7 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
         let zero_arg_routes = [
             "/api/index/rebuild",
             "/api/history/purge-vault",
+            "/api/plugins/reload",
             "/api/sync/trigger",
             "/api/runtime/trim-memory",
             "/api/logs/clear",
@@ -4640,6 +4641,138 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
                 "GET {trusted_uri} must preserve text/javascript"
             );
         }
+
+        let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn http_post_plugins_reload_refreshes_external_plugins_and_preserves_state_on_broken_manifest(
+    ) {
+        let workspace = unique_temp_dir("http-plugins-reload");
+        let vault_dir = workspace.join("vault");
+        let ext_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("live-ext");
+        fs::create_dir_all(ext_dir.join("ui")).expect("create live-ext ui");
+        let valid_manifest = concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9hTtPrLd01 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id live-ext\n",
+            "    name \"Live HTTP ext\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/entry.js\"\n",
+            "    }\n",
+            "}\n",
+        );
+        fs::write(ext_dir.join("plugin.nom"), valid_manifest).expect("write manifest");
+        fs::write(
+            ext_dir.join("ui").join("entry.js"),
+            b"export const rev = 1;\n",
+        )
+        .expect("write entry v1");
+
+        let state = ServerState::new(RuntimeMode::LocalVault);
+        state
+            .configure_core_plugins_dir(&core_plugins_dir())
+            .expect("load core plugins");
+        let _ = state
+            .open_vault(Some(vault_dir.to_str().expect("utf8 vault")), false)
+            .expect("open vault");
+        let _ = state
+            .core()
+            .set_allow_external_plugins(true)
+            .expect("enable external plugins");
+        let router = build_router(state);
+
+        let (initial_asset_status, _, initial_asset_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/live-ext/assets/ui/entry.js",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(initial_asset_status, StatusCode::OK);
+        assert_eq!(initial_asset_body, b"export const rev = 1;\n");
+
+        let (list_status, list_body) = send_json(
+            &router,
+            Method::GET,
+            "/api/plugins",
+            None,
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(list_status, StatusCode::OK);
+        let sha_v1 = list_body
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!("live-ext")))
+            .and_then(|item| item["packageSha256"].as_str())
+            .expect("initial live-ext packageSha256")
+            .to_owned();
+
+        // Update JS asset on disk and invoke POST /api/plugins/reload with {}.
+        fs::write(
+            ext_dir.join("ui").join("entry.js"),
+            b"export const rev = 2;\n",
+        )
+        .expect("write entry v2");
+        let (reload_status, reload_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/reload",
+            Some(json!({})),
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(reload_status, StatusCode::OK);
+        let reloaded_item = reload_body
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!("live-ext")))
+            .expect("live-ext in reload response");
+        assert_eq!(reloaded_item["devMode"], json!(false));
+        assert_eq!(reloaded_item["devTrustActive"], json!(false));
+        let sha_v2 = reloaded_item["packageSha256"]
+            .as_str()
+            .expect("reloaded sha256")
+            .to_owned();
+        assert_ne!(sha_v2, sha_v1);
+
+        let (v2_asset_status, _, v2_asset_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/live-ext/assets/ui/entry.js",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(v2_asset_status, StatusCode::OK);
+        assert_eq!(v2_asset_body, b"export const rev = 2;\n");
+
+        // Corrupt plugin.nom -> POST /api/plugins/reload rejects and preserves prior v2 state.
+        fs::write(ext_dir.join("plugin.nom"), "NOM 1.0.0\nbroken {")
+            .expect("write broken manifest");
+        let (bad_reload_status, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/reload",
+            Some(json!({})),
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(bad_reload_status, StatusCode::BAD_REQUEST);
+
+        let (preserved_status, _, preserved_body) = send_raw(
+            &router,
+            Method::GET,
+            "/api/plugins/live-ext/assets/ui/entry.js",
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(preserved_status, StatusCode::OK);
+        assert_eq!(preserved_body, b"export const rev = 2;\n");
 
         let _ = fs::remove_dir_all(&workspace);
     }

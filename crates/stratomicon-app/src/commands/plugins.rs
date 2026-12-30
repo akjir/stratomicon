@@ -44,6 +44,20 @@ pub(crate) async fn list_plugins(state: State<'_, AppState>) -> Result<Response,
     .await
 }
 
+/// Handles the `reload_external_plugins` IPC command.
+#[tauri::command]
+pub(crate) async fn reload_external_plugins(
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled reload_external_plugins IPC request.",
+        |app_state| app_state.reload_external_plugins(),
+    )
+    .await
+}
+
 /// Handles the `set_allow_external_plugins` IPC command.
 #[tauri::command]
 pub(crate) async fn set_allow_external_plugins(

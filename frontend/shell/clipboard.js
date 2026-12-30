@@ -1066,6 +1066,32 @@ export function createShellClipboardController(deps) {
         pendingOsFingerprint = null;
     };
 
+    const getDiagnosticsSnapshot = () => {
+        /** @type {Map<string, { clipboardActions: number, clipboardTargets: number }>} */
+        const countsByPlugin = new Map();
+        const ensureBucket = (pluginId) => {
+            let bucket = countsByPlugin.get(pluginId);
+            if (!bucket) {
+                bucket = { clipboardActions: 0, clipboardTargets: 0 };
+                countsByPlugin.set(pluginId, bucket);
+            }
+            return bucket;
+        };
+        for (const action of registeredActions.values()) {
+            if (typeof action.pluginId === "string" && action.pluginId.length > 0) {
+                ensureBucket(action.pluginId).clipboardActions += 1;
+            }
+        }
+        for (const targetSet of targetsByWindow.values()) {
+            for (const target of targetSet) {
+                if (typeof target.pluginId === "string" && target.pluginId.length > 0) {
+                    ensureBucket(target.pluginId).clipboardTargets += 1;
+                }
+            }
+        }
+        return countsByPlugin;
+    };
+
     return Object.freeze({
         clear,
         clearVaultScoped,
@@ -1075,6 +1101,7 @@ export function createShellClipboardController(deps) {
         dispose,
         executeAction,
         getCutState,
+        getDiagnosticsSnapshot,
         getInfo,
         onVaultEpochChanged,
         read,

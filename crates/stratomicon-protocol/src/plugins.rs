@@ -33,6 +33,10 @@ pub struct PluginDescriptorDto {
     pub declarative_views: Vec<DeclarativeViewSpec>,
     /// Plugin description from `plugin.nom`.
     pub description: String,
+    /// True when this plugin was loaded from an explicit desktop `--dev-plugin` directory.
+    pub dev_mode: bool,
+    /// True when an in-memory per-session dev trust override is active for this dev plugin.
+    pub dev_trust_active: bool,
     /// Persisted user enablement preference (`true` for mandatory Core plugins).
     pub enabled: bool,
     /// Declared `.nom` root Entity Web Component handlers (`STRAT-PLUGIN 0.3.0`).
@@ -121,6 +125,8 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             declarative_view_diagnostics: descriptor.declarative_view_diagnostics,
             declarative_views: descriptor.declarative_views,
             description: descriptor.description,
+            dev_mode: descriptor.dev_mode,
+            dev_trust_active: descriptor.dev_trust_active,
             enabled: descriptor.enabled,
             entity_handlers: descriptor.entity_handlers,
             execution_model: descriptor.execution_model.as_str(),

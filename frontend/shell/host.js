@@ -15,6 +15,7 @@
  *                   ("Window as a Shell") with opt-in Left/Right/Bottom drawers.
  */
 
+import { createPluginBridgeDiagnosticsCollector } from "../plugin-host/bridge_diagnostics.js";
 import { findSplitNode } from "../tiling/bsp_tree.js";
 import { createTileDragController } from "../tiling/drag_controller.js";
 import { createFastSwitcher } from "../tiling/fast_switcher.js";
@@ -188,6 +189,7 @@ export function createShellHost(options) {
     const openShortcutsModal = () => shortcutsModal.open();
     const closeShortcutsModal = () => shortcutsModal.close();
     const workspaceStore = createWorkspaceStore();
+    const bridgeDiagnostics = createPluginBridgeDiagnosticsCollector();
     /**
      * @param {string} message
      * @param {string} [tone]
@@ -592,6 +594,7 @@ export function createShellHost(options) {
 
     pluginManager = createShellPluginManager({
         autoSaveDebounceMs: options.autoSaveDebounceMs,
+        bridgeDiagnostics,
         clipboardController,
         closeWindowById: actions.closeWindowById,
         commandRegistry,
@@ -611,6 +614,7 @@ export function createShellHost(options) {
             const focusedId = workspaceStore.getActiveWorkspace()?.focusedWindowId ?? null;
             return focusedId ? (workspaceStore.getWindow(focusedId)?.pluginId ?? null) : null;
         },
+        getPluginManager: () => pluginManager,
         getWindowShell: (windowId) => tilingStage.getWindowShell(windowId),
         globalObject,
         importPluginModule,
@@ -732,6 +736,7 @@ export function createShellHost(options) {
     viewport.reconcileShellView();
 
     const hostDeps = {
+        bridgeDiagnostics,
         captureConfigWriteState: actions.captureConfigWriteState,
         contextMenu,
         dataTransferController,
@@ -923,6 +928,7 @@ async function bootstrapShellHost(hostDeps, transport) {
  */
 function disposeShellHost(hostDeps) {
     const {
+        bridgeDiagnostics,
         contextMenu,
         dataTransferController,
         disposers,
@@ -967,6 +973,7 @@ function disposeShellHost(hostDeps) {
     settingsController.dispose();
     settingsController.setTransport(null);
     pluginManager.unloadAllPlugins();
+    bridgeDiagnostics?.clear?.();
     tilingStage.dispose();
     topBar.dispose();
     ribbonBar.dispose();

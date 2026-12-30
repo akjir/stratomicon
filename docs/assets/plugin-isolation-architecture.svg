@@ -79,7 +79,7 @@
     <text x="24" y="110" class="label-muted">• Multi-module ESM + lazy import() blobs</text>
     <text x="24" y="127" class="label-muted">• Tile windows, drawers &amp; .nom blocks:</text>
     <text x="24" y="144" class="label-muted">  stratomicon-ui.css + 7 context.ui APIs</text>
-    <text x="24" y="161" class="label-muted">  + auto-height + in-place "Retry plugin"</text>
+    <text x="24" y="161" class="label-muted">  + DEV hot-reload + "Retry plugin"</text>
     <text x="24" y="180" class="mono-purple">Talks out ONLY via plugin-bridge/1 RPC</text>
   </g>
 
@@ -182,8 +182,8 @@
   <text x="42" y="668" class="title-sm">Tile App Shell</text>
   <text x="42" y="688" class="label-muted">• Owns Ribbon, Top Bar, Stage</text>
   <text x="42" y="706" class="label-muted">• Owns BSP tree &amp; WindowShell</text>
-  <text x="42" y="724" class="label-muted">• Enforces single vs multi mode</text>
-  <text x="42" y="742" class="label-muted">• Enforces plugin-bridge/1 RPC</text>
+  <text x="42" y="724" class="label-muted">• State-preserving DEV hot-reload</text>
+  <text x="42" y="742" class="label-muted">• Bridge RPC + Inspector collector</text>
   <text x="42" y="766" class="mono">frontend/ (Zero domain logic)</text>
 
   <line x1="294" y1="716" x2="322" y2="716" class="pipe-blue" marker-end="url(#arrow-blue)" />

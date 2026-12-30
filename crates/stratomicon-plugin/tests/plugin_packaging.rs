@@ -4089,3 +4089,327 @@ fn pack_plugin_directory_rejects_symlinks_and_case_collisions_without_partial_ou
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn dev_directory_plugin_filters_canonical_runtime_files_and_overrides_vault_external() {
+    let temp = unique_temp_dir("dev-dir-canonical").expect("create temp dir");
+    let dev_root = temp.join("dev-checkout");
+    fs::create_dir_all(dev_root.join("ui")).expect("create ui");
+    fs::create_dir_all(dev_root.join("assets")).expect("create assets");
+    fs::create_dir_all(dev_root.join("rulesets")).expect("create rulesets");
+    fs::create_dir_all(dev_root.join(".git")).expect("create .git");
+    fs::create_dir_all(dev_root.join("tests")).expect("create tests");
+    fs::create_dir_all(dev_root.join("docs")).expect("create docs");
+    fs::create_dir_all(dev_root.join("scripts")).expect("create scripts");
+    fs::create_dir_all(dev_root.join("types")).expect("create types");
+    fs::create_dir_all(dev_root.join("dist")).expect("create dist");
+    fs::create_dir_all(dev_root.join("node_modules").join("pkg")).expect("create node_modules");
+    fs::create_dir_all(dev_root.join("target").join("debug")).expect("create target");
+
+    fs::write(
+        dev_root.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9dEvPkG001 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id dev-pkg\n",
+            "    name \"Dev package\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "    permissions file:read\n",
+            "    ui ui-main 2026-12-30T00:00:00Z {\n",
+            "        entry \"ui/view.js\"\n",
+            "    }\n",
+            "    ruleset_file rs-main 2026-12-30T00:00:00Z {\n",
+            "        path \"rulesets/schema.nom\"\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("write plugin.nom");
+    fs::write(
+        dev_root.join("ui").join("view.js"),
+        b"export const rev = 'dev-v1';\n",
+    )
+    .expect("write view.js");
+    fs::write(
+        dev_root.join("assets").join("icon.svg"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n",
+    )
+    .expect("write icon.svg");
+    fs::write(
+        dev_root.join("rulesets").join("schema.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "ruleset 9dEvRs0001 2026-12-30T00:00:00Z {\n",
+            "    ruleset_spec 0.5.0\n",
+            "    namespace dev-pkg\n",
+            "    version 0.1.0\n",
+            "}\n",
+        ),
+    )
+    .expect("write ruleset");
+
+    // Non-runtime git/dev files must be ignored during hashing and asset reads.
+    fs::write(
+        dev_root.join(".git").join("HEAD"),
+        b"ref: refs/heads/main\n",
+    )
+    .expect("write .git");
+    fs::write(dev_root.join("tests").join("unit.test.js"), b"test();\n").expect("write tests");
+    fs::write(dev_root.join("docs").join("README.md"), b"# Docs\n").expect("write docs");
+    fs::write(dev_root.join("scripts").join("build.sh"), b"#!/bin/sh\n").expect("write scripts");
+    fs::write(dev_root.join("types").join("index.d.ts"), b"export {};\n").expect("write types");
+    fs::write(dev_root.join("dist").join("out.nomp"), b"not-a-zip").expect("write dist");
+    fs::write(
+        dev_root.join("node_modules").join("pkg").join("index.js"),
+        b"module.exports = 1;\n",
+    )
+    .expect("write node_modules");
+    fs::write(
+        dev_root.join("target").join("debug").join("artifact.bin"),
+        b"target-bytes",
+    )
+    .expect("write target");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = temp.join("outside-file.txt");
+        fs::write(&outside, b"outside").expect("write outside");
+        symlink(&outside, dev_root.join(".git").join("ignored-link"))
+            .expect("create ignored .git symlink");
+        symlink(&outside, dev_root.join("node_modules").join("ignored-link"))
+            .expect("create ignored node_modules symlink");
+    }
+
+    let packed_out = temp.join("dev-pkg.nomp");
+    let packed_report = pack_plugin_directory_with_options(
+        &dev_root,
+        &packed_out,
+        PackOptions {
+            canonical_runtime_only: true,
+        },
+    )
+    .expect("canonical pack must succeed");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    let staged = registry
+        .prepare_dev_plugins_reload(std::slice::from_ref(&dev_root))
+        .expect("dev directory must stage cleanly");
+    registry
+        .try_apply_staged_dev_plugins(staged)
+        .expect("dev directory must apply cleanly");
+
+    let descriptors = registry.list_plugins();
+    assert_eq!(descriptors.len(), 1);
+    let dev_desc = &descriptors[0];
+    assert_eq!(dev_desc.id, "dev-pkg");
+    assert!(dev_desc.dev_mode);
+    assert!(!dev_desc.dev_trust_active);
+    assert!(
+        dev_desc.active,
+        "dev plugin must activate even when vault allow_external is false"
+    );
+    assert_eq!(dev_desc.package_format, PluginPackageFormat::Directory);
+    assert_eq!(
+        dev_desc.package_sha256.as_deref(),
+        Some(packed_report.package_sha256.as_str()),
+        "dev directory digest must match canonical_runtime_only .nomp pack digest"
+    );
+
+    assert_eq!(
+        registry
+            .read_plugin_asset("dev-pkg", "ui/view.js", 4096)
+            .expect("runtime ui asset must read"),
+        b"export const rev = 'dev-v1';\n"
+    );
+    assert_eq!(
+        registry
+            .read_plugin_asset("dev-pkg", "assets/icon.svg", 4096)
+            .expect("runtime assets file must read"),
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\n"
+    );
+    for ignored_path in [
+        "docs/README.md",
+        "scripts/build.sh",
+        "types/index.d.ts",
+        "dist/out.nomp",
+        "tests/unit.test.js",
+    ] {
+        assert!(
+            matches!(
+                registry.read_plugin_asset("dev-pkg", ignored_path, 4096),
+                Err(PluginError::AssetNotFound | PluginError::InvalidRelativePath)
+            ),
+            "ignored checkout path `{ignored_path}` must not be served from dev package"
+        );
+    }
+
+    // Combined staging: dev checkout must override a matching vault external plugin ID
+    // even when the vault copy declares a higher SemVer, while preserving sibling vault plugins.
+    let vault_ext_dir = temp.join("vault-plugins");
+    write_unpacked_plugin(
+        &vault_ext_dir,
+        "dev-pkg-vault",
+        &simple_ui_manifest("dev-pkg", "9.9.9", "external"),
+        "export const rev = 'vault-9.9.9';\n",
+    )
+    .expect("write conflicting vault plugin");
+    write_unpacked_plugin(
+        &vault_ext_dir,
+        "vault-sibling",
+        &simple_ui_manifest("vault-sibling", "0.2.0", "external"),
+        "export const rev = 'sibling';\n",
+    )
+    .expect("write sibling vault plugin");
+
+    registry.set_allow_external_plugins(true);
+    let combined = registry
+        .prepare_external_and_dev_plugins_reload(
+            Some(&vault_ext_dir),
+            std::slice::from_ref(&dev_root),
+        )
+        .expect("combined external + dev staging must succeed");
+    registry
+        .try_apply_staged_external_and_dev_plugins(combined)
+        .expect("combined apply must succeed");
+
+    let combined_list = registry.list_plugins();
+    assert_eq!(combined_list.len(), 2);
+    let overridden = combined_list
+        .iter()
+        .find(|entry| entry.id == "dev-pkg")
+        .expect("dev-pkg must exist");
+    assert!(overridden.dev_mode);
+    assert_eq!(overridden.version, "0.1.0");
+    assert_eq!(
+        registry
+            .read_plugin_asset("dev-pkg", "ui/view.js", 4096)
+            .expect("overridden dev asset"),
+        b"export const rev = 'dev-v1';\n"
+    );
+    let sibling = combined_list
+        .iter()
+        .find(|entry| entry.id == "vault-sibling")
+        .expect("vault-sibling must exist");
+    assert!(!sibling.dev_mode);
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn dev_directory_plugin_enforces_security_origin_symlink_and_size_bounds() {
+    let temp = unique_temp_dir("dev-dir-security").expect("create temp dir");
+    let registry = PluginRegistry::new(PluginTrustPolicy::new());
+
+    // 1. Rejects origin core dev plugin.
+    let core_spoof = temp.join("core-spoof");
+    write_unpacked_plugin(
+        &temp,
+        "core-spoof",
+        &simple_ui_manifest("spoof-core", "0.1.0", "core"),
+        "export const ok = 1;\n",
+    )
+    .expect("write core spoof");
+    assert!(
+        matches!(
+            registry.prepare_dev_plugins_reload(&[core_spoof]),
+            Err(PluginError::OriginMismatch)
+        ),
+        "dev directory declaring origin core must fail with OriginMismatch"
+    );
+
+    // 2. Rejects oversized runtime file (> MAX_ARCHIVE_FILE_BYTES).
+    let oversized_dir = temp.join("oversized-dev");
+    write_unpacked_plugin(
+        &temp,
+        "oversized-dev",
+        &simple_ui_manifest("oversized-dev", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write oversized base");
+    let huge = fs::File::create(oversized_dir.join("ui").join("huge.bin")).expect("create huge");
+    huge.set_len(u64::try_from(MAX_ARCHIVE_FILE_BYTES + 1).expect("fits u64"))
+        .expect("set huge length");
+    drop(huge);
+    assert!(
+        matches!(
+            registry.prepare_dev_plugins_reload(&[oversized_dir]),
+            Err(PluginError::AssetTooLarge { .. } | PluginError::InvalidArchive { .. })
+        ),
+        "dev directory with oversized runtime file must fail closed"
+    );
+
+    // 3. Rejects > MAX_ARCHIVE_ENTRIES runtime files.
+    let too_many_dir = temp.join("too-many-dev");
+    write_unpacked_plugin(
+        &temp,
+        "too-many-dev",
+        &simple_ui_manifest("too-many-dev", "0.1.0", "external"),
+        "export const ok = 1;\n",
+    )
+    .expect("write too-many base");
+    let assets_dir = too_many_dir.join("assets");
+    fs::create_dir_all(&assets_dir).expect("create assets");
+    for index in 0..MAX_ARCHIVE_ENTRIES {
+        fs::write(assets_dir.join(format!("item-{index}.txt")), b"x").expect("write item");
+    }
+    assert!(
+        matches!(
+            registry.prepare_dev_plugins_reload(&[too_many_dir]),
+            Err(PluginError::InvalidArchive { .. })
+        ),
+        "dev directory exceeding MAX_ARCHIVE_ENTRIES runtime files must fail closed"
+    );
+
+    // 4. Unix symlink checks: symlink inside runtime tree and symlinked root directory must fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside_secret = temp.join("secret.txt");
+        fs::write(&outside_secret, b"secret").expect("write outside secret");
+
+        let runtime_symlink_dir = temp.join("runtime-symlink");
+        write_unpacked_plugin(
+            &temp,
+            "runtime-symlink",
+            &simple_ui_manifest("runtime-symlink", "0.1.0", "external"),
+            "export const ok = 1;\n",
+        )
+        .expect("write runtime symlink base");
+        symlink(
+            &outside_secret,
+            runtime_symlink_dir.join("ui").join("escape.js"),
+        )
+        .expect("create runtime symlink");
+        assert!(
+            matches!(
+                registry.prepare_dev_plugins_reload(&[runtime_symlink_dir]),
+                Err(PluginError::InvalidArchive { .. } | PluginError::InvalidRelativePath)
+            ),
+            "symlink inside canonical runtime tree must fail closed"
+        );
+
+        let clean_target = temp.join("clean-target");
+        write_unpacked_plugin(
+            &temp,
+            "clean-target",
+            &simple_ui_manifest("clean-target", "0.1.0", "external"),
+            "export const ok = 1;\n",
+        )
+        .expect("write clean target");
+        let symlinked_root = temp.join("symlinked-root");
+        symlink(&clean_target, &symlinked_root).expect("create symlinked root");
+        assert!(
+            matches!(
+                registry.prepare_dev_plugins_reload(&[symlinked_root]),
+                Err(PluginError::InvalidRelativePath | PluginError::InvalidArchive { .. })
+            ),
+            "symlinked dev plugin root directory must fail closed"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp);
+}

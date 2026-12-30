@@ -7,6 +7,8 @@
  * structured Event detail drawer).
  */
 
+import { buildBridgeInspectorViewDom } from "./log_bridge_inspector_view.js";
+
 const CAPTURE_LEVEL_OPTIONS = Object.freeze([
     ["debug", "Capture: Debug"],
     ["info", "Capture: Info"],
@@ -32,15 +34,20 @@ const VIEWER_LEVEL_OPTIONS = Object.freeze([
 
 /**
  * @typedef {{
+ *   bridgeInspector: ReturnType<typeof buildBridgeInspectorViewDom>,
+ *   bridgeModeButton: HTMLButtonElement,
  *   captureLevelSelect: HTMLSelectElement,
  *   clearButton: HTMLButtonElement,
  *   consoleBody: HTMLDivElement,
+ *   consolePanel: HTMLDivElement,
  *   copyAllButton: HTMLButtonElement,
  *   copyFilteredButton: HTMLButtonElement,
  *   exportButton: HTMLButtonElement,
  *   fileSelect: HTMLSelectElement,
  *   followPillButton: HTMLButtonElement,
+ *   logsModeButton: HTMLButtonElement,
  *   markerButton: HTMLButtonElement,
+ *   metadataStrip: HTMLDivElement,
  *   metadataSummary: HTMLSpanElement,
  *   nextErrorButton: HTMLButtonElement,
  *   prevErrorButton: HTMLButtonElement,
@@ -99,19 +106,30 @@ export function buildLogViewerSurfaceDom(documentObject, shell) {
     const toolbarParts = buildLogViewerToolbar(documentObject, shell);
     const metadataParts = buildMetadataStrip(documentObject);
     const consoleParts = buildConsolePanel(documentObject);
+    const bridgeInspector = buildBridgeInspectorViewDom(documentObject);
 
-    root.append(toolbarParts.toolbar, metadataParts.metadataStrip, consoleParts.consolePanel);
+    root.append(
+        toolbarParts.toolbar,
+        metadataParts.metadataStrip,
+        consoleParts.consolePanel,
+        bridgeInspector.root
+    );
 
     return {
+        bridgeInspector,
+        bridgeModeButton: toolbarParts.bridgeModeButton,
         captureLevelSelect: toolbarParts.captureLevelSelect,
         clearButton: toolbarParts.clearButton,
         consoleBody: consoleParts.consoleBody,
+        consolePanel: consoleParts.consolePanel,
         copyAllButton: toolbarParts.copyAllButton,
         copyFilteredButton: toolbarParts.copyFilteredButton,
         exportButton: toolbarParts.exportButton,
         fileSelect: toolbarParts.fileSelect,
         followPillButton: toolbarParts.followPillButton,
+        logsModeButton: toolbarParts.logsModeButton,
         markerButton: toolbarParts.markerButton,
+        metadataStrip: metadataParts.metadataStrip,
         metadataSummary: metadataParts.metadataSummary,
         nextErrorButton: toolbarParts.nextErrorButton,
         prevErrorButton: toolbarParts.prevErrorButton,
@@ -453,6 +471,29 @@ function buildLogViewerToolbar(documentObject, shell) {
     const streamGroup = documentObject.createElement("div");
     streamGroup.className = "log-viewer-stream-group";
 
+    const viewSwitch = documentObject.createElement("div");
+    viewSwitch.className = "log-view-mode-switch";
+    viewSwitch.setAttribute("role", "tablist");
+    viewSwitch.setAttribute("aria-label", "Diagnostic view mode");
+
+    const logsModeButton = documentObject.createElement("button");
+    logsModeButton.className = "btn btn-xs log-view-mode-btn log-view-mode-btn-active";
+    logsModeButton.id = "log-viewer-mode-logs";
+    logsModeButton.type = "button";
+    logsModeButton.setAttribute("role", "tab");
+    logsModeButton.setAttribute("aria-selected", "true");
+    logsModeButton.textContent = "Logs";
+
+    const bridgeModeButton = documentObject.createElement("button");
+    bridgeModeButton.className = "btn btn-xs log-view-mode-btn";
+    bridgeModeButton.id = "log-viewer-mode-bridge";
+    bridgeModeButton.type = "button";
+    bridgeModeButton.setAttribute("role", "tab");
+    bridgeModeButton.setAttribute("aria-selected", "false");
+    bridgeModeButton.textContent = "Bridge inspector";
+
+    viewSwitch.append(logsModeButton, bridgeModeButton);
+
     const followPillButton = documentObject.createElement("button");
     followPillButton.className = "btn btn-xs log-follow-pill";
     followPillButton.id = "log-viewer-follow-pill";
@@ -498,6 +539,7 @@ function buildLogViewerToolbar(documentObject, shell) {
     });
 
     streamGroup.append(
+        viewSwitch,
         followPillButton,
         captureLevelSelect,
         fileSelect,
@@ -570,6 +612,7 @@ function buildLogViewerToolbar(documentObject, shell) {
     toolbar.append(streamGroup, actions);
 
     return {
+        bridgeModeButton,
         captureLevelSelect,
         clearButton,
         copyAllButton,
@@ -577,6 +620,7 @@ function buildLogViewerToolbar(documentObject, shell) {
         exportButton,
         fileSelect,
         followPillButton,
+        logsModeButton,
         markerButton,
         nextErrorButton,
         prevErrorButton,

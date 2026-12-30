@@ -27,6 +27,7 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
 use tauri::{PhysicalPosition, PhysicalSize, Position, Size};
 
+use crate::cli::AppCliOptions;
 use crate::commands;
 use crate::core_plugins::{
     build_core_plugin_whitelist, bundle_contains_all_core_plugin_manifests,
@@ -462,6 +463,41 @@ pub(crate) fn initialize_core_plugins(app_handle: &AppHandle) {
         Err(error) => {
             let sanitized_error = sanitize_stderr_text(&error.to_string());
             eprintln!("[warn][plugin] Failed to load bundled core plugins: {sanitized_error}");
+        }
+    }
+}
+
+/// Configures explicit desktop `--dev-plugin` checkouts and starts the live dev plugin watcher
+/// (no-op on Android or when no `--dev-plugin` directories were supplied).
+pub(crate) fn initialize_dev_plugins(app_handle: &AppHandle, cli_options: &AppCliOptions) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app_handle, cli_options);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if cli_options.dev_plugin_dirs.is_empty() {
+            return;
+        }
+        let state = app_handle.state::<AppState>();
+        match state.core().configure_dev_plugin_dirs(
+            &cli_options.dev_plugin_dirs,
+            cli_options.dev_trust_host_permissions,
+        ) {
+            Ok(descriptors) => {
+                let dev_count = descriptors.iter().filter(|entry| entry.dev_mode).count();
+                eprintln!(
+                    "[info][plugin] Loaded {dev_count} desktop dev plugin(s) (session auto-trust host permissions: {}).",
+                    cli_options.dev_trust_host_permissions
+                );
+                state.start_dev_plugin_watcher(&cli_options.dev_plugin_dirs);
+            }
+            Err(error) => {
+                let sanitized_error = sanitize_stderr_text(&error.to_string());
+                eprintln!(
+                    "[warn][plugin] Failed to load configured --dev-plugin directories: {sanitized_error}"
+                );
+            }
         }
     }
 }

@@ -89,6 +89,12 @@ strat-plugin inspect ./board-view --json
 strat-plugin pack ./board-view --out ./dist/board-view-0.1.0.nomp
 ```
 
+### Live Development Mode, State-Preserving Hot-Reload, and Bridge Inspector
+
+- **In-memory `DEV` mode (`devMode` / `devTrustActive`):** Unpacked external development plugins loaded in dev mode display a **`DEV`** badge in **Settings -> Plugins** along with a notice explaining that dev session trust is held in memory only and survives live code edits without writing to `config.nom`.
+- **State-preserving live hot-reload (`Reload plugins`):** Clicking **Reload plugins** invokes `reloadExternalPlugins()` (`reload_external_plugins` IPC / `POST /api/plugins/reload`) to re-scan external plugins and recompute `packageSha256`. When an already-active external plugin changes its `packageSha256`, the Tile App Shell flushes live `windowShell.registerStateProvider` / `context.state` values, snapshots open tiled window geometry (`windowId`, BSP split ratios, workspace assignment, and drawer state), swaps the sandboxed iframe cleanly, and restores every open window and its saved state in place. Disabling a plugin (`active === false`) still closes and unregisters its windows completely.
+- **Debugging live RPCs and denials in `app-log`:** Enable diagnostic logging and open the **Diagnostic logs** window, then switch the central toolbar toggle from **Logs** to **Bridge inspector** (or open the Right **Diagnostics** drawer's **Plugin bridge** card) to inspect active sandbox iframe counts, live `req/s` vs `120/s` limits, `context.state` byte usage vs `64 KiB` quota, open `blob:` object URL handles, registered commands/clipboard/drop targets, and every RPC error or silent capability denial (`permission_denied`, `not_interactive`, `missing_user_activation`, `rate_limit_exceeded`).
+
 ## 4. Step-by-Step: Building a Tile Window Plugin
 
 ### Step 1: Declare `plugin.nom` (`plugin_spec 0.5.0`)
@@ -363,7 +369,7 @@ Follow [`ADR-0001`](../decisions/0001-plugin-tiers-and-vendored-assets.md) when 
 ### Mandatory Core Single-Window Diagnostics: `app-log` (`plugins/core/app-log/`)
 
 - Declares `version 0.10.0`, `required true`, `config_modules logging`, `config_section cfg-config` (`tier_policy device_only`), `region window` (`id log-viewer`, `window_mode single`, `placement bottom`, `mobileLabel "Logs"`), `region top_bar` (`id log-alerts`), and `region settings` (`id diagnostics`).
-- Mounts its virtualized diagnostic console in the central surface (with incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export), a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
+- Mounts a central segmented view switcher (**Logs** | **Bridge inspector**) pairing the virtualized diagnostic console (incremental delta updates, retained file switching, Prev/Next error jumps, and `.log`/JSON export) with the live **Plugin bridge** inspector (per-plugin `DEV` badges, iframe counts, `req/s`, `context.state` quotas, open `blob:` handles, registrations, and a filterable RPC/denial event stream), plus a Left filter drawer (`Filter` with structured `event:`/`source:`/`level:`/`-exclude` search), a Bottom event detail drawer (`Event detail` with structured fields and copy actions), and a Right diagnostics drawer (`Diagnostics` with logger runtime telemetry, compact **Plugin bridge** summary metrics, SQLite index health, and `CoreBridge` lock metrics). Clicking the bottom Ribbon button or Top Bar alert pill focuses the single live instance across all workspaces.
 
 ### Optional Core Multi-Window PDF Viewer + WASM Toolkit: `app-pdf` (`plugins/core/app-pdf/`)
 

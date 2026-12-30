@@ -36,6 +36,10 @@ import {
     restoreSessionWindowProvider,
 } from "./session_restore.js";
 
+const DEFAULT_PER_PLUGIN_STATE_QUOTA_BYTES = 65_536;
+const DEFAULT_TOTAL_STATE_QUOTA_BYTES = 262_144;
+const UTF8_ENCODER = new TextEncoder();
+
 export { DEFAULT_SESSION_STATE_DEBOUNCE_MS, SHELL_WORKSPACE_STATE_VERSION };
 
 /**
@@ -941,6 +945,64 @@ export function createShellSessionStateController(options) {
         }
     };
 
+    const getDiagnosticsSnapshot = () => {
+        /** @type {Map<string, number>} */
+        const plugins = new Map();
+        const isCurrentCache =
+            runtime.cachedSnapshot !== null &&
+            runtime.cachedVaultEpoch === state.activeVaultEpoch;
+        const candidateIds = new Set();
+        if (isCurrentCache && runtime.cachedSnapshot?.plugins) {
+            for (const pluginId of Object.keys(runtime.cachedSnapshot.plugins)) {
+                if (!isUnsafeObjectKey(pluginId)) {
+                    candidateIds.add(pluginId);
+                }
+            }
+        }
+        for (const pluginId of runtime.pendingManualPayloads.keys()) {
+            candidateIds.add(pluginId);
+        }
+        for (const pluginId of runtime.inFlightManualPayloads.keys()) {
+            candidateIds.add(pluginId);
+        }
+        for (const pluginId of runtime.pendingWindowPayloads.keys()) {
+            candidateIds.add(pluginId);
+        }
+        for (const pluginId of runtime.inFlightWindowPayloads.keys()) {
+            candidateIds.add(pluginId);
+        }
+        let totalBytes = isCurrentCache && runtime.cachedSnapshot?.shell
+            ? measureJsonUtf8Bytes(runtime.cachedSnapshot.shell.data)
+            : 0;
+        for (const pluginId of candidateIds) {
+            const hasPendingOrInflight =
+                runtime.pendingManualPayloads.has(pluginId) ||
+                runtime.inFlightManualPayloads.has(pluginId) ||
+                runtime.pendingWindowPayloads.has(pluginId) ||
+                runtime.inFlightWindowPayloads.has(pluginId);
+            const rawEntry = hasPendingOrInflight
+                ? buildMergedPluginEnvelopePayload(runtime, restoreDeps, pluginId, {
+                      forceEmptyEnvelope: false,
+                  })
+                : isCurrentCache &&
+                    runtime.cachedSnapshot?.plugins &&
+                    Object.hasOwn(runtime.cachedSnapshot.plugins, pluginId)
+                  ? runtime.cachedSnapshot.plugins[pluginId]
+                  : null;
+            const bytes = rawEntry ? measureJsonUtf8Bytes(rawEntry.data) : 0;
+            if (bytes > 0) {
+                plugins.set(pluginId, bytes);
+                totalBytes += bytes;
+            }
+        }
+        return {
+            perPluginQuotaBytes: DEFAULT_PER_PLUGIN_STATE_QUOTA_BYTES,
+            plugins,
+            totalBytes,
+            totalQuotaBytes: DEFAULT_TOTAL_STATE_QUOTA_BYTES,
+        };
+    };
+
     return {
         captureAndFlushAll,
         clearVaultContext,
@@ -1001,6 +1063,7 @@ export function createShellSessionStateController(options) {
             }
         },
         flush,
+        getDiagnosticsSnapshot,
         hasPendingChanges: () => runtime.dirtyShell || runtime.dirtyPlugins.size > 0,
         isEnabled: () => runtime.enabled,
         loadWindowState,
@@ -1559,4 +1622,13 @@ function collectPendingBatch(runtime, deps) {
         manualPayloads,
         windowPayloads,
     };
+}
+
+function measureJsonUtf8Bytes(value) {
+    try {
+        const serialized = JSON.stringify(value);
+        return typeof serialized === "string" ? UTF8_ENCODER.encode(serialized).byteLength : 0;
+    } catch {
+        return 0;
+    }
 }

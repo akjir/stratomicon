@@ -227,6 +227,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         activeWindowId: null,
         activeWorkspaceId: 1,
         disposed: false,
+        /** @type {(() => { thumbnailBlobUrls: number, thumbnailPoolEntries: number }) | null} */
+        getThumbnailDiagnostics: null,
         lastFocusNotifyMs: -Infinity,
         lastFocusNotifyType: "",
         /** @type {{ disconnectedCallback?: () => void, isConnected?: boolean, pluginContext?: unknown, setPluginContext?: (context: unknown) => void, tagName?: string, updateNomContext?: (nom: unknown) => void } | null} */
@@ -608,6 +610,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.activeNomBaseContext = null;
         runtime.activeNomContextBuilder = null;
         runtime.remeasureAutoHeight = null;
+        runtime.getThumbnailDiagnostics = null;
         runtime.trimThumbnailsMemory = null;
         const wasConnected = Boolean(elementToDisconnect?.isConnected);
         const resolvedTagName =
@@ -962,6 +965,26 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                     type: "sandbox:clipboard-target-result",
                 });
             }
+            return;
+        }
+        if (message.type === "host:diagnostics-probe") {
+            const thumbDiagnostics =
+                typeof runtime.getThumbnailDiagnostics === "function"
+                    ? runtime.getThumbnailDiagnostics()
+                    : null;
+            postBridgeMessage({
+                moduleBlobUrls: activeModuleBlobUrls.size,
+                requestId: message.requestId,
+                thumbnailBlobUrls:
+                    thumbDiagnostics !== null && Number.isSafeInteger(thumbDiagnostics.thumbnailBlobUrls)
+                        ? thumbDiagnostics.thumbnailBlobUrls
+                        : 0,
+                thumbnailPoolEntries:
+                    thumbDiagnostics !== null && Number.isSafeInteger(thumbDiagnostics.thumbnailPoolEntries)
+                        ? thumbDiagnostics.thumbnailPoolEntries
+                        : 0,
+                type: "sandbox:diagnostics-report",
+            });
             return;
         }
         if (message.type === "host:before-close-check") {

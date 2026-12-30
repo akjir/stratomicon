@@ -31,6 +31,7 @@ const POLL_INTERVAL_MS = 2000;
  * @typedef {{
  *   alertCounts: LogAlertCounts,
  *   alertPillMounted: boolean,
+ *   bridgeDiagnostics: Readonly<BridgeDiagnosticsSnapshot> | null,
  *   configRequestGeneration: number,
  *   diagnosticsRequestGeneration: number,
  *   dirtyWhileHidden: boolean,
@@ -94,6 +95,7 @@ export function createAppLogRuntime(options) {
         state: {
             alertCounts: { crashCount: 0, errorCount: 0, warningCount: 0 },
             alertPillMounted: false,
+            bridgeDiagnostics: null,
             configRequestGeneration: 0,
             diagnosticsRequestGeneration: 0,
             dirtyWhileHidden: false,
@@ -148,6 +150,7 @@ export function createAppLogRuntime(options) {
                 ? runtime.state.historicalSnapshot
                 : runtime.state.snapshot,
         getAlertCounts: () => runtime.state.alertCounts,
+        getBridgeDiagnostics: () => runtime.state.bridgeDiagnostics,
         getIndexHealth: () => runtime.state.indexHealth,
         getKnownPlugins: () => runtime.state.knownPlugins,
         getLiveSnapshot: () => runtime.state.snapshot,
@@ -780,7 +783,15 @@ async function loadDiagnostics(runtime) {
         typeof runtime.transport?.getIndexHealth === "function"
             ? runtime.transport.getIndexHealth().catch(() => null)
             : Promise.resolve(null);
-    const [lockTelemetry, indexHealth] = await Promise.all([lockPromise, indexPromise]);
+    const bridgePromise =
+        typeof runtime.shell?.getBridgeDiagnosticsSnapshot === "function"
+            ? Promise.resolve(runtime.shell.getBridgeDiagnosticsSnapshot()).catch(() => null)
+            : Promise.resolve(null);
+    const [lockTelemetry, indexHealth, bridgeDiagnostics] = await Promise.all([
+        lockPromise,
+        indexPromise,
+        bridgePromise,
+    ]);
     if (
         isRuntimeDisposed(runtime) ||
         requestGeneration !== runtime.state.diagnosticsRequestGeneration
@@ -791,6 +802,7 @@ async function loadDiagnostics(runtime) {
         runtime.state.lockTelemetry = lockTelemetry;
     }
     runtime.state.indexHealth = indexHealth;
+    runtime.state.bridgeDiagnostics = bridgeDiagnostics;
     runtime.viewerController?.syncDiagnostics?.();
 }
 
@@ -1226,6 +1238,7 @@ function trimHiddenViewerMemory(runtime) {
     runtime.state.retainedFiles = [];
     runtime.state.indexHealth = null;
     runtime.state.lockTelemetry = null;
+    runtime.state.bridgeDiagnostics = null;
     runtime.state.dirtyWhileHidden = true;
     runtime.viewerController?.trimHiddenSurface?.();
 }
@@ -1247,6 +1260,7 @@ function trimMemory(runtime) {
     runtime.state.retainedFiles = [];
     runtime.state.indexHealth = null;
     runtime.state.lockTelemetry = null;
+    runtime.state.bridgeDiagnostics = null;
 }
 
 function buildHistoricalSnapshot(content) {

@@ -150,6 +150,7 @@ macro_rules! build_tauri_invoke_handler {
             platform_window::write_clipboard_text,
             plugins::invoke_plugin_command,
             plugins::list_plugins,
+            plugins::reload_external_plugins,
             plugins::set_allow_external_plugins,
             plugins::set_global_wasm_enabled,
             plugins::set_plugin_enabled,

@@ -5,15 +5,15 @@
 //! active `STRAT-RULESET 0.5.0` compilation, trust-policy persistence, and pure ruleset operations.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
 use stratomicon_plugin::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, ConfigTierPolicy, CorePluginLoadReport,
-    CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
-    PluginRegistry, PluginSyncReconcileRequest, PluginTrustPolicy, ResolvedSyncRules,
-    RulesetDeclSpec, SyncDecision, WasmEngine,
+    verify_dev_plugin_root, ActiveCoreVaultSeed, ActivePluginRuleset, ConfigTierPolicy,
+    CorePluginLoadReport, CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin,
+    PluginPermission, PluginRegistry, PluginSyncReconcileRequest, PluginTrustPolicy,
+    ResolvedSyncRules, RulesetDeclSpec, SyncDecision, WasmEngine,
 };
 use stratomicon_ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
@@ -37,6 +37,9 @@ use super::plugin_helpers::{
 use super::read_service::CoreReadHandle;
 use super::telemetry::EventLogSink;
 
+/// Maximum number of explicit desktop `--dev-plugin` root directories permitted per session.
+pub const MAX_DEV_PLUGIN_DIRS: usize = 4;
+
 /// Compact active-plugin ruleset signature used to skip redundant recompilation on policy toggles.
 #[derive(Eq, PartialEq)]
 struct ActiveRulesetSignature {
@@ -45,8 +48,19 @@ struct ActiveRulesetSignature {
     rulesets: Vec<RulesetDeclSpec>,
 }
 
+/// Strictly in-memory session-scoped trust override for one `--dev-plugin` root directory.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DevSessionTrustEntry {
+    approved_permissions: BTreeSet<PluginPermission>,
+    canonical_root: PathBuf,
+    wasm_approved: bool,
+}
+
 /// Encapsulates plugin lifecycle, trust policy, active ruleset compilation, and WASM execution.
 pub(crate) struct PluginService {
+    dev_auto_trust_host_permissions: bool,
+    dev_plugin_dirs: Vec<PathBuf>,
+    dev_session_trust: BTreeMap<String, DevSessionTrustEntry>,
     read_handle: CoreReadHandle,
     registry: PluginRegistry,
     rulesets: Arc<CompiledRegistry>,
@@ -59,6 +73,9 @@ impl PluginService {
         let rulesets = Arc::new(CompiledRegistry::empty());
         read_handle.publish_rulesets(Arc::clone(&rulesets));
         Self {
+            dev_auto_trust_host_permissions: false,
+            dev_plugin_dirs: Vec::new(),
+            dev_session_trust: BTreeMap::new(),
             read_handle,
             registry: PluginRegistry::new(PluginTrustPolicy::new()),
             rulesets,
@@ -74,6 +91,9 @@ impl PluginService {
         let rulesets = Arc::new(CompiledRegistry::empty());
         read_handle.publish_rulesets(Arc::clone(&rulesets));
         Self {
+            dev_auto_trust_host_permissions: false,
+            dev_plugin_dirs: Vec::new(),
+            dev_session_trust: BTreeMap::new(),
             read_handle,
             registry: PluginRegistry::with_engine(PluginTrustPolicy::new(), wasm_engine),
             rulesets,
@@ -143,11 +163,10 @@ impl PluginService {
         self.registry.cached_wasm_module_count()
     }
 
-    /// Clears all external plugins from the active registry, returning true when any existed.
+    /// Clears all non-dev external vault plugins from the active registry (preserving session-level
+    /// `--dev-plugin` entries across vault close/open transitions), returning true when any existed.
     pub(crate) fn clear_external_plugins(&mut self) -> bool {
-        let had_external = self.registry.has_origin(PluginOrigin::External);
-        self.registry.clear_origin(PluginOrigin::External);
-        had_external
+        self.registry.clear_non_dev_external_plugins()
     }
 
     /// Evicts all compiled WASM modules from the runtime LRU cache.
@@ -220,14 +239,95 @@ impl PluginService {
         Ok(report)
     }
 
+    /// Configures explicit desktop `--dev-plugin` root directories (at most [`MAX_DEV_PLUGIN_DIRS`]),
+    /// staging and activating them immediately even before a vault is open or alongside an open vault.
+    ///
+    /// When `auto_trust_host_permissions` is `true`, populates strictly in-memory `dev_session_trust`
+    /// for those exact `(plugin_id, canonical_root)` pairs without ever writing to `config.nom`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `dirs` exceeds [`MAX_DEV_PLUGIN_DIRS`], any root is missing,
+    /// symlinked, or non-directory, or staging dev plugins fails, leaving prior state untouched.
+    pub(crate) fn configure_dev_plugin_dirs(
+        &mut self,
+        dirs: &[PathBuf],
+        auto_trust_host_permissions: bool,
+        config: &ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        if dirs.len() > MAX_DEV_PLUGIN_DIRS {
+            return Err(CoreError::Plugin(PluginError::RegistryLimitExceeded {
+                max_plugins: MAX_DEV_PLUGIN_DIRS,
+            }));
+        }
+        let mut canonical_dirs = Vec::with_capacity(dirs.len());
+        for dir in dirs {
+            let canonical = verify_dev_plugin_root(dir)?;
+            if canonical_dirs.contains(&canonical) {
+                return Err(CoreError::Plugin(PluginError::DuplicatePluginId));
+            }
+            canonical_dirs.push(canonical);
+        }
+
+        let rescan_vault = open_vault.is_some() && self.registry.policy().allow_external_plugins();
+        if rescan_vault {
+            let external_dir = open_vault.as_deref().map(|vault| {
+                vault
+                    .files()
+                    .root_directory()
+                    .join(INTERNAL_METADATA_DIRECTORY)
+                    .join(EXTERNAL_PLUGINS_SUBDIRECTORY)
+            });
+            let staged = self.registry.prepare_external_and_dev_plugins_reload(
+                external_dir.as_deref(),
+                &canonical_dirs,
+            )?;
+            self.registry
+                .try_apply_staged_external_and_dev_plugins(staged)?;
+        } else {
+            let staged = self.registry.prepare_dev_plugins_reload(&canonical_dirs)?;
+            self.registry.try_apply_staged_dev_plugins(staged)?;
+        }
+
+        self.dev_plugin_dirs = canonical_dirs;
+        self.dev_auto_trust_host_permissions = auto_trust_host_permissions;
+        self.dev_session_trust
+            .retain(|_, entry| self.dev_plugin_dirs.contains(&entry.canonical_root));
+        if auto_trust_host_permissions {
+            self.populate_auto_trust_for_loaded_dev_plugins();
+        }
+
+        let _ = self.sync_policy_from_config(config);
+        self.sync_active_rulesets(open_vault, sink);
+        let dev_count = self.dev_plugin_dirs.len();
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.dev.configured",
+            None,
+            |fields| {
+                fields.insert("count".to_owned(), dev_count.to_string());
+                fields.insert(
+                    "auto_trust_host_permissions".to_owned(),
+                    auto_trust_host_permissions.to_string(),
+                );
+            },
+        );
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(self.registry.list_plugins())
+    }
+
     /// Lists all loaded plugins with origin, risk classification, and active WASM status.
     #[must_use]
     pub(crate) fn list_plugins(&self) -> Vec<PluginDescriptor> {
         self.registry.list_plugins()
     }
 
-    /// Loads external vault plugins from `external_plugins_dir`, replacing prior external plugins
-    /// while isolating per-candidate discovery errors and logging warnings for skipped candidates.
+    /// Loads external vault plugins from `external_plugins_dir`, replacing prior non-dev external
+    /// plugins while preserving and refreshing configured `--dev-plugin` directories and isolating
+    /// per-candidate discovery errors.
     ///
     /// # Errors
     ///
@@ -237,7 +337,31 @@ impl PluginService {
         external_plugins_dir: &Path,
         sink: &mut EventLogSink<'_>,
     ) -> Result<usize, CoreError> {
-        self.registry.clear_origin(PluginOrigin::External);
+        let _ = self.registry.clear_non_dev_external_plugins();
+        if !self.dev_plugin_dirs.is_empty() {
+            match self
+                .registry
+                .prepare_dev_plugins_reload(&self.dev_plugin_dirs)
+                .and_then(|staged| self.registry.try_apply_staged_dev_plugins(staged))
+            {
+                Ok(()) => {
+                    if self.dev_auto_trust_host_permissions {
+                        self.populate_auto_trust_for_loaded_dev_plugins();
+                    }
+                }
+                Err(error) => {
+                    sink.record_log_lazy(
+                        LogLevel::Warn,
+                        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                        "plugins.dev.reload_failed_on_vault_open",
+                        Some(error.public_message()),
+                        |fields| {
+                            fields.insert("error_code".to_owned(), error.code().to_owned());
+                        },
+                    );
+                }
+            }
+        }
         let report = self
             .registry
             .load_external_plugins_dir_resilient(external_plugins_dir)?;
@@ -311,6 +435,75 @@ impl PluginService {
         Ok(self.registry.reconcile_via_plugin(plugin_id, request)?)
     }
 
+    /// Atomically rescans vault `.stratomicon/plugins` (when open and `allow_external_plugins` is
+    /// `true`) and configured `--dev-plugin` directories, re-applying strictly in-memory
+    /// `dev_session_trust`, recompiling active rulesets, invalidating changed WASM cache entries,
+    /// and emitting [`CoreEvent::PluginsChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] without mutating the existing registry state when staging fails.
+    pub(crate) fn reload_external_plugins(
+        &mut self,
+        config: &ConfigService,
+        open_vault: Option<&mut OpenVault>,
+        sink: &mut EventLogSink<'_>,
+    ) -> Result<Vec<PluginDescriptor>, CoreError> {
+        let rescan_vault = open_vault.is_some() && self.registry.policy().allow_external_plugins();
+        if rescan_vault {
+            let external_dir = open_vault.as_deref().map(|vault| {
+                vault
+                    .files()
+                    .root_directory()
+                    .join(INTERNAL_METADATA_DIRECTORY)
+                    .join(EXTERNAL_PLUGINS_SUBDIRECTORY)
+            });
+            let staged = self.registry.prepare_external_and_dev_plugins_reload(
+                external_dir.as_deref(),
+                &self.dev_plugin_dirs,
+            )?;
+            self.registry
+                .try_apply_staged_external_and_dev_plugins(staged)?;
+        } else if !self.dev_plugin_dirs.is_empty() {
+            let staged = self
+                .registry
+                .prepare_dev_plugins_reload(&self.dev_plugin_dirs)?;
+            self.registry.try_apply_staged_dev_plugins(staged)?;
+        }
+
+        if self.dev_auto_trust_host_permissions {
+            self.populate_auto_trust_for_loaded_dev_plugins();
+        }
+        let _ = self.sync_policy_from_config(config);
+        self.sync_active_rulesets(open_vault, sink);
+        let descriptors = self.registry.list_plugins();
+        let external_count = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.origin == PluginOrigin::External)
+            .count();
+        let dev_count = descriptors
+            .iter()
+            .filter(|descriptor| descriptor.dev_mode)
+            .count();
+        let auto_trust = self.dev_auto_trust_host_permissions;
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+            "plugins.external.reloaded",
+            None,
+            |fields| {
+                fields.insert("external_count".to_owned(), external_count.to_string());
+                fields.insert("dev_count".to_owned(), dev_count.to_string());
+                fields.insert(
+                    "auto_trust_host_permissions".to_owned(),
+                    auto_trust.to_string(),
+                );
+            },
+        );
+        sink.emit(CoreEvent::PluginsChanged);
+        Ok(descriptors)
+    }
+
     /// Enforces that `plugin_id` is active and declares `permission`.
     ///
     /// # Errors
@@ -358,8 +551,10 @@ impl PluginService {
                         .root_directory()
                         .join(INTERNAL_METADATA_DIRECTORY)
                         .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
-                    self.registry
-                        .prepare_external_plugins_reload(&external_plugins_dir)
+                    self.registry.prepare_external_and_dev_plugins_reload(
+                        Some(&external_plugins_dir),
+                        &self.dev_plugin_dirs,
+                    )
                 })
                 .transpose()?
         } else {
@@ -380,7 +575,7 @@ impl PluginService {
         };
         if !allowed {
             for descriptor in self.registry.list_plugins() {
-                if descriptor.origin == PluginOrigin::External {
+                if descriptor.origin == PluginOrigin::External && !descriptor.dev_mode {
                     pruned_ribbon_plugin_ids.insert(descriptor.id);
                 }
             }
@@ -402,7 +597,10 @@ impl PluginService {
             return Err(error);
         }
         if let Some(staged) = staged_external {
-            if let Err(plugin_error) = self.registry.try_apply_staged_external_plugins(staged) {
+            if let Err(plugin_error) = self
+                .registry
+                .try_apply_staged_external_and_dev_plugins(staged)
+            {
                 let _ = self.sync_policy_from_config(config);
                 self.sync_active_rulesets(open_vault, sink);
                 sink.record_log_lazy(
@@ -550,7 +748,9 @@ impl PluginService {
         Ok(descriptor)
     }
 
-    /// Grants or revokes hash-pinned desktop host permissions and persists to `config.nom`.
+    /// Grants or revokes hash-pinned desktop host permissions and persists to `config.nom`, or
+    /// updates strictly in-memory `dev_session_trust` without writing `config.nom` when targeting
+    /// a `dev_mode == true` plugin.
     ///
     /// # Errors
     ///
@@ -562,6 +762,63 @@ impl PluginService {
         config: &mut ConfigService,
         sink: &mut EventLogSink<'_>,
     ) -> Result<PluginDescriptor, CoreError> {
+        if let Some(canonical_root) = self
+            .registry
+            .dev_plugin_root(plugin_id)
+            .map(Path::to_path_buf)
+        {
+            let updated = self
+                .registry
+                .set_host_permissions_approval(plugin_id, approved_permissions)?;
+            let validated_set: BTreeSet<PluginPermission> =
+                updated.approved_host_permissions.into_iter().collect();
+            if validated_set.is_empty() {
+                if let Some(entry) = self.dev_session_trust.get_mut(plugin_id) {
+                    if entry.canonical_root == canonical_root {
+                        entry.approved_permissions.clear();
+                        if !entry.wasm_approved && !self.dev_auto_trust_host_permissions {
+                            self.dev_session_trust.remove(plugin_id);
+                        }
+                    }
+                }
+            } else {
+                let entry = self
+                    .dev_session_trust
+                    .entry(plugin_id.to_owned())
+                    .or_insert_with(|| DevSessionTrustEntry {
+                        approved_permissions: BTreeSet::new(),
+                        canonical_root: canonical_root.clone(),
+                        wasm_approved: false,
+                    });
+                if entry.canonical_root != canonical_root {
+                    entry.canonical_root = canonical_root;
+                    entry.wasm_approved = false;
+                }
+                entry.approved_permissions = validated_set;
+            }
+            let _ = self.sync_policy_from_config(config);
+            let descriptor = self.describe_registered_plugin(plugin_id)?;
+            sink.record_log_lazy(
+                LogLevel::Info,
+                &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                "plugin.host_permissions.approval",
+                None,
+                |fields| {
+                    fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                    fields.insert("dev_session".to_owned(), "true".to_owned());
+                    let permission_names: Vec<&str> = descriptor
+                        .approved_host_permissions
+                        .iter()
+                        .copied()
+                        .map(PluginPermission::as_str)
+                        .collect();
+                    fields.insert("permissions".to_owned(), permission_names.join(","));
+                },
+            );
+            sink.emit(CoreEvent::PluginsChanged);
+            return Ok(descriptor);
+        }
+
         let previous_policy = self.registry.policy().clone();
         let _ = self
             .registry
@@ -597,7 +854,9 @@ impl PluginService {
         Ok(descriptor)
     }
 
-    /// Grants or revokes explicit WASM approval for an external plugin and persists to `config.nom`.
+    /// Grants or revokes explicit WASM approval for an external plugin and persists to `config.nom`,
+    /// or updates strictly in-memory `dev_session_trust` without writing `config.nom` when
+    /// targeting a `dev_mode == true` plugin.
     ///
     /// # Errors
     ///
@@ -610,6 +869,55 @@ impl PluginService {
         open_vault: Option<&mut OpenVault>,
         sink: &mut EventLogSink<'_>,
     ) -> Result<PluginDescriptor, CoreError> {
+        if let Some(canonical_root) = self
+            .registry
+            .dev_plugin_root(plugin_id)
+            .map(Path::to_path_buf)
+        {
+            let previous_rulesets = self.active_ruleset_signatures();
+            let _ = self
+                .registry
+                .set_external_wasm_approval(plugin_id, approved)?;
+            if approved {
+                let entry = self
+                    .dev_session_trust
+                    .entry(plugin_id.to_owned())
+                    .or_insert_with(|| DevSessionTrustEntry {
+                        approved_permissions: BTreeSet::new(),
+                        canonical_root: canonical_root.clone(),
+                        wasm_approved: false,
+                    });
+                if entry.canonical_root != canonical_root {
+                    entry.canonical_root = canonical_root;
+                    entry.approved_permissions.clear();
+                }
+                entry.wasm_approved = true;
+            } else if let Some(entry) = self.dev_session_trust.get_mut(plugin_id) {
+                if entry.canonical_root == canonical_root {
+                    entry.wasm_approved = false;
+                    if entry.approved_permissions.is_empty()
+                        && !self.dev_auto_trust_host_permissions
+                    {
+                        self.dev_session_trust.remove(plugin_id);
+                    }
+                }
+            }
+            let _ = self.sync_policy_from_config(config);
+            let descriptor = self.describe_registered_plugin(plugin_id)?;
+            if self.active_ruleset_signatures() != previous_rulesets {
+                self.sync_active_rulesets(open_vault, sink);
+            }
+            record_plugin_policy_log(
+                sink,
+                "plugin.wasm.approval",
+                Some(plugin_id),
+                "approved",
+                descriptor.wasm_approved,
+            );
+            sink.emit(CoreEvent::PluginsChanged);
+            return Ok(descriptor);
+        }
+
         let previously_active = if approved {
             BTreeSet::new()
         } else {
@@ -726,7 +1034,9 @@ impl PluginService {
         self.refresh_open_vault_index_if_rulesets_changed(previous.as_ref(), open_vault, sink);
     }
 
-    /// Synchronizes [`PluginTrustPolicy`] from effective `device` + `vault_local` `config.nom` policies.
+    /// Synchronizes [`PluginTrustPolicy`] from effective `device` + `vault_local` `config.nom`
+    /// policies for regular plugins and overlays strictly in-memory `dev_session_trust` for exact
+    /// `(plugin_id, canonical_root)` matches on registered `dev_mode == true` plugins.
     pub(crate) fn sync_policy_from_config(&mut self, config: &ConfigService) -> bool {
         let document = config.document();
         let allow_external = document
@@ -737,17 +1047,23 @@ impl PluginService {
             .unwrap_or(true);
         let stored_policies = config.read_effective_plugin_policies();
         let loaded_digests = self.loaded_package_digests();
+        let dev_roots = self.registry.dev_plugin_roots();
 
         let mut disabled = Vec::new();
-        let mut approved_external_wasm = Vec::new();
+        let mut approved_external_wasm: BTreeSet<String> = BTreeSet::new();
         let mut approved_host_permissions: BTreeMap<String, BTreeSet<PluginPermission>> =
             BTreeMap::new();
         for (plugin_id, policy) in &stored_policies {
             if policy.enabled == Some(false) {
                 disabled.push(plugin_id.clone());
             }
+            // Dev-mode plugins use strictly in-memory session trust and never inherit persisted
+            // hash-pinned WASM or host-permission approvals from config.nom.
+            if dev_roots.contains_key(plugin_id) {
+                continue;
+            }
             if is_stored_wasm_approval_valid(policy, loaded_digests.get(plugin_id)) {
-                approved_external_wasm.push(plugin_id.clone());
+                approved_external_wasm.insert(plugin_id.clone());
             }
             if is_stored_host_permissions_approval_valid(policy, loaded_digests.get(plugin_id)) {
                 let parsed: BTreeSet<PluginPermission> = policy
@@ -762,6 +1078,40 @@ impl PluginService {
             }
         }
 
+        // Overlay strictly in-memory session trust for exact (plugin_id, canonical_root) dev roots.
+        let mut dev_trusted_plugins: BTreeSet<String> = BTreeSet::new();
+        for (plugin_id, canonical_root) in &dev_roots {
+            let Some(trust_entry) = self.dev_session_trust.get(plugin_id) else {
+                continue;
+            };
+            if trust_entry.canonical_root != *canonical_root {
+                continue;
+            }
+            let mut has_active_grant = false;
+            if trust_entry.wasm_approved {
+                approved_external_wasm.insert(plugin_id.clone());
+                has_active_grant = true;
+            }
+            let declared_approved: BTreeSet<PluginPermission> = trust_entry
+                .approved_permissions
+                .iter()
+                .copied()
+                .filter(|permission| {
+                    permission.is_host_privileged()
+                        && self
+                            .registry
+                            .plugin_declares_permission(plugin_id, *permission)
+                })
+                .collect();
+            if !declared_approved.is_empty() {
+                approved_host_permissions.insert(plugin_id.clone(), declared_approved);
+                has_active_grant = true;
+            }
+            if has_active_grant {
+                dev_trusted_plugins.insert(plugin_id.clone());
+            }
+        }
+
         let previous = self.registry.policy().clone();
         let policy = self.registry.policy_mut();
         policy.set_allow_external_plugins(allow_external);
@@ -769,6 +1119,7 @@ impl PluginService {
         policy.replace_disabled_plugins(disabled);
         policy.replace_approved_external_wasm(approved_external_wasm);
         policy.replace_approved_host_permissions(approved_host_permissions);
+        policy.replace_dev_trusted_plugins(dev_trusted_plugins);
         *self.registry.policy() != previous
     }
 
@@ -915,6 +1266,44 @@ impl PluginService {
             prune_ribbon_plugin_ids,
             sink,
         )
+    }
+
+    /// Populates strictly in-memory `dev_session_trust` host-permission approvals for every loaded
+    /// `dev_mode == true` plugin whose `(plugin_id, canonical_root)` is not yet recorded in the
+    /// session table (preserving any explicit in-session revocations).
+    fn populate_auto_trust_for_loaded_dev_plugins(&mut self) {
+        let dev_roots = self.registry.dev_plugin_roots();
+        for descriptor in self.registry.list_plugins() {
+            if !descriptor.dev_mode {
+                continue;
+            }
+            let Some(canonical_root) = dev_roots.get(&descriptor.id) else {
+                continue;
+            };
+            let declared_host: BTreeSet<PluginPermission> = descriptor
+                .host_permissions_declared
+                .into_iter()
+                .filter(|permission| permission.is_host_privileged())
+                .collect();
+            if declared_host.is_empty() {
+                continue;
+            }
+            if self
+                .dev_session_trust
+                .get(&descriptor.id)
+                .is_some_and(|existing| existing.canonical_root == *canonical_root)
+            {
+                continue;
+            }
+            self.dev_session_trust.insert(
+                descriptor.id,
+                DevSessionTrustEntry {
+                    approved_permissions: declared_host,
+                    canonical_root: canonical_root.clone(),
+                    wasm_approved: false,
+                },
+            );
+        }
     }
 
     /// Re-indexes an open vault in place when active rulesets changed without clobbering
