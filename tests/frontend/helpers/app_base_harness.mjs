@@ -801,7 +801,8 @@ export function createAppBasePluginDescriptor() {
                 tagName: "stratomicon-divider-block",
             },
         ],
-        configModules: ["editor", "history"],
+        globalReadDomains: ["core", "editor", "global", "history"],
+        globalWriteDomains: ["editor", "history"],
         description: "Mandatory core documents plugin.",
         enabled: true,
         entityHandlers: [
@@ -824,10 +825,10 @@ export function createAppBasePluginDescriptor() {
         permissions: [
             "clipboard:read",
             "clipboard:write",
-            "config:read",
-            "config:write",
             "file:read",
             "file:write",
+            "settings:read",
+            "settings:write",
         ],
         required: true,
         riskCategory: "inspectable_script",
@@ -904,9 +905,11 @@ export function createFakeTransport(transportOptions = {}) {
         pluginDeleteVaultFile: [],
         pluginMoveFolder: [],
         pluginMoveVaultFile: [],
-        pluginRemoveConfigOption: [],
         pluginRenameFolder: [],
-        pluginSetConfigOption: [],
+        pluginSettingsGet: [],
+        pluginSettingsRemove: [],
+        pluginSettingsSet: [],
+        pluginSettingsSetBatch: [],
         rebuildIndex: [],
         removeEntityField: [],
         renameFolder: [],
@@ -917,14 +920,18 @@ export function createFakeTransport(transportOptions = {}) {
         saveRawNom: [],
         saveRawNomFile: [],
         saveRawTextFile: [],
-        setConfigOption: [],
         setEntityField: [],
+        settingsGet: [],
+        settingsRemove: [],
+        settingsResetScope: [],
+        settingsSet: [],
+        settingsSetBatch: [],
         updateBlock: [],
         validateRawNom: [],
     };
     const activeSchema = transportOptions.activeSchema ?? createDefaultActiveSchema();
-    const configStore = {
-        modules: {
+    const deviceSettings = {
+        global: {
             editor: {
                 auto_format: true,
                 auto_indent: true,
@@ -943,23 +950,76 @@ export function createFakeTransport(transportOptions = {}) {
         plugins: {},
     };
     let activeVaultPath = "/tmp/demo-vault";
-    const vaultLocalConfigs = new Map();
-    const getConfigBucketRoot = (scope) => {
-        if (scope?.tier === "vault_local") {
-            let vaultStore = vaultLocalConfigs.get(activeVaultPath);
-            if (!vaultStore) {
-                vaultStore = { modules: {}, plugins: {} };
-                vaultLocalConfigs.set(activeVaultPath, vaultStore);
-            }
-            return vaultStore;
+    const vaultLocalSettings = new Map();
+    const vaultSharedSettings = new Map();
+    const ensureVaultTier = (tierMap) => {
+        let store = tierMap.get(activeVaultPath);
+        if (!store) {
+            store = { global: {}, plugins: {} };
+            tierMap.set(activeVaultPath, store);
         }
-        return configStore;
+        return store;
+    };
+    const getBucketStore = (bucket) => {
+        if (bucket === "vault_local") {
+            return ensureVaultTier(vaultLocalSettings);
+        }
+        if (bucket === "vault_shared") {
+            return ensureVaultTier(vaultSharedSettings);
+        }
+        return deviceSettings;
+    };
+    const mergeTierMaps = (...layers) => {
+        const merged = { global: {}, plugins: {} };
+        for (const layer of layers) {
+            if (!layer) {
+                continue;
+            }
+            for (const kindKey of ["global", "plugins"]) {
+                for (const [scopeName, entries] of Object.entries(layer[kindKey] ?? {})) {
+                    merged[kindKey][scopeName] = {
+                        ...(merged[kindKey][scopeName] ?? {}),
+                        ...JSON.parse(JSON.stringify(entries ?? {})),
+                    };
+                }
+            }
+        }
+        return merged;
+    };
+    const buildFakeSettingsSnapshot = () => {
+        const vaultLocal = ensureVaultTier(vaultLocalSettings);
+        const vaultShared = ensureVaultTier(vaultSharedSettings);
+        return {
+            device: JSON.parse(JSON.stringify(deviceSettings)),
+            devicePath: "/tmp/settings.json",
+            effective: mergeTierMaps(deviceSettings, vaultShared, vaultLocal),
+            vaultLocal: JSON.parse(JSON.stringify(vaultLocal)),
+            vaultLocalPath: "/tmp/vault-local/settings.json",
+            vaultShared: JSON.parse(JSON.stringify(vaultShared)),
+            vaultSharedPath: `${activeVaultPath}/.stratomicon/config.nom`,
+            vaultSharedWarning: null,
+        };
+    };
+    const readScopeEntriesForView = (scope, view = "effective") => {
+        const kindKey = scope?.kind === "plugin" ? "plugins" : "global";
+        const scopeName = String(scope?.name ?? "");
+        const snapshot = buildFakeSettingsSnapshot();
+        const layer =
+            view === "device"
+                ? snapshot.device
+                : view === "vault_local"
+                  ? snapshot.vaultLocal
+                  : view === "vault_shared"
+                    ? snapshot.vaultShared
+                    : snapshot.effective;
+        return JSON.parse(JSON.stringify(layer?.[kindKey]?.[scopeName] ?? {}));
     };
     const historyEntriesByPath = new Map();
     let historySeq = 1;
     let changeGroupSeq = 1;
     const recordHistorySnapshot = (relativePath, rawContent, entityId = null, origin = "user") => {
-        if (!configStore.modules.history.enabled) {
+        const effectiveHistory = readScopeEntriesForView({ kind: "global", name: "history" });
+        if (effectiveHistory.enabled === false) {
             return;
         }
         const entryId = `hist-${historySeq}`;
@@ -1129,8 +1189,8 @@ export function createFakeTransport(transportOptions = {}) {
             calls.getActiveSchema.push(true);
             return JSON.parse(JSON.stringify(activeSchema));
         },
-        async getConfig() {
-            return JSON.parse(JSON.stringify(configStore));
+        async getSettings() {
+            return buildFakeSettingsSnapshot();
         },
         async getEntity(entityId) {
             const detail = entities.get(entityId);
@@ -1350,17 +1410,6 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return this.deleteVaultFile(relativePath, expectedRevision);
         },
-        async pluginGetConfig(_pluginId, scope, key = null) {
-            const root = getConfigBucketRoot(scope);
-            const bucket =
-                scope?.kind === "plugin"
-                    ? root.plugins[scope.name] ?? {}
-                    : root.modules[scope?.name] ?? {};
-            if (typeof key === "string" && key.length > 0) {
-                return bucket[key] ?? null;
-            }
-            return JSON.parse(JSON.stringify(bucket));
-        },
         async pluginMoveFolder(pluginId, oldRelativePath, newRelativePath) {
             calls.pluginMoveFolder.push({ newRelativePath, oldRelativePath, pluginId });
             if (pluginId !== "app-docs") {
@@ -1382,18 +1431,6 @@ export function createFakeTransport(transportOptions = {}) {
                 buildResolvedDetail
             );
         },
-        async pluginRemoveConfigOption(pluginId, key, scope = null) {
-            calls.pluginRemoveConfigOption.push({ key, pluginId, scope });
-            const resolvedScope = scope ?? { kind: "plugin", name: pluginId };
-            const root = getConfigBucketRoot(resolvedScope);
-            const container =
-                resolvedScope.kind === "plugin" ? root.plugins : root.modules;
-            const sectionName = resolvedScope.name;
-            if (container[sectionName]) {
-                delete container[sectionName][key];
-            }
-            return JSON.parse(JSON.stringify(container[sectionName] ?? {}));
-        },
         async pluginRenameFolder(pluginId, oldRelativePath, newName) {
             calls.pluginRenameFolder.push({ newName, oldRelativePath, pluginId });
             if (pluginId !== "app-docs") {
@@ -1404,18 +1441,75 @@ export function createFakeTransport(transportOptions = {}) {
             }
             return executeFakeFolderRename(entities, rawFiles, folders, oldRelativePath, newName);
         },
-        async pluginSetConfigOption(pluginId, key, value, scope = null) {
-            calls.pluginSetConfigOption.push({ key, pluginId, scope, value });
-            const resolvedScope = scope ?? { kind: "plugin", name: pluginId };
-            const root = getConfigBucketRoot(resolvedScope);
-            const container =
-                resolvedScope.kind === "plugin" ? root.plugins : root.modules;
-            const sectionName = resolvedScope.name;
-            if (!container[sectionName]) {
-                container[sectionName] = {};
+        async pluginSettingsGet(request) {
+            calls.pluginSettingsGet.push(request);
+            const scope = request?.scope ?? { kind: "plugin", name: request?.pluginId ?? "" };
+            const view = request?.view ?? "effective";
+            const entries = readScopeEntriesForView(scope, view);
+            if (typeof request?.key === "string" && request.key.length > 0) {
+                return {
+                    entries: {},
+                    value: Object.hasOwn(entries, request.key) ? entries[request.key] : null,
+                    view,
+                };
             }
-            container[sectionName][key] = value;
-            return JSON.parse(JSON.stringify(container[sectionName]));
+            return { entries, value: null, view };
+        },
+        async pluginSettingsRemove(request) {
+            calls.pluginSettingsRemove.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "plugin", name: request?.pluginId ?? "" };
+            const root = getBucketStore(bucket);
+            const kindKey = scope.kind === "plugin" ? "plugins" : "global";
+            if (root[kindKey][scope.name]) {
+                delete root[kindKey][scope.name][request.key];
+            }
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
+        },
+        async pluginSettingsSet(request) {
+            calls.pluginSettingsSet.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "plugin", name: request?.pluginId ?? "" };
+            const root = getBucketStore(bucket);
+            const kindKey = scope.kind === "plugin" ? "plugins" : "global";
+            if (!root[kindKey][scope.name]) {
+                root[kindKey][scope.name] = {};
+            }
+            root[kindKey][scope.name][request.key] = JSON.parse(JSON.stringify(request.value));
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
+        },
+        async pluginSettingsSetBatch(request) {
+            calls.pluginSettingsSetBatch.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "plugin", name: request?.pluginId ?? "" };
+            const root = getBucketStore(bucket);
+            const kindKey = scope.kind === "plugin" ? "plugins" : "global";
+            if (!root[kindKey][scope.name]) {
+                root[kindKey][scope.name] = {};
+            }
+            for (const entry of request?.entries ?? []) {
+                if (entry?.remove === true || entry?.value === undefined || entry?.value === null) {
+                    delete root[kindKey][scope.name][entry.key];
+                } else {
+                    root[kindKey][scope.name][entry.key] = JSON.parse(JSON.stringify(entry.value));
+                }
+            }
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
         },
         async rebuildIndex() {
             calls.rebuildIndex.push(true);
@@ -1515,7 +1609,10 @@ export function createFakeTransport(transportOptions = {}) {
                 };
             }
             invalidNomFiles.delete(relativePath);
-            const editorOptions = configStore.modules.editor ?? {};
+            const editorOptions = readScopeEntriesForView(
+                { kind: "global", name: "editor" },
+                "effective"
+            );
             const shouldFormat = editorOptions.auto_format !== false;
             const tabWidth = normalizeTabWidth(editorOptions.tab_width);
             const persistedSource = shouldFormat
@@ -1586,16 +1683,89 @@ export function createFakeTransport(transportOptions = {}) {
             existing.sizeBytes = Buffer.byteLength(content, "utf8");
             return JSON.parse(JSON.stringify(existing));
         },
-        async setConfigOption(scope, key, value) {
-            calls.setConfigOption.push({ key, scope, value });
-            const container =
-                scope?.kind === "plugin" ? configStore.plugins : configStore.modules;
-            const sectionName = scope?.name ?? "editor";
-            if (!container[sectionName]) {
-                container[sectionName] = {};
+        async settingsGet(request) {
+            calls.settingsGet.push(request);
+            const scope = request?.scope;
+            const view = request?.view ?? "effective";
+            const entries = readScopeEntriesForView(scope, view);
+            if (typeof request?.key === "string" && request.key.length > 0) {
+                return {
+                    entries: {},
+                    value: Object.hasOwn(entries, request.key) ? entries[request.key] : null,
+                    view,
+                };
             }
-            container[sectionName][key] = value;
-            return JSON.parse(JSON.stringify(configStore));
+            return { entries, value: null, view };
+        },
+        async settingsRemove(request) {
+            calls.settingsRemove.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope;
+            const root = getBucketStore(bucket);
+            const kindKey = scope?.kind === "plugin" ? "plugins" : "global";
+            if (root[kindKey][scope?.name]) {
+                delete root[kindKey][scope.name][request.key];
+            }
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
+        },
+        async settingsResetScope(request) {
+            calls.settingsResetScope.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope;
+            const root = getBucketStore(bucket);
+            const kindKey = scope?.kind === "plugin" ? "plugins" : "global";
+            delete root[kindKey][scope?.name];
+            return {
+                bucket,
+                bucketEntries: {},
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
+        },
+        async settingsSet(request) {
+            calls.settingsSet.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "global", name: "editor" };
+            const root = getBucketStore(bucket);
+            const kindKey = scope.kind === "plugin" ? "plugins" : "global";
+            if (!root[kindKey][scope.name]) {
+                root[kindKey][scope.name] = {};
+            }
+            root[kindKey][scope.name][request.key] = JSON.parse(JSON.stringify(request.value));
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
+        },
+        async settingsSetBatch(request) {
+            calls.settingsSetBatch.push(request);
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "global", name: "editor" };
+            const root = getBucketStore(bucket);
+            const kindKey = scope.kind === "plugin" ? "plugins" : "global";
+            if (!root[kindKey][scope.name]) {
+                root[kindKey][scope.name] = {};
+            }
+            for (const entry of request?.entries ?? []) {
+                if (entry?.remove === true || entry?.value === undefined || entry?.value === null) {
+                    delete root[kindKey][scope.name][entry.key];
+                } else {
+                    root[kindKey][scope.name][entry.key] = JSON.parse(JSON.stringify(entry.value));
+                }
+            }
+            return {
+                bucket,
+                bucketEntries: readScopeEntriesForView(scope, bucket),
+                effectiveEntries: readScopeEntriesForView(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            };
         },
         async validateRawNom(rawSource, relativePath = null) {
             calls.validateRawNom.push({ rawSource, relativePath });

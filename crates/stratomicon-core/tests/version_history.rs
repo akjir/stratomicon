@@ -22,10 +22,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use stratomicon_core::{
-        AppendBlockRequest, ArgumentToken, BeginChangeGroupRequest, BlockMember, ConfigScope,
-        ConfigValue, CoreApi, CoreError, CreateEntityRequest, EntityFilter, FieldNode,
-        HistoryDocumentTarget, HistoryListRequest, HistoryOrigin, HistoryRestoreRequest,
-        IndexHealthStatus, MutationSource, NewBlockInput, OpenedVaultFile, RawNomSaveResult,
+        AppendBlockRequest, ArgumentToken, BeginChangeGroupRequest, BlockMember, CoreApi,
+        CoreError, CreateEntityRequest, EntityFilter, FieldNode, HistoryDocumentTarget,
+        HistoryListRequest, HistoryOrigin, HistoryRestoreRequest, IndexHealthStatus,
+        MutationSource, NewBlockInput, OpenedVaultFile, RawNomSaveResult, SettingsBucket,
+        SettingsScope, SettingsValue, SettingsWriteOptions,
     };
 
     use super::common::{core_with_app_plugins, unique_temp_vault};
@@ -434,14 +435,15 @@ mod tests {
     #[test]
     fn retention_limits_prune_oldest_entries_and_clean_orphan_blobs() {
         let (vault, mut core) = open_test_core("retention-pruning");
-        let history_scope = ConfigScope::module("history").expect("history scope");
+        let history_scope = SettingsScope::global("history").expect("history scope");
 
         // Cap per-document versions to 2.
         let _ = core
-            .set_config_option(
-                history_scope.clone(),
+            .settings_set(
+                &history_scope,
                 "max_entries_per_document",
-                ConfigValue::Integer(2),
+                SettingsValue::Int(2),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("set max_entries_per_document");
 
@@ -491,10 +493,11 @@ mod tests {
         let current_doc = core.get_entity(&entity_id).expect("read current entity");
         let budget_bytes = u64::try_from(current_doc.raw_nom.len()).expect("fit u64") + 50;
         let _ = core
-            .set_config_option(
-                history_scope,
+            .settings_set(
+                &history_scope,
                 "max_total_bytes",
-                ConfigValue::Integer(i64::try_from(budget_bytes).expect("fit i64")),
+                SettingsValue::Int(i64::try_from(budget_bytes).expect("fit i64")),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("set max_total_bytes");
 
@@ -529,14 +532,15 @@ mod tests {
     #[test]
     fn opt_out_excluded_paths_purge_and_vault_isolation_work_without_leakage() {
         let (vault, mut core) = open_test_core("privacy-isolation");
-        let history_scope = ConfigScope::module("history").expect("history scope");
+        let history_scope = SettingsScope::global("history").expect("history scope");
 
         // 1. Excluded paths must never record history.
         let _ = core
-            .set_config_option(
-                history_scope.clone(),
+            .settings_set(
+                &history_scope,
                 "excluded_paths",
-                ConfigValue::StringList(vec!["private/".to_owned(), "*.secret.txt".to_owned()]),
+                SettingsValue::StringList(vec!["private/".to_owned(), "*.secret.txt".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("set excluded_paths");
 
@@ -659,7 +663,12 @@ mod tests {
 
         // 5. Disabled history (enabled = false) writes zero history files.
         let _ = core
-            .set_config_option(history_scope, "enabled", ConfigValue::Bool(false))
+            .settings_set(
+                &history_scope,
+                "enabled",
+                SettingsValue::Bool(false),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            )
             .expect("disable history");
         let _ = core
             .append_block(&AppendBlockRequest {
@@ -684,9 +693,14 @@ mod tests {
     #[test]
     fn history_write_failure_never_blocks_or_corrupts_committed_nom_write() {
         let (vault, mut core) = open_test_core("fault-isolation");
-        let logging_scope = ConfigScope::module("logging").expect("logging scope");
+        let logging_scope = SettingsScope::global("logging").expect("logging scope");
         let _ = core
-            .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+            .settings_set(
+                &logging_scope,
+                "enabled",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            )
             .expect("enable logging");
 
         let created = core

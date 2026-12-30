@@ -14,9 +14,9 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
     PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec, ThumbnailProviderSpec,
     UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmSpec, MAX_MANIFEST_BLOCK_HANDLERS,
-    MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS,
-    MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
-    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_BYTES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES,
+    MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS,
+    MAX_MANIFEST_GLOBAL_DOMAINS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
     MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_THUMBNAIL_PROVIDERS,
     MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, PLUGIN_SPEC_VERSION,
 };
@@ -24,8 +24,9 @@ use crate::manifest::validate;
 use crate::sync_contract::SyncRuleSpec;
 
 /// Seen-field bitflags for top-level direct fields inside `plugin`.
-const SEEN_CONFIG_MODULES: u16 = 1 << 8;
 const SEEN_DESCRIPTION: u16 = 1 << 0;
+const SEEN_GLOBAL_READ_DOMAINS: u16 = 1 << 8;
+const SEEN_GLOBAL_WRITE_DOMAINS: u16 = 1 << 10;
 const SEEN_ID: u16 = 1 << 1;
 const SEEN_NAME: u16 = 1 << 2;
 const SEEN_ORIGIN: u16 = 1 << 3;
@@ -35,17 +36,19 @@ const SEEN_REQUIRED: u16 = 1 << 6;
 const SEEN_REQUIRES: u16 = 1 << 9;
 const SEEN_VERSION: u16 = 1 << 7;
 
-const _: () = assert!(SEEN_CONFIG_MODULES != 0 && SEEN_REQUIRES != 0);
+const _: () =
+    assert!(SEEN_GLOBAL_READ_DOMAINS != 0 && SEEN_GLOBAL_WRITE_DOMAINS != 0 && SEEN_REQUIRES != 0);
 
 /// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
     block_handlers: Vec<BlockHandlerSpec>,
-    config_modules: Vec<String>,
     config_sections: Vec<ConfigSectionSpec>,
     description: String,
     entity_handlers: Vec<EntityHandlerSpec>,
     entity_id: String,
     file_handlers: Vec<FileHandlerSpec>,
+    global_read_domains: Vec<String>,
+    global_write_domains: Vec<String>,
     id: Option<String>,
     link_handlers: Vec<LinkHandlerSpec>,
     name: Option<String>,
@@ -72,12 +75,13 @@ impl ManifestBuilder {
     const fn new(entity_id: String) -> Self {
         Self {
             block_handlers: Vec::new(),
-            config_modules: Vec::new(),
             config_sections: Vec::new(),
             description: String::new(),
             entity_handlers: Vec::new(),
             entity_id,
             file_handlers: Vec::new(),
+            global_read_domains: Vec::new(),
+            global_write_domains: Vec::new(),
             id: None,
             link_handlers: Vec::new(),
             name: None,
@@ -136,14 +140,26 @@ impl ManifestBuilder {
                 self.requires = parse_requires_field(field)?;
                 Ok(())
             }
-            "config_modules" => {
+            "global_read_domains" => {
                 blocks::mark_unique_field(
                     &mut self.seen_fields,
-                    SEEN_CONFIG_MODULES,
-                    "config_modules",
+                    SEEN_GLOBAL_READ_DOMAINS,
+                    "global_read_domains",
                     line,
                 )?;
-                self.config_modules = parse_config_modules_field(field)?;
+                self.global_read_domains =
+                    parse_global_domains_field(field, validate::global_read_domain_bit)?;
+                Ok(())
+            }
+            "global_write_domains" => {
+                blocks::mark_unique_field(
+                    &mut self.seen_fields,
+                    SEEN_GLOBAL_WRITE_DOMAINS,
+                    "global_write_domains",
+                    line,
+                )?;
+                self.global_write_domains =
+                    parse_global_domains_field(field, validate::global_write_domain_bit)?;
                 Ok(())
             }
             "permissions" => {
@@ -299,12 +315,13 @@ impl ManifestBuilder {
 
         let manifest = PluginManifest {
             block_handlers: self.block_handlers,
-            config_modules: self.config_modules,
             config_sections: self.config_sections,
             description: self.description,
             entity_handlers: self.entity_handlers,
             entity_id: self.entity_id,
             file_handlers: self.file_handlers,
+            global_read_domains: self.global_read_domains,
+            global_write_domains: self.global_write_domains,
             id,
             link_handlers: self.link_handlers,
             name,
@@ -375,16 +392,19 @@ pub(crate) fn parse_plugin_manifest_with_version(
     builder.build(entity_line)
 }
 
-/// Parses a Core-only `config_modules` multi-argument `BareWord` field enforcing bounds,
-/// closed allowlist membership, and uniqueness.
-fn parse_config_modules_field(field: &FieldNode) -> Result<Vec<String>, PluginError> {
+/// Parses a Core-only `global_read_domains` or `global_write_domains` multi-argument `BareWord`
+/// field enforcing bounds, closed allowlist membership, and uniqueness.
+fn parse_global_domains_field(
+    field: &FieldNode,
+    domain_bit: fn(&str) -> Option<u8>,
+) -> Result<Vec<String>, PluginError> {
     let line = field.location().line;
     if field.arguments.is_empty() {
         return Err(PluginError::ManifestInvalidValue { line });
     }
-    if field.arguments.len() > MAX_MANIFEST_CONFIG_MODULES {
+    if field.arguments.len() > MAX_MANIFEST_GLOBAL_DOMAINS {
         return Err(PluginError::ManifestLimitExceeded {
-            limit: MAX_MANIFEST_CONFIG_MODULES,
+            limit: MAX_MANIFEST_GLOBAL_DOMAINS,
         });
     }
     let mut parsed = Vec::with_capacity(field.arguments.len());
@@ -393,7 +413,7 @@ fn parse_config_modules_field(field: &FieldNode) -> Result<Vec<String>, PluginEr
         let ArgumentToken::BareWord(raw) = token else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
-        let Some(bit) = validate::config_module_bit(raw) else {
+        let Some(bit) = domain_bit(raw) else {
             return Err(PluginError::ManifestInvalidValue { line });
         };
         if (seen_mask & bit) != 0 {
@@ -495,8 +515,8 @@ where
 mod tests {
     use crate::manifest::paths::{normalize_plugin_relative_path, validate_manifest_runtime_path};
     use crate::manifest::types::{
-        ConfigTierPolicy, FileHandlerMode, SlotPlacement, UiRegion, WasmDependencyMode, WindowMode,
-        DEFAULT_HANDLER_PRIORITY,
+        FileHandlerMode, SettingsSectionBucket, SlotPlacement, UiRegion, WasmDependencyMode,
+        WindowMode, DEFAULT_HANDLER_PRIORITY,
     };
     use crate::sync_contract::{
         ConflictResolutionPolicy, ExternalChangePolicy, MemoryAuthority, SyncHookKind, SyncStrategy,
@@ -513,7 +533,7 @@ plugin 7pDfV1eW2x 2026-12-06T00:00:00Z {
     version 0.1.0
     description "Displays PDF files and inspects metadata."
     origin core
-    permissions config:read config:write file:read sync:rules wasm:execute
+    permissions settings:read settings:write file:read sync:rules wasm:execute
 
     file_handler fh-pdf 2026-12-06T00:00:00Z {
         extensions ".pdf"
@@ -552,7 +572,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
     name "Board view"
     version 0.2.0
     origin external
-    permissions config:read config:write
+    permissions settings:read settings:write
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/board-view.js"
@@ -577,7 +597,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
 
     config_section cfg-ui 2026-12-06T00:00:00Z {
         section ui
-        tier_policy device_only
+        storage_bucket device
         description "Device-local board drawer state."
     }
 }
@@ -640,12 +660,66 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         assert_eq!(manifest.config_sections.len(), 1);
         assert_eq!(manifest.config_sections[0].section, "ui");
         assert_eq!(
-            manifest.config_sections[0].tier_policy,
-            ConfigTierPolicy::DeviceOnly
+            manifest.config_sections[0].storage_bucket,
+            SettingsSectionBucket::Device
         );
         assert!(!manifest.config_sections[0].auto_form);
         assert_eq!(manifest.config_sections[0].settings_title, None);
         assert_eq!(manifest.config_sections[0].settings_order, None);
+
+        let default_bucket_manifest = parse_plugin_manifest(
+            "NOM 1.0.0\n\nplugin 9bRdVw3kLn 2026-12-06T00:00:00Z {\n\
+                plugin_spec 0.5.0\n\
+                id default-bucket\n\
+                name \"Default bucket\"\n\
+                version 0.1.0\n\
+                origin external\n\
+                config_section cfg-ui 2026-12-06T00:00:00Z {\n\
+                    section ui\n\
+                }\n\
+            }\n",
+        )
+        .expect("config_section omitting storage_bucket must default to device");
+        assert_eq!(
+            default_bucket_manifest.config_sections[0].storage_bucket,
+            SettingsSectionBucket::Device
+        );
+
+        assert_eq!(
+            SettingsSectionBucket::default(),
+            SettingsSectionBucket::Device
+        );
+        assert_eq!(SettingsSectionBucket::Device.as_str(), "device");
+        assert_eq!(SettingsSectionBucket::VaultLocal.as_str(), "vault_local");
+        assert_eq!(SettingsSectionBucket::VaultShared.as_str(), "vault_shared");
+        assert_eq!(
+            SettingsSectionBucket::from_str_name("device"),
+            Some(SettingsSectionBucket::Device)
+        );
+        assert_eq!(
+            SettingsSectionBucket::from_str_name("vault_local"),
+            Some(SettingsSectionBucket::VaultLocal)
+        );
+        assert_eq!(
+            SettingsSectionBucket::from_str_name("vault_shared"),
+            Some(SettingsSectionBucket::VaultShared)
+        );
+        assert_eq!(SettingsSectionBucket::from_str_name("portable"), None);
+
+        let legacy_tier_policy = EXTERNAL_RULESET_AND_CONFIG_MANIFEST
+            .replace("storage_bucket device", "tier_policy device_only");
+        assert!(matches!(
+            parse_plugin_manifest(&legacy_tier_policy),
+            Err(PluginError::ManifestUnexpectedDirective { directive, .. })
+                if directive == "tier_policy"
+        ));
+
+        let invalid_bucket = EXTERNAL_RULESET_AND_CONFIG_MANIFEST
+            .replace("storage_bucket device", "storage_bucket portable");
+        assert!(matches!(
+            parse_plugin_manifest(&invalid_bucket),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
     }
 
     #[test]
@@ -656,13 +730,13 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
             name \"Auto Config\"\n\
             version 0.1.0\n\
             origin external\n\
-            permissions config:read config:write\n\
+            permissions settings:read settings:write\n\
             ruleset_file rs1 2026-12-30T00:00:00Z {\n\
                 path \"rulesets/config.nom\"\n\
             }\n\
             config_section cs1 2026-12-30T00:00:00Z {\n\
                 section config\n\
-                tier_policy device_only\n\
+                storage_bucket vault_local\n\
                 description \"Auto-rendered settings.\"\n\
                 auto_form true\n\
                 settings_title \"Auto Config\"\n\
@@ -671,6 +745,10 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         }\n";
         let manifest = parse_plugin_manifest(valid).expect("auto_form config_section must parse");
         assert_eq!(manifest.config_sections.len(), 1);
+        assert_eq!(
+            manifest.config_sections[0].storage_bucket,
+            SettingsSectionBucket::VaultLocal
+        );
         assert!(manifest.config_sections[0].auto_form);
         assert_eq!(
             manifest.config_sections[0].settings_title.as_deref(),
@@ -679,11 +757,20 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
         assert_eq!(manifest.config_sections[0].settings_order, Some(35));
 
         let missing_write = valid.replace(
-            "permissions config:read config:write",
-            "permissions config:read",
+            "permissions settings:read settings:write",
+            "permissions settings:read",
         );
         assert!(matches!(
             parse_plugin_manifest(&missing_write),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+
+        let missing_read = valid.replace(
+            "permissions settings:read settings:write",
+            "permissions settings:write",
+        );
+        assert!(matches!(
+            parse_plugin_manifest(&missing_read),
             Err(PluginError::ManifestInvalidValue { .. })
         ));
 
@@ -693,7 +780,7 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
             name \"Auto Config\"\n\
             version 0.1.0\n\
             origin external\n\
-            permissions config:read config:write\n\
+            permissions settings:read settings:write\n\
             config_section cs1 2026-12-30T00:00:00Z {\n\
                 section config\n\
                 auto_form true\n\

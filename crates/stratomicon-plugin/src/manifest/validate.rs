@@ -19,15 +19,16 @@ use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
     LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission, RulesetDeclSpec,
     ThumbnailProviderSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec, WasmMode,
-    WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_MODULES,
-    MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS,
-    MAX_MANIFEST_ENTITY_HANDLERS, MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
-    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_LINK_HANDLERS,
-    MAX_MANIFEST_NAME_SCALARS, MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS,
-    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS,
-    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_MANIFEST_WASM_COMMANDS,
-    MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
-    MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME, PLUGIN_SPEC_VERSION,
+    WasmSpec, WindowCapability, MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS,
+    MAX_MANIFEST_DEPENDENCIES, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_FILE_HANDLERS, MAX_MANIFEST_FILE_HANDLER_EXTENSIONS,
+    MAX_MANIFEST_FILE_HANDLER_MIME_TYPES, MAX_MANIFEST_GLOBAL_DOMAINS,
+    MAX_MANIFEST_HANDLER_TARGETS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_PERMISSIONS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
+    MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
+    MAX_MANIFEST_VIEWS, MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS, MAX_WINDOW_MIN_HEIGHT,
+    MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_MANIFEST_FILE_NAME,
+    PLUGIN_SPEC_VERSION,
 };
 use crate::sync_contract::SyncHookKind;
 
@@ -103,12 +104,21 @@ impl PluginManifest {
         )?;
         validate_rulesets(&self.rulesets)?;
         validate_views(&self.views)?;
-        validate_config_modules(&self.config_modules)?;
+        validate_global_domains(
+            &self.global_read_domains,
+            global_read_domain_bit,
+            self.has_permission(PluginPermission::SettingsRead),
+        )?;
+        validate_global_domains(
+            &self.global_write_domains,
+            global_write_domain_bit,
+            self.has_permission(PluginPermission::SettingsWrite),
+        )?;
         validate_config_sections(
             &self.config_sections,
             !self.rulesets.is_empty(),
-            self.has_permission(PluginPermission::ConfigRead),
-            self.has_permission(PluginPermission::ConfigWrite),
+            self.has_permission(PluginPermission::SettingsRead),
+            self.has_permission(PluginPermission::SettingsWrite),
         )?;
         validate_vault_seeds(&self.vault_seeds)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
@@ -130,10 +140,27 @@ pub fn is_valid_plugin_identifier(candidate: &str) -> bool {
     is_valid_plugin_id(candidate)
 }
 
-/// Maps a Core-only plugin-writable `config.nom` module scope to its unique deduplication bit,
-/// returning `None` for host-only or unknown scopes (`STRAT-PLUGIN-004`, `STRAT-CONFIG-007`).
+/// Maps a Core-only readable Global Store domain to its unique deduplication bit, returning
+/// `None` for host-only or unknown domains (`STRAT-PLUGIN-004`).
 #[must_use]
-pub(crate) fn config_module_bit(candidate: &str) -> Option<u8> {
+pub(crate) fn global_read_domain_bit(candidate: &str) -> Option<u8> {
+    match candidate {
+        "app" => Some(1 << 0),
+        "core" => Some(1 << 1),
+        "editor" => Some(1 << 2),
+        "global" => Some(1 << 3),
+        "history" => Some(1 << 4),
+        "logging" => Some(1 << 5),
+        "sync" => Some(1 << 6),
+        "thumbnails" => Some(1 << 7),
+        _ => None,
+    }
+}
+
+/// Maps a Core-only writable Global Store domain to its unique deduplication bit, returning
+/// `None` for read-only, host-only, or unknown domains (`STRAT-PLUGIN-004`).
+#[must_use]
+pub(crate) fn global_write_domain_bit(candidate: &str) -> Option<u8> {
     match candidate {
         "editor" => Some(1 << 0),
         "history" => Some(1 << 1),
@@ -177,8 +204,6 @@ pub(crate) const fn permission_bit(permission: PluginPermission) -> u32 {
     match permission {
         PluginPermission::ClipboardRead => 1 << 13,
         PluginPermission::ClipboardWrite => 1 << 14,
-        PluginPermission::ConfigRead => 1 << 0,
-        PluginPermission::ConfigWrite => 1 << 1,
         PluginPermission::FileRead => 1 << 2,
         PluginPermission::FileWrite => 1 << 3,
         PluginPermission::LogManage => 1 << 4,
@@ -186,6 +211,8 @@ pub(crate) const fn permission_bit(permission: PluginPermission) -> u32 {
         PluginPermission::OsLaunch => 1 << 6,
         PluginPermission::SecretsRead => 1 << 17,
         PluginPermission::SecretsWrite => 1 << 18,
+        PluginPermission::SettingsRead => 1 << 0,
+        PluginPermission::SettingsWrite => 1 << 1,
         PluginPermission::SyncManage => 1 << 12,
         PluginPermission::SyncRules => 1 << 7,
         PluginPermission::SystemDevicesManage => 1 << 15,
@@ -350,33 +377,13 @@ fn validate_block_handlers(
     Ok(())
 }
 
-/// Validates Core-only `config_modules` bounds, closed allowlist membership, and uniqueness.
-fn validate_config_modules(modules: &[String]) -> Result<(), PluginError> {
-    if modules.len() > MAX_MANIFEST_CONFIG_MODULES {
-        return Err(PluginError::ManifestLimitExceeded {
-            limit: MAX_MANIFEST_CONFIG_MODULES,
-        });
-    }
-    let mut seen_mask: u8 = 0;
-    for module_name in modules {
-        let Some(bit) = config_module_bit(module_name) else {
-            return Err(PluginError::ManifestInvalidValue { line: 1 });
-        };
-        if (seen_mask & bit) != 0 {
-            return Err(PluginError::ManifestInvalidValue { line: 1 });
-        }
-        seen_mask |= bit;
-    }
-    Ok(())
-}
-
 /// Validates `config_section` bounds, suffix syntax, uniqueness, optional descriptions, and
-/// `auto_form` prerequisites (`config:read`, `config:write`, and at least one `ruleset_file`).
+/// `auto_form` prerequisites (`settings:read`, `settings:write`, and at least one `ruleset_file`).
 fn validate_config_sections(
     sections: &[ConfigSectionSpec],
     has_rulesets: bool,
-    has_config_read: bool,
-    has_config_write: bool,
+    has_settings_read: bool,
+    has_settings_write: bool,
 ) -> Result<(), PluginError> {
     if sections.len() > MAX_MANIFEST_CONFIG_SECTIONS {
         return Err(PluginError::ManifestLimitExceeded {
@@ -396,7 +403,7 @@ fn validate_config_sections(
         if let Some(title) = &section_spec.settings_title {
             validate_non_empty_text(title, MAX_MANIFEST_NAME_SCALARS, 1)?;
         }
-        if section_spec.auto_form && (!has_rulesets || !has_config_read || !has_config_write) {
+        if section_spec.auto_form && (!has_rulesets || !has_settings_read || !has_settings_write) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
@@ -479,6 +486,34 @@ fn validate_file_handlers(
                 return Err(PluginError::ManifestMissingField { field: "ui" });
             }
         }
+    }
+    Ok(())
+}
+
+/// Validates Core-only `global_read_domains` or `global_write_domains` bounds, closed allowlist
+/// membership, uniqueness, and required settings capability permission.
+fn validate_global_domains(
+    domains: &[String],
+    domain_bit: fn(&str) -> Option<u8>,
+    has_required_permission: bool,
+) -> Result<(), PluginError> {
+    if domains.len() > MAX_MANIFEST_GLOBAL_DOMAINS {
+        return Err(PluginError::ManifestLimitExceeded {
+            limit: MAX_MANIFEST_GLOBAL_DOMAINS,
+        });
+    }
+    let mut seen_mask: u8 = 0;
+    for domain_name in domains {
+        let Some(bit) = domain_bit(domain_name) else {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        };
+        if (seen_mask & bit) != 0 {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
+        }
+        seen_mask |= bit;
+    }
+    if !domains.is_empty() && !has_required_permission {
+        return Err(PluginError::ManifestInvalidValue { line: 1 });
     }
     Ok(())
 }

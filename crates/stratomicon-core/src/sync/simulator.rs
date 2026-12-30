@@ -17,9 +17,11 @@ use stratomicon_plugin::WasmEngine;
 
 use crate::api::CoreApi;
 use crate::clock::SimulatedClock;
-use crate::config::{ConfigScope, ConfigValue};
 use crate::fs_util::{ensure_non_symlink_directory, segments_eq_case_insensitive};
 use crate::runtime::{RuntimeMode, VaultPath, INTERNAL_METADATA_DIRECTORY};
+use crate::settings::{
+    SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME,
+};
 use crate::sync::device::{DeviceConfig, SimulatedDevice, SimulatedDevicePaths, SimulatorError};
 use crate::sync::engine::SyncCycleSummary;
 use crate::sync::remote::RemoteError;
@@ -412,8 +414,8 @@ impl SyncSimulator {
             ),
             None => CoreApi::with_clock(RuntimeMode::LocalVault, Arc::new(device_clock.clone())),
         };
-        let config_path = app_data_dir.join("config.nom");
-        let _ = core.configure_config_path(&config_path)?;
+        let settings_path = app_data_dir.join(LOCAL_SETTINGS_FILE_NAME);
+        let _ = core.configure_settings_path(&settings_path)?;
         if let Some(plugins_dir) = &config.core_plugins_dir {
             let excluded_refs: Vec<&str> = config
                 .excluded_core_plugins
@@ -438,10 +440,11 @@ impl SyncSimulator {
             )));
         }
         if let Some(retention_days) = config.tombstone_retention_days {
-            let _ = core.set_config_option(
-                ConfigScope::Module("sync".to_owned()),
+            let _ = core.settings_set(
+                &SettingsScope::Global("sync".to_owned()),
                 "tombstone_retention_days",
-                ConfigValue::Integer(retention_days),
+                SettingsValue::Int(retention_days),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )?;
         }
 

@@ -1258,7 +1258,10 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        use stratomicon_core::{ConfigScope, ConfigValue, MutationSource, RuntimeMode};
+        use stratomicon_core::{
+            MutationSource, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue,
+            SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME,
+        };
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -1296,18 +1299,19 @@ mod tests {
 
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
         let _ = bridge
-            .configure_config_path(&root.join("config.nom"))
-            .expect("configure config");
+            .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings");
         let _ = bridge
             .open_vault(vault.to_str().expect("utf8 vault"), false)
             .expect("open vault");
         {
             let mut core = bridge.lock_core().expect("lock core");
             let _ = core
-                .set_config_option(
-                    ConfigScope::module("core").expect("core scope"),
+                .settings_set(
+                    &SettingsScope::global("core").expect("core scope"),
                     "excluded_paths",
-                    ConfigValue::StringList(vec!["secret/".to_owned()]),
+                    SettingsValue::StringList(vec!["secret/".to_owned()]),
+                    SettingsWriteOptions::new(SettingsBucket::VaultShared),
                 )
                 .expect("exclude secret/");
         }
@@ -1491,8 +1495,8 @@ mod tests {
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
         {
             let mut core = bridge.lock_core().expect("lock core");
-            core.configure_config_path(&root.join("config.nom"))
-                .expect("config path");
+            core.configure_settings_path(&root.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+                .expect("settings path");
             core.set_thumbnail_cache_dir(root.join("cache"));
             core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(build_minimal_png_1x1())));
             core.open_vault(vault.to_str().expect("utf8 vault"), false)

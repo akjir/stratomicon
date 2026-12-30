@@ -29,7 +29,7 @@ mod tests {
         RemoteOperationKind, RemoteOperationRecord, ResolveSyncConflictRequest, RuntimeMode,
         SimulatorError, SyncConflictBuilder, SyncConflictReport, SyncConflictResolutionStrategy,
         SyncCoreAccess, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
-        SyncSimulator, WasmEngine, WriteFailureMode, MAX_PUBLISH_RETRIES,
+        SyncSimulator, WasmEngine, WriteFailureMode, LOCAL_SETTINGS_FILE_NAME, MAX_PUBLISH_RETRIES,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
     use stratomicon_library::sha256_hex;
@@ -2907,11 +2907,11 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
         // persisted baseline cleanly from <app_local_data_dir>/vaults/<vault_id>/sync/.
         let device_a = simulator.device("vault-a").expect("a");
         let vault_path = device_a.vault_dir().to_string_lossy().into_owned();
-        let config_path = device_a.app_data_dir().join("config.nom");
+        let settings_path = device_a.app_data_dir().join(LOCAL_SETTINGS_FILE_NAME);
         let mut reopened = CoreApi::new(RuntimeMode::LocalVault);
         let _ = reopened
-            .configure_config_path(&config_path)
-            .expect("configure device config path");
+            .configure_settings_path(&settings_path)
+            .expect("configure device settings path");
         let _ = reopened
             .open_vault(&vault_path, false)
             .expect("reopen vault");

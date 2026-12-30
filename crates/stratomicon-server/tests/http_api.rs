@@ -20,7 +20,10 @@ mod tests {
     use axum::Router;
     use http_body_util::BodyExt;
     use serde_json::{json, Value};
-    use stratomicon_core::{ConfigScope, ConfigValue, CoreApi, CoreError, RuntimeMode};
+    use stratomicon_core::{
+        CoreApi, CoreError, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue,
+        SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME,
+    };
     use stratomicon_library::constant_time_eq_bytes;
     use stratomicon_server::config::{ServerConfig, TransportMode, MAX_AUTH_TOKEN_BYTES};
     use stratomicon_server::error::ServerError;
@@ -853,77 +856,183 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_api_manages_config_nom_plugin_config_isolation_and_spawn_handle() {
-        let temp_vault = unique_temp_dir("config-http");
-        let config_path = temp_vault.join(".stratomicon").join("config.nom");
+    async fn http_api_manages_unified_settings_plugin_isolation_and_spawn_handle() {
+        let temp_vault = unique_temp_dir("settings-http");
+        let settings_path = temp_vault.join(LOCAL_SETTINGS_FILE_NAME);
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins must load");
         let _ = state
-            .configure_config_path(&config_path)
-            .expect("config path must initialize");
+            .configure_settings_path(&settings_path)
+            .expect("settings path must initialize");
         let router = build_router(state.clone());
 
-        let (get_status, initial_cfg) =
-            send_json(&router, Method::GET, "/api/config", None, &[]).await;
-        assert_eq!(get_status, StatusCode::OK);
-        assert_eq!(initial_cfg["modules"]["server"]["auto_start"], json!(false));
+        // Legacy config and context-menu routes are removed (zero backwards compatibility).
+        for legacy_path in [
+            "/api/config",
+            "/api/config/set",
+            "/api/config/remove",
+            "/api/config/save-raw",
+            "/api/plugins/config/get",
+            "/api/context-menus",
+        ] {
+            let method = if legacy_path == "/api/config" || legacy_path == "/api/context-menus" {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let (legacy_status, _) = send_json(&router, method, legacy_path, None, &[]).await;
+            assert_eq!(
+                legacy_status,
+                StatusCode::NOT_FOUND,
+                "legacy route `{legacy_path}` must return 404"
+            );
+        }
 
-        let (set_status, updated_cfg) = send_json(
+        let (get_status, initial_settings) =
+            send_json(&router, Method::GET, "/api/settings", None, &[]).await;
+        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(
+            initial_settings["effective"]["global"]["server"]["auto_start"],
+            json!(false)
+        );
+
+        let (set_status, updated_scope) = send_json(
             &router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "server" },
+                "scope": { "kind": "global", "name": "server" },
                 "key": "auto_start",
-                "value": true
+                "value": true,
+                "bucket": "device"
             })),
             &[],
         )
         .await;
         assert_eq!(set_status, StatusCode::OK);
-        assert_eq!(updated_cfg["modules"]["server"]["auto_start"], json!(true));
+        assert_eq!(updated_scope["effectiveEntries"]["auto_start"], json!(true));
 
+        let (get_key_status, get_key_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/settings/get",
+            Some(json!({
+                "scope": { "kind": "global", "name": "server" },
+                "key": "auto_start",
+                "view": "effective"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(get_key_status, StatusCode::OK);
+        assert_eq!(get_key_body["value"], json!(true));
+
+        // Core plugin app-pdf can read public global:editor but is denied global:server read/write.
         let (plugin_read_status, plugin_read_val) = send_json(
             &router,
             Method::POST,
-            "/api/plugins/config/get",
+            "/api/plugins/settings/get",
             Some(json!({
                 "pluginId": "app-pdf",
-                "scope": { "kind": "module", "name": "server" },
-                "key": "auto_start"
+                "scope": { "kind": "global", "name": "editor" },
+                "key": "tab_width"
             })),
             &[],
         )
         .await;
         assert_eq!(plugin_read_status, StatusCode::OK);
-        assert_eq!(plugin_read_val, json!(true));
+        assert_eq!(plugin_read_val["value"], json!(4));
 
-        let (plugin_set_status, pdf_section) = send_json(
+        let (plugin_server_read_status, plugin_server_read_body) = send_json(
             &router,
             Method::POST,
-            "/api/plugins/config/set",
+            "/api/plugins/settings/get",
             Some(json!({
                 "pluginId": "app-pdf",
+                "scope": { "kind": "global", "name": "server" },
+                "key": "auto_start"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_server_read_status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            plugin_server_read_body["code"],
+            json!("config_scope_forbidden")
+        );
+
+        let (plugin_set_status, pdf_scope) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/settings/set",
+            Some(json!({
+                "pluginId": "app-pdf",
+                "scope": { "kind": "plugin", "name": "app-pdf" },
                 "key": "default_zoom",
-                "value": 125
+                "value": 125,
+                "bucket": "device"
             })),
             &[],
         )
         .await;
         assert_eq!(plugin_set_status, StatusCode::OK);
-        assert_eq!(pdf_section["default_zoom"], json!(125));
+        assert_eq!(pdf_scope["effectiveEntries"]["default_zoom"], json!(125));
+
+        let (plugin_batch_status, pdf_batch_scope) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/settings/set-batch",
+            Some(json!({
+                "pluginId": "app-pdf",
+                "scope": { "kind": "plugin", "name": "app-pdf" },
+                "bucket": "device",
+                "entries": [
+                    { "key": "sidebar_open", "value": true },
+                    { "key": "default_zoom", "remove": true }
+                ]
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_batch_status, StatusCode::OK);
+        assert_eq!(
+            pdf_batch_scope["effectiveEntries"]["sidebar_open"],
+            json!(true)
+        );
+        assert!(pdf_batch_scope["effectiveEntries"]
+            .get("default_zoom")
+            .is_none());
+
+        let (plugin_remove_status, pdf_removed_scope) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/settings/remove",
+            Some(json!({
+                "pluginId": "app-pdf",
+                "scope": { "kind": "plugin", "name": "app-pdf" },
+                "key": "sidebar_open",
+                "bucket": "device"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(plugin_remove_status, StatusCode::OK);
+        assert!(pdf_removed_scope["effectiveEntries"]
+            .get("sidebar_open")
+            .is_none());
 
         let (forbidden_status, forbidden_body) = send_json(
             &router,
             Method::POST,
-            "/api/plugins/config/set",
+            "/api/plugins/settings/set",
             Some(json!({
                 "pluginId": "app-pdf",
-                "scope": { "kind": "module", "name": "server" },
+                "scope": { "kind": "global", "name": "server" },
                 "key": "auto_start",
-                "value": false
+                "value": false,
+                "bucket": "device"
             })),
             &[],
         )
@@ -964,11 +1073,12 @@ mod tests {
         let (enable_status, _) = send_json(
             &router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "logging" },
+                "scope": { "kind": "global", "name": "logging" },
                 "key": "enabled",
-                "value": true
+                "value": true,
+                "bucket": "device"
             })),
             &[],
         )
@@ -1066,7 +1176,7 @@ mod tests {
     }
 
     fn build_logging_test_router(temp_vault: &std::path::Path) -> axum::Router {
-        let config_path = temp_vault.join(".stratomicon").join("config.nom");
+        let settings_path = temp_vault.join(LOCAL_SETTINGS_FILE_NAME);
         let external_dir = temp_vault
             .join(".stratomicon")
             .join("plugins")
@@ -1082,7 +1192,7 @@ mod tests {
         assert!(state
             .configure_core_plugins_dir(&core_plugins_dir())
             .is_ok());
-        assert!(state.configure_config_path(&config_path).is_ok());
+        assert!(state.configure_settings_path(&settings_path).is_ok());
         assert!(state.open_vault(temp_vault.to_str(), true).is_ok());
         build_router(state)
     }
@@ -1090,7 +1200,7 @@ mod tests {
     #[tokio::test]
     async fn http_api_manages_vault_registry_create_open_rename_move_reveal_and_remove() {
         let workspace = unique_temp_dir("vault-registry");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let collections_dir = workspace.join("collections");
         let archive_dir = workspace.join("archive");
         let existing_dir = collections_dir.join("Existing");
@@ -1099,8 +1209,8 @@ mod tests {
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
-            .configure_config_path(&config_path)
-            .expect("config.nom must attach");
+            .configure_settings_path(&settings_path)
+            .expect("settings.json must attach");
         let router = build_router(state);
 
         let (missing_status, missing_body) = send_json(
@@ -1328,7 +1438,7 @@ mod tests {
     #[tokio::test]
     async fn http_file_handlers_endpoints_match_ipc_schema_and_route_external_open() {
         let workspace = unique_temp_dir("http-file-handlers");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_dir = workspace.join("vault");
         let nested_dir = vault_dir.join("notes").join("daily");
         fs::create_dir_all(&nested_dir).expect("nested dir");
@@ -1342,8 +1452,8 @@ mod tests {
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         let _ = state
-            .configure_config_path(&config_path)
-            .expect("config.nom init");
+            .configure_settings_path(&settings_path)
+            .expect("settings.json init");
         let _ = state
             .configure_core_plugins_dir(&core_plugins_dir)
             .expect("core plugins");
@@ -1466,26 +1576,29 @@ mod tests {
         let (own_cfg_status, own_cfg_body) = send_json(
             router,
             Method::POST,
-            "/api/plugins/config/set",
+            "/api/plugins/settings/set",
             Some(json!({
+                "bucket": "vault_shared",
                 "key": "ping_count",
                 "pluginId": "mock-external",
+                "scope": { "kind": "plugin", "name": "mock-external" },
                 "value": 2
             })),
             &[],
         )
         .await;
         assert_eq!(own_cfg_status, StatusCode::OK);
-        assert_eq!(own_cfg_body["ping_count"], json!(2));
+        assert_eq!(own_cfg_body["effectiveEntries"]["ping_count"], json!(2));
 
         let (core_cfg_status, core_cfg_body) = send_json(
             router,
             Method::POST,
-            "/api/plugins/config/set",
+            "/api/plugins/settings/set",
             Some(json!({
+                "bucket": "device",
                 "key": "allow_external",
                 "pluginId": "mock-external",
-                "scope": { "kind": "module", "name": "plugins" },
+                "scope": { "kind": "global", "name": "plugins" },
                 "value": false
             })),
             &[],
@@ -1539,7 +1652,7 @@ mod tests {
     #[tokio::test]
     async fn http_api_exposes_external_plugins_path_and_gates_mock_external_plugin() {
         let workspace = unique_temp_dir("mock-external-http");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_dir = workspace.join("vault");
         let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -1558,8 +1671,8 @@ mod tests {
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         let _ = state
-            .configure_config_path(&config_path)
-            .expect("config.nom init");
+            .configure_settings_path(&settings_path)
+            .expect("settings.json init");
         let _ = state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins");
@@ -2172,11 +2285,12 @@ mod tests {
         let (toggle_status, _) = send_json(
             router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "app" },
+                "scope": { "kind": "global", "name": "app" },
                 "key": "restore_workspace_state",
-                "value": false
+                "value": false,
+                "bucket": "device"
             })),
             &[],
         )
@@ -2221,7 +2335,7 @@ mod tests {
     #[tokio::test]
     async fn http_api_manages_workspace_state_and_excludes_it_from_mcp() {
         let workspace = unique_temp_dir("workspace-state-http");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_a = workspace.join("VaultA");
         fs::create_dir_all(&vault_a).expect("vault dir");
 
@@ -2230,8 +2344,8 @@ mod tests {
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins");
         let _ = state
-            .configure_config_path(&config_path)
-            .expect("config path");
+            .configure_settings_path(&settings_path)
+            .expect("settings path");
         let _ = state
             .open_vault(Some(vault_a.to_str().expect("utf8")), false)
             .expect("open vault");
@@ -2308,90 +2422,8 @@ mod tests {
         let _ = fs::remove_dir_all(&workspace);
     }
 
-    async fn assert_embedded_raw_config_remote_vault_switch_guards(
-        router: &Router,
-        shared_core: &Arc<Mutex<CoreApi>>,
-    ) {
-        let raw_enable = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    server 4sErVeR001 2026-04-01T00:00:00Z {
-        allow_remote_vault_switch true
-    }
-}
-";
-        let (raw_enable_status, raw_enable_body) = send_json(
-            router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": raw_enable })),
-            &[],
-        )
-        .await;
-        assert_eq!(raw_enable_status, StatusCode::CONFLICT);
-        assert_eq!(raw_enable_body["code"], json!("vault_switch_locked_by_app"));
-
-        let raw_preserve_false = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    editor 4eDiToR001 2026-04-01T00:00:00Z {
-        tab_width 2
-    }
-}
-";
-        let (raw_ok_status, raw_ok_body) = send_json(
-            router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": raw_preserve_false })),
-            &[],
-        )
-        .await;
-        assert_eq!(raw_ok_status, StatusCode::OK);
-        assert_eq!(raw_ok_body["modules"]["editor"]["tab_width"], json!(2));
-
-        {
-            let mut core = shared_core.lock().expect("core lock");
-            let _ = core
-                .set_config_option(
-                    ConfigScope::module("server").expect("server scope"),
-                    "allow_remote_vault_switch",
-                    ConfigValue::Bool(true),
-                )
-                .expect("desktop opt-in");
-        }
-        let (raw_revert_status, raw_revert_body) = send_json(
-            router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": raw_preserve_false })),
-            &[],
-        )
-        .await;
-        assert_eq!(raw_revert_status, StatusCode::CONFLICT);
-        assert_eq!(raw_revert_body["code"], json!("vault_switch_locked_by_app"));
-
-        let (raw_keep_true_status, _) = send_json(
-            router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": raw_enable })),
-            &[],
-        )
-        .await;
-        assert_eq!(raw_keep_true_status, StatusCode::OK);
-    }
-
     #[tokio::test]
-    async fn http_api_embedded_mode_blocks_remote_vault_switch_config_mutations() {
+    async fn http_api_embedded_mode_blocks_remote_vault_switch_settings_mutations() {
         let shared_core = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
         let state = ServerState::from_shared_core_with_mode(
             Arc::clone(&shared_core),
@@ -2401,43 +2433,66 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
         let blocked_requests = [
             (
-                "/api/config/set",
+                "/api/settings/set",
                 json!({
-                    "scope": { "kind": "module", "name": "server" },
+                    "scope": { "kind": "global", "name": "server" },
                     "key": "allow_remote_vault_switch",
-                    "value": true
+                    "value": true,
+                    "bucket": "device"
                 }),
             ),
             (
-                "/api/config/set",
+                "/api/settings/set-batch",
                 json!({
-                    "scope": { "kind": "section", "name": "server" },
+                    "scope": { "kind": "global", "name": "server" },
+                    "bucket": "device",
+                    "entries": [
+                        { "key": "auto_start", "value": true },
+                        { "key": "allow_remote_vault_switch", "value": true }
+                    ]
+                }),
+            ),
+            (
+                "/api/settings/remove",
+                json!({
+                    "scope": { "kind": "global", "name": "server" },
                     "key": "allow_remote_vault_switch",
-                    "value": true
+                    "bucket": "device"
                 }),
             ),
             (
-                "/api/config/remove",
+                "/api/settings/reset-scope",
                 json!({
-                    "scope": { "kind": "module", "name": "server" },
-                    "key": "allow_remote_vault_switch"
+                    "scope": { "kind": "global", "name": "server" },
+                    "bucket": "device"
                 }),
             ),
             (
-                "/api/plugins/config/set",
+                "/api/plugins/settings/set",
                 json!({
                     "pluginId": "app-docs",
-                    "scope": { "kind": "module", "name": "server" },
+                    "scope": { "kind": "global", "name": "server" },
                     "key": "allow_remote_vault_switch",
-                    "value": true
+                    "value": true,
+                    "bucket": "device"
                 }),
             ),
             (
-                "/api/plugins/config/remove",
+                "/api/plugins/settings/set-batch",
                 json!({
                     "pluginId": "app-docs",
-                    "scope": { "kind": "module", "name": "server" },
-                    "key": "allow_remote_vault_switch"
+                    "scope": { "kind": "global", "name": "server" },
+                    "bucket": "device",
+                    "entries": [{ "key": "allow_remote_vault_switch", "value": true }]
+                }),
+            ),
+            (
+                "/api/plugins/settings/remove",
+                json!({
+                    "pluginId": "app-docs",
+                    "scope": { "kind": "global", "name": "server" },
+                    "key": "allow_remote_vault_switch",
+                    "bucket": "device"
                 }),
             ),
         ];
@@ -2452,7 +2507,52 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
             );
         }
 
-        assert_embedded_raw_config_remote_vault_switch_guards(&router, &shared_core).await;
+        // Unrelated global:editor write succeeds in embedded mode.
+        let (ok_status, ok_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/settings/set",
+            Some(json!({
+                "scope": { "kind": "global", "name": "editor" },
+                "key": "tab_width",
+                "value": 2,
+                "bucket": "device"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(ok_status, StatusCode::OK);
+        assert_eq!(ok_body["effectiveEntries"]["tab_width"], json!(2));
+
+        // Direct desktop CoreApi opt-in remains allowed while embedded HTTP stays locked.
+        {
+            let mut core = shared_core.lock().expect("core lock");
+            let _ = core
+                .settings_set(
+                    &SettingsScope::global("server").expect("server scope"),
+                    "allow_remote_vault_switch",
+                    SettingsValue::Bool(true),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("desktop opt-in");
+        }
+        let (still_blocked_status, still_blocked_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/settings/remove",
+            Some(json!({
+                "scope": { "kind": "global", "name": "server" },
+                "key": "allow_remote_vault_switch",
+                "bucket": "device"
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(still_blocked_status, StatusCode::CONFLICT);
+        assert_eq!(
+            still_blocked_body["code"],
+            json!("vault_switch_locked_by_app")
+        );
     }
 
     #[tokio::test]
@@ -3344,24 +3444,25 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
     #[tokio::test]
     async fn http_api_supports_plugin_log_deltas_batches_files_telemetry_and_typed_fields() {
         let workspace = unique_temp_dir("http-app-log-v010");
-        let config_path = workspace.join(".stratomicon").join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins load");
         let _ = state
-            .configure_config_path(&config_path)
-            .expect("config initializes");
+            .configure_settings_path(&settings_path)
+            .expect("settings initializes");
         let router = build_router(state);
 
         let (enable_status, _) = send_json(
             &router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "logging" },
+                "scope": { "kind": "global", "name": "logging" },
                 "key": "enabled",
-                "value": true
+                "value": true,
+                "bucket": "device"
             })),
             &[],
         )
@@ -3634,20 +3735,21 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
 
     #[tokio::test]
     async fn not_found_responses_must_not_emit_misleading_allow_headers_or_empty_405_on_root() {
-        use stratomicon_protocol::ConfigScopeDto;
+        use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         let _ = state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
-                "mcp_enabled",
-                &json!(false),
-            )
+                value: json!(false),
+            })
             .expect("disable mcp");
         let router = build_router(state);
 
@@ -4469,87 +4571,108 @@ config 4cFgRoOt01 2026-04-01T00:00:00Z {
     }
 
     #[tokio::test]
-    async fn http_api_persists_resets_and_validates_device_local_context_menus() {
+    async fn http_api_persists_resets_and_validates_device_local_context_menus_via_settings() {
         let workspace = unique_temp_dir("context-menus-http");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
-            .configure_config_path(&config_path)
-            .expect("config.nom must attach");
+            .configure_settings_path(&settings_path)
+            .expect("settings.json must attach");
         let router = build_router(state);
 
-        let (initial_status, initial_body) =
-            send_json(&router, Method::GET, "/api/context-menus", None, &[]).await;
+        let (initial_status, initial_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/settings/get",
+            Some(json!({
+                "scope": { "kind": "global", "name": "context-menus" },
+                "view": "device"
+            })),
+            &[],
+        )
+        .await;
         assert_eq!(initial_status, StatusCode::OK);
-        assert_eq!(initial_body["config"], Value::Null);
+        assert_eq!(initial_body["entries"], json!({}));
 
         let payload = json!({
-            "config": {
-                "version": 1,
-                "profiles": {
-                    "custom": {
-                        "items": [
-                            {
-                                "id": "slot-context",
-                                "kind": "context_slot",
-                                "label": "Context",
-                                "shortLabel": "Context",
-                                "icon": "edit",
-                                "angle": 270
-                            },
-                            {
-                                "id": "act-settings",
-                                "kind": "action",
-                                "actionId": "shell:open-settings",
-                                "label": "Open settings",
-                                "shortLabel": "Settings",
-                                "icon": "settings",
-                                "angle": 90
-                            }
-                        ]
+            "scope": { "kind": "global", "name": "context-menus" },
+            "bucket": "device",
+            "entries": [
+                { "key": "version", "value": 1 },
+                {
+                    "key": "profiles",
+                    "value": {
+                        "custom": {
+                            "items": [
+                                {
+                                    "id": "slot-context",
+                                    "kind": "context_slot",
+                                    "label": "Context",
+                                    "shortLabel": "Context",
+                                    "icon": "edit",
+                                    "angle": 270
+                                },
+                                {
+                                    "id": "act-settings",
+                                    "kind": "action",
+                                    "actionId": "shell:open-settings",
+                                    "label": "Open settings",
+                                    "shortLabel": "Settings",
+                                    "icon": "settings",
+                                    "angle": 90
+                                }
+                            ]
+                        }
                     }
                 }
-            }
+            ]
         });
         let (save_status, save_body) = send_json(
             &router,
             Method::POST,
-            "/api/context-menus/save",
+            "/api/settings/set-batch",
             Some(payload),
             &[],
         )
         .await;
         assert_eq!(save_status, StatusCode::OK);
         assert_eq!(
-            save_body["config"]["profiles"]["custom"]["items"][1]["actionId"],
+            save_body["effectiveEntries"]["profiles"]["custom"]["items"][1]["actionId"],
             json!("shell:open-settings")
         );
-        assert!(workspace.join("context_menus.json").is_file());
+        assert!(settings_path.is_file());
 
         // Rejects invalid version with 400 context_menus_invalid_payload.
         let (bad_status, bad_body) = send_json(
             &router,
             Method::POST,
-            "/api/context-menus/save",
-            Some(json!({ "config": { "version": 99, "profiles": {} } })),
+            "/api/settings/set",
+            Some(json!({
+                "scope": { "kind": "global", "name": "context-menus" },
+                "key": "version",
+                "value": 99,
+                "bucket": "device"
+            })),
             &[],
         )
         .await;
         assert_eq!(bad_status, StatusCode::BAD_REQUEST);
         assert_eq!(bad_body["code"], json!("context_menus_invalid_payload"));
 
-        // Resets cleanly back to default and removes file on disk.
+        // Resets cleanly back to empty device scope.
         let (reset_status, reset_body) = send_json(
             &router,
             Method::POST,
-            "/api/context-menus/reset",
-            Some(json!({})),
+            "/api/settings/reset-scope",
+            Some(json!({
+                "scope": { "kind": "global", "name": "context-menus" },
+                "bucket": "device"
+            })),
             &[],
         )
         .await;
         assert_eq!(reset_status, StatusCode::OK);
-        assert_eq!(reset_body["config"], Value::Null);
-        assert!(!workspace.join("context_menus.json").exists());
+        assert_eq!(reset_body["bucketEntries"], json!({}));
 
         let _ = fs::remove_dir_all(&workspace);
     }

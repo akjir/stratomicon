@@ -16,6 +16,7 @@
  */
 
 import { createPluginBridgeDiagnosticsCollector } from "../plugin-host/bridge_diagnostics.js";
+import { extractContextMenusConfigFromEntries } from "../shared/radial_menu_config.js";
 import { findSplitNode } from "../tiling/bsp_tree.js";
 import { createTileDragController } from "../tiling/drag_controller.js";
 import { createFastSwitcher } from "../tiling/fast_switcher.js";
@@ -471,6 +472,7 @@ export function createShellHost(options) {
         elements,
         getAvailableActions: () => commandRegistry.listAllActions(),
         getCustomContextMenus: () => state.customContextMenus,
+        getVaultEpoch: () => state.activeVaultEpoch,
         isOverlayModalOpen: () => overlayController.isModalOpen(),
         onConfirmAction: (spec) => overlayController.showConfirm(spec),
         onContextMenuModeChange: (nextMode) => actions.setContextMenuMode(nextMode, { persist: true }),
@@ -494,30 +496,49 @@ export function createShellHost(options) {
         onReducedMotionChange: (nextMode) => actions.setReducedMotion(nextMode, { persist: true }),
         onReloadPlugins: actions.reloadPlugins,
         onResetContextMenus: async () => {
-            if (typeof state.transport?.resetContextMenus !== "function") {
+            if (typeof state.transport?.settingsResetScope !== "function") {
                 state.customContextMenus = null;
                 return { config: null, updatedUtc: null };
             }
-            const snapshot = await state.transport.resetContextMenus();
+            await state.transport.settingsResetScope({
+                bucket: "device",
+                scope: { kind: "global", name: "context-menus" },
+            });
             if (!state.disposed) {
-                state.customContextMenus = snapshot?.config ?? null;
-                settingsController?.setCustomContextMenus?.(state.customContextMenus);
+                state.customContextMenus = null;
+                settingsController?.setCustomContextMenus?.(null);
             }
-            return snapshot;
+            return { config: null, updatedUtc: null };
         },
         onResetWorkspaceState: vaultLifecycle.handleResetWorkspaceState,
         onRestoreWorkspaceStateChange: vaultLifecycle.handleRestoreWorkspaceStateChange,
         onSaveContextMenus: async (nextConfig) => {
-            if (typeof state.transport?.saveContextMenus !== "function") {
+            if (typeof state.transport?.settingsSetBatch !== "function") {
                 state.customContextMenus = nextConfig;
                 return { config: nextConfig, updatedUtc: null };
             }
-            const snapshot = await state.transport.saveContextMenus(nextConfig);
+            const snapshot = await state.transport.settingsSetBatch({
+                bucket: "device",
+                entries: [
+                    { key: "version", value: 1 },
+                    {
+                        key: "profiles",
+                        value: /** @type {SettingsValue} */ (
+                            /** @type {unknown} */ (nextConfig?.profiles ?? {})
+                        ),
+                    },
+                ],
+                scope: { kind: "global", name: "context-menus" },
+            });
+            const savedConfig =
+                extractContextMenusConfigFromEntries(
+                    snapshot?.effectiveEntries ?? snapshot?.bucketEntries ?? null
+                ) ?? nextConfig;
             if (!state.disposed) {
-                state.customContextMenus = snapshot?.config ?? null;
+                state.customContextMenus = savedConfig;
                 settingsController?.setCustomContextMenus?.(state.customContextMenus);
             }
-            return snapshot;
+            return { config: savedConfig, updatedUtc: null };
         },
         onThemeChange: actions.persistThemeOption,
         onWindowFrameChange: windowChrome.handleWindowFrameChange,
@@ -555,7 +576,7 @@ export function createShellHost(options) {
     });
     disposers.push(
         unsubscribeStore,
-        on("config:changed", () => viewport.renderRibbon()),
+        on("settings:changed", () => viewport.renderRibbon()),
         on("vault:opened", () => {
             dataTransferController.cancel();
             clipboardController.onVaultEpochChanged(state.activeVaultEpoch);
@@ -818,21 +839,30 @@ async function bootstrapShellHost(hostDeps, transport) {
     );
 
     const capturedConfigWriteState = captureConfigWriteState?.() ?? null;
-    const [, , config, plugins, , contextMenusSnapshot] = await Promise.all([
+    const [, , config, plugins, , contextMenusResult] = await Promise.all([
         windowChrome.refreshWindowState(),
         windowChrome.refreshPlatformCapabilities(),
         fetchOptionalBootstrapConfig(transport),
         settingsController.refreshPluginsList(),
         settingsController.refreshLinkHandlers?.(),
-        typeof transport.getContextMenus === "function"
-            ? transport.getContextMenus().catch(() => null)
+        typeof transport.settingsGet === "function"
+            ? transport
+                  .settingsGet({
+                      key: null,
+                      scope: { kind: "global", name: "context-menus" },
+                      view: "device",
+                  })
+                  .catch(() => null)
             : Promise.resolve(null),
     ]);
     if (state.disposed) {
         return;
     }
-    if (contextMenusSnapshot !== null && contextMenusSnapshot !== undefined) {
-        state.customContextMenus = contextMenusSnapshot.config ?? null;
+    const resolvedContextMenus = extractContextMenusConfigFromEntries(
+        contextMenusResult?.entries ?? config?.effective?.global?.["context-menus"]
+    );
+    if (contextMenusResult !== null || resolvedContextMenus !== null) {
+        state.customContextMenus = resolvedContextMenus;
         settingsController.setCustomContextMenus?.(state.customContextMenus);
     }
     if (config !== null) {

@@ -288,7 +288,7 @@ test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empt
         assert.equal(doc.getElementById("settings-pane-diagnostics"), null);
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
 
-        // Switching window_frame to native hides custom window controls and persists to config.nom.
+        // Switching window_frame to native hides custom window controls and persists to settings.
         const frameSelect = doc.getElementById("settings-window-frame-select");
         frameSelect.value = "native";
         frameSelect.dispatchEvent({ type: "change" });
@@ -296,8 +296,9 @@ test("bare 3-region Tile Shell skeleton operates cleanly with zero plugins, empt
         assert.equal(doc.getElementById("window-controls").hidden, true);
         assert.deepEqual(transport.configWrites, [
             {
+                bucket: "device",
                 key: "window_frame",
-                scope: { kind: "module", name: "app" },
+                scope: { kind: "global", name: "app" },
                 value: "native",
             },
         ]);
@@ -686,7 +687,7 @@ test("skeleton runs cleanly without app-* plugins when only non-slot core plugin
                     name: "PDF viewer",
                     origin: "core",
                     packageFormat: "directory",
-                    permissions: ["config:read", "config:write", "file:read", "sync:rules", "wasm:execute"],
+                    permissions: ["settings:read", "settings:write", "file:read", "sync:rules", "wasm:execute"],
                     required: false,
                     riskCategory: "opaque_wasm",
                     riskLabel: "High (WASM)",
@@ -1139,7 +1140,7 @@ test("desktop startup with zero innerWidth (WebView2 early load or minimized) pr
     }
 });
 
-test("window header mode toggle awaits pending config write before window close, resists stale config_changed, and logs write errors", async () => {
+test("window header mode toggle awaits pending settings write before window close, resists stale settings_changed, and logs write errors", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const callOrder = [];
     const loggedEvents = [];
@@ -1157,8 +1158,9 @@ test("window header mode toggle awaits pending config write before window close,
             loggedEvents.push({ event, fields, level, message, subsystem });
             return { recorded: true };
         },
-        setConfigOption(scope, key, value) {
-            callOrder.push(`setConfigOption:start:${key}=${value}`);
+        settingsSet(request) {
+            const { key, value } = request;
+            callOrder.push(`settingsSet:start:${key}=${value}`);
             if (shouldFailNextWrite) {
                 shouldFailNextWrite = false;
                 return Promise.reject(new Error("Access is denied (os error 5)"));
@@ -1166,14 +1168,14 @@ test("window header mode toggle awaits pending config write before window close,
             if (firstWriteResolver === null && key === "window_header_mode") {
                 return new Promise((resolve) => {
                     firstWriteResolver = async () => {
-                        const result = await baseTransport.setConfigOption(scope, key, value);
-                        callOrder.push(`setConfigOption:done:${key}=${value}`);
+                        const result = await baseTransport.settingsSet(request);
+                        callOrder.push(`settingsSet:done:${key}=${value}`);
                         resolve(result);
                     };
                 });
             }
-            return baseTransport.setConfigOption(scope, key, value).then((result) => {
-                callOrder.push(`setConfigOption:done:${key}=${value}`);
+            return baseTransport.settingsSet(request).then((result) => {
+                callOrder.push(`settingsSet:done:${key}=${value}`);
                 return result;
             });
         },
@@ -1198,15 +1200,20 @@ test("window header mode toggle awaits pending config write before window close,
         assert.equal(headerModeBtn.dataset.headerMode, "pinned");
         assert.equal(doc.getElementById("settings-window-header-mode-select").value, "pinned");
 
-        // Toggle header visibility Pinned -> Auto (starts pending config write).
+        // Toggle header visibility Pinned -> Auto (starts pending settings write).
         headerModeBtn.dispatchEvent({ type: "click" });
         assert.equal(headerModeBtn.getAttribute("aria-pressed"), "true");
         assert.equal(headerModeBtn.dataset.headerMode, "auto");
 
-        // Stale config_changed arriving before write commits must not revert local toggle.
+        // Stale settings_changed arriving before write commits must not revert local toggle.
         assert.equal(typeof coreEventListener, "function");
         coreEventListener({
-            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            event: {
+                bucket: "device",
+                keys: ["theme"],
+                scope: { kind: "global", name: "global" },
+                type: "settings_changed",
+            },
             seq: 2,
             source: "core",
             vaultEpoch: 1,
@@ -1215,7 +1222,7 @@ test("window header mode toggle awaits pending config write before window close,
         assert.equal(
             headerModeBtn.getAttribute("aria-pressed"),
             "true",
-            "stale config_changed must not revert an in-flight window_header_mode toggle"
+            "stale settings_changed must not revert an in-flight window_header_mode toggle"
         );
         assert.equal(headerModeBtn.dataset.headerMode, "auto");
 
@@ -1231,8 +1238,8 @@ test("window header mode toggle awaits pending config write before window close,
         await firstWriteResolver();
         await flushMicrotasks();
         assert.deepEqual(callOrder, [
-            "setConfigOption:start:window_header_mode=auto",
-            "setConfigOption:done:window_header_mode=auto",
+            "settingsSet:start:window_header_mode=auto",
+            "settingsSet:done:window_header_mode=auto",
             "closeWindow",
         ]);
 
@@ -1367,8 +1374,9 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
             loggedEvents.push({ event, fields, level, message, subsystem });
             return { recorded: true };
         },
-        setConfigOption(scope, key, value) {
-            callOrder.push(`setConfigOption:start:${key}=${value}`);
+        settingsSet(request) {
+            const { key, value } = request;
+            callOrder.push(`settingsSet:start:${key}=${value}`);
             if (key === "theme" && failNextThemeWrite) {
                 failNextThemeWrite = false;
                 return Promise.reject(new Error("Theme write denied"));
@@ -1380,14 +1388,14 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
             if (key === "theme" && resolveThemeWrite === "defer") {
                 return new Promise((resolve) => {
                     resolveThemeWrite = async () => {
-                        const result = await baseTransport.setConfigOption(scope, key, value);
-                        callOrder.push(`setConfigOption:done:${key}=${value}`);
+                        const result = await baseTransport.settingsSet(request);
+                        callOrder.push(`settingsSet:done:${key}=${value}`);
                         resolve(result);
                     };
                 });
             }
-            return baseTransport.setConfigOption(scope, key, value).then((result) => {
-                callOrder.push(`setConfigOption:done:${key}=${value}`);
+            return baseTransport.settingsSet(request).then((result) => {
+                callOrder.push(`settingsSet:done:${key}=${value}`);
                 return result;
             });
         },
@@ -1478,7 +1486,7 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
         pendingFrames.delete(firstFrameId);
         firstFrameCb();
 
-        // Pending theme write resists stale config_changed and blocks closeWindow until committed.
+        // Pending theme write resists stale settings_changed and blocks closeWindow until committed.
         resolveThemeWrite = "defer";
         doc.getElementById("tile-theme-btn").dispatchEvent({ type: "click" });
         assert.equal(doc.documentElement.dataset.theme, "light");
@@ -1488,7 +1496,12 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
             "theme toggle must update top bar icon without detaching top_bar plugin items"
         );
         coreEventListener({
-            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            event: {
+                bucket: "device",
+                keys: ["theme"],
+                scope: { kind: "global", name: "global" },
+                type: "settings_changed",
+            },
             seq: 5,
             source: "core",
             vaultEpoch: 1,
@@ -1497,7 +1510,7 @@ test("shell host preserves top_bar containers across reconciles, coalesces resiz
         assert.equal(
             doc.documentElement.dataset.theme,
             "light",
-            "stale config_changed must not revert in-flight theme write"
+            "stale settings_changed must not revert in-flight theme write"
         );
 
         doc.getElementById("window-close-button").dispatchEvent({ type: "click" });
@@ -1690,16 +1703,21 @@ test("bootstrapShellHost hydrates already-open vault without calling openVault a
 
     const transport = createSkeletonTransport({
         kind: "http",
-        getConfig() {
-            return makeDeferred("getConfig", {
-                configPath: "/tmp/config.nom",
-                modules: {
-                    app: { restore_workspace_state: true, window_frame: "native", window_header_mode: "auto" },
-                    global: { theme: "dark" },
-                    server: { auto_start: false, bind_address: "127.0.0.1:3847", mcp_enabled: true },
-                },
-                plugins: {},
-                rawNom: "",
+        getSettings() {
+            const globalMap = {
+                app: { restore_workspace_state: true, window_frame: "native", window_header_mode: "auto" },
+                global: { theme: "dark" },
+                server: { auto_start: false, bind_address: "127.0.0.1:3847", mcp_enabled: true },
+            };
+            return makeDeferred("getSettings", {
+                device: { global: structuredClone(globalMap), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(globalMap), plugins: {} },
+                vaultLocal: null,
+                vaultLocalPath: null,
+                vaultShared: null,
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
             });
         },
         getPlatformCapabilities() {
@@ -1782,13 +1800,13 @@ test("bootstrapShellHost hydrates already-open vault without calling openVault a
         await flushMicrotasks();
         assert.deepEqual(
             [...startedRpcOrder].sort(),
-            ["getConfig", "getPlatformCapabilities", "getWindowState", "listPlugins"],
+            ["getPlatformCapabilities", "getSettings", "getWindowState", "listPlugins"],
             "independent bootstrap RPCs must run concurrently via Promise.all"
         );
         gateOpen = true;
         resolveAll("getWindowState");
         resolveAll("getPlatformCapabilities");
-        resolveAll("getConfig");
+        resolveAll("getSettings");
         resolveAll("listPlugins");
 
         await app.ready;
@@ -2654,15 +2672,26 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
     let pendingRibbonWriteGate = null;
     const transport = {
         ...baseTransport,
-        async getConfig() {
-            const snapshot = await baseTransport.getConfig();
+        async getSettings() {
+            const snapshot = await baseTransport.getSettings();
+            const nextApp = {
+                ...baseTransport.appConfig,
+                ribbon_order: [...baseTransport.appConfig.ribbon_order],
+            };
             return {
                 ...snapshot,
-                modules: {
-                    ...snapshot.modules,
-                    app: {
-                        ...baseTransport.appConfig,
-                        ribbon_order: [...baseTransport.appConfig.ribbon_order],
+                device: {
+                    ...snapshot.device,
+                    global: {
+                        ...snapshot.device.global,
+                        app: { ...nextApp },
+                    },
+                },
+                effective: {
+                    ...snapshot.effective,
+                    global: {
+                        ...snapshot.effective.global,
+                        app: { ...nextApp },
                     },
                 },
             };
@@ -2670,17 +2699,18 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
         async listPlugins() {
             return activePlugins.map((descriptor) => ({ ...descriptor }));
         },
-        async setConfigOption(scope, key, value) {
+        async settingsSet(request) {
+            const { key, scope, value } = request;
             if (
                 pendingRibbonWriteGate !== null &&
-                scope?.kind === "module" &&
+                scope?.kind === "global" &&
                 scope?.name === "app" &&
                 key === "ribbon_order"
             ) {
                 await pendingRibbonWriteGate.promise;
             }
-            const result = await baseTransport.setConfigOption(scope, key, value);
-            if (scope?.kind === "module" && scope?.name === "app" && key === "ribbon_order") {
+            const result = await baseTransport.settingsSet(request);
+            if (scope?.kind === "global" && scope?.name === "app" && key === "ribbon_order") {
                 baseTransport.appConfig.ribbon_order = Array.isArray(value) ? [...value] : [];
             }
             return result;
@@ -2733,17 +2763,18 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
         globalOne.dispatchEvent({ clientX: 20, clientY: 5, pointerId: 10, type: "pointerup" });
         await flushMicrotasks();
 
-        // A stale config_changed arriving while setConfigOption(app.ribbon_order) is in flight must not revert the drag.
+        // A stale settings_changed arriving while settingsSet(app.ribbon_order) is in flight must not revert the drag.
         emitCoreEvent({
+            bucket: "device",
             keys: ["ribbon_order"],
-            scope: { kind: "module", name: "app" },
-            type: "config_changed",
+            scope: { kind: "global", name: "app" },
+            type: "settings_changed",
         });
         await flushMicrotasks();
         assert.deepEqual(
             [...actionsHost.children].map((button) => button.dataset.pluginId),
             ["mock-graph", "mock-docs", "mock-gallery"],
-            "stale config_changed snapshot must not revert an in-flight ribbon drag write"
+            "stale settings_changed snapshot must not revert an in-flight ribbon drag write"
         );
         pendingRibbonWriteGate.resolve();
         pendingRibbonWriteGate = null;
@@ -2797,9 +2828,10 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
             "window:mock-gallery:mock-gallery:main",
         ];
         emitCoreEvent({
+            bucket: "device",
             keys: ["ribbon_order"],
-            scope: { kind: "module", name: "app" },
-            type: "config_changed",
+            scope: { kind: "global", name: "app" },
+            type: "settings_changed",
         });
         emitCoreEvent({ type: "plugins_changed" });
         await flushMicrotasks();
@@ -2825,7 +2857,7 @@ test("Ribbon drag-and-drop persists app.ribbon_order, survives restarts with res
     }
 });
 
-test("app.window_hover_focus hydrates from config, guards in-flight writes against stale config_changed, and logs write failures", async () => {
+test("app.window_hover_focus hydrates from settings, guards in-flight writes against stale settings_changed, and logs write failures", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const baseTransport = createSkeletonTransport();
     baseTransport.appConfig.window_hover_focus = true;
@@ -2840,20 +2872,20 @@ test("app.window_hover_focus hydrates from config, guards in-flight writes again
             loggedEvents.push({ event, fields, level, message, subsystem });
             return { recorded: true };
         },
-        setConfigOption(scope, key, value) {
+        settingsSet(request) {
             if (shouldFailNextWrite) {
                 shouldFailNextWrite = false;
                 return Promise.reject(new Error("Disk full"));
             }
-            if (pendingWriteResolver === null && key === "window_hover_focus") {
+            if (pendingWriteResolver === null && request?.key === "window_hover_focus") {
                 return new Promise((resolve) => {
                     pendingWriteResolver = async () => {
-                        const result = await baseTransport.setConfigOption(scope, key, value);
+                        const result = await baseTransport.settingsSet(request);
                         resolve(result);
                     };
                 });
             }
-            return baseTransport.setConfigOption(scope, key, value);
+            return baseTransport.settingsSet(request);
         },
         subscribeEvents(handler) {
             coreEventListener = handler;
@@ -2872,14 +2904,19 @@ test("app.window_hover_focus hydrates from config, guards in-flight writes again
         await app.ready;
         const checkbox = doc.getElementById("settings-window-hover-focus-checkbox");
         assert.ok(checkbox, "hover-to-focus Settings checkbox must exist");
-        assert.equal(checkbox.checked, true, "checkbox must hydrate true from config.nom");
+        assert.equal(checkbox.checked, true, "checkbox must hydrate true from settings");
 
-        // Toggle off (starts in-flight write); stale config_changed must not revert checkbox to true.
+        // Toggle off (starts in-flight write); stale settings_changed must not revert checkbox to true.
         checkbox.checked = false;
         checkbox.dispatchEvent({ type: "change" });
         assert.equal(typeof coreEventListener, "function");
         coreEventListener({
-            event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+            event: {
+                bucket: "device",
+                keys: ["theme"],
+                scope: { kind: "global", name: "global" },
+                type: "settings_changed",
+            },
             seq: 2,
             source: "core",
             vaultEpoch: 1,
@@ -2888,19 +2925,20 @@ test("app.window_hover_focus hydrates from config, guards in-flight writes again
         assert.equal(
             checkbox.checked,
             false,
-            "stale config_changed must not revert an in-flight window_hover_focus toggle"
+            "stale settings_changed must not revert an in-flight window_hover_focus toggle"
         );
 
         await pendingWriteResolver();
         await flushMicrotasks();
 
-        // External config_changed updating window_hover_focus to true synchronizes the checkbox live.
+        // External settings_changed updating window_hover_focus to true synchronizes the checkbox live.
         baseTransport.appConfig.window_hover_focus = true;
         coreEventListener({
             event: {
+                bucket: "device",
                 keys: ["window_hover_focus"],
-                scope: { kind: "module", name: "app" },
-                type: "config_changed",
+                scope: { kind: "global", name: "app" },
+                type: "settings_changed",
             },
             seq: 3,
             source: "core",
@@ -2910,7 +2948,7 @@ test("app.window_hover_focus hydrates from config, guards in-flight writes again
         assert.equal(
             checkbox.checked,
             true,
-            "external config_changed must update hover-to-focus checkbox live"
+            "external settings_changed must update hover-to-focus checkbox live"
         );
 
         // Write failure must be logged via transport.logEvent.

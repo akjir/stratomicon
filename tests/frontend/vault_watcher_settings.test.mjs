@@ -124,8 +124,9 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
             async listLinkHandlers() {
                 return [];
             },
-            async setConfigOption(scope, key, value) {
-                writes.push({ key, scope, value });
+            async settingsSet(request) {
+                const { bucket, key, scope, value } = request;
+                writes.push({ bucket, key, scope, value });
                 if (failNext) {
                     throw new Error("Disk write failed.");
                 }
@@ -136,11 +137,10 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
                     });
                 }
                 return {
-                    modules: {
-                        app: {
-                            vault_watch_enabled: value,
-                        },
-                    },
+                    bucket,
+                    bucketEntries: { [key]: value },
+                    effectiveEntries: { [key]: value },
+                    scope,
                 };
             },
         },
@@ -172,8 +172,9 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
 
     assert.deepEqual(writes, [
         {
+            bucket: "vault_local",
             key: "vault_watch_enabled",
-            scope: { kind: "module", name: "app" },
+            scope: { kind: "global", name: "app" },
             value: false,
         },
     ]);
@@ -206,11 +207,10 @@ test("createSettingsFileHandlingController persists app.vault_watch_enabled and 
     state.vaultWatchSaving = false;
     if (typeof resolveDeferredWrite === "function") {
         resolveDeferredWrite({
-            modules: {
-                app: {
-                    vault_watch_enabled: true,
-                },
-            },
+            bucket: "vault_local",
+            bucketEntries: { vault_watch_enabled: true },
+            effectiveEntries: { vault_watch_enabled: true },
+            scope: { kind: "global", name: "app" },
         });
     }
     await Promise.resolve();
@@ -301,14 +301,14 @@ test("chrome capabilities and config snapshot sync propagate vaultWatcherSupport
     });
 
     eventController.applyConfigSnapshotToShell({
-        configPath: "/vault/.stratomicon/config.nom",
-        modules: {
-            app: {
-                vault_watch_enabled: false,
-            },
-        },
-        plugins: {},
-        rawNom: "",
+        device: { global: { app: { vault_watch_enabled: false } }, plugins: {} },
+        devicePath: "/device/settings.json",
+        effective: { global: { app: { vault_watch_enabled: false } }, plugins: {} },
+        vaultLocal: null,
+        vaultLocalPath: null,
+        vaultShared: null,
+        vaultSharedPath: null,
+        vaultSharedWarning: null,
     });
     assert.equal(state.vaultWatchEnabled, false);
     assert.deepEqual(enabledUpdates.at(-1), { enabled: false, hasActiveVault: false });
@@ -327,14 +327,14 @@ test("chrome capabilities and config snapshot sync propagate vaultWatcherSupport
         vaultPath: "/vault",
     });
     eventController.applyConfigSnapshotToShell({
-        configPath: "/vault/.stratomicon/config.nom",
-        modules: {
-            app: {
-                vault_watch_enabled: true,
-            },
-        },
-        plugins: {},
-        rawNom: "",
+        device: { global: { app: { vault_watch_enabled: true } }, plugins: {} },
+        devicePath: "/device/settings.json",
+        effective: { global: { app: { vault_watch_enabled: true } }, plugins: {} },
+        vaultLocal: { global: { app: { vault_watch_enabled: true } }, plugins: {} },
+        vaultLocalPath: "/vault-local/settings.json",
+        vaultShared: { global: {}, plugins: {} },
+        vaultSharedPath: "/vault/.stratomicon/config.nom",
+        vaultSharedWarning: null,
     });
     assert.equal(state.vaultWatchEnabled, true);
     assert.deepEqual(enabledUpdates.at(-1), { enabled: true, hasActiveVault: true });
@@ -342,16 +342,16 @@ test("chrome capabilities and config snapshot sync propagate vaultWatcherSupport
     // Closing a vault with a vault_local override reloads device-tier app.vault_watch_enabled.
     state.vaultWatchEnabled = false;
     state.transport = /** @type {any} */ ({
-        async getConfig() {
+        async getSettings() {
             return {
-                configPath: "/device/config.nom",
-                modules: {
-                    app: {
-                        vault_watch_enabled: true,
-                    },
-                },
-                plugins: {},
-                rawNom: "",
+                device: { global: { app: { vault_watch_enabled: true } }, plugins: {} },
+                devicePath: "/device/settings.json",
+                effective: { global: { app: { vault_watch_enabled: true } }, plugins: {} },
+                vaultLocal: null,
+                vaultLocalPath: null,
+                vaultShared: null,
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
             };
         },
         async getPlatformCapabilities() {

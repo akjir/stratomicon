@@ -191,16 +191,26 @@ test("regression: config writes serialize per setting and prevent config round-t
     const committedWrites = [];
     const pendingResolvers = [];
     state.transport = /** @type {any} */ ({
-        async getConfig() {
-            return { modules: { app: { reduced_motion: "system" }, global: { theme: "dark" } } };
+        async getSettings() {
+            const globalMap = { app: { reduced_motion: "system" }, global: { theme: "dark" } };
+            return {
+                device: { global: structuredClone(globalMap), plugins: {} },
+                effective: { global: structuredClone(globalMap), plugins: {} },
+            };
         },
         kind: "http",
-        setConfigOption(scope, key, value) {
-            startedWrites.push({ key, scope: `${scope.kind}:${scope.name}`, value });
+        settingsSet(request) {
+            const { bucket, key, scope, value } = request;
+            startedWrites.push({ bucket, key, scope: `${scope.kind}:${scope.name}`, value });
             return new Promise((resolve) => {
                 pendingResolvers.push(() => {
                     committedWrites.push({ key, value });
-                    resolve({ saved: true });
+                    resolve({
+                        bucket: bucket ?? "device",
+                        bucketEntries: { [key]: value },
+                        effectiveEntries: { [key]: value },
+                        scope,
+                    });
                 });
             });
         },
@@ -241,10 +251,10 @@ test("regression: config writes serialize per setting and prevent config round-t
         ["light", "dark"]
     );
 
-    // Config round-trip TOCTOU: local theme write starts and finishes WHILE getConfig() is in flight.
+    // Settings round-trip TOCTOU: local theme write starts and finishes WHILE getSettings() is in flight.
     let resolveStaleGetConfig = null;
     state.transport = /** @type {any} */ ({
-        getConfig() {
+        getSettings() {
             return new Promise((resolve) => {
                 resolveStaleGetConfig = resolve;
             });
@@ -262,8 +272,13 @@ test("regression: config writes serialize per setting and prevent config round-t
         async listVaultFiles() {
             return [];
         },
-        async setConfigOption() {
-            return { saved: true };
+        async settingsSet(request) {
+            return {
+                bucket: request?.bucket ?? "device",
+                bucketEntries: { [request?.key]: request?.value },
+                effectiveEntries: { [request?.key]: request?.value },
+                scope: request?.scope,
+            };
         },
     });
 
@@ -306,28 +321,43 @@ test("regression: config writes serialize per setting and prevent config round-t
     });
 
     const externalPromise = eventController.handleExternalConfigChanged({
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["theme"],
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
+        },
         seq: 1,
         source: "core",
         vaultEpoch: 1,
     });
-    // Local user changes theme to "light" and write finishes BEFORE stale getConfig() resolves with "dark".
+    // Local user changes theme to "light" and write finishes BEFORE stale getSettings() resolves with "dark".
     appearance.persistThemeOption("light");
     await appearance.flushPendingShellConfigWrites();
     assert.equal(appearance.hasPendingThemeWrite(), false);
     assert.equal(state.themePreference, "light");
 
     resolveStaleGetConfig?.({
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     });
     await externalPromise;
     assert.equal(
         state.themePreference,
         "light",
-        "stale config snapshot must not revert local theme change committed mid-fetch"
+        "stale settings snapshot must not revert local theme change committed mid-fetch"
     );
 
     // Same TOCTOU guard must hold during hydrateOpenVaultSnapshot and handleCoreResync.
@@ -336,9 +366,19 @@ test("regression: config writes serialize per setting and prevent config round-t
     appearance.setWindowHeaderMode("auto", { persist: true });
     await appearance.flushPendingShellConfigWrites();
     resolveStaleGetConfig?.({
-        modules: {
-            app: { window_header_mode: "pinned" },
-            global: { theme: "light" },
+        device: {
+            global: {
+                app: { window_header_mode: "pinned" },
+                global: { theme: "light" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { window_header_mode: "pinned" },
+                global: { theme: "light" },
+            },
+            plugins: {},
         },
     });
     await hydratePromise;
@@ -720,7 +760,7 @@ test("regression: window chrome controller guards disposed state before and afte
             windowStateCalls += 1;
             return { available: true, decorated: false, frameMode: "custom", maximized: false, platform: "linux" };
         },
-        setConfigOption() {
+        settingsSet() {
             return new Promise((resolve) => {
                 resolveConfigWrite = resolve;
             });
@@ -993,7 +1033,7 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     /** @type {((config: unknown) => void) | null} */
     let resolveVaultConfig = null;
     state.transport = /** @type {any} */ ({
-        getConfig() {
+        getSettings() {
             return new Promise((resolve) => {
                 resolveVaultConfig = resolve;
             });
@@ -1002,8 +1042,13 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
             return { eventSeq: 4, vaultEpoch: 2, vaultPath: "/tmp/v2", vaultState: "open" };
         },
         kind: "http",
-        async setConfigOption() {
-            return { saved: true };
+        async settingsSet(request) {
+            return {
+                bucket: request?.bucket ?? "device",
+                bucketEntries: { [request?.key]: request?.value },
+                effectiveEntries: { [request?.key]: request?.value },
+                scope: request?.scope,
+            };
         },
     });
 
@@ -1086,16 +1131,26 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     );
     await flushMicrotasks();
 
-    // User toggles theme to "light" and the config write finishes while activateVaultSnapshot's Promise.all is still awaiting getConfig().
+    // User toggles theme to "light" and the settings write finishes while activateVaultSnapshot's Promise.all is still awaiting getSettings().
     appearance.persistThemeOption("light");
     await appearance.flushPendingShellConfigWrites();
     assert.equal(appearance.hasPendingThemeWrite(), false);
     assert.equal(state.themePreference, "light");
 
     resolveVaultConfig?.({
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     });
     await activatePromise;
@@ -1103,12 +1158,12 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     assert.equal(
         state.themePreference,
         "light",
-        "stale activateVaultSnapshot getConfig must not overwrite user theme change committed mid-activation"
+        "stale activateVaultSnapshot getSettings must not overwrite user theme change committed mid-activation"
     );
     assert.equal(
         state.reducedMotion,
         "reduce",
-        "non-conflicting settings from activateVaultSnapshot getConfig must still apply"
+        "non-conflicting settings from activateVaultSnapshot getSettings must still apply"
     );
 
     // End-to-end host.js wiring check: createShellHost must pass captureConfigWriteState into createShellVaultLifecycle.
@@ -1122,11 +1177,12 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     const hostWritePromises = [];
     const hostBootstrapPromise = host.bootstrap(
         /** @type {any} */ ({
-            getConfig() {
+            getSettings() {
                 configCallCount += 1;
                 if (configCallCount === 1) {
                     return Promise.resolve({
-                        modules: { app: {}, global: { theme: "dark" } },
+                        device: { global: { app: {}, global: { theme: "dark" } }, plugins: {} },
+                        effective: { global: { app: {}, global: { theme: "dark" } }, plugins: {} },
                     });
                 }
                 return new Promise((resolve) => {
@@ -1176,8 +1232,13 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
                     vaultPath,
                 };
             },
-            setConfigOption() {
-                const promise = Promise.resolve({ saved: true });
+            settingsSet(request) {
+                const promise = Promise.resolve({
+                    bucket: request?.bucket ?? "device",
+                    bucketEntries: { [request?.key]: request?.value },
+                    effectiveEntries: { [request?.key]: request?.value },
+                    scope: request?.scope,
+                });
                 hostWritePromises.push(promise.then(() => {}));
                 return promise;
             },
@@ -1187,9 +1248,9 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
         })
     );
     await flushMicrotasks();
-    assert.ok(resolveHostActivateConfig, "host bootstrap openVault must reach activateVaultSnapshot getConfig");
+    assert.ok(resolveHostActivateConfig, "host bootstrap openVault must reach activateVaultSnapshot getSettings");
 
-    // Trigger theme change through Shell Settings select while activateVaultSnapshot is awaiting getConfig().
+    // Trigger theme change through Shell Settings select while activateVaultSnapshot is awaiting getSettings().
     host.elements.settingsThemeSelect.value = "light";
     host.elements.settingsThemeSelect.dispatchEvent({ type: "change" });
     await Promise.all(hostWritePromises);
@@ -1197,9 +1258,19 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     assert.equal(hostDocument.documentElement.dataset.theme, "light");
 
     resolveHostActivateConfig?.({
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     });
     await hostBootstrapPromise;
@@ -1214,7 +1285,7 @@ test("regression: activateVaultSnapshot prevents config round-trip TOCTOU when a
     host.dispose();
 });
 
-test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getConfig when a newer config_changed advances configFetchGeneration", async () => {
+test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getSettings when a newer settings_changed advances configFetchGeneration", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const globalObject = createMockGlobalObject();
     const workspaceStore = createWorkspaceStore();
@@ -1226,12 +1297,12 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
     const configResolvers = [];
     /** @type {Array<unknown>} */
     const emittedConfigEvents = [];
-    on("config:changed", (config) => {
+    on("settings:changed", (config) => {
         emittedConfigEvents.push(config);
     });
 
     state.transport = /** @type {any} */ ({
-        getConfig() {
+        getSettings() {
             return new Promise((resolve) => {
                 configResolvers.push(resolve);
             });
@@ -1300,51 +1371,76 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
         }),
     });
 
-    // 1. hydrateOpenVaultSnapshot starts getConfig #1; newer config_changed starts & finishes getConfig #2 first.
+    // 1. hydrateOpenVaultSnapshot starts getSettings #1; newer settings_changed starts & finishes getSettings #2 first.
     const hydratePromise = eventController.hydrateOpenVaultSnapshot("/tmp/v1", null);
     await flushMicrotasks();
-    assert.equal(configResolvers.length, 1, "hydrateOpenVaultSnapshot must issue getConfig #1");
+    assert.equal(configResolvers.length, 1, "hydrateOpenVaultSnapshot must issue getSettings #1");
     const resolveStaleHydrateConfig = configResolvers.shift();
 
     const newerConfigPromise = eventController.handleExternalConfigChanged({
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["theme"],
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
+        },
         seq: 2,
         source: "core",
         vaultEpoch: 1,
     });
-    assert.equal(configResolvers.length, 1, "config_changed must issue getConfig #2");
+    assert.equal(configResolvers.length, 1, "settings_changed must issue getSettings #2");
     const resolveNewerConfig = configResolvers.shift();
 
     resolveNewerConfig?.({
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "light" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "light" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "light" },
+            },
+            plugins: {},
         },
     });
     await newerConfigPromise;
     assert.equal(state.themePreference, "light");
     assert.equal(state.reducedMotion, "reduce");
 
-    // Stale getConfig #1 now resolves with older config and must be ignored.
+    // Stale getSettings #1 now resolves with older settings and must be ignored.
     resolveStaleHydrateConfig?.({
-        modules: {
-            app: { reduced_motion: "system" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "system" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "system" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     });
     await hydratePromise;
     assert.equal(
         state.themePreference,
         "light",
-        "stale hydrateOpenVaultSnapshot getConfig must not overwrite newer config_changed theme"
+        "stale hydrateOpenVaultSnapshot getSettings must not overwrite newer settings_changed theme"
     );
     assert.equal(
         state.reducedMotion,
         "reduce",
-        "stale hydrateOpenVaultSnapshot getConfig must not overwrite newer config_changed reducedMotion"
+        "stale hydrateOpenVaultSnapshot getSettings must not overwrite newer settings_changed reducedMotion"
     );
 
-    // 2. handleCoreResync starts getConfig #3; newer config_changed starts & finishes getConfig #4 first.
+    // 2. handleCoreResync starts getSettings #3; newer settings_changed starts & finishes getSettings #4 first.
     emittedConfigEvents.length = 0;
     const resyncPromise = eventController.handleCoreResync({
         event: { reason: "sse_reconnected", type: "resync_required" },
@@ -1353,22 +1449,37 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
         vaultEpoch: 1,
     });
     await flushMicrotasks();
-    assert.equal(configResolvers.length, 1, "handleCoreResync must issue getConfig #3");
+    assert.equal(configResolvers.length, 1, "handleCoreResync must issue getSettings #3");
     const resolveStaleResyncConfig = configResolvers.shift();
 
     const newerResyncConfigPromise = eventController.handleExternalConfigChanged({
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["theme"],
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
+        },
         seq: 6,
         source: "core",
         vaultEpoch: 1,
     });
-    assert.equal(configResolvers.length, 1, "config_changed during resync must issue getConfig #4");
+    assert.equal(configResolvers.length, 1, "settings_changed during resync must issue getSettings #4");
     const resolveNewerResyncConfig = configResolvers.shift();
 
     const newerConfigPayload = {
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     };
     resolveNewerResyncConfig?.(newerConfigPayload);
@@ -1377,32 +1488,42 @@ test("regression: hydrateOpenVaultSnapshot and handleCoreResync skip stale getCo
     assert.equal(state.reducedMotion, "reduce");
     assert.equal(emittedConfigEvents.length, 1);
 
-    // Stale getConfig #3 now resolves with older config and must neither apply nor emit config:changed.
+    // Stale getSettings #3 now resolves with older settings and must neither apply nor emit settings:changed.
     resolveStaleResyncConfig?.({
-        modules: {
-            app: { reduced_motion: "no-preference" },
-            global: { theme: "light" },
+        device: {
+            global: {
+                app: { reduced_motion: "no-preference" },
+                global: { theme: "light" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "no-preference" },
+                global: { theme: "light" },
+            },
+            plugins: {},
         },
     });
     await resyncPromise;
     assert.equal(
         state.themePreference,
         "dark",
-        "stale handleCoreResync getConfig must not overwrite newer config_changed theme"
+        "stale handleCoreResync getSettings must not overwrite newer settings_changed theme"
     );
     assert.equal(
         state.reducedMotion,
         "reduce",
-        "stale handleCoreResync getConfig must not overwrite newer config_changed reducedMotion"
+        "stale handleCoreResync getSettings must not overwrite newer settings_changed reducedMotion"
     );
     assert.equal(
         emittedConfigEvents.length,
         1,
-        "stale handleCoreResync getConfig must not emit a stale config:changed event"
+        "stale handleCoreResync getSettings must not emit a stale settings:changed event"
     );
 });
 
-test("regression: activateVaultSnapshot ignores stale getConfig when concurrent config_changed advances configFetchGeneration", async () => {
+test("regression: activateVaultSnapshot ignores stale getSettings when concurrent settings_changed advances configFetchGeneration", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const globalObject = createMockGlobalObject();
     const workspaceStore = createWorkspaceStore();
@@ -1413,7 +1534,7 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
     /** @type {Array<(config: unknown) => void>} */
     const configResolvers = [];
     state.transport = /** @type {any} */ ({
-        getConfig() {
+        getSettings() {
             return new Promise((resolve) => {
                 configResolvers.push(resolve);
             });
@@ -1507,37 +1628,58 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
         })
     );
     await flushMicrotasks();
-    assert.equal(configResolvers.length, 1, "activateVaultSnapshot must issue getConfig #1");
+    assert.equal(configResolvers.length, 1, "activateVaultSnapshot must issue getSettings #1");
     const resolveStaleActivateConfig = configResolvers.shift();
 
     const newerConfigPromise = eventController.handleExternalConfigChanged({
         event: {
+            bucket: "device",
             keys: ["theme"],
-            scope: { kind: "module", name: "global" },
-            type: "config_changed",
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
         },
         seq: 5,
         source: "core",
         vaultEpoch: 1,
     });
-    assert.equal(configResolvers.length, 1, "concurrent config_changed must issue getConfig #2");
+    assert.equal(configResolvers.length, 1, "concurrent settings_changed must issue getSettings #2");
     const resolveNewerConfig = configResolvers.shift();
 
     resolveNewerConfig?.({
-        modules: {
-            app: { reduced_motion: "reduce" },
-            global: { theme: "light" },
+        device: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "light" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "reduce" },
+                global: { theme: "light" },
+            },
+            plugins: {},
         },
     });
     await newerConfigPromise;
     assert.equal(state.themePreference, "light");
     assert.equal(state.reducedMotion, "reduce");
 
-    // Stale activateVaultSnapshot getConfig #1 now resolves with older settings and must be ignored.
+    // Stale activateVaultSnapshot getSettings #1 now resolves with older settings and must be ignored.
     resolveStaleActivateConfig?.({
-        modules: {
-            app: { reduced_motion: "system" },
-            global: { theme: "dark" },
+        device: {
+            global: {
+                app: { reduced_motion: "system" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
+        },
+        effective: {
+            global: {
+                app: { reduced_motion: "system" },
+                global: { theme: "dark" },
+            },
+            plugins: {},
         },
     });
     await activatePromise;
@@ -1545,16 +1687,16 @@ test("regression: activateVaultSnapshot ignores stale getConfig when concurrent 
     assert.equal(
         state.themePreference,
         "light",
-        "stale activateVaultSnapshot getConfig must not overwrite newer config_changed theme"
+        "stale activateVaultSnapshot getSettings must not overwrite newer settings_changed theme"
     );
     assert.equal(
         state.reducedMotion,
         "reduce",
-        "stale activateVaultSnapshot getConfig must not overwrite newer config_changed reducedMotion"
+        "stale activateVaultSnapshot getSettings must not overwrite newer settings_changed reducedMotion"
     );
 });
 
-test("regression: stale refreshPluginsList across resync, config_changed(plugins), vault_opened, and activateVaultSnapshot skips reconcileUiPlugins", async () => {
+test("regression: stale refreshPluginsList across resync, settings_changed(plugins), vault_opened, and activateVaultSnapshot skips reconcileUiPlugins", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const state = createInitialShellState(documentObject);
     state.activeVaultEpoch = 1;
@@ -1595,8 +1737,11 @@ test("regression: stale refreshPluginsList across resync, config_changed(plugins
     });
 
     state.transport = /** @type {any} */ ({
-        async getConfig() {
-            return { modules: { app: {}, global: {} } };
+        async getSettings() {
+            return {
+                device: { global: { app: {}, global: {} }, plugins: {} },
+                effective: { global: { app: {}, global: {} }, plugins: {} },
+            };
         },
         async getRuntimeStatus() {
             return {
@@ -1750,9 +1895,10 @@ test("regression: stale refreshPluginsList across resync, config_changed(plugins
     fileHandlerRefreshes = 0;
     const configPluginsPromise = eventController.handleExternalConfigChanged({
         event: {
+            bucket: "device",
             keys: ["allow_external"],
-            scope: { kind: "module", name: "plugins" },
-            type: "config_changed",
+            scope: { kind: "global", name: "plugins" },
+            type: "settings_changed",
         },
         seq: 14,
         source: "core",
@@ -1762,7 +1908,7 @@ test("regression: stale refreshPluginsList across resync, config_changed(plugins
     assert.equal(
         pluginsResolvers.length,
         1,
-        "config_changed(plugins) must start refreshPluginsList #1"
+        "settings_changed(plugins) must start refreshPluginsList #1"
     );
     const resolveStaleConfigPlugins = pluginsResolvers.shift();
 
@@ -1783,17 +1929,17 @@ test("regression: stale refreshPluginsList across resync, config_changed(plugins
     assert.deepEqual(
         reconciledSnapshots,
         [[disabledExternalPlugin]],
-        "stale config_changed(plugins) must not resurrect disabled plugin via reconcileUiPlugins"
+        "stale settings_changed(plugins) must not resurrect disabled plugin via reconcileUiPlugins"
     );
     assert.equal(
         fileHandlerRefreshes,
         configHandlersBeforeStale,
-        "stale config_changed(plugins) must skip refreshFileHandlers"
+        "stale settings_changed(plugins) must skip refreshFileHandlers"
     );
     assert.equal(
         emittedPluginsChanged.length,
         1,
-        "stale config_changed(plugins) must not emit stale plugins:changed event"
+        "stale settings_changed(plugins) must not emit stale plugins:changed event"
     );
 
     // 3. reconcileExternalVaultOpened: skips reconcileUiPlugins when superseded by plugins_changed.
@@ -2205,9 +2351,9 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
         });
 
         state.transport = /** @type {any} */ ({
-            async getConfig() {
-                eventsOrder.push("getConfig");
-                return { modules: { app: {}, global: {} } };
+            async getSettings() {
+                eventsOrder.push("getSettings");
+                return { device: { global: { app: {}, global: {} }, plugins: {} }, effective: { global: { app: {}, global: {} }, plugins: {} } };
             },
             async getRuntimeStatus() {
                 eventsOrder.push("getRuntimeStatus");
@@ -2385,7 +2531,7 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
     }
 
     // 4. !sameOpenVault resync unloads external UI plugins immediately after getRuntimeStatus(),
-    //    BEFORE getConfig() / refreshPluginsList(), so a stale resync never destroys external
+    //    BEFORE getSettings() / refreshPluginsList(), so a stale resync never destroys external
     //    UI plugins freshly loaded by a newer plugins_changed event.
     {
         /** @type {Array<(plugins: Array<any>) => void>} */
@@ -2408,11 +2554,11 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
         assert.equal(pluginsResolvers.length, 1);
 
         const unloadIndexBefore = eventsOrder.indexOf("unloadExternal");
-        const getConfigIndex = eventsOrder.indexOf("getConfig");
+        const getSettingsIndex = eventsOrder.indexOf("getSettings");
         const refreshPluginsIndex = eventsOrder.indexOf("refreshPluginsList");
         assert.ok(
-            unloadIndexBefore >= 0 && unloadIndexBefore < getConfigIndex,
-            `unloadExternalUiPlugins must run immediately after getRuntimeStatus and before getConfig, got ${JSON.stringify(eventsOrder)}`
+            unloadIndexBefore >= 0 && unloadIndexBefore < getSettingsIndex,
+            `unloadExternalUiPlugins must run immediately after getRuntimeStatus and before getSettings, got ${JSON.stringify(eventsOrder)}`
         );
         assert.ok(
             unloadIndexBefore < refreshPluginsIndex,
@@ -2456,7 +2602,7 @@ test("regression: reconcileCoreResync aborts on stale transition after window/se
     }
 });
 
-test("regression: concurrent config_changed events for different scopes preserve scope refreshes and core:config:changed while skipping stale config snapshot", async () => {
+test("regression: concurrent settings_changed events for different scopes preserve scope refreshes and core:settings:changed while skipping stale settings snapshot", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const globalObject = createMockGlobalObject();
     const workspaceStore = createWorkspaceStore();
@@ -2473,15 +2619,15 @@ test("regression: concurrent config_changed events for different scopes preserve
     /** @type {Array<string>} */
     const scopeRefreshes = [];
 
-    on("config:changed", (config) => {
+    on("settings:changed", (config) => {
         emittedConfigChanged.push(config);
     });
-    on("core:config:changed", (envelope) => {
+    on("core:settings:changed", (envelope) => {
         emittedCoreConfigChanged.push(envelope);
     });
 
     state.transport = /** @type {any} */ ({
-        getConfig() {
+        getSettings() {
             return new Promise((resolve) => {
                 configResolvers.push(resolve);
             });
@@ -2544,33 +2690,33 @@ test("regression: concurrent config_changed events for different scopes preserve
         }),
     });
 
-    // Fire 4 scope-specific config_changed events followed by a global theme config_changed event.
+    // Fire 4 scope-specific settings_changed events followed by a global theme settings_changed event.
     const pluginsEnvelope = {
-        event: { keys: ["allow_external"], scope: { kind: "module", name: "plugins" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["allow_external"], scope: { kind: "global", name: "plugins" }, type: "settings_changed" },
         seq: 30,
         source: "core",
         vaultEpoch: 1,
     };
     const serverEnvelope = {
-        event: { keys: ["port"], scope: { kind: "module", name: "server" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["port"], scope: { kind: "global", name: "server" }, type: "settings_changed" },
         seq: 31,
         source: "core",
         vaultEpoch: 1,
     };
     const appEnvelope = {
-        event: { keys: ["window_frame"], scope: { kind: "module", name: "app" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["window_frame"], scope: { kind: "global", name: "app" }, type: "settings_changed" },
         seq: 32,
         source: "core",
         vaultEpoch: 1,
     };
     const fileHandlingEnvelope = {
-        event: { keys: ["default_handler"], scope: { kind: "module", name: "file_handling" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["default_handler"], scope: { kind: "global", name: "file-handling" }, type: "settings_changed" },
         seq: 33,
         source: "core",
         vaultEpoch: 1,
     };
     const globalEnvelope = {
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["theme"], scope: { kind: "global", name: "global" }, type: "settings_changed" },
         seq: 34,
         source: "core",
         vaultEpoch: 1,
@@ -2585,13 +2731,19 @@ test("regression: concurrent config_changed events for different scopes preserve
     assert.equal(configResolvers.length, 5);
 
     // Latest global event resolves first with "light"; earlier 4 resolve later with stale "dark".
-    configResolvers[4]({ modules: { global: { theme: "light" } } });
+    configResolvers[4]({
+        device: { global: { global: { theme: "light" } }, plugins: {} },
+        effective: { global: { global: { theme: "light" } }, plugins: {} },
+    });
     await globalChangePromise;
     assert.equal(state.themePreference, "light");
     assert.equal(emittedConfigChanged.length, 1);
 
     for (let i = 0; i < 4; i += 1) {
-        configResolvers[i]({ modules: { global: { theme: "dark" } } });
+        configResolvers[i]({
+            device: { global: { global: { theme: "dark" } }, plugins: {} },
+            effective: { global: { global: { theme: "dark" } }, plugins: {} },
+        });
     }
     await Promise.all([
         pluginsChangePromise,
@@ -2603,39 +2755,42 @@ test("regression: concurrent config_changed events for different scopes preserve
     assert.equal(
         state.themePreference,
         "light",
-        "stale config_changed fetches must not overwrite newer theme snapshot"
+        "stale settings_changed fetches must not overwrite newer theme snapshot"
     );
     assert.equal(
         emittedConfigChanged.length,
         1,
-        "stale config_changed fetches must not emit stale config:changed snapshots"
+        "stale settings_changed fetches must not emit stale settings:changed snapshots"
     );
-    assert.ok(scopeRefreshes.includes("plugins"), "superseded plugins config_changed must still refresh plugins");
-    assert.ok(scopeRefreshes.includes("reconcile:1"), "superseded plugins config_changed must still reconcile UI plugins");
-    assert.ok(scopeRefreshes.includes("server"), "superseded server config_changed must still refresh server status");
-    assert.ok(scopeRefreshes.includes("window"), "superseded app config_changed must still refresh window state");
+    assert.ok(scopeRefreshes.includes("plugins"), "superseded plugins settings_changed must still refresh plugins");
+    assert.ok(scopeRefreshes.includes("reconcile:1"), "superseded plugins settings_changed must still reconcile UI plugins");
+    assert.ok(scopeRefreshes.includes("server"), "superseded server settings_changed must still refresh server status");
+    assert.ok(scopeRefreshes.includes("window"), "superseded app settings_changed must still refresh window state");
     assert.ok(
         scopeRefreshes.includes("file_handling"),
-        "superseded file_handling config_changed must still refresh file handlers"
+        "superseded file-handling settings_changed must still refresh file handlers"
     );
     assert.deepEqual(
         emittedCoreConfigChanged.map((entry) => entry.seq).sort((a, b) => a - b),
         [30, 31, 32, 33, 34],
-        "every valid-vault config_changed event must still emit core:config:changed"
+        "every valid-vault settings_changed event must still emit core:settings:changed"
     );
 
-    // Vault switch while getConfig() is in flight MUST still abort scope refreshes and core:config:changed.
+    // Vault switch while getSettings() is in flight MUST still abort scope refreshes and core:settings:changed.
     configResolvers.length = 0;
     scopeRefreshes.length = 0;
     emittedCoreConfigChanged.length = 0;
     const staleVaultPromise = eventController.handleExternalConfigChanged({
-        event: { keys: ["port"], scope: { kind: "module", name: "server" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["port"], scope: { kind: "global", name: "server" }, type: "settings_changed" },
         seq: 35,
         source: "core",
         vaultEpoch: 1,
     });
     state.activeVaultEpoch = 2;
-    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    configResolvers.shift()?.({
+        device: { global: { global: { theme: "dark" } }, plugins: {} },
+        effective: { global: { global: { theme: "dark" } }, plugins: {} },
+    });
     await staleVaultPromise;
     assert.deepEqual(scopeRefreshes, []);
     assert.deepEqual(emittedCoreConfigChanged, []);
@@ -4547,13 +4702,20 @@ test("Pass 9 regression: closed runtime emits synthetic vault_closed, switched r
         let runtimeCall = 0;
 
         state.transport = /** @type {any} */ ({
-            getConfig() {
+            getSettings() {
                 if (resolveHydrateConfig === null) {
                     return new Promise((resolve) => {
-                        resolveHydrateConfig = () => resolve({ modules: { app: {}, global: {} } });
+                        resolveHydrateConfig = () =>
+                            resolve({
+                                device: { global: { app: {}, global: {} }, plugins: {} },
+                                effective: { global: { app: {}, global: {} }, plugins: {} },
+                            });
                     });
                 }
-                return Promise.resolve({ modules: { app: {}, global: {} } });
+                return Promise.resolve({
+                    device: { global: { app: {}, global: {} }, plugins: {} },
+                    effective: { global: { app: {}, global: {} }, plugins: {} },
+                });
             },
             getRuntimeStatus() {
                 runtimeCall += 1;
@@ -5033,8 +5195,11 @@ test("Pass 11 regression: external open/close of target vault while openVaultPat
     let eventController = null;
 
     state.transport = /** @type {any} */ ({
-        async getConfig() {
-            return { modules: { app: {}, global: {} } };
+        async getSettings() {
+            return {
+                device: { global: { app: {}, global: {} }, plugins: {} },
+                effective: { global: { app: {}, global: {} }, plugins: {} },
+            };
         },
         async getRuntimeStatus() {
             return { eventSeq: 25, vaultEpoch: 5, vaultPath: "/tmp/vault-b", vaultState: "open" };
@@ -5299,7 +5464,7 @@ test("regression: async applyLayoutPresetById honors canClose/captureCloseState,
 
     // 2. events.js: higher-epoch external vault_opened for SAME path forces unload + re-hydration,
     //    sequence gap on external vault_opened while vaultSnapshot !== null triggers resync,
-    //    and reconcileCoreResync refreshes transport.getContextMenus().
+    //    and reconcileCoreResync refreshes global:context-menus via transport.settingsGet().
     {
         const doc = createMockDocumentFromIndexHtml();
         const state = createInitialShellState(doc);
@@ -5320,12 +5485,21 @@ test("regression: async applyLayoutPresetById honors canClose/captureCloseState,
         let resyncRuntimeCalls = 0;
 
         state.transport = /** @type {any} */ ({
-            async getConfig() {
-                return { modules: { app: {}, global: {} } };
+            async getSettings() {
+                return {
+                    device: { global: { app: {}, global: {} }, plugins: {} },
+                    effective: { global: { app: {}, global: {} }, plugins: {} },
+                };
             },
-            async getContextMenus() {
+            async settingsGet(request) {
+                assert.deepEqual(request?.scope, { kind: "global", name: "context-menus" });
+                assert.equal(request?.view, "device");
                 contextMenusFetches += 1;
-                return { config: { profiles: { global: { items: [] } }, version: 1 } };
+                return {
+                    entries: { profiles: { global: { items: [] } }, version: 1 },
+                    value: null,
+                    view: "device",
+                };
             },
             async getRuntimeStatus() {
                 resyncRuntimeCalls += 1;
@@ -5386,7 +5560,7 @@ test("regression: async applyLayoutPresetById honors canClose/captureCloseState,
         assert.equal(hydrations, 1, "higher-epoch external vault_opened for same path must re-hydrate vault");
 
         // 2b. External vault_opened with a sequence gap while vaultSnapshot !== null must trigger resync
-        //     and refresh transport.getContextMenus().
+        //     and refresh global:context-menus via transport.settingsGet().
         eventController.handleCoreEvent({
             event: { type: "vault_opened", vaultPath: "/tmp/vault-same" },
             seq: 20,
@@ -5395,7 +5569,7 @@ test("regression: async applyLayoutPresetById honors canClose/captureCloseState,
         });
         await flushMicrotasks(12);
         assert.equal(resyncRuntimeCalls, 1, "sequence gap on external vault_opened with open vault must run resync");
-        assert.equal(contextMenusFetches, 1, "reconcileCoreResync must refresh transport.getContextMenus()");
+        assert.equal(contextMenusFetches, 1, "reconcileCoreResync must refresh global:context-menus via transport.settingsGet()");
         assert.deepEqual(syncedCustomMenus, { profiles: { global: { items: [] } }, version: 1 });
         assert.deepEqual(state.customContextMenus, { profiles: { global: { items: [] } }, version: 1 });
     }

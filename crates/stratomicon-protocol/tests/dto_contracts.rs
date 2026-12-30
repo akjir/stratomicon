@@ -14,15 +14,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use stratomicon_core::{
-    ConfigScope, ConflictKind, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
-    CorePluginWhitelist, DeletionResolution, IndexStats, LogLevel, LogSubsystem, MutationSource,
-    NomBaseErrorCode, NomUtcTimestamp, PluginError, RuntimeMode, SyncConflictBuilder,
+    ConflictKind, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, CorePluginWhitelist,
+    DeletionResolution, IndexStats, LogLevel, LogSubsystem, MutationSource, NomBaseErrorCode,
+    NomUtcTimestamp, PluginError, RuntimeMode, SettingsBucket, SettingsScope, SyncConflictBuilder,
     SyncConflictReport, SyncCycleSummary, SyncStatusSnapshot, VaultFileChangeKind,
 };
 use stratomicon_protocol::{
-    build_server_status, ActiveSchemaDto, ConfigScopeDto, ConflictKindDto, CoreBridge,
-    CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
-    DeletionResolutionDto, ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto,
+    build_server_status, ActiveSchemaDto, ConflictKindDto, CoreBridge, CoreBridgeError,
+    CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto, DeletionResolutionDto,
+    ErrorEnvelopeDto, LogSnapshotDto, RuntimeStatusDto, SettingsScopeDto, SettingsSetRequestDto,
     SyncConflictReportDto, SyncCycleSummaryDto, SyncStatusDto, TestWebDavConnectionRequestDto,
     WorkspaceStateBatchUpdateDto, WorkspaceStatePayloadDto,
 };
@@ -112,32 +112,36 @@ fn core_event_log_snapshot_and_active_schema_dtos_serialize_consistently() {
 }
 
 #[test]
-fn core_bridge_handles_config_logging_and_invalid_host_permissions() {
+fn core_bridge_handles_settings_logging_and_invalid_host_permissions() {
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Api);
 
     let updated = bridge
-        .set_config_option(
-            ConfigScopeDto {
-                kind: "module".to_owned(),
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "tab_width".to_owned(),
+            scope: SettingsScopeDto {
+                kind: "global".to_owned(),
                 name: "editor".to_owned(),
-                tier: None,
             },
-            "tab_width",
-            &json!(2),
-        )
+            value: json!(2),
+        })
         .expect("set editor.tab_width");
-    assert_eq!(updated.modules["editor"]["tab_width"], json!(2));
+    assert_eq!(updated.bucket, "device");
+    assert_eq!(updated.bucket_entries["tab_width"], json!(2));
+    assert_eq!(updated.effective_entries["tab_width"], json!(2));
 
     let _ = bridge
-        .set_config_option(
-            ConfigScopeDto {
-                kind: "module".to_owned(),
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: SettingsScopeDto {
+                kind: "global".to_owned(),
                 name: "logging".to_owned(),
-                tier: None,
             },
-            "enabled",
-            &json!(true),
-        )
+            value: json!(true),
+        })
         .expect("enable logging");
     let log_result = bridge
         .log_event(
@@ -159,32 +163,47 @@ fn core_bridge_handles_config_logging_and_invalid_host_permissions() {
 }
 
 #[test]
-fn build_server_status_from_core_reads_config_document_across_modes() {
+fn build_server_status_from_core_reads_settings_document_across_modes() {
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
-    let server_scope = ConfigScopeDto {
-        kind: "module".to_owned(),
+    let server_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
         name: "server".to_owned(),
-        tier: None,
     };
     let _ = bridge
-        .set_config_option(
-            server_scope.clone(),
-            "bind_address",
-            &json!("127.0.0.1:4199"),
-        )
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "bind_address".to_owned(),
+            scope: server_scope.clone(),
+            value: json!("127.0.0.1:4199"),
+        })
         .expect("set server.bind_address");
     let _ = bridge
-        .set_config_option(server_scope.clone(), "auto_start", &json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "auto_start".to_owned(),
+            scope: server_scope.clone(),
+            value: json!(true),
+        })
         .expect("set server.auto_start");
     let _ = bridge
-        .set_config_option(
-            server_scope.clone(),
-            "allow_remote_vault_switch",
-            &json!(true),
-        )
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "allow_remote_vault_switch".to_owned(),
+            scope: server_scope.clone(),
+            value: json!(true),
+        })
         .expect("set server.allow_remote_vault_switch");
     let _ = bridge
-        .set_config_option(server_scope.clone(), "mcp_enabled", &json!(false))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "mcp_enabled".to_owned(),
+            scope: server_scope.clone(),
+            value: json!(false),
+        })
         .expect("set server.mcp_enabled false");
 
     let bound: SocketAddr = "127.0.0.1:4199".parse().expect("valid loopback address");
@@ -214,14 +233,20 @@ fn build_server_status_from_core_reads_config_document_across_modes() {
     );
 
     let _ = bridge
-        .set_config_option(server_scope, "mcp_enabled", &json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "mcp_enabled".to_owned(),
+            scope: server_scope,
+            value: json!(true),
+        })
         .expect("re-enable mcp");
     let running_with_mcp = bridge
         .build_server_status_from_core(Some(bound), "embedded", true)
         .expect("running status with mcp");
     let expected = {
         let core = bridge.lock_core().expect("lock core");
-        build_server_status(core.config_document(), Some(bound), "embedded", true)
+        build_server_status(core.settings_document(), Some(bound), "embedded", true)
     };
     assert_eq!(running_with_mcp, expected);
     assert_eq!(
@@ -343,10 +368,10 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
         "NOM 1.0.0\n\nplugin 8eXtDpDt01 2026-12-27T00:00:00Z {\n    plugin_spec 0.5.0\n    id ext-dependent\n    name \"Dependent\"\n    version 0.1.0\n    origin external\n    requires missing-base\n}\n",
     )
     .expect("write dependent manifest");
-    let config_path = root.join("config.nom");
+    let settings_path = root.join("settings.json");
     let _ = bridge
-        .configure_config_path(&config_path)
-        .expect("configure config path");
+        .configure_settings_path(&settings_path)
+        .expect("configure settings path");
     let _ = bridge
         .set_allow_external_plugins(true)
         .expect("enable external plugins");
@@ -358,6 +383,8 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
     let dep_json = serde_json::to_value(dep_dto).expect("serialize dependent dto");
     assert_eq!(dep_json["active"], false);
     assert_eq!(dep_json["status"], "disabled_by_dependency");
+    assert_eq!(dep_json["globalReadDomains"], serde_json::json!([]));
+    assert_eq!(dep_json["globalWriteDomains"], serde_json::json!([]));
     assert_eq!(dep_json["requires"], serde_json::json!(["missing-base"]));
     assert_eq!(
         dep_json["missingDependencies"],
@@ -369,9 +396,10 @@ fn plugin_descriptor_dto_serializes_execution_isolation_auditability_and_trust_f
 
 fn sample_entity_and_log_events(stats: IndexStats) -> Vec<CoreEvent> {
     vec![
-        CoreEvent::ConfigChanged {
+        CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::Device,
             keys: vec!["theme".to_owned()],
-            scope: ConfigScope::Module("global".to_owned()),
+            scope: SettingsScope::Global("global".to_owned()),
         },
         CoreEvent::EntityCreated {
             block_count: Some(2),
@@ -537,6 +565,13 @@ fn core_event_dto_exhaustively_maps_every_core_event_without_fallback() {
             assert_eq!(encoded["event"]["oldRelativePath"], "Notes/Alpha.nom");
             assert_eq!(encoded["event"]["newRelativePath"], "Archive/Alpha.nom");
             assert_eq!(encoded["event"]["title"], "Alpha");
+        } else if expected_type == "settings_changed" {
+            assert_eq!(encoded["event"]["bucket"], "device");
+            assert_eq!(encoded["event"]["keys"], json!(["theme"]));
+            assert_eq!(
+                encoded["event"]["scope"],
+                json!({ "kind": "global", "name": "global" })
+            );
         }
     }
 }
@@ -591,17 +626,17 @@ fn take_recorded_sources(sink: &Arc<Mutex<Vec<MutationSource>>>) -> Vec<Mutation
 }
 
 #[test]
-fn core_bridge_stamps_mutation_source_for_config_plugins_logging_and_trim() {
+fn core_bridge_stamps_mutation_source_for_settings_plugins_logging_and_trim() {
     let temp_root = unique_test_dir("mutation-source-core").expect("create temp root");
     let plugins_dir = temp_root.join("plugins");
-    let config_path = temp_root.join("config.nom");
+    let settings_path = temp_root.join("settings.json");
     write_test_core_plugin(&plugins_dir).expect("write core plugin fixture");
 
-    // Pre-seed config.nom with allow_external = true so configure_config_path emits PluginsChanged.
+    // Pre-seed settings.json with allow_external = true so configure_settings_path emits PluginsChanged.
     let seeder = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Core);
     let _ = seeder
-        .configure_config_path(&config_path)
-        .expect("attach seeder config");
+        .configure_settings_path(&settings_path)
+        .expect("attach seeder settings");
     let _ = seeder
         .set_allow_external_plugins(true)
         .expect("persist allow_external = true");
@@ -610,17 +645,17 @@ fn core_bridge_stamps_mutation_source_for_config_plugins_logging_and_trim() {
     let api_bridge = ui_bridge.with_source(MutationSource::Api);
     let sink = subscribe_mutation_sources(&ui_bridge);
 
-    // 1. configure_config_path (Ui)
+    // 1. configure_settings_path (Ui)
     let _ = ui_bridge
-        .configure_config_path(&config_path)
-        .expect("configure_config_path");
-    let config_sources = take_recorded_sources(&sink);
+        .configure_settings_path(&settings_path)
+        .expect("configure_settings_path");
+    let settings_sources = take_recorded_sources(&sink);
     assert!(
-        !config_sources.is_empty()
-            && config_sources
+        !settings_sources.is_empty()
+            && settings_sources
                 .iter()
                 .all(|&source| source == MutationSource::Ui),
-        "configure_config_path must stamp MutationSource::Ui, got {config_sources:?}"
+        "configure_settings_path must stamp MutationSource::Ui, got {settings_sources:?}"
     );
 
     // 2. configure_core_plugins_dir_excluding (Api)
@@ -655,16 +690,27 @@ fn core_bridge_stamps_mutation_source_for_config_plugins_logging_and_trim() {
     let _ = ui_bridge
         .configure_core_plugins_dir(&plugins_dir)
         .expect("reload core plugin");
-    let logging_scope = ConfigScopeDto {
-        kind: "module".to_owned(),
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
         name: "logging".to_owned(),
-        tier: None,
     };
     let _ = ui_bridge
-        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: json!(true),
+        })
         .expect("enable logging");
     let _ = ui_bridge
-        .set_config_option(logging_scope, "level", &json!("debug"))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: json!("debug"),
+        })
         .expect("set debug level");
     let _ = take_recorded_sources(&sink);
 
@@ -720,16 +766,27 @@ fn core_bridge_stamps_mutation_source_for_workspace_state_mutations() {
     let _ = ui_bridge
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
-    let logging_scope = ConfigScopeDto {
-        kind: "module".to_owned(),
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
         name: "logging".to_owned(),
-        tier: None,
     };
     let _ = ui_bridge
-        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: json!(true),
+        })
         .expect("enable logging");
     let _ = ui_bridge
-        .set_config_option(logging_scope, "level", &json!("debug"))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: json!("debug"),
+        })
         .expect("set debug level");
     let _ = take_recorded_sources(&sink);
 
@@ -988,16 +1045,27 @@ fn core_bridge_logs_plugin_command_failures_thumbnail_operations_and_webdav_prob
     fs::create_dir_all(&vault_dir).expect("create vault dir");
 
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
-    let logging_scope = ConfigScopeDto {
-        kind: "module".to_owned(),
+    let logging_scope = SettingsScopeDto {
+        kind: "global".to_owned(),
         name: "logging".to_owned(),
-        tier: None,
     };
     let _ = bridge
-        .set_config_option(logging_scope.clone(), "enabled", &json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "enabled".to_owned(),
+            scope: logging_scope.clone(),
+            value: json!(true),
+        })
         .expect("enable logging");
     let _ = bridge
-        .set_config_option(logging_scope, "level", &json!("debug"))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".to_owned(),
+            expected_vault_epoch: None,
+            key: "level".to_owned(),
+            scope: logging_scope,
+            value: json!("debug"),
+        })
         .expect("set debug level");
     let _ = bridge
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)

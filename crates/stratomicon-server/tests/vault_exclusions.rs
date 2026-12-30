@@ -20,7 +20,8 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Map as JsonMap, Value};
     use stratomicon_core::{
-        ConfigScope, ConfigValue, CoreApi, HistoryListRequest, OpenedVaultFile, RuntimeMode,
+        CoreApi, HistoryListRequest, OpenedVaultFile, RuntimeMode, SettingsBucket, SettingsScope,
+        SettingsValue, SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME,
     };
     use stratomicon_server::{build_router, ServerHostMode, ServerState, MCP_PROTOCOL_VERSION};
     use tower::ServiceExt;
@@ -84,7 +85,7 @@ mod tests {
     }
 
     fn setup_core_with_exclusions(workspace: &TempDir) -> (Arc<Mutex<CoreApi>>, String, String) {
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_root = workspace.join("vault");
         fs::create_dir_all(&vault_root).expect("create vault");
 
@@ -106,8 +107,8 @@ mod tests {
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         core.configure_core_plugins_dir(&core_plugins_dir())
             .expect("load core plugins");
-        core.configure_config_path(&config_path)
-            .expect("configure config");
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_root.to_str().expect("utf8"), false)
             .expect("open vault");
@@ -139,14 +140,15 @@ mod tests {
             .entry_id
             .clone();
 
-        core.set_config_option(
-            ConfigScope::module("core").expect("core scope"),
+        core.settings_set(
+            &SettingsScope::global("core").expect("core scope"),
             "excluded_paths",
-            ConfigValue::StringList(vec![
+            SettingsValue::StringList(vec![
                 "Agents/".to_owned(),
                 "AGENTS.md".to_owned(),
                 "Notizen/".to_owned(),
             ]),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("set vault exclusions");
 
@@ -459,77 +461,95 @@ mod tests {
             ServerHostMode::Embedded,
         ));
 
-        // Embedded HTTP rejects POST /api/config/set and /api/config/remove on core.excluded_paths.
-        let (set_status, set_body) = send_json(
+        // Embedded HTTP rejects POST /api/settings/* and /api/plugins/settings/* mutating core.excluded_paths or resetting global:core.
+        let blocked_requests = [
+            (
+                "/api/settings/set",
+                json!({
+                    "scope": { "kind": "global", "name": "core" },
+                    "key": "excluded_paths",
+                    "value": [],
+                    "bucket": "device"
+                }),
+            ),
+            (
+                "/api/settings/set-batch",
+                json!({
+                    "scope": { "kind": "global", "name": "core" },
+                    "bucket": "vault_shared",
+                    "entries": [{ "key": "excluded_paths", "value": ["Other/"] }]
+                }),
+            ),
+            (
+                "/api/settings/remove",
+                json!({
+                    "scope": { "kind": "global", "name": "core" },
+                    "key": "excluded_paths",
+                    "bucket": "device"
+                }),
+            ),
+            (
+                "/api/settings/reset-scope",
+                json!({
+                    "scope": { "kind": "global", "name": "core" },
+                    "bucket": "device"
+                }),
+            ),
+            (
+                "/api/plugins/settings/set",
+                json!({
+                    "pluginId": "app-docs",
+                    "scope": { "kind": "global", "name": "core" },
+                    "key": "excluded_paths",
+                    "value": [],
+                    "bucket": "device"
+                }),
+            ),
+            (
+                "/api/plugins/settings/set-batch",
+                json!({
+                    "pluginId": "app-docs",
+                    "scope": { "kind": "global", "name": "core" },
+                    "bucket": "device",
+                    "entries": [{ "key": "excluded_paths", "remove": true }]
+                }),
+            ),
+            (
+                "/api/plugins/settings/remove",
+                json!({
+                    "pluginId": "app-docs",
+                    "scope": { "kind": "global", "name": "core" },
+                    "key": "excluded_paths",
+                    "bucket": "device"
+                }),
+            ),
+        ];
+
+        for (path, payload) in blocked_requests {
+            let (status, body) =
+                send_json(&embedded_router, Method::POST, path, Some(payload)).await;
+            assert_eq!(status, StatusCode::CONFLICT, "expected 409 for {path}");
+            assert_eq!(
+                body["code"],
+                json!("vault_exclusions_locked_by_app"),
+                "expected lock code for {path}"
+            );
+        }
+
+        // Unrelated global:editor write succeeds in embedded mode.
+        let (unrelated_status, _) = send_json(
             &embedded_router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "core" },
-                "key": "excluded_paths",
-                "value": []
+                "scope": { "kind": "global", "name": "editor" },
+                "key": "tab_width",
+                "value": 2,
+                "bucket": "device"
             })),
         )
         .await;
-        assert_eq!(set_status, StatusCode::CONFLICT);
-        assert_eq!(set_body["code"], json!("vault_exclusions_locked_by_app"));
-
-        let (remove_status, remove_body) = send_json(
-            &embedded_router,
-            Method::POST,
-            "/api/config/remove",
-            Some(json!({
-                "scope": { "kind": "module", "name": "core" },
-                "key": "excluded_paths"
-            })),
-        )
-        .await;
-        assert_eq!(remove_status, StatusCode::CONFLICT);
-        assert_eq!(remove_body["code"], json!("vault_exclusions_locked_by_app"));
-
-        // Embedded HTTP rejects POST /api/config/save-raw when altering device core.excluded_paths.
-        let modified_raw = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4cFgRoOt01 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    core 4cOrEbLk01 2026-12-06T12:00:00Z {\n",
-            "        excluded_paths \"Other/\"\n",
-            "    }\n",
-            "}\n",
-        );
-        let (raw_blocked_status, raw_blocked_body) = send_json(
-            &embedded_router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": modified_raw })),
-        )
-        .await;
-        assert_eq!(raw_blocked_status, StatusCode::CONFLICT);
-        assert_eq!(
-            raw_blocked_body["code"],
-            json!("vault_exclusions_locked_by_app")
-        );
-
-        // Unrelated save-raw preserving device core.excluded_paths succeeds even while vault_local has rules.
-        let unrelated_raw = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4cFgRoOt01 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    editor 4eDiToR001 2026-12-06T12:00:00Z {\n",
-            "        tab_width 2\n",
-            "    }\n",
-            "}\n",
-        );
-        let (raw_ok_status, _) = send_json(
-            &embedded_router,
-            Method::POST,
-            "/api/config/save-raw",
-            Some(json!({ "rawSource": unrelated_raw })),
-        )
-        .await;
-        assert_eq!(raw_ok_status, StatusCode::OK);
+        assert_eq!(unrelated_status, StatusCode::OK);
 
         // Standalone mode permits setting core.excluded_paths over HTTP.
         let standalone_router = build_router(ServerState::from_shared_core_with_mode(
@@ -539,11 +559,12 @@ mod tests {
         let (standalone_status, _) = send_json(
             &standalone_router,
             Method::POST,
-            "/api/config/set",
+            "/api/settings/set",
             Some(json!({
-                "scope": { "kind": "module", "name": "core" },
+                "scope": { "kind": "global", "name": "core" },
                 "key": "excluded_paths",
-                "value": ["Notizen/"]
+                "value": ["Notizen/"],
+                "bucket": "device"
             })),
         )
         .await;

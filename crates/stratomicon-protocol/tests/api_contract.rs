@@ -312,12 +312,12 @@ mod tests {
         let mut contract = load_api_contract().expect("api-contract.json must parse");
 
         let mut bad_mcp = contract.clone();
-        let get_config = bad_mcp
+        let get_settings = bad_mcp
             .commands
             .iter_mut()
-            .find(|command| command.id == "get_config")
-            .expect("get_config must exist");
-        get_config.transports.mcp.enabled = false;
+            .find(|command| command.id == "get_settings")
+            .expect("get_settings must exist");
+        get_settings.transports.mcp.enabled = false;
         assert!(
             bad_mcp.validate_invariants().is_err(),
             "disabled MCP command with lingering toolName must fail validation"

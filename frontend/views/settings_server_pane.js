@@ -157,15 +157,16 @@ export function createSettingsServerPaneController(context) {
     };
 
     const handleToggleServerAutoStart = async (enabled) => {
-        if (state.disposed || typeof state.transport?.setConfigOption !== "function") {
+        if (state.disposed || typeof state.transport?.settingsSet !== "function") {
             return;
         }
         try {
-            await state.transport.setConfigOption(
-                { kind: "module", name: "server" },
-                "auto_start",
-                Boolean(enabled)
-            );
+            await state.transport.settingsSet({
+                bucket: "device",
+                key: "auto_start",
+                scope: { kind: "global", name: "server" },
+                value: Boolean(enabled),
+            });
             if (state.disposed) {
                 return;
             }
@@ -175,8 +176,8 @@ export function createSettingsServerPaneController(context) {
             }
             onNotify(
                 enabled
-                    ? "Enabled automatic server startup in config.nom."
-                    : "Disabled automatic server startup in config.nom.",
+                    ? "Enabled automatic server startup."
+                    : "Disabled automatic server startup.",
                 "success"
             );
         } catch (error) {
@@ -189,15 +190,16 @@ export function createSettingsServerPaneController(context) {
     };
 
     const handleToggleRemoteVaultSwitch = async (enabled) => {
-        if (state.disposed || typeof state.transport?.setConfigOption !== "function") {
+        if (state.disposed || typeof state.transport?.settingsSet !== "function") {
             return;
         }
         try {
-            await state.transport.setConfigOption(
-                { kind: "module", name: "server" },
-                "allow_remote_vault_switch",
-                Boolean(enabled)
-            );
+            await state.transport.settingsSet({
+                bucket: "device",
+                key: "allow_remote_vault_switch",
+                scope: { kind: "global", name: "server" },
+                value: Boolean(enabled),
+            });
             if (state.disposed) {
                 return;
             }
@@ -207,8 +209,8 @@ export function createSettingsServerPaneController(context) {
             }
             onNotify(
                 enabled
-                    ? "Enabled remote vault switching via HTTP and MCP in config.nom."
-                    : "Disabled remote vault switching via HTTP and MCP in config.nom.",
+                    ? "Enabled remote vault switching via HTTP and MCP."
+                    : "Disabled remote vault switching via HTTP and MCP.",
                 "success"
             );
         } catch (error) {
@@ -224,7 +226,7 @@ export function createSettingsServerPaneController(context) {
         if (
             state.disposed ||
             !elements.serverBindInput ||
-            typeof state.transport?.setConfigOption !== "function"
+            typeof state.transport?.settingsSet !== "function"
         ) {
             return;
         }
@@ -234,17 +236,18 @@ export function createSettingsServerPaneController(context) {
             return;
         }
         try {
-            await state.transport.setConfigOption(
-                { kind: "module", name: "server" },
-                "bind_address",
-                candidate
-            );
+            await state.transport.settingsSet({
+                bucket: "device",
+                key: "bind_address",
+                scope: { kind: "global", name: "server" },
+                value: candidate,
+            });
             if (state.disposed) {
                 return;
             }
             await refreshServerStatus();
             if (!state.disposed) {
-                onNotify("Saved server bind address to config.nom.", "success");
+                onNotify("Saved server bind address.", "success");
             }
         } catch (error) {
             if (!state.disposed) {

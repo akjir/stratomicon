@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    ArgumentToken, ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
-    CoreVaultPhase, CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome,
-    FieldNode, LogLevel, LogSubsystem, MutationSource, Revision, RuntimeMode, VaultFileChangeKind,
+    ArgumentToken, CoreApi, CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase,
+    CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome, FieldNode,
+    LogLevel, LogSubsystem, MutationSource, Revision, RuntimeMode, SettingsBucket, SettingsScope,
+    SettingsValue, SettingsWriteOptions, VaultFileChangeKind, LOCAL_SETTINGS_FILE_NAME,
     MAX_EVENT_SUBSCRIBERS, MAX_RETAINED_EVENTS,
 };
 
@@ -82,7 +83,7 @@ fn assert_vault_switch_event_order(events: &[CoreEventEnvelope]) {
 #[test]
 fn single_vault_state_machine_enforces_clean_teardown_and_epoch_progression() {
     let workspace = unique_temp_dir("state-machine");
-    let config_file = workspace.join("app").join("config.nom");
+    let settings_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_one = workspace.join("vault-one");
     let vault_two = workspace.join("vault-two");
     fs::create_dir_all(&vault_one).expect("vault one dir");
@@ -91,14 +92,13 @@ fn single_vault_state_machine_enforces_clean_teardown_and_epoch_progression() {
     write_external_ui_plugin(&vault_two, "ext-beta").expect("write beta");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let config = core
-        .configure_config_path(&config_file)
-        .expect("config.nom must initialize");
+    let settings = core
+        .configure_settings_path(&settings_file)
+        .expect("settings.json must initialize");
     assert_eq!(
-        config.document.get_bool(
-            &ConfigScope::module("server").expect("scope"),
-            "allow_remote_vault_switch",
-        ),
+        settings
+            .effective
+            .get_global_bool("server", "allow_remote_vault_switch"),
         Some(false)
     );
     assert_eq!(
@@ -285,7 +285,7 @@ fn assert_mutation_events(events: &[CoreEventEnvelope], entity_id: &str) {
         .any(|env| matches!(&env.event, CoreEvent::IndexRebuilt { .. })));
     assert!(events
         .iter()
-        .any(|env| matches!(&env.event, CoreEvent::ConfigChanged { .. })));
+        .any(|env| matches!(&env.event, CoreEvent::SettingsChanged { .. })));
     assert!(events
         .iter()
         .any(|env| matches!(&env.event, CoreEvent::LogsUpdated { .. })));
@@ -379,10 +379,11 @@ fn mutations_emit_typed_events_with_source_attribution() {
         .with_mutation_source(MutationSource::Core, CoreApi::rebuild_index)
         .expect("rebuild index");
     let _ = core
-        .set_config_option(
-            ConfigScope::module("logging").expect("scope"),
+        .settings_set(
+            &SettingsScope::global("logging").expect("scope"),
             "enabled",
-            ConfigValue::Bool(true),
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("enable logging");
     let _ = core.log_event(
@@ -508,17 +509,18 @@ fn event_bus_enforces_replay_bounds_and_subscriber_capacity() {
         assert!(core.unsubscribe_events(id));
     }
 
-    let scope = ConfigScope::module("global").expect("scope");
+    let scope = SettingsScope::global("global").expect("scope");
     let total_events = MAX_RETAINED_EVENTS + 5;
     for index in 0..total_events {
         let theme = if index % 2 == 0 { "dark" } else { "light" };
         let _ = core
-            .set_config_option(
-                scope.clone(),
+            .settings_set(
+                &scope,
                 "theme",
-                ConfigValue::String(theme.to_owned()),
+                SettingsValue::String(theme.to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
-            .expect("config update");
+            .expect("settings update");
     }
 
     let current_seq = core.current_event_seq();
@@ -550,9 +552,14 @@ fn event_bus_enforces_replay_bounds_and_subscriber_capacity() {
 #[test]
 fn logs_updated_event_reports_accurate_warning_and_error_counts() {
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let logging_scope = SettingsScope::global("logging").expect("logging scope");
     let _ = core
-        .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+        .settings_set(
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
         .expect("enable diagnostic logging");
 
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -696,18 +703,16 @@ fn with_mutation_source_restores_active_source_after_unwinding_panic() {
 
 #[test]
 fn external_reconcile_short_circuits_unchanged_nom_and_preserves_moves_folders_and_rescans() {
-    use stratomicon_core::{
-        ConfigScope, ConfigValue, ExternalVaultChangeBatch, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
-    };
+    use stratomicon_core::{ExternalVaultChangeBatch, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS};
 
     let workspace = unique_temp_dir("external-reconcile-batch");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path)
-        .expect("configure config");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings");
     assert!(core.vault_watch_target().is_none());
 
     let _ = core
@@ -927,10 +932,11 @@ fn external_reconcile_short_circuits_unchanged_nom_and_preserves_moves_folders_a
 
     // 7. Per-vault app.vault_watch_enabled override persists cleanly in vault_local.
     let _ = core
-        .set_config_option(
-            ConfigScope::module("app").expect("app scope"),
+        .settings_set(
+            &SettingsScope::global("app").expect("app scope"),
             "vault_watch_enabled",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
         .expect("disable vault_watch_enabled for active vault");
     assert!(

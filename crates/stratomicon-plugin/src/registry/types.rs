@@ -97,10 +97,7 @@ pub struct PluginDescriptor {
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Source code auditability classification (intentionally separate from runtime isolation).
     pub code_auditability: PluginCodeAuditability,
-    /// Core-only built-in `config.nom` module sections writable by this plugin.
-    #[serde(default)]
-    pub config_modules: Vec<String>,
-    /// Declared `STRAT-CONFIG 0.8.0` configuration section and tier policy overrides.
+    /// Declared settings section and storage bucket overrides.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Non-crashing diagnostics recorded for any packaged `view_file` that failed validation.
     pub declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
@@ -122,6 +119,12 @@ pub struct PluginDescriptor {
     pub execution_model: PluginExecutionModel,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
+    /// Core-only Global Store domains readable by this plugin.
+    #[serde(default)]
+    pub global_read_domains: Vec<String>,
+    /// Core-only Global Store domains writable by this plugin.
+    #[serde(default)]
+    pub global_write_domains: Vec<String>,
     /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
     pub host_permissions_declared: Vec<PluginPermission>,
     /// Stable lowercase plugin identifier.

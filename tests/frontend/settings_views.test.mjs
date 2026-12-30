@@ -224,21 +224,36 @@ test("file_handling guards concurrent thumbnail/exclusion writes and updates thu
             async getThumbnailCacheStats() {
                 return state.thumbnailStats;
             },
-            async setConfigOption(scope, key, value) {
-                configCalls.push({ key, scope: scope.name, value });
+            async settingsSet({ bucket, key, scope, value }) {
+                configCalls.push({ bucket, key, scope: scope.name, value });
                 if (scope.name === "thumbnails" && key === "max_cache_mb") {
                     await limitsFirstDeferred.promise;
-                    return { modules: { thumbnails: { max_cache_mb: value } } };
+                    return {
+                        bucket,
+                        bucketEntries: { max_cache_mb: value },
+                        effectiveEntries: { max_cache_mb: value },
+                        scope,
+                    };
                 }
                 if (scope.name === "thumbnails" && key === "max_source_file_mb") {
                     await limitsSecondDeferred.promise;
-                    return { modules: { thumbnails: { max_source_file_mb: value } } };
+                    return {
+                        bucket,
+                        bucketEntries: { max_source_file_mb: value },
+                        effectiveEntries: { max_source_file_mb: value },
+                        scope,
+                    };
                 }
                 if (scope.name === "core" && key === "excluded_paths") {
                     await exclusionsDeferred.promise;
-                    return { modules: { core: { excluded_paths: value } } };
+                    return {
+                        bucket,
+                        bucketEntries: { excluded_paths: value },
+                        effectiveEntries: { excluded_paths: value },
+                        scope,
+                    };
                 }
-                return { modules: {} };
+                return { bucket, bucketEntries: {}, effectiveEntries: {}, scope };
             },
         },
         vaultContextKey: "vault-a",
@@ -289,12 +304,12 @@ test("file_handling guards concurrent thumbnail/exclusion writes and updates thu
     assert.equal(
         state.thumbnailMaxCacheMb,
         256,
-        "state.thumbnailMaxCacheMb must update immediately after first setConfigOption resolves"
+        "state.thumbnailMaxCacheMb must update immediately after first settingsSet resolves"
     );
     assert.equal(
         configCalls.filter((entry) => entry.scope === "thumbnails").length,
         2,
-        "second setConfigOption must run after first resolves"
+        "second settingsSet must run after first resolves"
     );
 
     limitsSecondDeferred.reject(new Error("Disk full saving max_source_file_mb"));

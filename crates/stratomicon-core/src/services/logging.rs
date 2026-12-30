@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 use stratomicon_plugin::{PluginError, PluginPermission, PluginRegistry};
 
-use crate::config::ConfigDocument;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::logging::{
@@ -19,10 +18,11 @@ use crate::logging::{
     SessionStartContext, MAX_PLUGIN_LOG_BATCH_SIZE,
 };
 use crate::runtime::RuntimeMode;
+use crate::settings::SettingsDocument;
 
 use super::telemetry::EventLogSink;
 
-/// Subdirectory name storing daily diagnostic log files alongside `config.nom`.
+/// Subdirectory name storing daily diagnostic log files alongside `settings.json`.
 const LOGS_SUBDIRECTORY: &str = "logs";
 
 /// Scoped event-bus context stamped on diagnostic log notifications.
@@ -413,26 +413,26 @@ impl LogService {
         &mut self.store
     }
 
-    /// Synchronizes [`LogStore`] settings from `section "logging"` in `document`.
-    pub(crate) fn sync_from_config(&mut self, document: &ConfigDocument) {
-        self.sync_from_config_with_context(document, None);
+    /// Synchronizes [`LogStore`] settings from `global:logging` in `document`.
+    pub(crate) fn sync_from_settings(&mut self, document: &SettingsDocument) {
+        self.sync_from_settings_with_context(document, None);
     }
 
-    /// Synchronizes [`LogStore`] settings from `section "logging"` in `document` while attaching
+    /// Synchronizes [`LogStore`] settings from `global:logging` in `document` while attaching
     /// optional runtime state context to the initial `session.start` entry.
-    pub(crate) fn sync_from_config_with_context(
+    pub(crate) fn sync_from_settings_with_context(
         &mut self,
-        document: &ConfigDocument,
+        document: &SettingsDocument,
         session_context: Option<SessionStartContext>,
     ) {
         let enabled = document
-            .get_module_bool("logging", "enabled")
+            .get_global_bool("logging", "enabled")
             .unwrap_or(false);
         let include_plugins = document
-            .get_module_bool("logging", "include_plugins")
+            .get_global_bool("logging", "include_plugins")
             .unwrap_or(true);
         let level = document
-            .get_module_str("logging", "level")
+            .get_global_str("logging", "level")
             .and_then(LogLevel::from_str_name)
             .unwrap_or(LogLevel::Info);
         self.store.configure_from_settings_with_context(

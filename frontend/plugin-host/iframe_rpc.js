@@ -17,7 +17,6 @@ import { PLUGIN_BRIDGE_PROTOCOL } from "./sandbox_crypto.js";
 
 const CORE_EVENT_TOPIC_BY_TYPE = new Map([
     ["change_group_updated", "core:change_group:updated"],
-    ["config_changed", "core:config:changed"],
     ["entity_created", "core:entity:created"],
     ["entity_deleted", "core:entity:deleted"],
     ["entity_moved", "core:entity:moved"],
@@ -29,6 +28,7 @@ const CORE_EVENT_TOPIC_BY_TYPE = new Map([
     ["index_rebuilt", "core:index:rebuilt"],
     ["plugins_changed", "core:plugins:changed"],
     ["resync_required", "core:resync"],
+    ["settings_changed", "core:settings:changed"],
     ["system_devices_changed", "core:devices:changed"],
     ["system_fs_changed", "core:fs:changed"],
     ["vault_closed", "core:vault:closed"],
@@ -70,12 +70,12 @@ export const MAX_RPC_PAYLOAD_BYTES = 1_048_576;
 export const MAX_RPC_PAYLOAD_NODES = 16_384;
 export const MAX_RPC_REQUESTS_PER_SECOND = 120;
 const MAX_UNMOUNT_STATE_SAVES = 4;
-const PUBLIC_EXTERNAL_CONFIG_MODULES = new Set(["editor", "global"]);
+const PUBLIC_EXTERNAL_GLOBAL_DOMAINS = new Set(["editor", "global"]);
 const RATE_WINDOW_MS = 1_000;
 
 /**
  * Creates a host-side `plugin-bridge/1` RPC dispatcher bound to one verified external plugin's
- * scoped capabilities (`ScopedPluginTransport`, config, files, log, state, systemFs, shell,
+ * scoped capabilities (`ScopedPluginTransport`, settings, files, log, state, systemFs, shell,
  * windowShell, and optional `.nom` or file-handler callbacks).
  * @param {{
  *   fileCallbacks?: { onOpenExternally?: () => void } | null,
@@ -99,7 +99,7 @@ const RATE_WINDOW_MS = 1_000;
  *   plugin: PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> },
  *   requestClipboardAction?: ((actionId: string, payload: unknown, surfaceContext: Record<string, any>) => Promise<unknown>) | null,
  *   rpcTimeoutMs?: number,
- *   scopedConfig: Readonly<PluginConfigApi>,
+ *   scopedSettings?: Readonly<PluginSettingsApi> | null,
  *   scopedFiles?: Readonly<PluginFilesApi> | null,
  *   scopedLog: Readonly<PluginLogApi>,
  *   scopedPreviews?: Readonly<PluginPreviewsApi> | null,
@@ -623,10 +623,10 @@ export function filterCoreEventForPlugin(envelope, plugin) {
             : null;
     }
 
-    if (eventType === "config_changed") {
+    if (eventType === "settings_changed") {
         if (
-            !permissions.has("config:read") ||
-            !isReadableExternalConfigScope(envelope.event.scope, pluginId)
+            !permissions.has("settings:read") ||
+            !isReadableExternalSettingsScope(envelope.event.scope, pluginId)
         ) {
             return null;
         }
@@ -884,18 +884,15 @@ function buildErrorResponseFromException(id, error) {
     return buildErrorResponse(id, "rpc_error", "Plugin RPC operation failed.");
 }
 
-function isReadableExternalConfigScope(scope, pluginId) {
+function isReadableExternalSettingsScope(scope, pluginId) {
     if (!scope || typeof scope !== "object" || typeof scope.name !== "string") {
         return false;
     }
     if (scope.kind === "plugin") {
-        if (typeof pluginId !== "string" || pluginId.length === 0) {
-            return false;
-        }
-        return scope.name === pluginId || scope.name.startsWith(`${pluginId}::`);
+        return typeof pluginId === "string" && pluginId.length > 0 && scope.name === pluginId;
     }
-    if (scope.kind === "module" || scope.kind === "section") {
-        return PUBLIC_EXTERNAL_CONFIG_MODULES.has(scope.name);
+    if (scope.kind === "global") {
+        return PUBLIC_EXTERNAL_GLOBAL_DOMAINS.has(scope.name);
     }
     return false;
 }

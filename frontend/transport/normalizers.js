@@ -24,10 +24,11 @@ export {
     validatePluginIdForUrl,
 } from "./errors.js";
 export {
-    normalizeConfigSnapshot,
-    normalizeContextMenusSnapshot,
     normalizePluginDescriptor,
     normalizePluginList,
+    normalizeSettingsReadResult,
+    normalizeSettingsScopeSnapshot,
+    normalizeSettingsSnapshot,
     normalizeWorkspaceStateEntry,
     normalizeWorkspaceStateMutation,
     normalizeWorkspaceStateSnapshot,

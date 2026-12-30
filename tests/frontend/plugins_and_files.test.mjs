@@ -426,7 +426,7 @@ test("mountPluginHostView fails closed with sandboxed iframe and empty permissio
         assert.ok(container.querySelector('iframe[sandbox="allow-scripts"]'));
         assert.ok(capturedContext, "sandboxed widget must receive RPC-backed context");
         await assert.rejects(
-            () => capturedContext.config.get({ kind: "module", name: "global" }, "theme"),
+            () => capturedContext.settings.get("theme", { global: "global" }),
             (error) => error?.code === "permission_denied",
             "omitting options.plugin must fail closed with permissions: []"
         );
@@ -499,7 +499,7 @@ test("plugins overview renders top policy switches, unified alphabetical expanda
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["config:read", "log:manage", "log:read"],
+            permissions: ["settings:read", "log:manage", "log:read"],
             required: true,
             riskLabel: "Medium",
             riskLevel: "medium",
@@ -518,7 +518,7 @@ test("plugins overview renders top policy switches, unified alphabetical expanda
             id: "app-base",
             name: "Base workspace",
             origin: "core",
-            permissions: ["config:read", "file:read", "file:write"],
+            permissions: ["settings:read", "file:read", "file:write"],
             required: true,
             riskLabel: "Medium",
             riskLevel: "medium",
@@ -720,10 +720,15 @@ test("plugin host exposes scoped pluginContext.config mediated exclusively throu
     const transport = {
         async call(command, args) {
             calls.push({ args, command });
-            if (command === "plugin_get_config") {
-                return "dark";
+            if (command === "plugin_settings_get") {
+                return { entries: {}, value: "dark", view: "effective" };
             }
-            return { default_zoom: 125 };
+            return {
+                bucket: args.bucket ?? "device",
+                bucketEntries: { default_zoom: 125 },
+                effectiveEntries: { default_zoom: 125 },
+                scope: args.scope ?? { kind: "plugin", name: "pdf" },
+            };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `http://127.0.0.1:3847/api/plugins/${pluginId}/assets/${assetPath}`;
@@ -754,7 +759,7 @@ test("plugin host exposes scoped pluginContext.config mediated exclusively throu
                 id: "pdf",
                 name: "PDF viewer",
                 origin: "core",
-                permissions: ["config:read", "config:write"],
+                permissions: ["settings:read", "settings:write"],
                 required: false,
                 riskLevel: "medium",
                 status: "active",
@@ -765,30 +770,23 @@ test("plugin host exposes scoped pluginContext.config mediated exclusively throu
         }
     );
 
-    assert.ok(capturedContext?.config, "pluginContext must expose config interface");
-    const theme = await capturedContext.config.get({ kind: "module", name: "global" }, "theme");
+    assert.ok(capturedContext?.settings, "pluginContext must expose settings interface");
+    const theme = await capturedContext.settings.get("theme", { global: "global" });
     assert.equal(theme, "dark");
-    const updated = await capturedContext.config.setOption("default_zoom", 125);
-    assert.deepEqual(updated, { default_zoom: 125 });
+    const updated = await capturedContext.settings.set("default_zoom", 125, { bucket: "device" });
+    assert.deepEqual(updated.effectiveEntries, { default_zoom: 125 });
 
-    assert.deepEqual(calls, [
-        {
-            args: {
-                key: "theme",
-                pluginId: "pdf",
-                scope: { kind: "module", name: "global" },
-            },
-            command: "plugin_get_config",
-        },
-        {
-            args: {
-                key: "default_zoom",
-                pluginId: "pdf",
-                value: 125,
-            },
-            command: "plugin_set_config_option",
-        },
-    ]);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].command, "plugin_settings_get");
+    assert.equal(calls[0].args.pluginId, "pdf");
+    assert.equal(calls[0].args.key, "theme");
+    assert.deepEqual(calls[0].args.scope, { kind: "global", name: "global" });
+    assert.equal(calls[1].command, "plugin_settings_set");
+    assert.equal(calls[1].args.pluginId, "pdf");
+    assert.equal(calls[1].args.key, "default_zoom");
+    assert.equal(calls[1].args.value, 125);
+    assert.equal(calls[1].args.bucket, "device");
+    assert.deepEqual(calls[1].args.scope, { kind: "plugin", name: "pdf" });
 
     host.dispose();
 });
@@ -806,7 +804,7 @@ test("plugins overview displays external plugins path and locks startup-detected
         id: "mock-external",
         name: "Mock external plugin",
         origin: "external",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
         required: false,
         riskLabel: "Medium",
         riskLevel: "medium",
@@ -1233,7 +1231,7 @@ test("core plugins display declared host permissions read-only with zero revoke 
         id: "app-docs",
         name: "Documents",
         origin: "core",
-        permissions: ["clipboard:read", "clipboard:write", "config:read", "file:read", "file:write"],
+        permissions: ["clipboard:read", "clipboard:write", "settings:read", "file:read", "file:write"],
         required: true,
         riskLevel: "high",
         status: "active",
@@ -1492,7 +1490,7 @@ test("plugins overview separates auditability from technical isolation and label
             isolationLevel: "none",
             name: "Base workspace",
             origin: "core",
-            permissions: ["config:read"],
+            permissions: ["settings:read"],
             required: true,
             riskCategory: "inspectable_script",
             riskLabel: "Medium",
@@ -1541,7 +1539,7 @@ test("plugins overview separates auditability from technical isolation and label
             isolationLevel: "iframe_sandbox",
             name: "External JS UI",
             origin: "external",
-            permissions: ["config:read"],
+            permissions: ["settings:read"],
             required: false,
             riskCategory: "isolated_ui_context",
             riskLabel: "Medium (Sandboxed UI)",

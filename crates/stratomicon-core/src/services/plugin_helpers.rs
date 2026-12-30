@@ -14,12 +14,12 @@ use stratomicon_ruleset::{
     compile as compile_rulesets, CompiledRegistry, RulesetInput, RulesetOrigin, MAX_ACTIVE_RULESETS,
 };
 
-use crate::config::{
-    config_section_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigValue,
-    StoredPluginPolicy,
-};
 use crate::error::CoreError;
 use crate::logging::{sanitize_field_key, LogLevel, LogSource, LogStore};
+use crate::settings::{
+    json_to_settings_value, settings_scope_to_json, SettingsBucket, SettingsCaller,
+    SettingsReadView, SettingsScope, SettingsService, SettingsValue, StoredPluginPolicy,
+};
 
 /// Maximum structured fields accepted from one WASM log entry (mirrors `logging::types::MAX_LOG_FIELD_COUNT`).
 const MAX_WASM_LOG_FIELD_COUNT: usize = 24;
@@ -53,32 +53,87 @@ pub(super) enum PolicyPersistUpdate<'a> {
     },
 }
 
-/// Converts a [`ConfigDocument`] into a least-privilege read-only JSON snapshot for WASM guests (`STRAT-CONFIG-010`).
+/// Builds a least-privilege read-only JSON settings snapshot (`{ own, global }`) for WASM guests
+/// mediated strictly through [`SettingsService::get`] with zero cross-plugin leakage.
 #[must_use]
-pub(super) fn build_plugin_config_payload(
-    document: &ConfigDocument,
+pub(super) fn build_plugin_settings_payload(
+    settings: &SettingsService,
     plugin_id: &str,
     is_core_plugin: bool,
+    global_read_domains: &[String],
+    global_write_domains: &[String],
 ) -> JsonValue {
-    let mut modules = JsonMap::new();
-    let mut own_plugin = JsonMap::new();
-    for (scope, options) in document.sections() {
-        match scope {
-            ConfigScope::Module(module_name)
-                if is_core_plugin || matches!(module_name.as_str(), "global" | "editor") =>
-            {
-                let serialized_section = config_section_to_json(options);
-                modules.insert(module_name.clone(), JsonValue::Object(serialized_section));
-            }
-            ConfigScope::Plugin(id) if id == plugin_id => {
-                own_plugin = config_section_to_json(options);
-            }
-            ConfigScope::Module(_) | ConfigScope::Plugin(_) => {}
+    let caller = if is_core_plugin {
+        SettingsCaller::VerifiedCorePlugin {
+            global_read_domains,
+            global_write_domains,
+            plugin_id,
+        }
+    } else {
+        SettingsCaller::ExternalPlugin { plugin_id }
+    };
+    let own_scope = SettingsScope::Plugin(plugin_id.to_owned());
+    let read_map = |scope: &SettingsScope, view: SettingsReadView| -> JsonMap<String, JsonValue> {
+        settings
+            .get(caller, scope, None, view)
+            .map_or_default(|result| settings_scope_to_json(&result.entries))
+    };
+
+    let mut own_buckets = JsonMap::new();
+    own_buckets.insert(
+        "device".to_owned(),
+        JsonValue::Object(read_map(
+            &own_scope,
+            SettingsReadView::Bucket(SettingsBucket::Device),
+        )),
+    );
+    own_buckets.insert(
+        "vault_local".to_owned(),
+        JsonValue::Object(read_map(
+            &own_scope,
+            SettingsReadView::Bucket(SettingsBucket::VaultLocal),
+        )),
+    );
+    own_buckets.insert(
+        "vault_shared".to_owned(),
+        JsonValue::Object(read_map(
+            &own_scope,
+            SettingsReadView::Bucket(SettingsBucket::VaultShared),
+        )),
+    );
+
+    let mut own = JsonMap::new();
+    own.insert("buckets".to_owned(), JsonValue::Object(own_buckets));
+    own.insert(
+        "effective".to_owned(),
+        JsonValue::Object(read_map(&own_scope, SettingsReadView::Effective)),
+    );
+
+    let mut readable_domains: BTreeSet<&str> = BTreeSet::new();
+    readable_domains.insert("global");
+    readable_domains.insert("editor");
+    if is_core_plugin {
+        for domain in global_read_domains {
+            readable_domains.insert(domain.as_str());
+        }
+        for domain in global_write_domains {
+            readable_domains.insert(domain.as_str());
         }
     }
+    let mut global_map = JsonMap::new();
+    for domain in readable_domains {
+        let scope = SettingsScope::Global(domain.to_owned());
+        if let Ok(result) = settings.get(caller, &scope, None, SettingsReadView::Effective) {
+            global_map.insert(
+                domain.to_owned(),
+                JsonValue::Object(settings_scope_to_json(&result.entries)),
+            );
+        }
+    }
+
     let mut root = JsonMap::new();
-    root.insert("modules".to_owned(), JsonValue::Object(modules));
-    root.insert("plugin".to_owned(), JsonValue::Object(own_plugin));
+    root.insert("global".to_owned(), JsonValue::Object(global_map));
+    root.insert("own".to_owned(), JsonValue::Object(own));
     JsonValue::Object(root)
 }
 
@@ -243,32 +298,45 @@ pub(super) fn is_stored_wasm_approval_valid(
     }
 }
 
-/// Parses one guest-emitted `"configMutations"` entry into `(key, Option<ConfigValue>)`.
+/// Parses one guest-emitted `"settingsMutations"` entry into `(bucket, key, Option<SettingsValue>)`.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when the entry is malformed or contains an invalid key or value.
-pub(super) fn parse_wasm_config_mutation(
+/// Returns [`CoreError`] when the entry is malformed or contains an invalid bucket, key, or value.
+pub(super) fn parse_wasm_settings_mutation(
     entry: &JsonValue,
-) -> Result<(String, Option<ConfigValue>), CoreError> {
+) -> Result<(SettingsBucket, String, Option<SettingsValue>), CoreError> {
     let Some(object) = entry.as_object() else {
         return Err(CoreError::ConfigInvalidValue { line: 1 });
     };
     let Some(key) = object.get("key").and_then(JsonValue::as_str) else {
         return Err(CoreError::ConfigInvalidKey);
     };
+    let bucket = match object.get("bucket") {
+        Some(JsonValue::String(raw_bucket)) => match raw_bucket.as_str() {
+            "device" => SettingsBucket::Device,
+            "vault_local" => SettingsBucket::VaultLocal,
+            "vault_shared" => SettingsBucket::VaultShared,
+            _ => return Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        None => SettingsBucket::Device,
+        Some(_) => return Err(CoreError::ConfigInvalidValue { line: 1 }),
+    };
     if object
         .get("remove")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false)
     {
-        return Ok((key.to_owned(), None));
+        return Ok((bucket, key.to_owned(), None));
     }
     let raw_value = object
         .get("value")
         .ok_or(CoreError::ConfigInvalidValue { line: 1 })?;
-    let parsed_value = json_to_config_value(raw_value)?;
-    Ok((key.to_owned(), Some(parsed_value)))
+    if raw_value.is_null() {
+        return Ok((bucket, key.to_owned(), None));
+    }
+    let parsed_value = json_to_settings_value(raw_value, bucket)?;
+    Ok((bucket, key.to_owned(), Some(parsed_value)))
 }
 
 /// Parses and records one guest-emitted JSON log object under `source` when accepted by filters.

@@ -159,7 +159,7 @@ impl CoreApi {
             exclusions: open_vault.files().exclusions_arc(),
             sync_in_progress: self.sync_in_progress,
             vault_epoch: self.vault_session.vault_epoch(),
-            watch_enabled: self.config.is_vault_watch_enabled(),
+            watch_enabled: self.settings.is_vault_watch_enabled(),
         })
     }
 

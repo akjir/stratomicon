@@ -250,7 +250,7 @@ test("sandboxed external plugin iframes isolate secrets per plugin and ignore sp
                     id: "app-docs",
                     name: "Documents",
                     origin: "core",
-                    permissions: ["config:read", "file:read"],
+                    permissions: ["settings:read", "file:read"],
                     required: true,
                     riskLevel: "low",
                     status: "active",

@@ -22,15 +22,15 @@ mod tests {
 
     use stratomicon_core::{
         AcknowledgedMeta, AppendBlockRequest, ArgumentToken, BlockMember, BlockNode,
-        BlockUpdatePatch, ConfigScope, ConfigValue, ConfigureWebDavSyncRequest, CoreApi, CoreError,
-        CoreEvent, CreateEntityRequest, DeleteBlockRequest, EntityFilter, FieldNode,
-        InMemoryCredentialStore, IndexHealthStatus, MutationSource, NewBlockInput, NomUtcTimestamp,
-        PutCondition, ReconcileInput, ReconcileResult, RemoteError, ResolveSyncConflictRequest,
-        Revision, RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
+        BlockUpdatePatch, ConfigureWebDavSyncRequest, CoreApi, CoreError, CoreEvent,
+        CreateEntityRequest, DeleteBlockRequest, EntityFilter, FieldNode, InMemoryCredentialStore,
+        IndexHealthStatus, MutationSource, NewBlockInput, NomUtcTimestamp, PutCondition,
+        ReconcileInput, ReconcileResult, RemoteError, ResolveSyncConflictRequest, Revision,
+        RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
         SettingsWriteOptions, SimulatedClock, SyncBlockMergeChoice, SyncConflictResolutionStrategy,
         SyncCredentialProvider, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
         TestWebDavConnectionRequest, UpdateBlockRequest, WebDavAuth, WebDavConfig, WebDavRemote,
-        WebDavSyncMode, SHARED_VAULT_CONFIG_REMOTE_PATH,
+        WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, SHARED_VAULT_CONFIG_REMOTE_PATH,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
 
@@ -107,7 +107,7 @@ mod tests {
         }
     }
 
-    /// One independent device backed by its own `CoreApi`, `SQLite` index, `config.nom`, and `SimulatedClock`.
+    /// One independent device backed by its own `CoreApi`, `SQLite` index, `settings.json`, and `SimulatedClock`.
     struct WebDavDevice {
         clock: SimulatedClock,
         core: CoreApi,
@@ -129,13 +129,13 @@ mod tests {
         ) -> Self {
             let device_root = root.join(name);
             let vault_dir = device_root.join("vault");
-            let config_path = device_root.join("config.nom");
+            let settings_path = device_root.join(LOCAL_SETTINGS_FILE_NAME);
             fs::create_dir_all(&vault_dir).expect("create device vault dir");
 
             let clock = SimulatedClock::new(initial_time);
             let mut core = CoreApi::with_clock(RuntimeMode::LocalVault, Arc::new(clock.clone()));
-            core.configure_config_path(&config_path)
-                .expect("configure device config.nom");
+            core.configure_settings_path(&settings_path)
+                .expect("configure device settings.json");
             core.configure_core_plugins_dir(&repo_core_plugins_dir())
                 .expect("load core plugins");
             let _ = core
@@ -661,7 +661,7 @@ mod tests {
     fn webdav_security_tls_enforcement_config_secret_rejection_and_redaction() {
         let temp = TempDir::new("security");
         let vault_dir = temp.path().join("vault");
-        let config_path = temp.path().join("config.nom");
+        let settings_path = temp.path().join(LOCAL_SETTINGS_FILE_NAME);
         let log_dir = temp.path().join("logs");
         fs::create_dir_all(&vault_dir).expect("vault dir");
         fs::create_dir_all(&log_dir).expect("log dir");
@@ -674,28 +674,32 @@ mod tests {
         }));
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
-        core.configure_config_path(&config_path)
-            .expect("config path");
+        core.configure_settings_path(&settings_path)
+            .expect("settings path");
         core.configure_log_directory(&log_dir);
+        let logging_scope = SettingsScope::global("logging").expect("logging scope");
         let _ = core
-            .set_config_option(
-                ConfigScope::Module("logging".to_owned()),
+            .settings_set(
+                &logging_scope,
                 "enabled",
-                ConfigValue::Bool(true),
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
             .expect("enable logs");
         let _ = core
-            .set_config_option(
-                ConfigScope::Module("logging".to_owned()),
+            .settings_set(
+                &logging_scope,
                 "level",
-                ConfigValue::String("debug".to_owned()),
+                SettingsValue::String("debug".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
             .expect("debug level");
         let _ = core
             .open_vault(&vault_dir.to_string_lossy(), false)
             .expect("open vault");
 
-        // 1. Secret keys in `section "sync"` are rejected on both set_config_option and raw save.
+        // 1. Secret keys in `global:sync` are rejected across device, vault_local, and vault_shared.
+        let sync_scope = SettingsScope::global("sync").expect("sync scope");
         for forbidden_key in [
             "password",
             "webdav_password",
@@ -705,30 +709,22 @@ mod tests {
             "authorization",
             "api_key",
         ] {
-            let err = core
-                .set_config_option(
-                    ConfigScope::Module("sync".to_owned()),
-                    forbidden_key,
-                    ConfigValue::String("leaked".to_owned()),
-                )
-                .expect_err("secret key must be rejected");
-            assert_eq!(err.code(), "config_invalid_key");
+            for bucket in [
+                SettingsBucket::Device,
+                SettingsBucket::VaultLocal,
+                SettingsBucket::VaultShared,
+            ] {
+                let err = core
+                    .settings_set(
+                        &sync_scope,
+                        forbidden_key,
+                        SettingsValue::String("leaked".to_owned()),
+                        SettingsWriteOptions::new(bucket),
+                    )
+                    .expect_err("secret key must be rejected");
+                assert_eq!(err.code(), "config_invalid_key");
+            }
         }
-
-        let raw_with_secret = concat!(
-            "NOM 1.0.0\n\n",
-            "config 0123456789 2026-12-24T00:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n",
-            "    sync syncblock1 2026-12-24T00:00:00Z {\n",
-            "        webdav_password \"supersecret\"\n",
-            "    }\n",
-            "}\n"
-        );
-        let raw_err = core
-            .save_raw_config_nom(raw_with_secret)
-            .expect_err("raw config with secret key must fail");
-        assert_eq!(raw_err.code(), "config_invalid_key");
 
         // 2. TLS enforcement rejects public http:// unconditionally, local http:// without opt-in, and userinfo.
         for (url, allow_local) in [
@@ -776,7 +772,7 @@ mod tests {
         assert_eq!(cfg_snapshot.sync_interval_seconds, 120);
         assert_eq!(cfg_snapshot.sync_mode, WebDavSyncMode::Interval);
 
-        // Verify password never appears in ANY config.nom file on disk.
+        // Verify password never appears in ANY settings file on disk.
         let all_config_files = collect_all_files_under(temp.path());
         for (path, content) in &all_config_files {
             assert!(
@@ -1955,13 +1951,13 @@ mod tests {
     ) {
         let temp = TempDir::new("webdav-origin-cred-isolation");
         let vault_dir = temp.path().join("vault");
-        let config_path = temp.path().join("config.nom");
+        let settings_path = temp.path().join(LOCAL_SETTINGS_FILE_NAME);
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&config_path)
-            .expect("configure config");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(&vault_dir.to_string_lossy(), false)
             .expect("open vault");
@@ -2115,13 +2111,13 @@ mod tests {
     ) {
         let temp = TempDir::new("webdav-config-cred-atomicity");
         let vault_dir = temp.path().join("vault");
-        let config_path = temp.path().join("config.nom");
+        let settings_path = temp.path().join(LOCAL_SETTINGS_FILE_NAME);
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&config_path)
-            .expect("configure config");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(&vault_dir.to_string_lossy(), false)
             .expect("open vault");
@@ -2143,19 +2139,19 @@ mod tests {
             .expect("initial configure_webdav_sync");
         assert!(initial.has_credentials);
 
-        // 2. Replace vault_local config.nom with a directory so persist_webdav_sync_config fails.
+        // 2. Replace vault_local settings.json with a directory so persist_webdav_sync_config fails.
         let vault_id = core
             .get_workspace_state()
             .vault_id
             .expect("registered vault_id");
-        let vault_local_config = temp
+        let vault_local_settings = temp
             .path()
             .join("vaults")
             .join(&vault_id)
-            .join("config.nom");
-        assert!(vault_local_config.is_file());
-        fs::remove_file(&vault_local_config).expect("remove vault_local config.nom");
-        fs::create_dir_all(vault_local_config.join("blocker")).expect("block vault_local path");
+            .join(LOCAL_SETTINGS_FILE_NAME);
+        assert!(vault_local_settings.is_file());
+        fs::remove_file(&vault_local_settings).expect("remove vault_local settings.json");
+        fs::create_dir_all(vault_local_settings.join("blocker")).expect("block vault_local path");
 
         let clear_err = core.configure_webdav_sync(&ConfigureWebDavSyncRequest {
             allow_insecure_local_http: false,
@@ -2171,19 +2167,19 @@ mod tests {
         });
         assert!(
             clear_err.is_err(),
-            "expected config persistence failure when vault_local config.nom is blocked by directory"
+            "expected settings persistence failure when vault_local settings.json is blocked by directory"
         );
         let after_failed_persist = core
             .get_webdav_sync_config()
             .expect("get_webdav_sync_config after failed persist");
         assert!(
             after_failed_persist.has_credentials,
-            "failed config persistence must NOT wipe stored credentials"
+            "failed settings persistence must NOT wipe stored credentials"
         );
         assert_eq!(after_failed_persist.base_path, "initial");
 
-        // Restore vault_local config.nom file and verify credential store failure rolls back config.
-        fs::remove_dir_all(&vault_local_config).expect("unblock vault_local path");
+        // Restore vault_local settings.json path and verify credential store failure rolls back config.
+        fs::remove_dir_all(&vault_local_settings).expect("unblock vault_local path");
         core.set_sync_credential_provider(Arc::new(FailingCredentialStore {
             inner: InMemoryCredentialStore::new(),
             fail_writes: true,
@@ -2209,7 +2205,7 @@ mod tests {
             .expect("get_webdav_sync_config after credential failure");
         assert_eq!(
             after_rollback.base_path, "initial",
-            "config.nom must be rolled back when credential store update fails"
+            "settings.json must be rolled back when credential store update fails"
         );
         assert_eq!(after_rollback.sync_interval_seconds, 300);
     }
@@ -2217,13 +2213,13 @@ mod tests {
     #[test]
     fn generic_config_mutation_of_webdav_url_must_clear_stored_credentials() {
         let workspace = TempDir::new("webdav-origin-bypass");
-        let config_path = workspace.path().join("config.nom");
-        let alt_config_path = workspace.path().join("alt-config.nom");
+        let settings_path = workspace.path().join(LOCAL_SETTINGS_FILE_NAME);
+        let alt_settings_path = workspace.path().join("alt-settings.json");
         let vault_dir = workspace.path().join("vault");
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&config_path)
-            .expect("configure config");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .configure_core_plugins_dir(&repo_core_plugins_dir())
             .expect("configure core plugins");
@@ -2253,7 +2249,7 @@ mod tests {
             );
         };
 
-        // 1. set_config_option redirect to local cleartext HTTP must clear credentials before probe.
+        // 1. settings_set redirect to local cleartext HTTP must clear credentials before probe.
         seed_trusted_credentials(&mut core);
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let address = listener.local_addr().expect("local addr");
@@ -2265,28 +2261,30 @@ mod tests {
             String::from_utf8_lossy(&buffer[..byte_count]).into_owned()
         });
 
-        let sync_scope = ConfigScope::module("sync").expect("sync scope");
+        let sync_scope = SettingsScope::global("sync").expect("sync scope");
         let _ = core
-            .set_config_option(
-                sync_scope.clone(),
+            .settings_set(
+                &sync_scope,
                 "webdav_allow_insecure_local_http",
-                ConfigValue::Bool(true),
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("set allow_insecure_local_http");
         let _ = core
-            .set_config_option(
-                sync_scope.clone(),
+            .settings_set(
+                &sync_scope,
                 "webdav_url",
-                ConfigValue::String(format!("http://{address}/dav")),
+                SettingsValue::String(format!("http://{address}/dav")),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("redirect webdav_url");
 
         assert!(
             !core
                 .get_webdav_sync_config()
-                .expect("status after set_config_option")
+                .expect("status after settings_set")
                 .has_credentials,
-            "changing sync.webdav_url origin via set_config_option must purge stored credentials"
+            "changing sync.webdav_url origin via settings_set must purge stored credentials"
         );
         let _ = core.test_webdav_connection(&TestWebDavConnectionRequest::default());
         let captured_http = server.join().expect("server thread");
@@ -2295,89 +2293,60 @@ mod tests {
             "stored Bearer token must never be transmitted after origin change: {captured_http}"
         );
 
-        // 2. remove_config_option removing sync.webdav_url must clear credentials.
+        // 2. settings_remove removing sync.webdav_url must clear credentials.
         seed_trusted_credentials(&mut core);
         let _ = core
-            .remove_config_option(&sync_scope, "webdav_url")
+            .settings_remove(
+                &sync_scope,
+                "webdav_url",
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            )
             .expect("remove webdav_url");
         assert!(
             !core
                 .get_webdav_sync_config()
-                .expect("status after remove_config_option")
+                .expect("status after settings_remove")
                 .has_credentials,
-            "removing sync.webdav_url via remove_config_option must purge stored credentials"
+            "removing sync.webdav_url via settings_remove must purge stored credentials"
         );
 
-        // 3. plugin_set_config_option redirecting sync.webdav_url must clear credentials.
+        // 3. plugin_settings_set redirecting sync.webdav_url must clear credentials.
         seed_trusted_credentials(&mut core);
         let _ = core
-            .plugin_set_config_option(
+            .plugin_settings_set(
                 "app-sync",
                 &sync_scope,
                 "webdav_url",
-                ConfigValue::String("https://other-host.example/dav".to_owned()),
+                SettingsValue::String("https://other-host.example/dav".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("plugin redirect webdav_url");
         assert!(
             !core
                 .get_webdav_sync_config()
-                .expect("status after plugin_set_config_option")
+                .expect("status after plugin_settings_set")
                 .has_credentials,
-            "changing sync.webdav_url origin via plugin_set_config_option must purge stored credentials"
+            "changing sync.webdav_url origin via plugin_settings_set must purge stored credentials"
         );
 
-        // 4. save_raw_config_nom and configure_config_path changing device-tier sync.webdav_url
-        //    (when vault_local has no override) must also clear credentials.
+        // 4. Device-bucket settings_set and configure_settings_path changing device-tier
+        //    sync.webdav_url (when vault_local has no override) must also clear credentials.
         let mut device_only_core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = device_only_core
-            .configure_config_path(&config_path)
-            .expect("configure device config");
+            .configure_settings_path(&settings_path)
+            .expect("configure device settings");
         let second_vault = workspace.path().join("vault-device-only");
         let _ = device_only_core
             .open_vault(second_vault.to_str().expect("utf8 second vault"), false)
             .expect("open second vault");
         let _ = device_only_core
-            .configure_webdav_sync(&ConfigureWebDavSyncRequest {
-                allow_insecure_local_http: false,
-                base_path: String::new(),
-                bearer_token: Some("device-tier-secret".to_owned()),
-                clear_credentials: false,
-                enabled: true,
-                password: None,
-                sync_interval_seconds: 300,
-                sync_mode: WebDavSyncMode::Manual,
-                url: "https://trusted.example/dav".to_owned(),
-                username: String::new(),
-            })
-            .expect("configure second vault webdav");
-        // Clear vault_local webdav_url and instead hold it in device config.nom so save_raw_config_nom controls it.
-        let vault_id = device_only_core
-            .list_vaults()
-            .active_vault_id
-            .expect("second vault id");
-        let _ = device_only_core.close_vault();
-        let second_vault_local = workspace
-            .path()
-            .join("vaults")
-            .join(&vault_id)
-            .join("config.nom");
-        let _ = fs::remove_file(&second_vault_local);
-        let raw_device = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    sync 3sYnC00001 2026-12-06T12:00:00Z {\n",
-            "        webdav_url \"https://trusted.example/dav\"\n",
-            "    }\n",
-            "}\n",
-        );
-        let _ = device_only_core
-            .save_raw_config_nom(raw_device)
+            .settings_set(
+                &sync_scope,
+                "webdav_url",
+                SettingsValue::String("https://trusted.example/dav".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            )
             .expect("write device sync url");
-        let _ = device_only_core
-            .open_vault(second_vault.to_str().expect("utf8 second vault"), false)
-            .expect("reopen second vault");
         let _ = device_only_core
             .configure_webdav_sync(&ConfigureWebDavSyncRequest {
                 allow_insecure_local_http: false,
@@ -2392,39 +2361,38 @@ mod tests {
                 username: String::new(),
             })
             .expect("seed credentials on second vault");
-        // Remove vault_local override again and keep credentials stored for the active vault.
+        // Remove vault_local override and verify same effective origin via device tier keeps credentials.
         let _ = device_only_core
-            .remove_config_option(&sync_scope, "webdav_url")
-            .expect("remove vault_local override back to device config");
+            .settings_remove(
+                &sync_scope,
+                "webdav_url",
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            )
+            .expect("remove vault_local override back to device settings");
         assert!(
             device_only_core
                 .get_webdav_sync_config()
-                .expect("still on trusted origin via device config")
+                .expect("still on trusted origin via device settings")
                 .has_credentials,
             "same effective origin after removing redundant vault_local override keeps credentials"
         );
-        let raw_redirected_device = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:05Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    sync 3sYnC00001 2026-12-06T12:00:05Z {\n",
-            "        webdav_url \"https://redirected.example/dav\"\n",
-            "    }\n",
-            "}\n",
-        );
         let _ = device_only_core
-            .save_raw_config_nom(raw_redirected_device)
-            .expect("redirect device config via save_raw_config_nom");
+            .settings_set(
+                &sync_scope,
+                "webdav_url",
+                SettingsValue::String("https://redirected.example/dav".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            )
+            .expect("redirect device settings via settings_set");
         assert!(
             !device_only_core
                 .get_webdav_sync_config()
-                .expect("status after save_raw_config_nom")
+                .expect("status after device settings_set")
                 .has_credentials,
-            "changing effective sync.webdav_url via save_raw_config_nom must purge credentials"
+            "changing effective sync.webdav_url via Device bucket must purge credentials"
         );
 
-        // 5. configure_config_path switching to another device config with different origin clears credentials.
+        // 5. configure_settings_path switching to another device settings file with different origin clears credentials.
         let _ = device_only_core
             .configure_webdav_sync(&ConfigureWebDavSyncRequest {
                 allow_insecure_local_http: false,
@@ -2440,31 +2408,38 @@ mod tests {
             })
             .expect("re-seed credentials");
         let _ = device_only_core
-            .remove_config_option(&sync_scope, "webdav_url")
-            .expect("fall back to device config url");
+            .settings_remove(
+                &sync_scope,
+                "webdav_url",
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            )
+            .expect("fall back to device settings url");
         fs::write(
-            &alt_config_path,
+            &alt_settings_path,
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tz 2026-12-06T12:00:10Z {\n",
-                "    config_spec 0.8.0\n",
-                "    tier device\n\n",
-                "    sync 3sYnC00002 2026-12-06T12:00:10Z {\n",
-                "        webdav_url \"https://another.example/dav\"\n",
+                "{\n",
+                "  \"global\": {\n",
+                "    \"sync\": {\n",
+                "      \"webdav_url\": \"https://another.example/dav\"\n",
                 "    }\n",
+                "  },\n",
+                "  \"plugins\": {},\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"device\",\n",
+                "  \"updatedUtc\": \"2026-12-06T12:00:10Z\"\n",
                 "}\n",
             ),
         )
-        .expect("write alt config");
+        .expect("write alt settings");
         let _ = device_only_core
-            .configure_config_path(&alt_config_path)
-            .expect("switch device config path");
+            .configure_settings_path(&alt_settings_path)
+            .expect("switch device settings path");
         assert!(
             !device_only_core
                 .get_webdav_sync_config()
-                .expect("status after configure_config_path")
+                .expect("status after configure_settings_path")
                 .has_credentials,
-            "switching device config.nom to a different WebDAV origin must purge credentials"
+            "switching device settings.json to a different WebDAV origin must purge credentials"
         );
     }
 
@@ -2560,15 +2535,15 @@ mod tests {
         fs::create_dir_all(&app_dir).expect("create app dir");
         fs::create_dir_all(&vault_dir).expect("create vault dir");
         fs::create_dir_all(&moved_parent).expect("create moved parent dir");
-        let config_path = app_dir.join("config.nom");
+        let settings_path = app_dir.join(LOCAL_SETTINGS_FILE_NAME);
         let keyring = Arc::new(SimulatedOsKeyring::new());
 
         // 1. Opening an unconfigured vault must NEVER probe the OS keyring.
         let mut core_one = CoreApi::new(RuntimeMode::LocalVault);
         core_one.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
         let _ = core_one
-            .configure_config_path(&config_path)
-            .expect("attach config");
+            .configure_settings_path(&settings_path)
+            .expect("attach settings");
         let _ = core_one
             .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
             .expect("open vault");
@@ -2640,8 +2615,8 @@ mod tests {
         let mut core_two = CoreApi::new(RuntimeMode::LocalVault);
         core_two.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
         let _ = core_two
-            .configure_config_path(&config_path)
-            .expect("reattach config");
+            .configure_settings_path(&settings_path)
+            .expect("reattach settings");
         let _ = core_two
             .open_vault(
                 moved_vault_dir.to_str().expect("utf8 moved vault path"),
@@ -2667,9 +2642,14 @@ mod tests {
         );
 
         // 4. Locking OS keyring degrades save explicitly to zero-disk RAM fallback and logs warning.
-        let logging_scope = ConfigScope::module("logging").expect("logging scope");
+        let logging_scope = SettingsScope::global("logging").expect("logging scope");
         let _ = core_two
-            .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+            .settings_set(
+                &logging_scope,
+                "enabled",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            )
             .expect("enable logging");
         keyring.locked.store(true, Ordering::Release);
         let fallback_pass = "EmergencySessionOnly!99";

@@ -29,23 +29,26 @@ use notify::{Event, EventKind, RecommendedWatcher};
 use notify::{RecursiveMode, Watcher};
 use stratomicon_core::{
     CoreError, CoreEvent, CoreEventEnvelope, ExternalVaultChangeBatch, LogLevel, LogSubsystem,
-    MutationSource, VaultFileChangeKind, VaultWatchTarget,
+    MutationSource, SettingsBucket, VaultFileChangeKind, VaultWatchTarget,
 };
 use stratomicon_protocol::{CoreBridge, CoreBridgeError};
 
 use crate::fs_open_flags::is_symlink_or_reparse_point;
 
-use super::normalize_vault_relative_path;
 #[cfg(not(windows))]
-use super::platform::{classify_linux_watch_error, collect_linux_watch_dirs, MAX_VAULT_WATCH_DIRS};
 use super::platform::{
-    collect_known_folders_off_lock, configure_platform_watches,
-    resolve_contained_directory_no_symlinks, scan_new_directory_subtree,
+    classify_linux_watch_error, collect_linux_watch_dirs,
+    resolve_contained_dot_stratomicon_dir_no_symlinks, MAX_VAULT_WATCH_DIRS,
+};
+use super::platform::{
+    collect_known_folders_off_lock, configure_platform_watches, probe_vault_shared_config_digest,
+    resolve_contained_directory_no_symlinks, scan_new_directory_subtree, VaultSharedFileDigest,
 };
 use super::state::{
-    config_change_affects_watcher, is_same_or_descendant_folder, InboxWaitOutcome, RawFsEvent,
+    is_same_or_descendant_folder, settings_change_affects_watcher, InboxWaitOutcome, RawFsEvent,
     SelfEchoRecord, WorkerInbox, WorkerState, MAX_ECHO_RECORDS,
 };
+use super::{classify_vault_shared_path, normalize_vault_relative_path, VaultSharedPathMatch};
 
 /// Default trailing-edge debounce window coalescing atomic saves and multi-file bursts (`300 ms`).
 const DEFAULT_VAULT_WATCH_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -290,6 +293,7 @@ impl DesktopVaultWatcher {
                     guard.sync_vault_target = true;
                     guard.raw_fs_events.clear();
                     guard.overflow_rescan = false;
+                    guard.refresh_vault_shared_digest = false;
                     guard.echo_records.clear();
                     guard.sync_in_progress_hint = Some(false);
                     self.inbox_wakeup.notify_one();
@@ -303,10 +307,19 @@ impl DesktopVaultWatcher {
                     self.inbox_wakeup.notify_one();
                 }
             }
-            CoreEvent::ConfigChanged { scope, keys } => {
-                if config_change_affects_watcher(scope, keys) {
+            CoreEvent::SettingsChanged {
+                bucket,
+                scope,
+                keys,
+            } => {
+                if settings_change_affects_watcher(scope, keys) {
                     self.ensure_worker_started();
                     self.signal_target_sync();
+                }
+                if *bucket == SettingsBucket::VaultShared
+                    && envelope.source != MutationSource::FileWatcher
+                {
+                    self.signal_vault_shared_digest_refresh();
                 }
             }
             CoreEvent::SyncStarted { .. } => {
@@ -538,8 +551,16 @@ impl DesktopVaultWatcher {
                 self.reconcile_watch_target(&mut worker);
             }
 
+            if drained.refresh_vault_shared_digest {
+                if let Some(ref target) = worker.active_target {
+                    worker.last_vault_shared_digest =
+                        probe_vault_shared_config_digest(&target.canonical_root);
+                }
+            }
+
             if drained.overflow_rescan && worker.active_target.is_some() {
                 worker.pending.rescan_vault = true;
+                worker.pending.vault_shared_changed = true;
                 worker.needs_focus_catchup = true;
                 worker.schedule_flush(now + self.debounce);
             }
@@ -707,8 +728,10 @@ impl DesktopVaultWatcher {
         }
 
         worker.known_folders = configured.known_folders;
+        worker.last_vault_shared_digest = probe_vault_shared_config_digest(&target.canonical_root);
         #[cfg(not(windows))]
         {
+            worker.vault_shared_dir_watched = configured.vault_shared_dir_watched;
             worker.watched_dirs = configured.watched_dirs;
         }
         worker.degraded = degraded;
@@ -821,12 +844,24 @@ impl DesktopVaultWatcher {
             }
             if raw.event.need_rescan() {
                 worker.pending.rescan_vault = true;
+                worker.pending.vault_shared_changed = true;
                 worker.needs_focus_catchup = true;
                 any_accepted = true;
                 continue;
             }
 
             for path in &raw.event.paths {
+                if let Some(shared_match) =
+                    classify_vault_shared_path(path, &target.canonical_root, case_insensitive)
+                {
+                    if shared_match == VaultSharedPathMatch::DotStratomiconDir {
+                        #[cfg(not(windows))]
+                        self.sync_vault_shared_dir_watch(worker, &target);
+                    }
+                    worker.pending.vault_shared_changed = true;
+                    any_accepted = true;
+                    continue;
+                }
                 let Some(relative_path) =
                     normalize_vault_relative_path(path, &target.canonical_root, case_insensitive)
                 else {
@@ -1073,6 +1108,83 @@ impl DesktopVaultWatcher {
             .store(worker.watched_dirs.len(), Ordering::Release);
     }
 
+    /// Keeps the Linux non-recursive watch on `<vault>/.stratomicon` aligned with its on-disk
+    /// presence so external edits to `<vault>/.stratomicon/config.nom` are detected immediately.
+    #[cfg(not(windows))]
+    fn sync_vault_shared_dir_watch(&self, worker: &mut WorkerState, target: &VaultWatchTarget) {
+        if !self.is_watching_flag.load(Ordering::Acquire) {
+            return;
+        }
+        let desired = resolve_contained_dot_stratomicon_dir_no_symlinks(&target.canonical_root);
+        if worker.vault_shared_dir_watched == desired {
+            return;
+        }
+        let Ok(mut slot) = self.driver_slot.lock() else {
+            return;
+        };
+        let Some(active_driver) = slot.driver.as_mut() else {
+            return;
+        };
+        if let Some(previous) = worker.vault_shared_dir_watched.take() {
+            let _ = active_driver.unwatch(&previous);
+        }
+        if let Some(next_dir) = desired {
+            match active_driver.watch(&next_dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    worker.vault_shared_dir_watched = Some(next_dir);
+                }
+                Err(error) => {
+                    if classify_linux_watch_error(&error).marks_degraded {
+                        worker.degraded = true;
+                        self.is_degraded_flag.store(true, Ordering::Release);
+                        worker.needs_focus_catchup = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reloads `<vault>/.stratomicon/config.nom` via [`CoreBridge::reload_vault_shared_settings`]
+    /// only when its bounded non-symlink SHA-256 digest changed externally since the last observed state.
+    fn reload_vault_shared_if_changed(&self, worker: &mut WorkerState, target: &VaultWatchTarget) {
+        if !self.is_watching_flag.load(Ordering::Acquire) || worker.sync_in_progress {
+            return;
+        }
+        let current_digest = probe_vault_shared_config_digest(&target.canonical_root);
+        if matches!(current_digest, VaultSharedFileDigest::SymlinkOrBlocked) {
+            return;
+        }
+        if current_digest == worker.last_vault_shared_digest {
+            return;
+        }
+        let live_epoch = self
+            .bridge
+            .vault_watch_target()
+            .ok()
+            .flatten()
+            .map(|live| live.vault_epoch);
+        if live_epoch != Some(target.vault_epoch) {
+            return;
+        }
+        match self
+            .bridge
+            .with_source(MutationSource::FileWatcher)
+            .reload_vault_shared_settings()
+        {
+            Ok(_) => {
+                worker.last_vault_shared_digest = current_digest;
+            }
+            Err(CoreBridgeError::Core(CoreError::SyncInProgress)) => {
+                worker.sync_in_progress = true;
+                worker.pending.vault_shared_changed = true;
+            }
+            Err(CoreBridgeError::Core(CoreError::VaultNotOpen | CoreError::StaleVaultEpoch)) => {}
+            Err(_) => {
+                worker.needs_focus_catchup = true;
+            }
+        }
+    }
+
     /// Rebinds a degraded watcher and executes a silent catch-up rescan on desktop window focus.
     fn handle_window_focused(self: &Arc<Self>, worker: &mut WorkerState) {
         let Some(target) = worker.active_target.clone() else {
@@ -1087,6 +1199,7 @@ impl DesktopVaultWatcher {
         }
         if worker.needs_focus_catchup || needs_rebind {
             worker.needs_focus_catchup = false;
+            self.reload_vault_shared_if_changed(worker, &target);
             match self.bridge.reconcile_external_vault_rescan_for_epoch(
                 target.vault_epoch,
                 MutationSource::FileWatcher,
@@ -1115,6 +1228,11 @@ impl DesktopVaultWatcher {
         };
         if worker.sync_in_progress {
             return;
+        }
+
+        let check_vault_shared = std::mem::replace(&mut worker.pending.vault_shared_changed, false);
+        if check_vault_shared {
+            self.reload_vault_shared_if_changed(worker, &target);
         }
 
         let batch = worker.take_filtered_batch(&target, now);
@@ -1192,6 +1310,17 @@ impl DesktopVaultWatcher {
         if let Ok(mut guard) = self.inbox.lock() {
             if !guard.shutdown {
                 guard.sync_vault_target = true;
+                self.inbox_wakeup.notify_one();
+            }
+        }
+    }
+
+    /// Marks `refresh_vault_shared_digest` pending after an internal `vault_shared` settings write
+    /// or sync commit so self-writes do not trigger redundant `reload_vault_shared_settings` calls.
+    fn signal_vault_shared_digest_refresh(&self) {
+        if let Ok(mut guard) = self.inbox.lock() {
+            if !guard.shutdown {
+                guard.refresh_vault_shared_digest = true;
                 self.inbox_wakeup.notify_one();
             }
         }

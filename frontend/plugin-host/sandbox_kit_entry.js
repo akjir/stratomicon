@@ -10,9 +10,12 @@
 
 import { budgetContextMenuItems } from "../shared/context_menu_budget.js";
 import {
-    cloneAndFreezePluginConfigValue,
-    createPluginConfigWatcher,
-    normalizePluginConfigWatchScope,
+    cloneAndFreezePluginSettingsValue,
+    createPluginSettingsWatcher,
+    isPluginReadableSettingsScope,
+    normalizePluginSettingsBatchEntries,
+    normalizePluginSettingsWatchScope,
+    resolvePluginSettingsScope,
 } from "../shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool, decodeBase64ToBytes } from "../shared/plugin_media_urls.js";
 import {
@@ -28,30 +31,36 @@ export const SANDBOX_KIT = Object.freeze({
     STRATOMICON_UI,
     STRATOMICON_UI_VERSION,
     budgetContextMenuItems,
-    cloneAndFreezePluginConfigValue,
+    cloneAndFreezePluginSettingsValue,
     createManagedThumbnailBinding,
     createManagedThumbnailPool,
-    createPluginConfigWatcher,
     createPluginMediaUrlPool,
+    createPluginSettingsWatcher,
     createPluginVaultWatcher,
     decodeBase64ToBytes,
+    isPluginReadableSettingsScope,
     isThumbnailElementVisibleForRestore,
-    normalizePluginConfigWatchScope,
+    normalizePluginSettingsBatchEntries,
+    normalizePluginSettingsWatchScope,
     normalizeThumbnailPoolRequest,
+    resolvePluginSettingsScope,
 });
 
 export {
     STRATOMICON_UI,
     STRATOMICON_UI_VERSION,
     budgetContextMenuItems,
-    cloneAndFreezePluginConfigValue,
+    cloneAndFreezePluginSettingsValue,
     createManagedThumbnailBinding,
     createManagedThumbnailPool,
-    createPluginConfigWatcher,
     createPluginMediaUrlPool,
+    createPluginSettingsWatcher,
     createPluginVaultWatcher,
     decodeBase64ToBytes,
+    isPluginReadableSettingsScope,
     isThumbnailElementVisibleForRestore,
-    normalizePluginConfigWatchScope,
+    normalizePluginSettingsBatchEntries,
+    normalizePluginSettingsWatchScope,
     normalizeThumbnailPoolRequest,
+    resolvePluginSettingsScope,
 };

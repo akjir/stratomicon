@@ -601,7 +601,7 @@ test("Raw Edit mode supports zero-shift in-frame error overlay, Go to error jump
     }
 });
 
-test("Editor settings configure tab width, auto-format on save, and smart auto-indent via config.nom", async () => {
+test("Editor settings configure tab width, auto-format on save, and smart auto-indent via settings store", async () => {
     const documentObject = createMockDocumentFromIndexHtml();
     const transport = createFakeTransport();
     const app = mountApp({
@@ -637,18 +637,19 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         assert.ok(editorTab, "Settings modal must expose the Editor section tab");
         assert.equal(editorPane.hidden, false);
 
-        // Change tab width to 2 spaces -> persists to config.nom and updates Raw editor live
+        // Change tab width to 2 spaces -> persists to global:editor settings and updates Raw editor live
         const tabWidthSelect = documentObject.getElementById("settings-editor-tab-width");
         tabWidthSelect.value = "2";
         tabWidthSelect.dispatchEvent({ type: "change" });
         await flushMicrotasks();
 
-        assert.deepEqual(transport.calls.pluginSetConfigOption[0], {
-            key: "tab_width",
-            pluginId: "app-docs",
-            scope: { kind: "module", name: "editor" },
-            value: 2,
-        });
+        const tabWidthWrite = transport.calls.pluginSettingsSet[0];
+        assert.ok(tabWidthWrite, "changing tab width must call pluginSettingsSet");
+        assert.equal(tabWidthWrite.pluginId, "app-docs");
+        assert.deepEqual(tabWidthWrite.scope, { kind: "global", name: "editor" });
+        assert.equal(tabWidthWrite.key, "tab_width");
+        assert.equal(tabWidthWrite.value, 2);
+        assert.equal(tabWidthWrite.bucket, "device");
         assert.equal(indentButton.textContent, "Spaces: 2");
         assert.equal(rawFrame.style.getPropertyValue("--raw-tab-size"), "2");
 
@@ -1397,16 +1398,16 @@ test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-o
     const pendingWrites = [];
     let syncedVisualsCount = 0;
     const runtime = {
-        configApi: {
-            setOption(_key, value) {
+        disposed: false,
+        editorSettings: { sync() {} },
+        getMountedPanes: () => [{ paneId: "p1" }],
+        settingsApi: {
+            set(_key, value) {
                 return new Promise((resolve) => {
                     pendingWrites.push({ resolve, value });
                 });
             },
         },
-        disposed: false,
-        editorSettings: { sync() {} },
-        getMountedPanes: () => [{ paneId: "p1" }],
         state: {
             editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4, wordWrap: false },
             vaultGeneration: 1,
@@ -1433,7 +1434,12 @@ test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-o
     );
 
     // Resolve the FIRST (stale) write AFTER the second toggle -> must NOT flip state back to true!
-    pendingWrites[0].resolve({ auto_format: true, auto_indent: true, tab_width: 4, word_wrap: true });
+    pendingWrites[0].resolve({
+        bucket: "device",
+        bucketEntries: { word_wrap: true },
+        effectiveEntries: { auto_format: true, auto_indent: true, tab_width: 4, word_wrap: true },
+        scope: { kind: "global", name: "editor" },
+    });
     await firstPromise;
     assert.equal(
         runtime.state.editorConfig.wordWrap,
@@ -1441,7 +1447,12 @@ test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-o
         "stale out-of-order setOption response must not revert a newer toggle"
     );
 
-    pendingWrites[1].resolve({ auto_format: true, auto_indent: true, tab_width: 4, word_wrap: false });
+    pendingWrites[1].resolve({
+        bucket: "device",
+        bucketEntries: { word_wrap: false },
+        effectiveEntries: { auto_format: true, auto_indent: true, tab_width: 4, word_wrap: false },
+        scope: { kind: "global", name: "editor" },
+    });
     await secondPromise;
     assert.equal(runtime.state.editorConfig.wordWrap, false);
     assert.ok(syncedVisualsCount >= 2);

@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Wire DTO normalizers for `config.nom` snapshots, plugin descriptors (`STRAT-PLUGIN 0.4.0`),
+ * Wire DTO normalizers for unified Settings Store snapshots, plugin descriptors (`STRAT-PLUGIN 0.5.0`),
  * declarative UI slots, and per-vault shell/plugin workspace state snapshots.
  */
 
@@ -26,6 +26,7 @@ const HOST_PRIVILEGED_PERMISSIONS = new Set([
     "system_fs:trash",
     "system_fs:write",
 ]);
+const MAX_SETTINGS_SANITIZE_DEPTH = 16;
 const VALID_CODE_AUDITABILITIES = new Set([
     "declarative_data",
     "inspectable_script",
@@ -44,44 +45,14 @@ const VALID_ISOLATION_LEVELS = new Set([
     "none",
     "wasm_sandbox",
 ]);
+const VALID_SETTINGS_BUCKETS = new Set(["device", "vault_local", "vault_shared"]);
+const VALID_SETTINGS_READ_VIEWS = new Set(["device", "effective", "vault_local", "vault_shared"]);
 const VALID_TRUST_REQUIREMENTS = new Set([
     "built_in_trusted",
     "explicit_user_trust",
     "explicit_wasm_opt_in",
     "minimal_data_only",
 ]);
-
-/**
- * Validates a `config.nom` snapshot payload returned by any backend transport.
- * @param {unknown} payload Raw deserialized response.
- * @param {string} transportKind Origin transport identifier.
- * @returns {ConfigSnapshot}
- */
-export function normalizeConfigSnapshot(payload, transportKind) {
-    const message = "Backend returned an invalid configuration payload.";
-    const record = requireRecord(payload, message, transportKind);
-    const hasValidObjects =
-        typeof record.modules === "object" &&
-        record.modules !== null &&
-        !Array.isArray(record.modules) &&
-        typeof record.plugins === "object" &&
-        record.plugins !== null &&
-        !Array.isArray(record.plugins) &&
-        typeof record.rawNom === "string";
-    const hasValidPath =
-        record.configPath === null ||
-        record.configPath === undefined ||
-        typeof record.configPath === "string";
-    if (!hasValidObjects || !hasValidPath) {
-        throw new TransportError("invalid_response", message, transportKind);
-    }
-    return {
-        configPath: /** @type {string | null} */ (record.configPath ?? null),
-        modules: /** @type {Record<string, Record<string, ConfigValue>>} */ (record.modules),
-        plugins: /** @type {Record<string, Record<string, ConfigValue>>} */ (record.plugins),
-        rawNom: /** @type {string} */ (record.rawNom),
-    };
-}
 
 /**
  * Validates one plugin descriptor returned by `listPlugins` or `setPluginWasmApproval`.
@@ -119,9 +90,6 @@ export function normalizePluginDescriptor(payload, transportKind) {
             : [],
         blockHandlers: Array.isArray(record.blockHandlers) ? record.blockHandlers : [],
         codeAuditability: trustProfile.codeAuditability,
-        configModules: Array.isArray(record.configModules)
-            ? record.configModules.filter((entry) => typeof entry === "string")
-            : [],
         configSections: Array.isArray(record.configSections)
             ? record.configSections
                   .filter((entry) => entry && typeof entry === "object" && typeof entry.section === "string")
@@ -137,8 +105,11 @@ export function normalizePluginDescriptor(payload, transportKind) {
                               : null,
                       settingsTitle:
                           typeof entry.settingsTitle === "string" ? entry.settingsTitle : null,
-                      tierPolicy:
-                          typeof entry.tierPolicy === "string" ? entry.tierPolicy : "portable",
+                      storageBucket:
+                          typeof entry.storageBucket === "string" &&
+                          VALID_SETTINGS_BUCKETS.has(entry.storageBucket)
+                              ? /** @type {SettingsBucket} */ (entry.storageBucket)
+                              : /** @type {SettingsBucket} */ ("device"),
                   }))
             : [],
         declarativeViewDiagnostics: Array.isArray(record.declarativeViewDiagnostics)
@@ -150,6 +121,12 @@ export function normalizePluginDescriptor(payload, transportKind) {
         enabled,
         entityHandlers: Array.isArray(record.entityHandlers) ? record.entityHandlers : [],
         executionModel: trustProfile.executionModel,
+        globalReadDomains: Array.isArray(record.globalReadDomains)
+            ? record.globalReadDomains.filter((entry) => typeof entry === "string")
+            : [],
+        globalWriteDomains: Array.isArray(record.globalWriteDomains)
+            ? record.globalWriteDomains.filter((entry) => typeof entry === "string")
+            : [],
         hostPermissionsDeclared: Array.isArray(record.hostPermissionsDeclared)
             ? record.hostPermissionsDeclared.filter((entry) => typeof entry === "string")
             : [],
@@ -224,106 +201,208 @@ export function normalizeWorkspaceStateEntry(payload, transportKind) {
 }
 
 /**
- * Validates the device-local custom radial context menus snapshot returned by
- * `getContextMenus`, `saveContextMenus`, and `resetContextMenus`.
- * @param {unknown} payload Raw deserialized snapshot payload.
+ * Validates a single-key or full-scope settings read response returned by `settingsGet` or
+ * `pluginSettingsGet`.
+ * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
- * @returns {ContextMenusSnapshot}
+ * @returns {SettingsReadResult}
  */
-export function normalizeContextMenusSnapshot(payload, transportKind) {
-    const message = "Backend returned an invalid context menus snapshot.";
+export function normalizeSettingsReadResult(payload, transportKind) {
+    const message = "Backend returned an invalid settings read result.";
     const record = requirePlainObject(payload, message, transportKind);
-    const updatedUtc =
-        record.updatedUtc === null || record.updatedUtc === undefined
-            ? null
-            : typeof record.updatedUtc === "string"
-              ? record.updatedUtc
-              : null;
-    if (record.config === null || record.config === undefined) {
-        return { config: null, updatedUtc };
-    }
-    const rawConfig = requirePlainObject(record.config, message, transportKind);
-    const version = Number(rawConfig.version);
-    if (!Number.isSafeInteger(version) || version !== 1) {
+    const view = typeof record.view === "string" ? record.view : "";
+    if (!VALID_SETTINGS_READ_VIEWS.has(view)) {
         throw new TransportError("invalid_response", message, transportKind);
     }
-    const rawProfiles = requirePlainObject(rawConfig.profiles ?? {}, message, transportKind);
-    /** @type {Record<string, ContextMenuProfile>} */
-    const profiles = Object.create(null);
-    for (const [profileKey, rawProfile] of Object.entries(rawProfiles)) {
-        if (FORBIDDEN_OBJECT_KEYS.has(profileKey)) {
-            continue;
-        }
-        const profileObj = requirePlainObject(rawProfile, message, transportKind);
-        const rawItems = Array.isArray(profileObj.items) ? profileObj.items : [];
-        profiles[profileKey] = {
-            items: normalizeContextMenuNodeList(rawItems, 1, transportKind, message),
-        };
-    }
+    const rawEntries = requirePlainObject(record.entries ?? {}, message, transportKind);
     return {
-        config: { profiles, version },
-        updatedUtc,
+        entries: sanitizeSettingsEntryMap(rawEntries),
+        value:
+            record.value === null || record.value === undefined
+                ? null
+                : /** @type {SettingsValue} */ (sanitizeSettingsValue(record.value, 0)),
+        view: /** @type {SettingsReadView} */ (view),
     };
 }
 
 /**
- * Normalizes a nested list of custom radial context menu nodes up to depth 4.
- * @param {Array<unknown>} rawItems Raw item array.
- * @param {number} depth Current nesting depth (`1..=4`).
+ * Validates a mutated scope snapshot returned by `settingsSet`, `settingsSetBatch`,
+ * `settingsRemove`, `settingsResetScope`, and `pluginSettings*` write methods.
+ * @param {unknown} payload Raw deserialized response.
  * @param {string} transportKind Origin transport identifier.
- * @param {string} message Error message on malformed payloads.
- * @returns {Array<ContextMenuNode>}
+ * @returns {SettingsScopeSnapshot}
  */
-function normalizeContextMenuNodeList(rawItems, depth, transportKind, message) {
-    if (depth > 4) {
-        return [];
+export function normalizeSettingsScopeSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid settings scope snapshot.";
+    const record = requirePlainObject(payload, message, transportKind);
+    const bucket = typeof record.bucket === "string" ? record.bucket : "";
+    if (!VALID_SETTINGS_BUCKETS.has(bucket)) {
+        throw new TransportError("invalid_response", message, transportKind);
     }
-    /** @type {Array<ContextMenuNode>} */
-    const normalized = [];
-    for (const entry of rawItems.slice(0, 8)) {
-        const nodeObj = requirePlainObject(entry, message, transportKind);
-        const id = typeof nodeObj.id === "string" ? nodeObj.id : "";
-        const kind = nodeObj.kind;
-        if (
-            id.length === 0 ||
-            (kind !== "action" && kind !== "context_slot" && kind !== "submenu")
-        ) {
-            throw new TransportError("invalid_response", message, transportKind);
-        }
-        const angle =
-            typeof nodeObj.angle === "number" &&
-            Number.isInteger(nodeObj.angle) &&
-            nodeObj.angle >= 0 &&
-            nodeObj.angle <= 359
-                ? nodeObj.angle
-                : undefined;
-        const children =
-            kind === "submenu" && Array.isArray(nodeObj.children)
-                ? normalizeContextMenuNodeList(nodeObj.children, depth + 1, transportKind, message)
-                : [];
-        /** @type {ContextMenuNode} */
-        const item = { id, kind };
-        if (typeof nodeObj.actionId === "string" && nodeObj.actionId.length > 0) {
-            item.actionId = nodeObj.actionId;
-        }
-        if (angle !== undefined) {
-            item.angle = angle;
-        }
-        if (children.length > 0) {
-            item.children = children;
-        }
-        if (typeof nodeObj.icon === "string" && nodeObj.icon.length > 0) {
-            item.icon = nodeObj.icon;
-        }
-        if (typeof nodeObj.label === "string" && nodeObj.label.length > 0) {
-            item.label = nodeObj.label;
-        }
-        if (typeof nodeObj.shortLabel === "string" && nodeObj.shortLabel.length > 0) {
-            item.shortLabel = nodeObj.shortLabel;
-        }
-        normalized.push(item);
+    const scope = normalizeSettingsScope(record.scope, message, transportKind);
+    const rawBucketEntries = requirePlainObject(record.bucketEntries ?? {}, message, transportKind);
+    const rawEffectiveEntries = requirePlainObject(
+        record.effectiveEntries ?? {},
+        message,
+        transportKind
+    );
+    return {
+        bucket: /** @type {SettingsBucket} */ (bucket),
+        bucketEntries: sanitizeSettingsEntryMap(rawBucketEntries),
+        effectiveEntries: sanitizeSettingsEntryMap(rawEffectiveEntries),
+        scope,
+    };
+}
+
+/**
+ * Validates a complete multi-tier unified settings snapshot returned by `getSettings`.
+ * @param {unknown} payload Raw deserialized response.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SettingsSnapshot}
+ */
+export function normalizeSettingsSnapshot(payload, transportKind) {
+    const message = "Backend returned an invalid settings snapshot.";
+    const record = requirePlainObject(payload, message, transportKind);
+    const device = normalizeSettingsTierSnapshot(record.device, message, transportKind);
+    const effective = normalizeSettingsTierSnapshot(record.effective, message, transportKind);
+    const vaultLocal =
+        record.vaultLocal === null || record.vaultLocal === undefined
+            ? null
+            : normalizeSettingsTierSnapshot(record.vaultLocal, message, transportKind);
+    const vaultShared =
+        record.vaultShared === null || record.vaultShared === undefined
+            ? null
+            : normalizeSettingsTierSnapshot(record.vaultShared, message, transportKind);
+    return {
+        device,
+        devicePath: normalizeNullableStringField(record.devicePath, message, transportKind),
+        effective,
+        vaultLocal,
+        vaultLocalPath: normalizeNullableStringField(record.vaultLocalPath, message, transportKind),
+        vaultShared,
+        vaultSharedPath: normalizeNullableStringField(
+            record.vaultSharedPath,
+            message,
+            transportKind
+        ),
+        vaultSharedWarning: normalizeNullableStringField(
+            record.vaultSharedWarning,
+            message,
+            transportKind
+        ),
+    };
+}
+
+/**
+ * Validates an optional string field (`string | null | undefined`) on a wire DTO.
+ * @param {unknown} value Candidate value.
+ * @param {string} message Failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {string | null}
+ */
+function normalizeNullableStringField(value, message, transportKind) {
+    if (value === null || value === undefined) {
+        return null;
     }
-    return normalized;
+    if (typeof value !== "string") {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return value;
+}
+
+/**
+ * Validates a `{ kind: "global" | "plugin", name }` settings scope DTO.
+ * @param {unknown} rawScope Candidate scope payload.
+ * @param {string} message Failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SettingsScope}
+ */
+function normalizeSettingsScope(rawScope, message, transportKind) {
+    const record = requirePlainObject(rawScope, message, transportKind);
+    const kind = record.kind;
+    const name = typeof record.name === "string" ? record.name.trim() : "";
+    if ((kind !== "global" && kind !== "plugin") || name.length === 0) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    return { kind, name };
+}
+
+/**
+ * Validates one settings tier snapshot containing `global` and `plugins` scope maps.
+ * @param {unknown} rawTier Candidate tier payload.
+ * @param {string} message Failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SettingsTierSnapshot}
+ */
+function normalizeSettingsTierSnapshot(rawTier, message, transportKind) {
+    const record = requirePlainObject(rawTier, message, transportKind);
+    const rawGlobal = requirePlainObject(record.global, message, transportKind);
+    const rawPlugins = requirePlainObject(record.plugins, message, transportKind);
+    return {
+        global: sanitizeNestedSettingsScopeMap(rawGlobal, message, transportKind),
+        plugins: sanitizeNestedSettingsScopeMap(rawPlugins, message, transportKind),
+    };
+}
+
+/**
+ * Sanitizes a map of `<scopeName> -> Record<string, SettingsValue>` stripping prototype keys.
+ * @param {Record<string, unknown>} rawScopes Raw scope dictionary.
+ * @param {string} message Failure message.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Record<string, Record<string, SettingsValue>>}
+ */
+function sanitizeNestedSettingsScopeMap(rawScopes, message, transportKind) {
+    /** @type {Record<string, Record<string, SettingsValue>>} */
+    const cleaned = Object.create(null);
+    for (const [scopeName, rawEntries] of Object.entries(rawScopes)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(scopeName)) {
+            continue;
+        }
+        const entriesObj = requirePlainObject(rawEntries, message, transportKind);
+        cleaned[scopeName] = sanitizeSettingsEntryMap(entriesObj);
+    }
+    return cleaned;
+}
+
+/**
+ * Sanitizes one scope's key-value entry record while filtering prototype keys.
+ * @param {Record<string, unknown>} rawEntries Raw entries record.
+ * @returns {Record<string, SettingsValue>}
+ */
+function sanitizeSettingsEntryMap(rawEntries) {
+    /** @type {Record<string, SettingsValue>} */
+    const cleaned = Object.create(null);
+    for (const [key, value] of Object.entries(rawEntries)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(key) || value === undefined || value === null) {
+            continue;
+        }
+        cleaned[key] = /** @type {SettingsValue} */ (sanitizeSettingsValue(value, 0));
+    }
+    return cleaned;
+}
+
+/**
+ * Recursively strips forbidden prototype keys from JSON-compatible settings values.
+ * @param {unknown} value Candidate settings value.
+ * @param {number} depth Current recursion depth.
+ * @returns {unknown}
+ */
+function sanitizeSettingsValue(value, depth) {
+    if (value === null || typeof value !== "object" || depth > MAX_SETTINGS_SANITIZE_DEPTH) {
+        return value;
+    }
+    if (Array.isArray(value)) {
+        return value.map((entry) => sanitizeSettingsValue(entry, depth + 1));
+    }
+    /** @type {Record<string, unknown>} */
+    const cleaned = {};
+    for (const [key, entryValue] of Object.entries(value)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            continue;
+        }
+        cleaned[key] = sanitizeSettingsValue(entryValue, depth + 1);
+    }
+    return cleaned;
 }
 
 /**

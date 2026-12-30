@@ -11,9 +11,7 @@ use std::sync::Arc;
 use serde_json::Value as JsonValue;
 
 use crate::error::PluginError;
-use crate::manifest::types::{
-    ConfigTierPolicy, LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission,
-};
+use crate::manifest::types::{LinkTargetKind, PluginManifest, PluginOrigin, PluginPermission};
 use crate::package::whitelist::{CorePluginLoadReport, CorePluginWhitelist};
 use crate::registry::assets;
 use crate::registry::discovery;
@@ -428,35 +426,6 @@ impl PluginRegistry {
         dispatch::matching_link_handlers_for_target(&self.plugins, &self.policy, target)
     }
 
-    /// Returns true when the active verified Core plugin `plugin_id` declares write ownership over
-    /// the built-in `config.nom` module `module_name` via `config_modules` in `plugin.nom`.
-    #[must_use]
-    pub fn owns_config_module(&self, plugin_id: &str, module_name: &str) -> bool {
-        self.plugins.get(plugin_id).is_some_and(|entry| {
-            entry.origin == PluginOrigin::Core
-                && dispatch::is_entry_active(&self.plugins, &self.policy, entry)
-                && entry
-                    .manifest
-                    .config_modules
-                    .iter()
-                    .any(|declared| declared == module_name)
-        })
-    }
-
-    /// Returns the declared [`ConfigTierPolicy`] for `<plugin_id>::<section>`, defaulting to `Portable` (`STRAT-PLUGIN-015`).
-    #[must_use]
-    pub fn plugin_config_tier_policy(&self, plugin_id: &str, section: &str) -> ConfigTierPolicy {
-        let Some(entry) = self.plugins.get(plugin_id) else {
-            return ConfigTierPolicy::Portable;
-        };
-        entry
-            .manifest
-            .config_sections
-            .iter()
-            .find(|spec| spec.section == section)
-            .map_or(ConfigTierPolicy::Portable, |spec| spec.tier_policy)
-    }
-
     /// Returns true when registered `plugin_id` declares `permission` in its manifest, regardless
     /// of current activation state.
     #[must_use]
@@ -468,6 +437,23 @@ impl PluginRegistry {
         self.plugins
             .get(plugin_id)
             .is_some_and(|entry| entry.manifest.has_permission(permission))
+    }
+
+    /// Returns the declared Global Store `(read_domains, write_domains)` for verified Core plugin
+    /// `plugin_id`, or empty vectors when unregistered or non-Core.
+    #[must_use]
+    pub fn plugin_global_domains(&self, plugin_id: &str) -> (Vec<String>, Vec<String>) {
+        let Some(entry) = self.plugins.get(plugin_id) else {
+            return (Vec::new(), Vec::new());
+        };
+        if entry.origin == PluginOrigin::Core && entry.manifest.origin == PluginOrigin::Core {
+            (
+                entry.manifest.global_read_domains.clone(),
+                entry.manifest.global_write_domains.clone(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        }
     }
 
     /// Returns a read-only reference to the active [`PluginTrustPolicy`].

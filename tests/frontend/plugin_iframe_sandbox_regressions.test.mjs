@@ -30,8 +30,8 @@ import { canAcceptSandboxFocus } from "../../frontend/plugin-host/iframe_slots.j
 import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "../../frontend/plugin-host/sandbox.js";
@@ -773,7 +773,7 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
         },
     };
     const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
-    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
 
     // Finding 22: handleRequest invokes handler(params) synchronously so immediate dispose() cleans up
@@ -783,8 +783,8 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
     const syncDispatcher = createPluginBridgeRpcDispatcher({
         isAlive: () => true,
         plugin,
-        scopedConfig,
         scopedLog,
+        scopedSettings,
         scopedTransport,
         shellApi: {
             registerCommand() {
@@ -835,8 +835,8 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
         globalObject: { navigator: { userActivation: { isActive: true } } },
         isAlive: () => true,
         plugin,
-        scopedConfig,
         scopedLog,
+        scopedSettings,
         scopedTransport,
         windowShellCallbacks: {
             focus() {
@@ -872,8 +872,8 @@ test("Pass 1 audit regressions (iframe host, RPC, and slots): sync handler dispa
         createPluginBridgeRpcDispatcher({
             isAlive: () => true,
             plugin,
-            scopedConfig,
             scopedLog,
+            scopedSettings,
             scopedTransport,
             sendEvent: (eventName, payload) => {
                 sentEvents.push({ eventName, payload });
@@ -3276,7 +3276,7 @@ test("surface.reportHeight RPC enforces surface scope, clamping, and numeric val
     const settingsDispatcher = createPluginBridgeRpcDispatcher({
         isAlive: () => true,
         plugin: { id: "ext-settings-rpc", origin: "external", permissions: [] },
-        scopedConfig: {},
+        scopedSettings: {},
         scopedLog: { event: () => Promise.resolve() },
         scopedTransport: {},
         surfaceCallbacks: {
@@ -3309,7 +3309,7 @@ test("surface.reportHeight RPC enforces surface scope, clamping, and numeric val
     const windowDispatcher = createPluginBridgeRpcDispatcher({
         isAlive: () => true,
         plugin: { id: "ext-window-rpc", origin: "external", permissions: [] },
-        scopedConfig: {},
+        scopedSettings: {},
         scopedLog: { event: () => Promise.resolve() },
         scopedTransport: {},
     });
@@ -3341,7 +3341,7 @@ test("shell.openSystemFile RPC enforces interactive focus, approved system_fs:re
             isAlive: () => true,
             isAuthorizedInteractive: () => interactiveAuthorized,
             plugin,
-            scopedConfig: {},
+            scopedSettings: {},
             scopedLog: { event: () => Promise.resolve() },
             scopedTransport: {},
             shellApi: {
@@ -3492,7 +3492,7 @@ test("systemFs destructive and external-launch RPCs enforce focus and userActiva
             isAlive: () => true,
             isAuthorizedInteractive: () => interactiveAuthorized,
             plugin: pluginDescriptor,
-            scopedConfig: {},
+            scopedSettings: {},
             scopedLog: { event: () => Promise.resolve() },
             scopedSystemFs,
             scopedTransport: {},
@@ -3631,7 +3631,7 @@ test("sharedClipboardActionState enforces plugin-wide cap and protects replaceme
                 effect: "copy",
                 message: `${frameTag}:${actionId}`,
             }),
-            scopedConfig: {},
+            scopedSettings: {},
             scopedLog: { event: () => Promise.resolve() },
             scopedTransport: {},
             sharedClipboardActionState,
@@ -3739,7 +3739,7 @@ test("external sandboxed window onCaptureCloseState returns captured state on cl
                     id: "app-docs",
                     name: "Documents",
                     origin: "core",
-                    permissions: ["config:read", "file:read"],
+                    permissions: ["settings:read", "file:read"],
                     required: true,
                     riskLevel: "low",
                     status: "active",

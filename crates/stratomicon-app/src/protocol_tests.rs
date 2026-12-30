@@ -2071,8 +2071,8 @@ fn protocol_system_file_route_serves_grants_with_no_store_svg_sandbox_csp_and_st
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .configure_core_plugins_dir_verified(
@@ -2300,8 +2300,8 @@ fn protocol_downgrades_javascript_mimes_on_untrusted_routes_while_preserving_plu
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     state
         .core()
         .configure_core_plugins_dir(&core_plugins_dir)

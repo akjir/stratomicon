@@ -576,8 +576,8 @@ document 1234567890 2026-01-01T00:00:00Z {
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&app_dir.join("config.nom"))
-            .expect("config");
+            .configure_settings_path(&app_dir.join("settings.json"))
+            .expect("settings");
         let _ = core
             .open_vault(vault_dir.to_str().expect("utf8"), false)
             .expect("open vault");
@@ -785,8 +785,8 @@ document 1234567890 2026-01-01T00:00:00Z {
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&app_dir.join("config.nom"))
-            .expect("config");
+            .configure_settings_path(&app_dir.join("settings.json"))
+            .expect("settings");
         let _ = core
             .open_vault(vault_dir.to_str().expect("utf8"), false)
             .expect("open vault");

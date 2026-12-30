@@ -7,6 +7,10 @@
   "uiKitVersion": "1.0.0",
   "bridgeProtocolVersion": "plugin-bridge/1",
   "wasmAbiVersion": 2,
+  "wasmContract": {
+    "inputSettingsKey": "settings",
+    "outputSettingsMutationsKey": "settingsMutations"
+  },
   "manifest": {
     "manifestFileName": "plugin.nom",
     "packageExtension": "nomp",
@@ -51,6 +55,23 @@
       "vault_seed",
       "config_section"
     ],
+    "configSectionFields": [
+      "auto_form",
+      "description",
+      "section",
+      "settings_order",
+      "settings_title",
+      "storage_bucket"
+    ],
+    "storageBuckets": [
+      "device",
+      "vault_local",
+      "vault_shared"
+    ],
+    "globalDomainFields": [
+      "global_read_domains",
+      "global_write_domains"
+    ],
     "bounds": {
       "maxArchiveEntries": 512,
       "maxArchiveFileBytes": 8388608,
@@ -78,16 +99,16 @@
       "description": "Create, update, move, copy, and delete vault entities, files, and folders."
     },
     {
-      "name": "config:read",
+      "name": "settings:read",
       "hostPrivileged": false,
       "coreOnly": false,
-      "description": "Read own plugin configuration scope and safe shared module configuration."
+      "description": "Read own plugin settings scope and allowed Global Store domains."
     },
     {
-      "name": "config:write",
+      "name": "settings:write",
       "hostPrivileged": false,
       "coreOnly": false,
-      "description": "Write and remove options in own plugin configuration scope."
+      "description": "Write and remove keys in own plugin settings scope or Core-declared Global Store write domains."
     },
     {
       "name": "sync:rules",
@@ -197,7 +218,6 @@
   "sandboxContext": {
     "topLevelKeys": [
       "bridge",
-      "config",
       "documentObject",
       "files",
       "globalObject",
@@ -206,6 +226,7 @@
       "pluginId",
       "previews",
       "secrets",
+      "settings",
       "shell",
       "signal",
       "state",
@@ -219,12 +240,6 @@
         "on",
         "protocol",
         "request"
-      ],
-      "config": [
-        "get",
-        "removeOption",
-        "setOption",
-        "watch"
       ],
       "files": [
         "copyFolder",
@@ -256,6 +271,13 @@
         "getStorageStatus",
         "has",
         "set"
+      ],
+      "settings": [
+        "get",
+        "remove",
+        "set",
+        "setBatch",
+        "watch"
       ],
       "shell": [
         "clipboard",
@@ -392,13 +414,14 @@
         "openFileExternally",
         "openVaultFile",
         "pluginClearWorkspaceState",
-        "pluginGetConfig",
         "pluginGetWorkspaceState",
         "pluginLogBatch",
         "pluginLogEvent",
-        "pluginRemoveConfigOption",
         "pluginSaveWorkspaceState",
-        "pluginSetConfigOption",
+        "pluginSettingsGet",
+        "pluginSettingsRemove",
+        "pluginSettingsSet",
+        "pluginSettingsSetBatch",
         "queryVault",
         "readVaultFileBase64",
         "removeEntityField",
@@ -514,9 +537,6 @@
     }
   },
   "bridgeRpcMethods": [
-    "config.get",
-    "config.removeOption",
-    "config.setOption",
     "file.openExternally",
     "files.copyFolder",
     "files.copyVaultFile",
@@ -549,6 +569,10 @@
     "secrets.getStorageStatus",
     "secrets.has",
     "secrets.set",
+    "settings.get",
+    "settings.remove",
+    "settings.set",
+    "settings.setBatch",
     "shell.clipboard.clear",
     "shell.clipboard.consumeCut",
     "shell.clipboard.executeAction",
@@ -691,10 +715,10 @@
     "clipboard:changed",
     "clipboard:consumed",
     "clipboard:cut-changed",
-    "core:config:changed",
     "core:devices:changed",
     "core:event",
     "core:fs:changed",
+    "core:settings:changed",
     "memory:trim",
     "shell:active-entity-changed",
     "shell:command-run",

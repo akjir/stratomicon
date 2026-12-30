@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPluginConfigWatcher } from "../../frontend/shared/plugin_config_watch.js";
+import { createPluginSettingsWatcher } from "../../frontend/shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../../frontend/shared/plugin_media_urls.js";
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
@@ -194,13 +194,48 @@ function createFakeImagesShellHarness(initialFiles) {
         },
     };
 
-    const config = {
-        async get() {
+    const settings = {
+        async get(key = null) {
+            if (typeof key === "string" && key.length > 0) {
+                return configStore[key] ?? null;
+            }
             return { ...configStore };
         },
-        async setOption(key, value) {
-            configStore[key] = value;
+        async getAll() {
             return { ...configStore };
+        },
+        async remove(key, options = {}) {
+            delete configStore[key];
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-images" },
+            };
+        },
+        async set(key, value, options = {}) {
+            configStore[key] = value;
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-images" },
+            };
+        },
+        async setBatch(entries, options = {}) {
+            for (const entry of entries ?? []) {
+                if (entry.remove === true || entry.value === undefined || entry.value === null) {
+                    delete configStore[entry.key];
+                } else {
+                    configStore[entry.key] = entry.value;
+                }
+            }
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-images" },
+            };
         },
     };
 
@@ -218,11 +253,11 @@ function createFakeImagesShellHarness(initialFiles) {
 
     const abortController = new AbortController();
     const context = {
-        config,
         documentObject: doc,
         globalObject,
         log: { debug() {}, error() {}, info() {}, warn() {} },
         pluginId: "app-images",
+        settings,
         shell,
         signal: abortController.signal,
         state,
@@ -635,7 +670,6 @@ test("stratomicon-image-block renders app-images::image card, routes Open via sh
 
         // Resting Framed Block Card renders safe <img>, caption, and Open routing via shell.openVaultFile.
         element.setPluginContext({
-            config: harness.context.config,
             log: harness.context.log,
             nom: {
                 block: blockAst,
@@ -646,6 +680,7 @@ test("stratomicon-image-block renders app-images::image card, routes Open via sh
                 theme: "dark",
             },
             pluginId: "app-images",
+            settings: harness.context.settings,
             signal: new AbortController().signal,
             transport: harness.context.transport,
         });
@@ -734,7 +769,6 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
     doc.body.appendChild(element);
 
     element.setPluginContext({
-        config: { async get() { return {}; } },
         log: { debug() {}, error() {}, info() {}, warn() {} },
         nom: {
             block: blockAst,
@@ -754,6 +788,7 @@ test("stratomicon-image-block uses onDirtyChange without exiting edit mode, omit
             theme: "dark",
         },
         pluginId: "app-images",
+        settings: { async get() { return {}; }, async getAll() { return {}; } },
         signal: new AbortController().signal,
         transport: {
             async listVaultFiles() {
@@ -1796,18 +1831,17 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
             },
         }),
     });
-    harness.context.config.watch = (scopeOrCallback, callbackOrOptions, maybeOptions) => {
+    harness.context.settings.watch = (callback, watchOptions = null) => {
         configWatchCalls += 1;
-        return createPluginConfigWatcher({
-            callbackOrOptions,
-            getConfig: () => harness.context.config.get(),
+        return createPluginSettingsWatcher({
+            callback,
+            getEntries: () => harness.context.settings.getAll(),
             getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
             lifecycleSignal: harness.context.signal,
             makeError: (_code, message) => new Error(message),
-            maybeOptions,
             onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
-            plugin: { id: "app-images", origin: "core", permissions: ["config:read"] },
-            scopeOrCallback,
+            options: watchOptions,
+            plugin: { id: "app-images", origin: "core", permissions: ["settings:read"] },
         });
     };
     harness.context.shell.watchVault = (optionsOrCallback, maybeCallback) => {
@@ -1839,7 +1873,7 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
         disposePluginRuntime();
     });
 
-    assert.equal(configWatchCalls, 1, "activate must subscribe via context.config.watch");
+    assert.equal(configWatchCalls, 1, "activate must subscribe via context.settings.watch");
     assert.equal(vaultWatchCalls, 1, "activate must subscribe via context.shell.watchVault");
     assert.ok(scopeCreateCalls >= 1, "activate must allocate a disposable scope via context.ui.dom");
 
@@ -1863,13 +1897,14 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     assert.equal(visibilityObserveCalls, 1, "viewer pane must register observeTileVisibility");
     assert.equal(mediaPoolCreateCalls, 1, "viewer loader must create a managed media URL pool");
 
-    // External config change propagates via context.config.watch to both viewport and Settings UI.
+    // External settings change propagates via context.settings.watch to both viewport and Settings UI.
     harness.configStore.default_backdrop = "dark";
-    harness.emitShellEvent("core:config:changed", {
+    harness.emitShellEvent("core:settings:changed", {
         event: {
+            bucket: "device",
             keys: ["default_backdrop"],
             scope: { kind: "plugin", name: "app-images" },
-            type: "config_changed",
+            type: "settings_changed",
         },
         seq: 1,
         vaultEpoch: 1,
@@ -1878,12 +1913,12 @@ test("app-images dogfoods observeTileVisibility, createDisposableScope, config.w
     assert.equal(
         paneContainer.querySelector(".image-viewer-stage")?.dataset?.backdrop,
         "dark",
-        "config.watch must propagate backdrop preference to open viewer"
+        "settings.watch must propagate backdrop preference to open viewer"
     );
     assert.equal(
         settingsContainer.querySelector("#settings-images-default-backdrop")?.value,
         "dark",
-        "config.watch must sync open Settings -> Images control"
+        "settings.watch must sync open Settings -> Images control"
     );
 
     // watchVault handles move + sync cache bust while filtering out non-image changes.

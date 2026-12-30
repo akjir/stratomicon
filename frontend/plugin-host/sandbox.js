@@ -12,7 +12,13 @@
  * `plugin-bridge/1` RPC boundary (`iframe_host.js` / `iframe_rpc.js`).
  */
 
-import { createPluginConfigWatcher } from "../shared/plugin_config_watch.js";
+import {
+    createPluginSettingsWatcher,
+    isPluginReadableSettingsScope,
+    isPluginWritableSettingsScope,
+    normalizePluginSettingsBatchEntries,
+    resolvePluginSettingsScope,
+} from "../shared/plugin_config_watch.js";
 import { createPluginMediaUrlPool } from "../shared/plugin_media_urls.js";
 import { TransportError } from "../transport/errors.js";
 import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
@@ -155,7 +161,6 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "clipboard:changed",
     "clipboard:consumed",
     "clipboard:cut-changed",
-    "config:changed",
     "file-handlers:changed",
     "index:rebuilt",
     "link-handlers:changed",
@@ -163,6 +168,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "session-state:changed",
     "session-state:flush",
     "session-state:reset",
+    "settings:changed",
     "shell:active-entity-changed",
     "shell:external-file-drop",
     "shell:open-entity",
@@ -180,19 +186,22 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "workspace:changed",
 ]);
 
+const VALID_SETTINGS_BUCKETS = new Set(["device", "vault_local", "vault_shared"]);
+const VALID_SETTINGS_READ_VIEWS = new Set(["device", "effective", "vault_local", "vault_shared"]);
+
 /**
- * Builds the frozen plugin-scoped configuration API backed by a permission-enforced transport.
+ * Builds the frozen plugin-scoped unified settings API backed by a permission-enforced transport.
  * @param {ScopedPluginTransport} scopedTransport Plugin-scoped transport proxy.
- * @param {PluginDescriptor | { configModules?: Array<string>, configSections?: Array<ConfigSectionSpec>, id: string, origin?: string, permissions?: Array<string> }} plugin Plugin descriptor.
+ * @param {PluginDescriptor | { configSections?: Array<ConfigSectionSpec>, globalReadDomains?: Array<string>, globalWriteDomains?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Plugin descriptor.
  * @param {{
  *   getVaultEpoch?: (() => number) | null,
  *   isCurrentEpoch?: (() => boolean) | null,
  *   onShellEvent?: ((eventName: string, handler: (payload?: any) => void) => () => void) | null,
  *   signal?: AbortSignal | null,
  * }} [options] Optional reactive Shell event bus, vault epoch reader, and lifecycle abort signal.
- * @returns {Readonly<PluginConfigApi>}
+ * @returns {Readonly<PluginSettingsApi>}
  */
-export function createScopedPluginConfigApi(scopedTransport, plugin, options = {}) {
+export function createScopedPluginSettingsApi(scopedTransport, plugin, options = {}) {
     const pluginId = String(plugin?.id ?? "");
     const transportKind = scopedTransport?.kind ?? "plugin";
     const getVaultEpoch = typeof options?.getVaultEpoch === "function" ? options.getVaultEpoch : null;
@@ -200,46 +209,148 @@ export function createScopedPluginConfigApi(scopedTransport, plugin, options = {
         typeof options?.isCurrentEpoch === "function" ? options.isCurrentEpoch : null;
     const onShellEvent = typeof options?.onShellEvent === "function" ? options.onShellEvent : null;
     const lifecycleSignal = options?.signal ?? null;
+    const makeError = (code, message) => new TransportError(code, message, transportKind);
+
+    const resolveWriteExpectedEpoch = (bucket, writeOptions) => {
+        if (
+            writeOptions &&
+            typeof writeOptions === "object" &&
+            Object.hasOwn(writeOptions, "expectedVaultEpoch") &&
+            writeOptions.expectedVaultEpoch !== undefined
+        ) {
+            return writeOptions.expectedVaultEpoch;
+        }
+        if (bucket !== "device" && getVaultEpoch !== null) {
+            const currentEpoch = getVaultEpoch();
+            return Number.isFinite(currentEpoch) ? currentEpoch : null;
+        }
+        return null;
+    };
 
     /**
-     * @param {ConfigScope} scope
      * @param {string | null} [key]
+     * @param {PluginSettingsReadOptions | null} [readOptions]
      */
-    const get = (scope, key = null) => scopedTransport.pluginGetConfig(pluginId, scope, key);
+    const get = async (key = null, readOptions = null) => {
+        const scope = resolvePluginSettingsScope(pluginId, readOptions, makeError);
+        const view = /** @type {SettingsReadView} */ (
+            readOptions?.view ?? readOptions?.bucket ?? "effective"
+        );
+        const normalizedKey =
+            typeof key === "string" && key.trim().length > 0 ? key.trim() : null;
+        const result = await scopedTransport.pluginSettingsGet({
+            key: normalizedKey,
+            pluginId,
+            scope,
+            view,
+        });
+        if (normalizedKey !== null) {
+            return result?.value === null || result?.value === undefined
+                ? undefined
+                : result.value;
+        }
+        return result?.entries && typeof result.entries === "object" ? result.entries : {};
+    };
 
     /**
-     * Watches a readable configuration scope for `core:config:changed` and `core:resync` updates,
-     * coalescing bursts via microtask and discarding stale generation, vault-epoch, or post-teardown
-     * async responses.
-     * @param {ConfigScope | string | PluginConfigWatchCallback} scopeOrCallback Watched scope, section shorthand, or callback for the default plugin scope.
-     * @param {PluginConfigWatchCallback | PluginConfigWatchOptions} [callbackOrOptions] Listener callback or options when watching default plugin scope.
-     * @param {PluginConfigWatchOptions} [maybeOptions] Optional watch flags (`immediate`, `tier`).
+     * @param {string} key
+     * @param {SettingsValue} value
+     * @param {PluginSettingsWriteOptions | null} [writeOptions]
+     */
+    const set = (key, value, writeOptions = null) => {
+        const scope = resolvePluginSettingsScope(pluginId, writeOptions, makeError);
+        const bucket = /** @type {SettingsBucket} */ (writeOptions?.bucket ?? "device");
+        const expectedVaultEpoch = resolveWriteExpectedEpoch(bucket, writeOptions);
+        return scopedTransport.pluginSettingsSet({
+            bucket,
+            expectedVaultEpoch,
+            key,
+            pluginId,
+            scope,
+            value,
+        });
+    };
+
+    /**
+     * @param {SettingsBatchEntry[] | Record<string, SettingsValue | null>} entries
+     * @param {PluginSettingsWriteOptions | null} [writeOptions]
+     */
+    const setBatch = (entries, writeOptions = null) => {
+        const scope = resolvePluginSettingsScope(pluginId, writeOptions, makeError);
+        const bucket = /** @type {SettingsBucket} */ (writeOptions?.bucket ?? "device");
+        const normalizedEntries = normalizePluginSettingsBatchEntries(entries, makeError);
+        const expectedVaultEpoch = resolveWriteExpectedEpoch(bucket, writeOptions);
+        return scopedTransport.pluginSettingsSetBatch({
+            bucket,
+            entries: normalizedEntries,
+            expectedVaultEpoch,
+            pluginId,
+            scope,
+        });
+    };
+
+    /**
+     * @param {string} key
+     * @param {PluginSettingsWriteOptions | null} [writeOptions]
+     */
+    const remove = (key, writeOptions = null) => {
+        const scope = resolvePluginSettingsScope(pluginId, writeOptions, makeError);
+        const bucket = /** @type {SettingsBucket} */ (writeOptions?.bucket ?? "device");
+        const expectedVaultEpoch = resolveWriteExpectedEpoch(bucket, writeOptions);
+        return scopedTransport.pluginSettingsRemove({
+            bucket,
+            expectedVaultEpoch,
+            key,
+            pluginId,
+            scope,
+        });
+    };
+
+    /**
+     * Watches a readable plugin or global settings scope for `core:settings:changed` and
+     * `core:resync` updates, coalescing bursts via microtask and discarding stale generation,
+     * vault-epoch, or post-teardown async responses.
+     * @param {PluginSettingsWatchCallback} callback Listener invoked with frozen settings entries and metadata.
+     * @param {PluginSettingsWatchOptions} [watchOptions] Optional scope, bucket, key, immediate, and abort filters.
      * @returns {() => void}
      */
-    const watch = (scopeOrCallback, callbackOrOptions, maybeOptions) =>
-        createPluginConfigWatcher({
-            callbackOrOptions,
-            getConfig: (scope) => get(scope, null),
+    const watch = (callback, watchOptions = undefined) =>
+        createPluginSettingsWatcher({
+            callback,
+            getEntries: async (scope, view) => {
+                const result = await scopedTransport.pluginSettingsGet({
+                    key: null,
+                    pluginId,
+                    scope,
+                    view,
+                });
+                return result?.entries && typeof result.entries === "object" ? result.entries : {};
+            },
             getVaultEpoch,
             isDisposed: isCurrentEpoch !== null ? () => !isCurrentEpoch() : null,
             lifecycleSignal,
-            makeError: (code, message) => new TransportError(code, message, transportKind),
-            maybeOptions,
+            makeError,
             onShellEvent,
+            options: watchOptions,
             plugin,
-            scopeOrCallback,
         });
 
-    /** @type {PluginConfigApi} */
-    const configApi = {
-        get,
-        removeOption: (key, scope = null) =>
-            scopedTransport.pluginRemoveConfigOption(pluginId, key, scope),
-        setOption: (key, value, scope = null) =>
-            scopedTransport.pluginSetConfigOption(pluginId, key, value, scope),
+    /**
+     * @param {PluginSettingsReadOptions | null} [readOptions]
+     */
+    const getAll = (readOptions = null) =>
+        /** @type {Promise<Record<string, SettingsValue>>} */ (get(null, readOptions));
+
+    /** @type {PluginSettingsApi} */
+    const settingsApi = {
+        get: /** @type {PluginSettingsApi["get"]} */ (get),
+        getAll,
+        remove,
+        set,
+        setBatch,
         watch,
     };
-    return Object.freeze(configApi);
+    return Object.freeze(settingsApi);
 }
 
 /**
@@ -322,7 +433,7 @@ export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}
 /**
  * Wraps the raw Shell transport in a frozen, per-plugin capability proxy that:
  * - Pins `pluginId` on every plugin-scoped request (preventing identity spoofing).
- * - Enforces manifest permissions (`config:read`, `config:write`, `file:read`, `file:write`,
+ * - Enforces manifest permissions (`settings:read`, `settings:write`, `file:read`, `file:write`,
  *   `log:read`, `log:manage`, `sync:rules`, `wasm:execute`) and verified `core` origin checks.
  * - Excludes all Shell-admin operations (trust policy, plugin enablement, vault lifecycle,
  *   server lifecycle, unscoped config/log mutations, native pickers, and window controls).
@@ -532,10 +643,14 @@ function attachGuardedMethodTable(scoped, rawRecord, methods, guard) {
 function buildCoreScopedMethods(rawTransport, guards, plugin) {
     const {
         invokeOptionalRaw,
+        makeError,
         pluginId,
         requireCorePermission,
         requirePermission,
-        requireWritableConfigScope,
+        requireReadableSettingsScope,
+        requireValidBucket,
+        requireValidReadView,
+        requireWritableSettingsScope,
         transportKind,
     } = guards;
 
@@ -635,15 +750,6 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                     : [pluginId, relativePath, expectedRevision],
                 "plugin_delete_vault_file",
                 fallbackArgs
-            );
-        },
-        async pluginGetConfig(_ignoredPluginId, scope, key = null) {
-            requirePermission("config:read");
-            return invokeOptionalRaw(
-                "pluginGetConfig",
-                [pluginId, scope, key],
-                "plugin_get_config",
-                { key, pluginId, scope }
             );
         },
         async pluginGetLockTelemetry() {
@@ -796,17 +902,6 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 { relativePath }
             );
         },
-        async pluginRemoveConfigOption(_ignoredPluginId, key, scope = null) {
-            requirePermission("config:write");
-            requireWritableConfigScope(scope);
-            const fallbackArgs = scope === null ? { key, pluginId } : { key, pluginId, scope };
-            return invokeOptionalRaw(
-                "pluginRemoveConfigOption",
-                scope === null ? [pluginId, key] : [pluginId, key, scope],
-                "plugin_remove_config_option",
-                fallbackArgs
-            );
-        },
         async pluginRenameFolder(_ignoredPluginId, oldRelativePath, newName) {
             requirePermission("file:write");
             return invokeOptionalRaw(
@@ -859,16 +954,93 @@ function buildCoreScopedMethods(rawTransport, guards, plugin) {
                 { data, expectedVaultEpoch, pluginId, version }
             );
         },
-        async pluginSetConfigOption(_ignoredPluginId, key, value, scope = null) {
-            requirePermission("config:write");
-            requireWritableConfigScope(scope);
-            const fallbackArgs =
-                scope === null ? { key, pluginId, value } : { key, pluginId, scope, value };
+        async pluginSettingsGet(request = {}) {
+            requirePermission("settings:read");
+            const rawRequest = /** @type {Record<string, any>} */ (
+                request && typeof request === "object" ? request : {}
+            );
+            const scope = rawRequest.scope ?? { kind: "plugin", name: pluginId };
+            requireReadableSettingsScope(scope);
+            const view = requireValidReadView(rawRequest.view ?? "effective");
+            const pinnedRequest = {
+                key: typeof rawRequest.key === "string" ? rawRequest.key : null,
+                pluginId,
+                scope,
+                view,
+            };
             return invokeOptionalRaw(
-                "pluginSetConfigOption",
-                scope === null ? [pluginId, key, value] : [pluginId, key, value, scope],
-                "plugin_set_config_option",
-                fallbackArgs
+                "pluginSettingsGet",
+                [pinnedRequest],
+                "plugin_settings_get",
+                pinnedRequest
+            );
+        },
+        async pluginSettingsRemove(request = {}) {
+            requirePermission("settings:write");
+            const rawRequest = /** @type {Record<string, any>} */ (
+                request && typeof request === "object" ? request : {}
+            );
+            const scope = rawRequest.scope ?? { kind: "plugin", name: pluginId };
+            requireWritableSettingsScope(scope);
+            const bucket = requireValidBucket(rawRequest.bucket ?? "device");
+            const pinnedRequest = {
+                bucket,
+                expectedVaultEpoch: rawRequest.expectedVaultEpoch ?? null,
+                key: rawRequest.key,
+                pluginId,
+                scope,
+            };
+            return invokeOptionalRaw(
+                "pluginSettingsRemove",
+                [pinnedRequest],
+                "plugin_settings_remove",
+                pinnedRequest
+            );
+        },
+        async pluginSettingsSet(request = {}) {
+            requirePermission("settings:write");
+            const rawRequest = /** @type {Record<string, any>} */ (
+                request && typeof request === "object" ? request : {}
+            );
+            const scope = rawRequest.scope ?? { kind: "plugin", name: pluginId };
+            requireWritableSettingsScope(scope);
+            const bucket = requireValidBucket(rawRequest.bucket ?? "device");
+            const pinnedRequest = {
+                bucket,
+                expectedVaultEpoch: rawRequest.expectedVaultEpoch ?? null,
+                key: rawRequest.key,
+                pluginId,
+                scope,
+                value: rawRequest.value,
+            };
+            return invokeOptionalRaw(
+                "pluginSettingsSet",
+                [pinnedRequest],
+                "plugin_settings_set",
+                pinnedRequest
+            );
+        },
+        async pluginSettingsSetBatch(request = {}) {
+            requirePermission("settings:write");
+            const rawRequest = /** @type {Record<string, any>} */ (
+                request && typeof request === "object" ? request : {}
+            );
+            const scope = rawRequest.scope ?? { kind: "plugin", name: pluginId };
+            requireWritableSettingsScope(scope);
+            const bucket = requireValidBucket(rawRequest.bucket ?? "device");
+            const entries = normalizePluginSettingsBatchEntries(rawRequest.entries, makeError);
+            const pinnedRequest = {
+                bucket,
+                entries,
+                expectedVaultEpoch: rawRequest.expectedVaultEpoch ?? null,
+                pluginId,
+                scope,
+            };
+            return invokeOptionalRaw(
+                "pluginSettingsSetBatch",
+                [pinnedRequest],
+                "plugin_settings_set_batch",
+                pinnedRequest
             );
         },
         resolvePluginAssetUrl(_ignoredPluginId, assetPath) {
@@ -930,14 +1102,44 @@ function createPluginPermissionGuards(rawTransport, plugin) {
         requirePermission(permission);
     };
 
-    const requireWritableConfigScope = (scope) => {
-        if (!isPluginAuthorizedForConfigScope(plugin, scope)) {
-            throw new TransportError(
+    const makeError = (code, message) => new TransportError(code, message, transportKind);
+
+    const requireReadableSettingsScope = (scope) => {
+        if (!isPluginReadableSettingsScope(plugin, scope)) {
+            throw makeError(
                 "config_scope_forbidden",
-                "Plugins may modify only their own configuration scope.",
-                transportKind
+                "Plugins may read only their own settings scope or permitted global domains."
             );
         }
+    };
+
+    const requireWritableSettingsScope = (scope) => {
+        if (!isPluginWritableSettingsScope(plugin, scope)) {
+            throw makeError(
+                "config_scope_forbidden",
+                "Plugins may modify only their own settings scope or declared Core global write domains."
+            );
+        }
+    };
+
+    const requireValidBucket = (bucket) => {
+        if (typeof bucket !== "string" || !VALID_SETTINGS_BUCKETS.has(bucket)) {
+            throw makeError(
+                "settings_invalid_bucket",
+                "Settings bucket must be 'device', 'vault_local', or 'vault_shared'."
+            );
+        }
+        return /** @type {SettingsBucket} */ (bucket);
+    };
+
+    const requireValidReadView = (view) => {
+        if (typeof view !== "string" || !VALID_SETTINGS_READ_VIEWS.has(view)) {
+            throw makeError(
+                "settings_invalid_view",
+                "Settings read view must be 'effective', 'device', 'vault_local', or 'vault_shared'."
+            );
+        }
+        return /** @type {SettingsReadView} */ (view);
     };
 
     /**
@@ -966,51 +1168,19 @@ function createPluginPermissionGuards(rawTransport, plugin) {
     return {
         invokeOptionalRaw,
         isCore,
+        makeError,
         permissions,
         pluginId,
         requireCorePermission,
         requireHostPermission,
         requireOrigin,
         requirePermission,
-        requireWritableConfigScope,
+        requireReadableSettingsScope,
+        requireValidBucket,
+        requireValidReadView,
+        requireWritableSettingsScope,
         transportKind,
     };
-}
-
-/**
- * Returns true when `plugin` is authorized to write configuration options inside `scope`.
- * @param {PluginDescriptor | { configModules?: string[], id: string, origin?: string }} plugin Plugin descriptor.
- * @param {ConfigScope | null | undefined} scope Optional explicit target config scope.
- * @returns {boolean}
- */
-function isPluginAuthorizedForConfigScope(plugin, scope) {
-    if (scope === null || scope === undefined) {
-        return true;
-    }
-    if (typeof scope !== "object") {
-        return false;
-    }
-    if (
-        scope.tier !== undefined &&
-        scope.tier !== null &&
-        scope.tier !== "device" &&
-        scope.tier !== "vault_local"
-    ) {
-        return false;
-    }
-    const pluginId = String(plugin?.id ?? "");
-    if (scope.kind === "plugin" && scope.name === pluginId) {
-        return true;
-    }
-    if (
-        plugin?.origin === "core" &&
-        (scope.kind === "module" || scope.kind === "section") &&
-        Array.isArray(plugin.configModules) &&
-        plugin.configModules.includes(scope.name)
-    ) {
-        return true;
-    }
-    return false;
 }
 
 export {

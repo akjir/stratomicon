@@ -14,7 +14,6 @@ use stratomicon_library::nom_base::{
 use stratomicon_library::{is_valid_directive_name, NomUtcTimestamp};
 use stratomicon_ruleset::{validate, ValidationReport};
 
-use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, VaultFileChangeKind};
 use crate::fs_util::FileStatSignature;
@@ -27,6 +26,7 @@ use crate::nom::{
 };
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::settings::NomFormatOptions;
 use crate::storage::files::FileStore;
 use crate::storage::index::IndexService;
 

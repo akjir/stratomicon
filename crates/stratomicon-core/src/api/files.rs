@@ -36,7 +36,7 @@ impl CoreApi {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<VaultFileEntry, CoreError> {
-        let tab_width = self.config.editor_format_options().tab_width;
+        let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::copy_vault_file(
@@ -167,7 +167,7 @@ impl CoreApi {
         let validated = RelativeVaultPath::parse(relative_path)?;
         let is_excluded = self.vault_session.open_vault_ref().map_or_else(
             |_| {
-                self.config
+                self.settings
                     .vault_exclusion_rules()
                     .is_file_excluded(validated.as_str())
             },
@@ -260,7 +260,7 @@ impl CoreApi {
             mime_type,
             self.plugins.registry(),
             self.plugins.ruleset_registry(),
-            &self.config,
+            &self.settings,
         )
     }
 
@@ -277,7 +277,7 @@ impl CoreApi {
     ) -> Result<VaultFileEntry, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        let tab_width = self.config.editor_format_options().tab_width;
+        let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::copy_vault_file(

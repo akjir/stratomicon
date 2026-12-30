@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! End-to-end integration tests for vault-level path exclusion rules (`core.excluded_paths`)
-//! across `config.nom` tiering, `FileStore`, `SQLite` indexing, reconciliation, local version
+//! across unified settings tiers, `FileStore`, `SQLite` indexing, reconciliation, local version
 //! history, and `WebDAV` synchronization.
 
 #![forbid(unsafe_code)]
@@ -13,17 +13,18 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use stratomicon_core::{
-        ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CreateEntityRequest, EntityFilter,
-        EventReplay, ExternalFileReconcileOutcome, HistoryDocumentTarget, HistoryListRequest,
+        CoreApi, CoreError, CoreEvent, CreateEntityRequest, EntityFilter, EventReplay,
+        ExternalFileReconcileOutcome, HistoryDocumentTarget, HistoryListRequest,
         HistoryRestoreRequest, IndexHealthStatus, MutationSource, OpenedVaultFile, PutCondition,
-        QueryFilter, ResolveSyncConflictRequest, SyncConflictResolutionStrategy, SyncEngine,
+        QueryFilter, ResolveSyncConflictRequest, SettingsBucket, SettingsReadView, SettingsScope,
+        SettingsValue, SettingsWriteOptions, SyncConflictResolutionStrategy, SyncEngine,
         SyncRemote, SyncStrategy, VaultFileFilter, VaultQuery, WebDavAuth, WebDavConfig,
-        WebDavRemote,
+        WebDavRemote, LOCAL_SETTINGS_FILE_NAME, VAULT_SHARED_SETTINGS_FILE_NAME,
     };
+    use stratomicon_library::nom_base::{ArgumentToken, FieldNode};
 
     use crate::common::{core_with_app_plugins, unique_temp_vault};
     use crate::webdav_server::TestWebDavServer;
-    use stratomicon_library::nom_base::{ArgumentToken, FieldNode};
 
     /// RAII temporary workspace directory removed automatically on drop.
     struct TempWorkspace {
@@ -48,16 +49,17 @@ mod tests {
         }
     }
 
-    fn core_scope() -> ConfigScope {
-        ConfigScope::module("core").expect("valid core scope")
+    fn core_scope() -> SettingsScope {
+        SettingsScope::global("core").expect("valid core scope")
     }
 
     fn set_excluded_paths(core: &mut CoreApi, patterns: &[&str]) {
         let values = patterns.iter().map(|item| (*item).to_owned()).collect();
-        core.set_config_option(
-            core_scope(),
+        core.settings_set(
+            &core_scope(),
             "excluded_paths",
-            ConfigValue::StringList(values),
+            SettingsValue::StringList(values),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
         .expect("persist core.excluded_paths");
     }
@@ -84,19 +86,24 @@ mod tests {
     #[test]
     fn config_excluded_paths_defaults_per_vault_scoping_and_validation() {
         let workspace = TempWorkspace::new("config-tiers");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_one = workspace.join("vault-one");
         let vault_two = workspace.join("vault-two");
         fs::create_dir_all(&vault_one).expect("create vault one");
         fs::create_dir_all(&vault_two).expect("create vault two");
 
         let mut core = core_with_app_plugins();
-        core.configure_config_path(&config_path)
-            .expect("attach device config.nom");
+        core.configure_settings_path(&settings_path)
+            .expect("attach device settings.json");
         assert_eq!(
-            core.get_config_option(&core_scope(), "excluded_paths")
-                .expect("read default excluded_paths"),
-            Some(ConfigValue::StringList(Vec::new()))
+            core.settings_get(
+                &core_scope(),
+                Some("excluded_paths"),
+                SettingsReadView::Effective,
+            )
+            .expect("read default excluded_paths")
+            .value,
+            Some(SettingsValue::StringList(Vec::new()))
         );
 
         let _ = core
@@ -104,12 +111,17 @@ mod tests {
             .expect("open vault one");
         set_excluded_paths(&mut core, &["Agents/", "AGENTS.md", "Notizen/"]);
 
-        // Stored per-vault in vault_local, not leaking into device config.nom or vault two.
+        // Stored per-vault in vault_local, not leaking into device settings.json or vault two.
         assert_eq!(core.device_vault_excluded_paths(), Vec::<String>::new());
         assert_eq!(
-            core.get_config_option(&core_scope(), "excluded_paths")
-                .expect("read vault one exclusions"),
-            Some(ConfigValue::StringList(vec![
+            core.settings_get(
+                &core_scope(),
+                Some("excluded_paths"),
+                SettingsReadView::Effective,
+            )
+            .expect("read vault one exclusions")
+            .value,
+            Some(SettingsValue::StringList(vec![
                 "Agents/".to_owned(),
                 "AGENTS.md".to_owned(),
                 "Notizen/".to_owned(),
@@ -120,9 +132,14 @@ mod tests {
             .open_vault(vault_two.to_str().expect("utf8"), false)
             .expect("open vault two");
         assert_eq!(
-            core.get_config_option(&core_scope(), "excluded_paths")
-                .expect("read vault two exclusions"),
-            Some(ConfigValue::StringList(Vec::new()))
+            core.settings_get(
+                &core_scope(),
+                Some("excluded_paths"),
+                SettingsReadView::Effective,
+            )
+            .expect("read vault two exclusions")
+            .value,
+            Some(SettingsValue::StringList(Vec::new()))
         );
 
         // Re-opening vault one restores its vault_local exclusions.
@@ -130,35 +147,56 @@ mod tests {
             .open_vault(vault_one.to_str().expect("utf8"), false)
             .expect("reopen vault one");
         assert_eq!(
-            core.get_config_option(&core_scope(), "excluded_paths")
-                .expect("restored vault one exclusions"),
-            Some(ConfigValue::StringList(vec![
+            core.settings_get(
+                &core_scope(),
+                Some("excluded_paths"),
+                SettingsReadView::Effective,
+            )
+            .expect("restored vault one exclusions")
+            .value,
+            Some(SettingsValue::StringList(vec![
                 "Agents/".to_owned(),
                 "AGENTS.md".to_owned(),
                 "Notizen/".to_owned(),
             ]))
         );
 
-        // Single string normalizes into StringList in snapshots.
-        core.set_config_option(
-            core_scope(),
+        // Strict typing rejects bare String and preserves single-item StringList bijectively.
+        assert!(matches!(
+            core.settings_set(
+                &core_scope(),
+                "excluded_paths",
+                SettingsValue::String("Private/".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
+            ),
+            Err(CoreError::ConfigInvalidValue { .. })
+        ));
+        core.settings_set(
+            &core_scope(),
             "excluded_paths",
-            ConfigValue::String("Private/".to_owned()),
+            SettingsValue::StringList(vec!["Private/".to_owned()]),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
-        .expect("single pattern string");
+        .expect("single-item pattern list");
         assert_eq!(
-            core.get_config_option(&core_scope(), "excluded_paths")
-                .expect("normalized single pattern"),
-            Some(ConfigValue::StringList(vec!["Private/".to_owned()]))
+            core.settings_get(
+                &core_scope(),
+                Some("excluded_paths"),
+                SettingsReadView::Effective,
+            )
+            .expect("read single-item pattern list")
+            .value,
+            Some(SettingsValue::StringList(vec!["Private/".to_owned()]))
         );
 
         // Invalid patterns and count limits are rejected cleanly.
         for bad in ["", "   ", "../escape", "dir\0bad", "line1\nline2"] {
             let err = core
-                .set_config_option(
-                    core_scope(),
+                .settings_set(
+                    &core_scope(),
                     "excluded_paths",
-                    ConfigValue::StringList(vec![bad.to_owned()]),
+                    SettingsValue::StringList(vec![bad.to_owned()]),
+                    SettingsWriteOptions::new(SettingsBucket::VaultLocal),
                 )
                 .expect_err("invalid pattern must fail");
             assert!(
@@ -171,19 +209,21 @@ mod tests {
         }
         let oversized = "a".repeat(513);
         assert!(matches!(
-            core.set_config_option(
-                core_scope(),
+            core.settings_set(
+                &core_scope(),
                 "excluded_paths",
-                ConfigValue::StringList(vec![oversized]),
+                SettingsValue::StringList(vec![oversized]),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             ),
             Err(CoreError::ConfigInvalidValue { .. })
         ));
         let too_many: Vec<String> = (0..65).map(|idx| format!("dir-{idx}/")).collect();
         assert!(matches!(
-            core.set_config_option(
-                core_scope(),
+            core.settings_set(
+                &core_scope(),
                 "excluded_paths",
-                ConfigValue::StringList(too_many),
+                SettingsValue::StringList(too_many),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             ),
             Err(CoreError::ConfigInvalidValue { .. } | CoreError::ConfigValueTooLarge { .. })
         ));
@@ -193,14 +233,16 @@ mod tests {
         let meta_dir = shared_vault.join(".stratomicon");
         fs::create_dir_all(&meta_dir).expect("create .stratomicon");
         fs::write(
-            meta_dir.join("config.nom"),
+            meta_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME),
             concat!(
                 "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-                "    config_spec 0.8.0\n",
+                "config VaultCfg01 2026-12-06T12:00:00Z {\n",
+                "    config_spec 1.0.0\n",
                 "    tier vault_shared\n\n",
-                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-                "        excluded_paths \"Notizen/\" \"AGENTS.md\"\n",
+                "    core g-core 2026-12-06T12:00:00Z {\n",
+                "        list excluded_paths {\n",
+                "            values \"Notizen/\" \"AGENTS.md\"\n",
+                "        }\n",
                 "    }\n",
                 "}\n",
             ),
@@ -231,7 +273,7 @@ mod tests {
     #[test]
     fn filestore_blocks_discovery_direct_access_oracles_and_folder_escapes() {
         let workspace = TempWorkspace::new("filestore-guards");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_root = workspace.join("vault");
         fs::create_dir_all(&vault_root).expect("create vault");
 
@@ -259,8 +301,8 @@ mod tests {
         seed_text_file(&vault_root, "plain/readme.txt", "Plain file");
 
         let mut core = core_with_app_plugins();
-        core.configure_config_path(&config_path)
-            .expect("configure config");
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_root.to_str().expect("utf8"), false)
             .expect("open vault");
@@ -403,7 +445,7 @@ mod tests {
     #[test]
     fn sqlite_index_live_updates_rebuilds_and_reconciliation_honor_exclusions() {
         let workspace = TempWorkspace::new("sqlite-index");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_root = workspace.join("vault");
         fs::create_dir_all(&vault_root).expect("create vault");
 
@@ -416,8 +458,8 @@ mod tests {
         );
 
         let mut core = core_with_app_plugins();
-        core.configure_config_path(&config_path)
-            .expect("configure config");
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_root.to_str().expect("utf8"), false)
             .expect("open vault");
@@ -516,13 +558,13 @@ mod tests {
     #[test]
     fn history_hides_and_blocks_newly_excluded_paths() {
         let workspace = TempWorkspace::new("history-exclusions");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_root = workspace.join("vault");
         fs::create_dir_all(&vault_root).expect("create vault");
 
         let mut core = core_with_app_plugins();
-        core.configure_config_path(&config_path)
-            .expect("configure config");
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_root.to_str().expect("utf8"), false)
             .expect("open vault");
@@ -653,7 +695,7 @@ mod tests {
     #[test]
     fn webdav_sync_ignores_excluded_paths_without_deleting_remote_and_hides_conflicts() {
         let workspace = TempWorkspace::new("webdav-exclusions");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_root = workspace.join("vault");
         fs::create_dir_all(&vault_root).expect("create vault");
 
@@ -677,8 +719,8 @@ mod tests {
         .expect("construct loopback WebDAV remote");
 
         let mut core = core_with_app_plugins();
-        core.configure_config_path(&config_path)
-            .expect("configure config");
+        core.configure_settings_path(&settings_path)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_root.to_str().expect("utf8"), false)
             .expect("open vault");

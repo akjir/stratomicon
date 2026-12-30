@@ -19,7 +19,6 @@ use stratomicon_plugin::{
 };
 use stratomicon_ruleset::{validate, CompiledRegistry};
 
-use crate::config::NomFormatOptions;
 use crate::error::CoreError;
 use crate::events::{
     EventBus, ExternalFileReconcileOutcome, ExternalVaultChangeBatch, ExternalVaultReconcileReport,
@@ -43,14 +42,13 @@ use crate::nom::{
 };
 use crate::revision::Revision;
 use crate::runtime::{RelativeNomPath, RelativeVaultPath};
+use crate::settings::{NomFormatOptions, SettingsService, FILE_HANDLER_EXTERNAL};
 use crate::storage::files::{
     extract_file_name, extract_folder_path, is_strictly_contained_non_hidden_path, CopiedFolder,
     DeletedFolder, FileStore, MovedVaultFile, OpenedVaultFile, RawTextFileDetail, RenamedFolder,
     VaultBinaryFile, VaultFileEntry, MAX_VAULT_BINARY_BYTES,
 };
 use crate::storage::vault::OpenVault;
-
-use super::config::{ConfigService, FILE_HANDLER_EXTERNAL};
 
 /// Result of a single-fd conditional vault file read (`304`, `416`, `206`, or `200`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -493,7 +491,7 @@ impl DocumentService {
         mime_type: Option<&str>,
         plugins: &PluginRegistry,
         rulesets: &CompiledRegistry,
-        config: &ConfigService,
+        settings: &SettingsService,
     ) -> Result<OpenedVaultFile, CoreError> {
         let validated = RelativeVaultPath::parse(relative_path)?;
         let absolute_path = open_vault.files().resolve_contained_file(&validated)?;
@@ -509,7 +507,7 @@ impl DocumentService {
             stratomicon_plugin::is_known_handled_extension(plugins, extension_token)
         });
         let configured_override = if is_known_extension {
-            config.configured_file_handler_override(extension.as_deref())
+            settings.configured_file_handler_override(extension.as_deref())
         } else {
             None
         };
@@ -528,7 +526,7 @@ impl DocumentService {
             });
         }
 
-        let dispatch = ConfigService::classify_with_file_handler_override(
+        let dispatch = SettingsService::classify_with_file_handler_override(
             plugins,
             configured_override,
             normalized,

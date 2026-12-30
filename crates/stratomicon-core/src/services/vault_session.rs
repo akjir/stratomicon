@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use stratomicon_library::is_valid_entity_id;
 
-use crate::config::{delete_regular_config_file, CONFIG_FILE_NAME};
+use crate::clock::SyncClock;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::fs_util::{
@@ -40,7 +40,6 @@ use crate::sync::store::SyncLocalStore;
 use crate::workspace_state::{delete_workspace_state_file, WORKSPACE_STATE_FILE_NAME};
 
 use super::change_group::ChangeGroupService;
-use super::config::ConfigService;
 use super::logging::LogService;
 use super::plugin::PluginService;
 use super::query::QueryService;
@@ -67,7 +66,7 @@ pub struct MemoryTrimReport {
 pub(crate) struct VaultLifecycleDeps<'a> {
     pub(crate) active_source: MutationSource,
     pub(crate) change_groups: &'a mut ChangeGroupService,
-    pub(crate) config: &'a mut ConfigService,
+    pub(crate) clock: &'a dyn SyncClock,
     pub(crate) events: &'a mut EventBus,
     pub(crate) logging: &'a mut LogService,
     pub(crate) plugins: &'a mut PluginService,
@@ -191,7 +190,7 @@ impl VaultSession {
         }
         self.active = None;
         if let Some((removed_id, removed_dir)) = self.pending_removed_vault_state_dir.take() {
-            if resolve_vault_local_dir(deps.config, &removed_id).as_deref()
+            if resolve_vault_local_dir(deps.settings, &removed_id).as_deref()
                 == Some(removed_dir.as_path())
             {
                 let mut sink = EventLogSink::new(
@@ -207,9 +206,8 @@ impl VaultSession {
         self.in_flight_rebuilds.clear();
         self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
-        deps.config.detach_vault_local();
         deps.settings.detach_vault();
-        let policy_changed = deps.plugins.sync_policy_from_config(deps.config);
+        let policy_changed = deps.plugins.sync_policy_from_settings(deps.settings);
         if had_external_plugins || policy_changed {
             let mut sink = EventLogSink::new(
                 deps.events,
@@ -519,7 +517,7 @@ impl VaultSession {
         let target_vault_path = registry::join_parent_and_name(&validated_parent, &validated_name)?;
         let target_fs_path = PathBuf::from(target_vault_path.as_str());
         ensure_target_path_absent(&target_fs_path)?;
-        let _ = registry::plan_vault_registration(deps.config.store(), target_vault_path.as_str())?;
+        let _ = registry::plan_vault_registration(deps.settings, target_vault_path.as_str())?;
 
         let snapshot = match self.open_vault(target_vault_path.as_str(), seed_if_empty, deps) {
             Ok(snapshot) => snapshot,
@@ -543,7 +541,7 @@ impl VaultSession {
                 return Err(error);
             }
         };
-        let registry_snapshot = self.list_vaults(deps.config);
+        let registry_snapshot = self.list_vaults(deps.settings);
         let vault = registry_snapshot
             .vaults
             .iter()
@@ -565,14 +563,14 @@ impl VaultSession {
         self.active.is_some()
     }
 
-    /// Lists all known registered vaults from `config.nom` together with the active selection.
+    /// Lists all known registered vaults from `settings.json` together with the active selection.
     #[must_use]
-    pub(crate) fn list_vaults(&self, config: &ConfigService) -> VaultRegistrySnapshot {
+    pub(crate) fn list_vaults(&self, settings: &SettingsService) -> VaultRegistrySnapshot {
         let open_path = self
             .active
             .as_ref()
             .map(|vault| vault.files().vault_path().as_str());
-        registry::read_registry_from_config(config.store(), open_path)
+        registry::read_registry_from_settings(settings, open_path)
     }
 
     /// Moves a registered vault directory into `new_parent_path` preserving its stable vault ID.
@@ -587,7 +585,7 @@ impl VaultSession {
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultMutationResult, CoreError> {
         let (registry_snapshot, entry) =
-            self.find_registered_vault_with_snapshot(deps.config, vault_id)?;
+            self.find_registered_vault_with_snapshot(deps.settings, vault_id)?;
         if registry::is_windows_drive_root(&entry.path) || entry.name.contains(':') {
             return Err(CoreError::InvalidVaultName);
         }
@@ -650,18 +648,16 @@ impl VaultSession {
     ) -> Result<VaultSnapshot, CoreError> {
         let started = Instant::now();
         let validated = VaultPath::parse(raw_path)?;
-        let planned = registry::plan_vault_registration(deps.config.store(), validated.as_str())?;
+        let planned = registry::plan_vault_registration(deps.settings, validated.as_str())?;
         let _ = self.close_vault(deps);
 
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
         let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
-        let vault_config_path = internal_dir.join(CONFIG_FILE_NAME);
 
-        deps.config.attach_default_if_unset(&vault_config_path)?;
         let log_root = deps
-            .config
-            .config_path()
+            .settings
+            .device_path()
             .and_then(Path::parent)
             .or(self.local_data_dir.as_deref())
             .unwrap_or(internal_dir.as_path());
@@ -669,7 +665,7 @@ impl VaultSession {
         let mut stream_switched = deps
             .logging
             .set_vault_context_with_id(Some(validated.as_str()), Some(planned.id.as_str()));
-        deps.logging.sync_from_config(deps.config.document());
+        deps.logging.sync_from_settings(deps.settings.effective());
 
         let (snapshot, external_count, recovery, mount_stream_switched) = match self
             .mount_vault_subsystems(&validated, Some(&planned.id), seed_if_empty, deps)
@@ -698,32 +694,34 @@ impl VaultSession {
         };
         stream_switched |= mount_stream_switched;
 
-        let registered =
-            match registry::commit_planned_vault_registration(deps.config.store_mut(), &planned) {
-                Ok(entry) => entry,
-                Err(error) => {
-                    self.rollback_mounted_vault(deps);
-                    let elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    let mut sink = EventLogSink::new(
-                        deps.events,
-                        deps.logging.store_mut(),
-                        self.session.vault_epoch(),
-                        deps.active_source,
-                    );
-                    sink.record_log_lazy(
-                        LogLevel::Error,
-                        &LogSource::CoreSubsystem(LogSubsystem::Core),
-                        "vault.open_failed",
-                        Some(error.public_message()),
-                        |fields| {
-                            fields.insert("error_code".to_owned(), error.code().to_owned());
-                            fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
-                        },
-                    );
-                    return Err(error);
-                }
-            };
+        let registered = match registry::commit_planned_vault_registration(
+            deps.settings,
+            &planned,
+            deps.clock.now_utc(),
+        ) {
+            Ok(entry) => entry,
+            Err(error) => {
+                self.rollback_mounted_vault(deps);
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let mut sink = EventLogSink::new(
+                    deps.events,
+                    deps.logging.store_mut(),
+                    self.session.vault_epoch(),
+                    deps.active_source,
+                );
+                sink.record_log_lazy(
+                    LogLevel::Error,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "vault.open_failed",
+                    Some(error.public_message()),
+                    |fields| {
+                        fields.insert("error_code".to_owned(), error.code().to_owned());
+                        fields.insert("duration_ms".to_owned(), elapsed_ms.to_string());
+                    },
+                );
+                return Err(error);
+            }
+        };
 
         let open_epoch = self.session.vault_epoch();
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -801,8 +799,11 @@ impl VaultSession {
 
     /// Returns the persisted active vault path when registered and still present on disk.
     #[must_use]
-    pub(crate) fn preferred_startup_vault_path(&self, config: &ConfigService) -> Option<String> {
-        let registry_snapshot = self.list_vaults(config);
+    pub(crate) fn preferred_startup_vault_path(
+        &self,
+        settings: &SettingsService,
+    ) -> Option<String> {
+        let registry_snapshot = self.list_vaults(settings);
         let active_id = registry_snapshot.active_vault_id.as_deref()?;
         registry_snapshot
             .vaults
@@ -926,28 +927,29 @@ impl VaultSession {
             .active
             .as_ref()
             .map(|vault| vault.files().vault_path().as_str().to_owned());
-        let snapshot =
-            registry::remove_vault_entry(deps.config.store_mut(), vault_id, open_path.as_deref())?;
+        let snapshot = registry::remove_vault_entry(
+            deps.settings,
+            vault_id,
+            open_path.as_deref(),
+            deps.clock.now_utc(),
+        )?;
         if deps.workspace.active_vault_id() == Some(vault_id) {
             deps.workspace.detach_vault();
         }
         let mut plugin_policy_changed = false;
         let mut vault_local_detached = false;
-        if deps.config.vault_local_id() == Some(vault_id) {
-            deps.config.detach_vault_local();
-            vault_local_detached = true;
-            plugin_policy_changed = deps.plugins.sync_policy_from_config(deps.config);
-        }
         if deps.settings.vault_local_id() == Some(vault_id) {
             deps.settings.detach_vault();
+            vault_local_detached = true;
+            plugin_policy_changed = deps.plugins.sync_policy_from_settings(deps.settings);
         }
         if let Some(settings_local_path) = deps.settings.resolve_vault_local_settings_path(vault_id)
         {
             let _ = delete_regular_file_checked(&settings_local_path);
         }
         if vault_local_detached {
-            let _ = self.sync_exclusions_from_config(
-                deps.config,
+            let _ = self.sync_exclusions_from_settings(
+                deps.settings,
                 deps.plugins,
                 deps.events,
                 deps.logging,
@@ -965,7 +967,7 @@ impl VaultSession {
                 .sync_active_rulesets(self.active.as_mut(), &mut sink);
             sink.emit(CoreEvent::PluginsChanged);
         }
-        let local_dir = resolve_vault_local_dir(deps.config, vault_id);
+        let local_dir = resolve_vault_local_dir(deps.settings, vault_id);
         let is_active_vault = local_dir.as_deref().is_some_and(|dir| {
             self.active
                 .as_ref()
@@ -1005,7 +1007,7 @@ impl VaultSession {
         deps: &mut VaultLifecycleDeps<'_>,
     ) -> Result<VaultMutationResult, CoreError> {
         let (registry_snapshot, entry) =
-            self.find_registered_vault_with_snapshot(deps.config, vault_id)?;
+            self.find_registered_vault_with_snapshot(deps.settings, vault_id)?;
         if registry::is_windows_drive_root(&entry.path) || entry.name.contains(':') {
             return Err(CoreError::InvalidVaultName);
         }
@@ -1034,10 +1036,10 @@ impl VaultSession {
     /// Returns [`CoreError::VaultNotFound`] when missing.
     pub(crate) fn resolve_vault_directory_path(
         &self,
-        config: &ConfigService,
+        settings: &SettingsService,
         vault_id: &str,
     ) -> Result<PathBuf, CoreError> {
-        let (_, entry) = self.find_registered_vault_with_snapshot(config, vault_id)?;
+        let (_, entry) = self.find_registered_vault_with_snapshot(settings, vault_id)?;
         let directory = PathBuf::from(&entry.path);
         if !directory.is_dir() {
             return Err(CoreError::VaultNotFound);
@@ -1075,16 +1077,16 @@ impl VaultSession {
 
     /// Synchronizes active vault-level path exclusion rules from effective `core.excluded_paths`,
     /// atomically swapping [`FileStore`] / [`CoreReadHandle`] and reconciling the `SQLite` index.
-    pub(crate) fn sync_exclusions_from_config(
+    pub(crate) fn sync_exclusions_from_settings(
         &mut self,
-        config: &ConfigService,
+        settings: &SettingsService,
         plugins: &PluginService,
         events: &mut EventBus,
         logging: &mut LogService,
         active_source: MutationSource,
     ) -> bool {
         self.sync_exclusions_with_rules(
-            config.vault_exclusion_rules(),
+            settings.vault_exclusion_rules(),
             plugins,
             events,
             logging,
@@ -1255,10 +1257,10 @@ impl VaultSession {
     /// Reads the known-vault registry once and returns `(snapshot, matching_entry)`.
     fn find_registered_vault_with_snapshot(
         &self,
-        config: &ConfigService,
+        settings: &SettingsService,
         vault_id: &str,
     ) -> Result<(VaultRegistrySnapshot, VaultEntry), CoreError> {
-        let registry_snapshot = self.list_vaults(config);
+        let registry_snapshot = self.list_vaults(settings);
         let entry = registry_snapshot
             .vaults
             .iter()
@@ -1348,8 +1350,6 @@ impl VaultSession {
             return Err(move_error);
         }
 
-        deps.config
-            .remap_config_path_prefix(&source_dir, &target_dir);
         deps.settings.remap_path_prefix(&source_dir, &target_dir);
         deps.logging
             .remap_log_directory_prefix(&source_dir, &target_dir);
@@ -1366,10 +1366,11 @@ impl VaultSession {
                 .map(|vault| vault.files().vault_path().as_str().to_owned()),
         };
         let (updated_entry, mut refreshed_registry) = registry::update_vault_entry_path(
-            deps.config.store_mut(),
+            deps.settings,
             &entry.id,
             target_str,
             open_path_after.as_deref(),
+            deps.clock.now_utc(),
         )?;
 
         let snapshot = match active_relocation {
@@ -1389,10 +1390,11 @@ impl VaultSession {
                 let reopen_vault_id = match original_vault_id {
                     Some(nested_id) if nested_id != entry.id => {
                         let (_, updated_registry) = registry::update_vault_entry_path(
-                            deps.config.store_mut(),
+                            deps.settings,
                             &nested_id,
                             &relocated_path,
                             Some(relocated_path.as_str()),
+                            deps.clock.now_utc(),
                         )?;
                         refreshed_registry = updated_registry;
                         Some(nested_id)
@@ -1443,18 +1445,6 @@ impl VaultSession {
             .join(INTERNAL_METADATA_DIRECTORY)
             .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
         let pre_open_epoch = self.session.vault_epoch();
-        if let Some(id) = vault_id {
-            let local_config_path =
-                resolve_vault_local_dir(deps.config, id).map(|dir| dir.join(CONFIG_FILE_NAME));
-            let mut sink = EventLogSink::new(
-                deps.events,
-                deps.logging.store_mut(),
-                pre_open_epoch,
-                deps.active_source,
-            );
-            deps.config
-                .attach_vault_local(id, local_config_path, &mut sink);
-        }
         let (settings_local_warn, settings_shared_warn) = deps
             .settings
             .attach_vault(vault_id, Some(Path::new(validated.as_str())));
@@ -1507,7 +1497,7 @@ impl VaultSession {
                 }
             }
         };
-        let _ = deps.plugins.sync_policy_from_config(deps.config);
+        let _ = deps.plugins.sync_policy_from_settings(deps.settings);
         {
             let mut sink = EventLogSink::new(
                 deps.events,
@@ -1529,9 +1519,9 @@ impl VaultSession {
         } else {
             Vec::new()
         };
-        let exclusions = std::sync::Arc::new(deps.config.vault_exclusion_rules());
+        let exclusions = std::sync::Arc::new(deps.settings.vault_exclusion_rules());
         let runtime_state_target = resolve_vault_runtime_state_target(
-            deps.config,
+            deps.settings,
             self.local_data_dir.as_deref(),
             vault_id,
         );
@@ -1568,9 +1558,9 @@ impl VaultSession {
         self.committed_rebuild_watermark = 0;
 
         if let Some(id) = vault_id {
-            let state_path = resolve_vault_local_dir(deps.config, id)
+            let state_path = resolve_vault_local_dir(deps.settings, id)
                 .map(|dir| dir.join(WORKSPACE_STATE_FILE_NAME));
-            let restore_enabled = deps.config.is_workspace_state_enabled();
+            let restore_enabled = deps.settings.is_workspace_state_enabled();
             let mut sink = EventLogSink::new(
                 deps.events,
                 deps.logging.store_mut(),
@@ -1602,12 +1592,10 @@ impl VaultSession {
         let root_directory = PathBuf::from(validated.as_str());
         ensure_vault_directories(&root_directory)?;
         let internal_dir = root_directory.join(INTERNAL_METADATA_DIRECTORY);
-        deps.config
-            .attach_default_if_unset(&internal_dir.join(CONFIG_FILE_NAME))?;
 
         let log_root = deps
-            .config
-            .config_path()
+            .settings
+            .device_path()
             .and_then(Path::parent)
             .or(self.local_data_dir.as_deref())
             .unwrap_or(internal_dir.as_path());
@@ -1764,7 +1752,7 @@ fn classify_active_vault_relocation(
     Ok(ActiveVaultRelocation::NotAffected)
 }
 
-/// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `config.nom`.
+/// Best-effort deletes disposable device-local `workspace_state.json` and `vault_local` `settings.json`.
 fn cleanup_removed_vault_config_and_workspace_files(
     local_dir: &Path,
     vault_id: &str,
@@ -1782,11 +1770,11 @@ fn cleanup_removed_vault_config_and_workspace_files(
             },
         );
     }
-    if let Err(error) = delete_regular_config_file(&local_dir.join(CONFIG_FILE_NAME)) {
+    if let Err(error) = delete_regular_file_checked(&local_dir.join(LOCAL_SETTINGS_FILE_NAME)) {
         sink.record_log_lazy(
             LogLevel::Warn,
             &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "config.vault_local.cleanup_failed",
+            "settings.vault_local.cleanup_failed",
             None,
             |fields| {
                 fields.insert("error_code".to_owned(), error.code().to_owned());
@@ -1794,7 +1782,6 @@ fn cleanup_removed_vault_config_and_workspace_files(
             },
         );
     }
-    let _ = delete_regular_file_checked(&local_dir.join(LOCAL_SETTINGS_FILE_NAME));
 }
 
 /// Best-effort deletes per-vault `SQLite` index, recovery ledger, history, and sync runtime files
@@ -1896,22 +1883,22 @@ fn remove_created_vault_dir_if_present(path: &Path) {
 
 /// Resolves the device-local runtime state strategy (`index.sqlite3`, `index-recovery.json`,
 /// `history/`, `sync/`) using strict precedence:
-/// 1. `FixedDir(<config_parent>/vaults/<vault_id>)` when a `device` `config.nom` path is attached
-///    and `vault_id` is a valid 10-character Base62 identifier (never falls back into `<vault_root>`
-///    on symlink tampering; downstream stores fail closed).
+/// 1. `FixedDir(<settings_parent>/vaults/<vault_id>)` when a `device` `settings.json` path is
+///    attached and `vault_id` is a valid 10-character Base62 identifier (never falls back into
+///    `<vault_root>` on symlink tampering; downstream stores fail closed).
 /// 2. `LocalDataRoot(<local_data_dir>)` when an explicit local data directory is configured
-///    without a persisted `config.nom` vault registry (keyed deterministically by `FileStore`'s
+///    without a persisted `settings.json` vault registry (keyed deterministically by `FileStore`'s
 ///    verified canonical vault root).
 /// 3. `VaultInternal` (`<vault_root>/.stratomicon`) only for unconfigured in-memory test sessions.
 fn resolve_vault_runtime_state_target(
-    config: &ConfigService,
+    settings: &SettingsService,
     local_data_dir: Option<&Path>,
     vault_id: Option<&str>,
 ) -> VaultRuntimeStateTarget {
-    if let Some(config_parent) = config.config_path().and_then(Path::parent) {
+    if let Some(settings_parent) = settings.device_path().and_then(Path::parent) {
         if let Some(id) = vault_id.filter(|candidate| is_valid_entity_id(candidate)) {
             return VaultRuntimeStateTarget::FixedDir(
-                config_parent.join(VAULTS_LOCAL_SUBDIRECTORY).join(id),
+                settings_parent.join(VAULTS_LOCAL_SUBDIRECTORY).join(id),
             );
         }
     }
@@ -1923,11 +1910,11 @@ fn resolve_vault_runtime_state_target(
 
 /// Resolves `<state_root>/vaults/<vault_id>` for a validated 10-character Base62 `vault_id`,
 /// rejecting symlinked, reparse-point, non-directory, or escaping `vaults/` or `<vault_id>/` paths.
-fn resolve_vault_local_dir(config: &ConfigService, vault_id: &str) -> Option<PathBuf> {
+fn resolve_vault_local_dir(settings: &SettingsService, vault_id: &str) -> Option<PathBuf> {
     if !is_valid_entity_id(vault_id) {
         return None;
     }
-    let parent = config.config_path()?.parent()?;
+    let parent = settings.device_path()?.parent()?;
     let canonical_parent = fs::canonicalize(parent).ok()?;
     let vaults_dir = parent.join(VAULTS_LOCAL_SUBDIRECTORY);
     let local_dir = vaults_dir.join(vault_id);
@@ -1955,9 +1942,8 @@ fn vault_basename_label(vault_path: &str) -> String {
 /// Cleans up partial external plugin, `vault_local`, ruleset, and logger state after a failed vault open.
 fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u64) {
     let _ = deps.plugins.clear_external_plugins();
-    deps.config.detach_vault_local();
     deps.settings.detach_vault();
-    let _ = deps.plugins.sync_policy_from_config(deps.config);
+    let _ = deps.plugins.sync_policy_from_settings(deps.settings);
     let mut sink = EventLogSink::new(
         deps.events,
         deps.logging.store_mut(),

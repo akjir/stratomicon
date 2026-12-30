@@ -24,8 +24,6 @@ pub const API_CONTRACT_JSON: &str = include_str!("../../../docs/contracts/api-co
 pub enum ApiCategory {
     /// Batch mutation change-group lifecycle, preview, and cooperative cancellation commands.
     ChangeGroups,
-    /// Scoped `config.nom` read and write commands.
-    Config,
     /// Runtime diagnostics and `CoreBridge` lock telemetry commands.
     Diagnostics,
     /// Entity-blind `.nom` CRUD, schema introspection, and raw validation commands.
@@ -44,6 +42,8 @@ pub enum ApiCategory {
     Platform,
     /// Plugin discovery, policy, trust approval, and WASM execution commands.
     Plugins,
+    /// Unified three-tier domain-scoped settings read and write commands.
+    Settings,
     /// Persistent multi-device synchronization conflict inspection and resolution commands.
     Sync,
     /// Desktop-only `context.systemFs` OS filesystem and process launch commands.

@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    ConfigScope, CoreApi, CoreError, EventSubscriptionId, MutationSource, RuntimeMode,
+    CoreApi, CoreError, EventSubscriptionId, MutationSource, RuntimeMode, SettingsScope,
 };
 use stratomicon_library::constant_time_eq_bytes;
 use stratomicon_protocol::{
-    ConfigScopeDto, ConfigSnapshotDto, CoreBridge, RuntimeStatusDto, ServerStatusDto,
-    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    CoreBridge, RuntimeStatusDto, ServerStatusDto, SettingsBatchEntryDto, SettingsScopeDto,
+    SettingsSnapshotDto, VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -176,17 +176,17 @@ impl ServerState {
         .map(RuntimeStatusDto::from)
     }
 
-    /// Attaches an explicit on-disk `config.nom` file path to the managed [`CoreApi`].
+    /// Attaches an explicit on-disk `device` `settings.json` file path to the managed [`CoreApi`].
     ///
     /// # Errors
     ///
-    /// Returns [`ServerError`] when locking, path validation, parsing, or disk persistence fails.
-    pub fn configure_config_path(&self, path: &Path) -> Result<ConfigSnapshotDto, ServerError> {
-        Ok(self.bridge.configure_config_path(path)?)
+    /// Returns [`ServerError`] when locking, path validation, or disk persistence fails.
+    pub fn configure_settings_path(&self, path: &Path) -> Result<SettingsSnapshotDto, ServerError> {
+        Ok(self.bridge.configure_settings_path(path)?)
     }
 
     /// Configures an explicit device-local data directory for per-vault runtime state (`index.sqlite3`,
-    /// `index-recovery.json`, `history/`, `sync/`) when no `device` `config.nom` path is attached.
+    /// `index-recovery.json`, `history/`, `sync/`) when no `device` `settings.json` path is attached.
     ///
     /// # Errors
     ///
@@ -262,7 +262,7 @@ impl ServerState {
         Ok(self.bridge.get_runtime_status()?)
     }
 
-    /// Returns live HTTP/MCP server lifecycle status combining `config.nom` and bound listener state.
+    /// Returns live HTTP/MCP server lifecycle status combining settings and bound listener state.
     ///
     /// # Errors
     ///
@@ -281,7 +281,7 @@ impl ServerState {
         )?)
     }
 
-    /// Returns true when Streamable HTTP MCP endpoints are enabled by `config.nom`,
+    /// Returns true when Streamable HTTP MCP endpoints are enabled by `global:server.mcp_enabled`,
     /// reading the shared lock-free atomic gate on [`CoreBridge`].
     ///
     /// # Errors
@@ -501,21 +501,76 @@ impl ServerState {
         }
     }
 
-    /// Rejects HTTP mutations targeting `server.allow_remote_vault_switch` or `core.excluded_paths`
-    /// in embedded mode.
-    pub(crate) fn ensure_config_option_mutation_allowed(
+    /// Rejects HTTP batch settings mutations targeting `global:server.allow_remote_vault_switch`
+    /// or `global:core.excluded_paths` in embedded mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::VaultSwitchLockedByApp`], [`ServerError::VaultExclusionsLockedByApp`],
+    /// or [`ServerError::Core`] on invalid scope.
+    pub(crate) fn ensure_settings_batch_mutation_allowed(
         &self,
-        scope_dto: &ConfigScopeDto,
+        scope_dto: &SettingsScopeDto,
+        entries: &[SettingsBatchEntryDto],
+    ) -> Result<(), ServerError> {
+        if self.inner.host_mode != ServerHostMode::Embedded {
+            return Ok(());
+        }
+        let scope = SettingsScope::try_from(scope_dto.clone())?;
+        for entry in entries {
+            if security::is_remote_vault_switch_option(&scope, &entry.key) {
+                return Err(ServerError::VaultSwitchLockedByApp);
+            }
+            if security::is_vault_exclusions_option(&scope, &entry.key) {
+                return Err(ServerError::VaultExclusionsLockedByApp);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects HTTP settings mutations targeting `global:server.allow_remote_vault_switch` or
+    /// `global:core.excluded_paths` in embedded mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::VaultSwitchLockedByApp`], [`ServerError::VaultExclusionsLockedByApp`],
+    /// or [`ServerError::Core`] on invalid scope.
+    pub(crate) fn ensure_settings_option_mutation_allowed(
+        &self,
+        scope_dto: &SettingsScopeDto,
         key: &str,
     ) -> Result<(), ServerError> {
         if self.inner.host_mode != ServerHostMode::Embedded {
             return Ok(());
         }
-        let scope = ConfigScope::try_from(scope_dto.clone())?;
+        let scope = SettingsScope::try_from(scope_dto.clone())?;
         if security::is_remote_vault_switch_option(&scope, key) {
             return Err(ServerError::VaultSwitchLockedByApp);
         }
         if security::is_vault_exclusions_option(&scope, key) {
+            return Err(ServerError::VaultExclusionsLockedByApp);
+        }
+        Ok(())
+    }
+
+    /// Rejects HTTP scope resets targeting `global:server` or `global:core` in embedded mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::VaultSwitchLockedByApp`], [`ServerError::VaultExclusionsLockedByApp`],
+    /// or [`ServerError::Core`] on invalid scope.
+    pub(crate) fn ensure_settings_scope_reset_allowed(
+        &self,
+        scope_dto: &SettingsScopeDto,
+    ) -> Result<(), ServerError> {
+        if self.inner.host_mode != ServerHostMode::Embedded {
+            return Ok(());
+        }
+        let scope = SettingsScope::try_from(scope_dto.clone())?;
+        if security::is_remote_vault_switch_scope(&scope) {
+            return Err(ServerError::VaultSwitchLockedByApp);
+        }
+        if security::is_vault_exclusions_scope(&scope) {
             return Err(ServerError::VaultExclusionsLockedByApp);
         }
         Ok(())
@@ -565,40 +620,6 @@ impl ServerState {
         }
     }
 
-    /// Saves raw `config.nom` text while blocking changes to `server.allow_remote_vault_switch`
-    /// and `core.excluded_paths` in embedded mode.
-    pub(crate) fn save_raw_config_nom(
-        &self,
-        raw_source: &str,
-    ) -> Result<ConfigSnapshotDto, ServerError> {
-        if self.inner.host_mode == ServerHostMode::Standalone {
-            return Ok(self.bridge.save_raw_config_nom(raw_source)?);
-        }
-        let incoming_allowed = security::extract_raw_remote_vault_switch(raw_source);
-        let incoming_exclusions = security::extract_raw_vault_excluded_paths(raw_source);
-        let snapshot = {
-            let mut core = self.lock_core()?;
-            let current_allowed = core
-                .config_document()
-                .get_module_bool("server", "allow_remote_vault_switch")
-                .unwrap_or(false);
-            if incoming_allowed.is_some_and(|flag| flag != current_allowed) {
-                return Err(ServerError::VaultSwitchLockedByApp);
-            }
-            let current_exclusions = core.device_vault_excluded_paths();
-            if incoming_exclusions
-                .as_deref()
-                .is_some_and(|paths| paths != current_exclusions.as_slice())
-            {
-                return Err(ServerError::VaultExclusionsLockedByApp);
-            }
-            core.with_mutation_source(self.bridge.source(), |api| {
-                api.save_raw_config_nom(raw_source)
-            })?
-        };
-        Ok(ConfigSnapshotDto::from(snapshot))
-    }
-
     /// Subscribes a watch receiver that flips to `true` when this server instance shuts down.
     #[must_use]
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -642,8 +663,8 @@ impl ServerState {
             return Ok(());
         }
         let allowed = core
-            .config_document()
-            .get_module_bool("server", "allow_remote_vault_switch")
+            .settings_document()
+            .get_global_bool("server", "allow_remote_vault_switch")
             .unwrap_or(false);
         if allowed {
             Ok(())
@@ -891,10 +912,13 @@ mod tests {
         // Verify disabled server.mcp_enabled also observes false deterministically while locked.
         let mut disabled_api = CoreApi::new(RuntimeMode::LocalVault);
         let _ = disabled_api
-            .set_config_option(
-                ConfigScope::module("server").expect("server scope"),
+            .settings_set(
+                &SettingsScope::global("server").expect("server scope"),
                 "mcp_enabled",
-                stratomicon_core::ConfigValue::Bool(false),
+                stratomicon_core::SettingsValue::Bool(false),
+                stratomicon_core::SettingsWriteOptions::new(
+                    stratomicon_core::SettingsBucket::Device,
+                ),
             )
             .expect("disable mcp");
         let disabled_core = Arc::new(Mutex::new(disabled_api));

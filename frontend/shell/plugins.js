@@ -20,9 +20,9 @@ import {
     trimLazyPluginRuntimes,
 } from "../plugin-host/lazy_runtime.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginSecretsApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "../plugin-host/sandbox.js";
@@ -840,11 +840,6 @@ async function loadSingleUiPlugin(
                 );
                 const pluginContext = Object.freeze({
                     autoSaveDebounceMs,
-                    config: createScopedPluginConfigApi(scopedTransport, plugin, {
-                        getVaultEpoch: () => state.activeVaultEpoch,
-                        onShellEvent: (eventName, handler) => shellApi.on(eventName, handler),
-                        signal: abortController.signal,
-                    }),
                     documentObject,
                     files: createScopedPluginFilesApi(scopedTransport, plugin, {
                         globalObject,
@@ -860,6 +855,11 @@ async function loadSingleUiPlugin(
                         plugin,
                         () => state.pluginDescriptors.get(plugin.id) ?? null
                     ),
+                    settings: createScopedPluginSettingsApi(scopedTransport, plugin, {
+                        getVaultEpoch: () => state.activeVaultEpoch,
+                        onShellEvent: (eventName, handler) => shellApi.on(eventName, handler),
+                        signal: abortController.signal,
+                    }),
                     shell: shellApi,
                     signal: abortController.signal,
                     state: sessionStateController

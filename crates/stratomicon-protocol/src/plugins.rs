@@ -52,9 +52,7 @@ pub struct PluginDescriptorDto {
     pub block_handlers: Vec<BlockHandlerSpec>,
     /// Source code auditability (`declarative_data`, `inspectable_script`, `mixed_script_and_opaque_wasm`, `opaque_binary`).
     pub code_auditability: &'static str,
-    /// Core-only built-in `config.nom` module sections writable by this plugin.
-    pub config_modules: Vec<String>,
-    /// Declared `STRAT-CONFIG 0.8.0` configuration sections and tier policies.
+    /// Declared settings sections and storage buckets.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Non-crashing validation diagnostics for any malformed packaged `view_file` entries.
     pub declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
@@ -74,6 +72,10 @@ pub struct PluginDescriptorDto {
     pub execution_model: &'static str,
     /// Declared file handlers.
     pub file_handlers: Vec<FileHandlerSpec>,
+    /// Core-only Global Store domains readable by this plugin.
+    pub global_read_domains: Vec<String>,
+    /// Core-only Global Store domains writable by this plugin.
+    pub global_write_domains: Vec<String>,
     /// Desktop host-privileged permissions declared by `plugin.nom` (`system_fs:*`, `os:launch`).
     pub host_permissions_declared: Vec<&'static str>,
     /// Stable lowercase plugin identifier.
@@ -149,7 +151,6 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
                 .collect(),
             block_handlers: descriptor.block_handlers,
             code_auditability: descriptor.code_auditability.as_str(),
-            config_modules: descriptor.config_modules,
             config_sections: descriptor.config_sections,
             declarative_view_diagnostics: descriptor.declarative_view_diagnostics,
             declarative_views: descriptor.declarative_views,
@@ -160,6 +161,8 @@ impl From<PluginDescriptor> for PluginDescriptorDto {
             entity_handlers: descriptor.entity_handlers,
             execution_model: descriptor.execution_model.as_str(),
             file_handlers: descriptor.file_handlers,
+            global_read_domains: descriptor.global_read_domains,
+            global_write_domains: descriptor.global_write_domains,
             host_permissions_declared: descriptor
                 .host_permissions_declared
                 .into_iter()

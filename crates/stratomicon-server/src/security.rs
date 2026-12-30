@@ -11,19 +11,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use stratomicon_core::{ConfigScope, CONFIG_FILE_NAME, MAX_CONFIG_FILE_BYTES};
-use stratomicon_library::nom_base::{
-    parse_nom_base, parse_nom_base_str, ArgumentToken, BlockMember, BlockNode,
-};
+use stratomicon_core::SettingsScope;
 use stratomicon_library::{
-    has_unsafe_relative_path_pattern, is_valid_path_exclusion_pattern, mime_type_for_path,
-    percent_decode_utf8 as library_percent_decode_utf8, MAX_PATH_EXCLUSION_PATTERNS,
+    has_unsafe_relative_path_pattern, mime_type_for_path,
+    percent_decode_utf8 as library_percent_decode_utf8,
 };
 
 use crate::error::ServerError;
-
-/// Internal Stratomicon metadata directory inside a vault root.
-const INTERNAL_METADATA_DIRECTORY: &str = ".stratomicon";
 
 /// Maximum permitted byte length for a decoded relative URI path segment string.
 const MAX_DECODED_PATH_BYTES: usize = 1024;
@@ -166,30 +160,6 @@ pub fn percent_decode_single_segment(raw: &str) -> Result<String, ServerError> {
     Ok(decoded)
 }
 
-/// Safely reads `core.seed_starter_vault` from `<vault_root>/.stratomicon/config.nom` strictly
-/// when it is a regular non-symlink `STRAT-CONFIG 0.8.0` `tier vault_shared` file.
-///
-/// Ignores missing, symlinked, oversized, malformed, or non-`vault_shared` files (including
-/// untrusted `tier device` files inside synced vaults per `STRAT-CONFIG-003`).
-#[must_use]
-pub fn read_vault_shared_seed_starter_vault(vault_root: &Path) -> Option<bool> {
-    let internal_dir = vault_root.join(INTERNAL_METADATA_DIRECTORY);
-    let internal_meta = fs::symlink_metadata(&internal_dir).ok()?;
-    if is_symlink_or_reparse_point(&internal_meta) || !internal_meta.is_dir() {
-        return None;
-    }
-
-    let config_path = internal_dir.join(CONFIG_FILE_NAME);
-    let link_metadata = fs::symlink_metadata(&config_path).ok()?;
-    if is_symlink_or_reparse_point(&link_metadata) || !link_metadata.file_type().is_file() {
-        return None;
-    }
-
-    let (file, open_metadata) = open_regular_file_nofollow(&config_path, &link_metadata).ok()?;
-    let bytes = read_bounded_regular_file(file, &open_metadata, MAX_CONFIG_FILE_BYTES).ok()?;
-    extract_vault_shared_seed_starter_vault(&bytes)
-}
-
 /// Reads a bounded static frontend file strictly contained inside `root`.
 ///
 /// # Errors
@@ -204,79 +174,28 @@ pub fn resolve_contained_static_file(
     resolve_contained_static_file_from_canonical(&canonical_root, relative_path)
 }
 
-/// Inspects raw `STRAT-CONFIG 0.8.0` source and returns the effective `server.allow_remote_vault_switch`
-/// boolean value when the input parses cleanly as a `config` document without duplicate `server` blocks.
-///
-/// Returns `None` when the input fails size/parse/value checks so `CoreApi::save_raw_config_nom`
-/// can report the exact underlying configuration validation error.
+/// Returns true when `(scope, key)` targets `global:server.allow_remote_vault_switch`.
 #[must_use]
-pub(crate) fn extract_raw_remote_vault_switch(raw_source: &str) -> Option<bool> {
-    if raw_source.len() > MAX_CONFIG_FILE_BYTES {
-        return None;
-    }
-    let file_node = parse_nom_base_str(raw_source).ok()?;
-    if file_node.entity.directive != "config" {
-        return None;
-    }
-    let mut server_blocks: usize = 0;
-    let mut effective_value = false;
-    for block in &file_node.entity.blocks {
-        if block.directive != "server" {
-            continue;
-        }
-        server_blocks += 1;
-        if server_blocks > 1 {
-            return None;
-        }
-        if let Some(parsed) = extract_server_block_remote_vault_switch(block).ok()? {
-            effective_value = parsed;
-        }
-    }
-    Some(effective_value)
+pub(crate) fn is_remote_vault_switch_option(scope: &SettingsScope, key: &str) -> bool {
+    is_remote_vault_switch_scope(scope) && key == "allow_remote_vault_switch"
 }
 
-/// Inspects raw `STRAT-CONFIG` source and returns the effective `core.excluded_paths` string list
-/// when the input parses cleanly as a `config` document without duplicate `core` blocks.
-///
-/// Returns `None` when the input fails size/parse/value checks so `CoreApi::save_raw_config_nom`
-/// can report the exact underlying configuration validation error.
+/// Returns true when `scope` targets the `global:server` domain.
 #[must_use]
-pub(crate) fn extract_raw_vault_excluded_paths(raw_source: &str) -> Option<Vec<String>> {
-    if raw_source.len() > MAX_CONFIG_FILE_BYTES {
-        return None;
-    }
-    let file_node = parse_nom_base_str(raw_source).ok()?;
-    if file_node.entity.directive != "config" {
-        return None;
-    }
-    let mut core_blocks: usize = 0;
-    let mut effective_paths = Vec::new();
-    for block in &file_node.entity.blocks {
-        if block.directive != "core" {
-            continue;
-        }
-        core_blocks += 1;
-        if core_blocks > 1 {
-            return None;
-        }
-        if let Some(parsed) = extract_core_block_excluded_paths(block).ok()? {
-            effective_paths = parsed;
-        }
-    }
-    Some(effective_paths)
+pub(crate) fn is_remote_vault_switch_scope(scope: &SettingsScope) -> bool {
+    matches!(scope, SettingsScope::Global(name) if name == "server")
 }
 
-/// Returns true when `(scope, key)` targets `server.allow_remote_vault_switch`.
+/// Returns true when `(scope, key)` targets `global:core.excluded_paths`.
 #[must_use]
-pub(crate) fn is_remote_vault_switch_option(scope: &ConfigScope, key: &str) -> bool {
-    matches!(scope, ConfigScope::Module(name) if name == "server")
-        && key == "allow_remote_vault_switch"
+pub(crate) fn is_vault_exclusions_option(scope: &SettingsScope, key: &str) -> bool {
+    is_vault_exclusions_scope(scope) && key == "excluded_paths"
 }
 
-/// Returns true when `(scope, key)` targets `core.excluded_paths`.
+/// Returns true when `scope` targets the `global:core` domain.
 #[must_use]
-pub(crate) fn is_vault_exclusions_option(scope: &ConfigScope, key: &str) -> bool {
-    matches!(scope, ConfigScope::Module(name) if name == "core") && key == "excluded_paths"
+pub(crate) fn is_vault_exclusions_scope(scope: &SettingsScope) -> bool {
+    matches!(scope, SettingsScope::Global(name) if name == "core")
 }
 
 /// Reads a bounded static frontend file strictly contained inside an already-canonicalized `canonical_root`.
@@ -319,138 +238,6 @@ fn apply_nofollow_open_flags(options: &mut OpenOptions) {
     {
         let _ = options;
     }
-}
-
-/// Extracts the `excluded_paths` string list inside a single `core` config block.
-///
-/// Returns `Err(())` when an `excluded_paths` field is duplicated, malformed, oversized, or holds
-/// invalid exclusion patterns so callers can defer to core's typed validation error.
-fn extract_core_block_excluded_paths(block: &BlockNode) -> Result<Option<Vec<String>>, ()> {
-    let mut resolved = None;
-    for member in &block.children {
-        let BlockMember::Field(field) = member else {
-            continue;
-        };
-        if field.name != "excluded_paths" {
-            continue;
-        }
-        if resolved.is_some() || field.arguments.is_empty() {
-            return Err(());
-        }
-        let items: Vec<String> = if field.arguments.len() == 1 {
-            match &field.arguments[0] {
-                ArgumentToken::QuotedString(text) => vec![text.clone()],
-                ArgumentToken::BareWord(raw) => {
-                    if raw == "true" || raw == "false" || raw.parse::<i64>().is_ok() {
-                        return Err(());
-                    }
-                    vec![raw.clone()]
-                }
-            }
-        } else {
-            field
-                .arguments
-                .iter()
-                .map(|token| token.as_str().to_owned())
-                .collect()
-        };
-        if items.len() > MAX_PATH_EXCLUSION_PATTERNS
-            || !items
-                .iter()
-                .all(|item| is_valid_path_exclusion_pattern(item))
-        {
-            return Err(());
-        }
-        resolved = Some(items);
-    }
-    Ok(resolved)
-}
-
-/// Extracts the final `allow_remote_vault_switch` boolean inside a single `server` config block.
-///
-/// Returns `Err(())` when an `allow_remote_vault_switch` field carries a non-boolean token so
-/// callers can defer to core's typed validation error.
-fn extract_server_block_remote_vault_switch(block: &BlockNode) -> Result<Option<bool>, ()> {
-    let mut resolved = None;
-    for member in &block.children {
-        let BlockMember::Field(field) = member else {
-            continue;
-        };
-        if field.name != "allow_remote_vault_switch" {
-            continue;
-        }
-        match field.arguments.as_slice() {
-            [ArgumentToken::BareWord(token)] if token == "true" => resolved = Some(true),
-            [ArgumentToken::BareWord(token)] if token == "false" => resolved = Some(false),
-            _ => return Err(()),
-        }
-    }
-    Ok(resolved)
-}
-
-/// Extracts `core.seed_starter_vault` from raw `STRAT-CONFIG 0.8.0` bytes strictly for `tier vault_shared`.
-fn extract_vault_shared_seed_starter_vault(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() > MAX_CONFIG_FILE_BYTES {
-        return None;
-    }
-    let file_node = parse_nom_base(bytes).ok()?;
-    if file_node.entity.directive != "config" {
-        return None;
-    }
-
-    let mut has_spec = false;
-    let mut is_vault_shared = false;
-    for field in &file_node.entity.fields {
-        match field.name.as_str() {
-            "config_spec" => match field.arguments.as_slice() {
-                [ArgumentToken::BareWord(version)] if !has_spec && version == "0.8.0" => {
-                    has_spec = true;
-                }
-                _ => return None,
-            },
-            "tier" => match field.arguments.as_slice() {
-                [ArgumentToken::BareWord(tier)] if !is_vault_shared && tier == "vault_shared" => {
-                    is_vault_shared = true;
-                }
-                _ => return None,
-            },
-            "vault_id" => return None,
-            _ => {}
-        }
-    }
-    if !has_spec || !is_vault_shared {
-        return None;
-    }
-
-    let mut core_blocks: Vec<&BlockNode> = file_node
-        .entity
-        .blocks
-        .iter()
-        .filter(|block| block.directive == "core")
-        .collect();
-    core_blocks.sort_unstable_by(|left, right| {
-        left.modified
-            .cmp(&right.modified)
-            .then_with(|| left.id.as_bytes().cmp(right.id.as_bytes()))
-    });
-
-    let mut resolved = None;
-    for block in core_blocks {
-        for member in &block.children {
-            let BlockMember::Field(field) = member else {
-                continue;
-            };
-            if field.name != "seed_starter_vault" {
-                continue;
-            }
-            match field.arguments.as_slice() {
-                [ArgumentToken::BareWord(token)] if token == "true" => resolved = Some(true),
-                [ArgumentToken::BareWord(token)] if token == "false" => resolved = Some(false),
-                _ => {}
-            }
-        }
-    }
-    resolved
 }
 
 /// Validates a bare `host[:port]` authority against the strict local loopback allowlist.
@@ -850,204 +637,36 @@ mod tests {
     }
 
     #[test]
-    fn raw_remote_vault_switch_extractor_detects_defaults_overrides_and_invalid_shapes() {
-        let without_server = "\
-NOM 1.0.0
+    fn embedded_settings_lock_predicates_match_server_switch_and_core_exclusions_only() {
+        let server_scope = SettingsScope::global("server").expect("server scope");
+        let core_scope = SettingsScope::global("core").expect("core scope");
+        let history_scope = SettingsScope::global("history").expect("history scope");
+        let plugin_server_scope = SettingsScope::plugin("server").expect("plugin server scope");
 
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-}
-";
-        assert_eq!(extract_raw_remote_vault_switch(without_server), Some(false));
+        assert!(is_remote_vault_switch_scope(&server_scope));
+        assert!(!is_remote_vault_switch_scope(&core_scope));
+        assert!(!is_remote_vault_switch_scope(&plugin_server_scope));
+        assert!(is_remote_vault_switch_option(
+            &server_scope,
+            "allow_remote_vault_switch"
+        ));
+        assert!(!is_remote_vault_switch_option(&server_scope, "auto_start"));
+        assert!(!is_remote_vault_switch_option(
+            &plugin_server_scope,
+            "allow_remote_vault_switch"
+        ));
 
-        let enabled_source = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    server 4sErVeR001 2026-04-01T00:00:00Z {
-        allow_remote_vault_switch true
-    }
-}
-";
-        assert_eq!(extract_raw_remote_vault_switch(enabled_source), Some(true));
-
-        let invalid_type = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    server 4sErVeR001 2026-04-01T00:00:00Z {
-        allow_remote_vault_switch \"true\"
-    }
-}
-";
-        assert_eq!(extract_raw_remote_vault_switch(invalid_type), None);
-        assert_eq!(extract_raw_remote_vault_switch("not valid nom"), None);
-    }
-
-    #[test]
-    fn raw_vault_excluded_paths_extractor_handles_defaults_lists_single_values_and_invalid_shapes()
-    {
-        let without_core = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-}
-";
-        assert_eq!(
-            extract_raw_vault_excluded_paths(without_core),
-            Some(Vec::new())
-        );
-
-        let single_pattern = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    core 4cOrEbLk01 2026-04-01T00:00:00Z {
-        excluded_paths \"Notizen/\"
-    }
-}
-";
-        assert_eq!(
-            extract_raw_vault_excluded_paths(single_pattern),
-            Some(vec!["Notizen/".to_owned()])
-        );
-
-        let list_patterns = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    core 4cOrEbLk01 2026-04-01T00:00:00Z {
-        excluded_paths \"Agents/\" \"AGENTS.md\" \"Notizen/\"
-    }
-}
-";
-        assert_eq!(
-            extract_raw_vault_excluded_paths(list_patterns),
-            Some(vec![
-                "Agents/".to_owned(),
-                "AGENTS.md".to_owned(),
-                "Notizen/".to_owned(),
-            ])
-        );
-
-        let invalid_traversal = "\
-NOM 1.0.0
-
-config 4cFgRoOt01 2026-04-01T00:00:00Z {
-    config_spec 0.8.0
-    tier device
-
-    core 4cOrEbLk01 2026-04-01T00:00:00Z {
-        excluded_paths \"../secret\"
-    }
-}
-";
-        assert_eq!(extract_raw_vault_excluded_paths(invalid_traversal), None);
-        assert_eq!(extract_raw_vault_excluded_paths("not valid nom"), None);
-        assert!(is_vault_exclusions_option(
-            &ConfigScope::module("core").expect("core scope"),
-            "excluded_paths"
+        assert!(is_vault_exclusions_scope(&core_scope));
+        assert!(!is_vault_exclusions_scope(&history_scope));
+        assert!(!is_vault_exclusions_scope(&server_scope));
+        assert!(is_vault_exclusions_option(&core_scope, "excluded_paths"));
+        assert!(!is_vault_exclusions_option(
+            &core_scope,
+            "seed_starter_vault"
         ));
         assert!(!is_vault_exclusions_option(
-            &ConfigScope::module("history").expect("history scope"),
+            &history_scope,
             "excluded_paths"
         ));
-    }
-
-    #[test]
-    fn read_vault_shared_seed_starter_vault_preserves_forward_compatible_entity_header_fields() {
-        use stratomicon_core::{ConfigValue, CoreApi, RuntimeMode};
-
-        let vault_directory = unique_temp_dir("vault-shared-ext-field");
-        let meta_directory = vault_directory.join(".stratomicon");
-        fs::create_dir_all(&meta_directory).expect("create .stratomicon");
-        fs::write(
-            meta_directory.join("config.nom"),
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_shared\n",
-                "    future_header_field \"v2\"\n\n",
-                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-                "        seed_starter_vault false\n",
-                "    }\n",
-                "}\n",
-            ),
-        )
-        .expect("write forward-compatible vault_shared config.nom");
-
-        // CoreApi accepts the forward-compatible vault_shared file per STRAT-CONFIG-004 #5.
-        let mut core = CoreApi::new(RuntimeMode::LocalVault);
-        let _ = core
-            .open_vault(vault_directory.to_str().expect("utf8 path"), false)
-            .expect("CoreApi accepts forward-compatible vault_shared config");
-        assert_eq!(
-            core.get_config_option(
-                &ConfigScope::module("core").expect("core scope"),
-                "seed_starter_vault",
-            )
-            .expect("read seed_starter_vault"),
-            Some(ConfigValue::Bool(false))
-        );
-
-        let detected = read_vault_shared_seed_starter_vault(&vault_directory);
-        let _ = fs::remove_dir_all(&vault_directory);
-
-        assert_eq!(
-            detected,
-            Some(false),
-            "read_vault_shared_seed_starter_vault must honor STRAT-CONFIG-004 #5 forward-compatible direct entity fields"
-        );
-
-        // Forbidden vault_id on tier vault_shared and duplicate config_spec/tier must still fail closed.
-        let forbidden_vault_id = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier vault_shared\n",
-            "    vault_id 8pQr2mK4nV\n\n",
-            "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-            "        seed_starter_vault false\n",
-            "    }\n",
-            "}\n",
-        );
-        assert_eq!(
-            extract_vault_shared_seed_starter_vault(forbidden_vault_id.as_bytes()),
-            None,
-            "vault_id must be rejected on tier vault_shared"
-        );
-
-        let duplicate_tier = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier vault_shared\n",
-            "    tier vault_shared\n\n",
-            "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-            "        seed_starter_vault false\n",
-            "    }\n",
-            "}\n",
-        );
-        assert_eq!(
-            extract_vault_shared_seed_starter_vault(duplicate_tier.as_bytes()),
-            None,
-            "duplicate tier header field must be rejected"
-        );
     }
 }

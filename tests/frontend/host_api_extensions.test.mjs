@@ -804,13 +804,23 @@ test("plugins view renders host-permission approvals with write->read coupling a
 
     const baseTransport = createSkeletonTransport();
     const appTransport = createSkeletonTransport({
-        async getConfig() {
-            const config = await baseTransport.getConfig();
+        async getSettings() {
+            const snapshot = await baseTransport.getSettings();
             return {
-                ...config,
-                modules: {
-                    ...config.modules,
-                    plugins: { allow_external: true, wasm_enabled: false },
+                ...snapshot,
+                device: {
+                    ...snapshot.device,
+                    global: {
+                        ...snapshot.device.global,
+                        plugins: { allow_external: true, wasm_enabled: false },
+                    },
+                },
+                effective: {
+                    ...snapshot.effective,
+                    global: {
+                        ...snapshot.effective.global,
+                        plugins: { allow_external: true, wasm_enabled: false },
+                    },
                 },
             };
         },

@@ -35,7 +35,7 @@ impl CoreApi {
     #[must_use]
     pub fn get_workspace_state(&self) -> WorkspaceStateSnapshot {
         self.workspace.get_workspace_state(
-            self.config.is_workspace_state_enabled(),
+            self.settings.is_workspace_state_enabled(),
             self.vault_session.vault_epoch(),
         )
     }

@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 use serde_json::Value as JsonValue;
-#[cfg(not(target_os = "android"))]
-use stratomicon_core::{ConfigScope, ConfigValue};
 use stratomicon_core::{LogLevel, LogSubsystem};
 use stratomicon_protocol::CoreBridge;
 use tauri::ipc::Response;
@@ -44,23 +42,19 @@ pub(crate) fn apply_window_frame_mode(app_handle: &AppHandle, frame_mode: &str) 
     }
 }
 
-/// Reads the canonical desktop window frame mode directly from `section "app"` under the
+/// Reads the canonical desktop window frame mode directly from `global:app` under the
 /// [`stratomicon_core::CoreApi`] lock and updates the lock-free atomic cache on [`AppState`]
-/// before releasing the lock so concurrent config updates linearize cleanly.
+/// before releasing the lock so concurrent settings updates linearize cleanly.
 pub(crate) fn configured_window_frame_mode(state: &AppState) -> &'static str {
     #[cfg(not(target_os = "android"))]
     {
-        let app_scope = ConfigScope::Module("app".to_owned());
         match state.core().lock_core() {
             Ok(core) => {
                 let mode = match core
-                    .get_config_option(&app_scope, "window_frame")
-                    .ok()
-                    .flatten()
+                    .settings_document()
+                    .get_global_str("app", "window_frame")
                 {
-                    Some(ConfigValue::String(raw)) if raw.trim().eq_ignore_ascii_case("native") => {
-                        "native"
-                    }
+                    Some(raw) if raw.trim().eq_ignore_ascii_case("native") => "native",
                     _ => "custom",
                 };
                 state.set_cached_window_frame_mode(mode);
@@ -199,14 +193,14 @@ pub(crate) async fn pick_folder(
     .await
 }
 
-/// Resolves the canonical desktop window frame mode (`"custom"` or `"native"`) from module config.
+/// Resolves the canonical desktop window frame mode (`"custom"` or `"native"`) from global settings.
 #[cfg(test)]
-pub(crate) fn resolve_window_frame_mode_from_modules(
-    modules: &BTreeMap<String, BTreeMap<String, JsonValue>>,
+pub(crate) fn resolve_window_frame_mode_from_global(
+    global_domains: &BTreeMap<String, BTreeMap<String, JsonValue>>,
 ) -> &'static str {
-    let raw = modules
+    let raw = global_domains
         .get("app")
-        .and_then(|section| section.get("window_frame"))
+        .and_then(|domain| domain.get("window_frame"))
         .and_then(JsonValue::as_str)
         .unwrap_or("custom");
     if raw.trim().eq_ignore_ascii_case("native") {
@@ -717,10 +711,23 @@ fn sample_webview_window(window: &WebviewWindow) -> LiveWindowSample {
 
 #[cfg(test)]
 mod tests {
-    use stratomicon_core::RuntimeMode;
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_core::{
+        RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    };
 
     use super::*;
+
+    fn set_device_global(core: &CoreBridge, domain: &str, key: &str, value: SettingsValue) {
+        let mut api = core.lock_core().expect("lock core");
+        let _ = api
+            .settings_set(
+                &SettingsScope::global(domain).expect("valid domain"),
+                key,
+                value,
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            )
+            .expect("set device setting");
+    }
 
     #[test]
     fn record_clipboard_write_log_honors_levels_and_omits_clipboard_content() {
@@ -737,21 +744,13 @@ mod tests {
             .all(|line| !line.text.contains("transport.write_clipboard_text")));
 
         // Enable at default `info` level: debug `Ok(())` suppressed, warn errors recorded.
-        let logging_scope = ConfigScopeDto {
-            kind: "module".to_owned(),
-            name: "logging".to_owned(),
-            tier: None,
-        };
-        let _ = core
-            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
-            .expect("enable logging");
-        let _ = core
-            .set_config_option(
-                logging_scope.clone(),
-                "level",
-                &JsonValue::String("info".into()),
-            )
-            .expect("set info level");
+        set_device_global(core, "logging", "enabled", SettingsValue::Bool(true));
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("info".into()),
+        );
 
         record_clipboard_write_log(core, 18, &Ok(()));
         record_clipboard_write_log(core, 1_048_577, &Err(IpcError::ClipboardTextTooLarge));
@@ -778,9 +777,12 @@ mod tests {
             .contains("outcome=clipboard_write_failed"));
 
         // Lower threshold to `debug`: `Ok(())` entries are recorded with metadata only.
-        let _ = core
-            .set_config_option(logging_scope, "level", &JsonValue::String("debug".into()))
-            .expect("set debug level");
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("debug".into()),
+        );
         record_clipboard_write_log(core, 64, &Ok(()));
 
         let debug_logs = core.get_logs().expect("get debug logs");
@@ -809,21 +811,13 @@ mod tests {
             .iter()
             .all(|line| !line.text.contains("transport.write_clipboard_files")));
 
-        let logging_scope = ConfigScopeDto {
-            kind: "module".to_owned(),
-            name: "logging".to_owned(),
-            tier: None,
-        };
-        let _ = core
-            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
-            .expect("enable logging");
-        let _ = core
-            .set_config_option(
-                logging_scope.clone(),
-                "level",
-                &JsonValue::String("info".into()),
-            )
-            .expect("set info level");
+        set_device_global(core, "logging", "enabled", SettingsValue::Bool(true));
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("info".into()),
+        );
 
         record_clipboard_files_write_log(core, 2, 48, &Ok(()));
         record_clipboard_files_write_log(core, 1, 20, &Err(IpcError::InvalidClipboardFiles));
@@ -844,9 +838,12 @@ mod tests {
         assert!(lines[1].text.contains("item_count=3"));
         assert!(lines[1].text.contains("bytes=96"));
 
-        let _ = core
-            .set_config_option(logging_scope, "level", &JsonValue::String("debug".into()))
-            .expect("set debug level");
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("debug".into()),
+        );
         record_clipboard_files_write_log(core, 4, 128, &Ok(()));
 
         let debug_logs = core.get_logs().expect("get debug logs");
@@ -875,21 +872,13 @@ mod tests {
             .iter()
             .all(|line| !line.text.contains("transport.open_file_externally")));
 
-        let logging_scope = ConfigScopeDto {
-            kind: "module".to_owned(),
-            name: "logging".to_owned(),
-            tier: None,
-        };
-        let _ = core
-            .set_config_option(logging_scope.clone(), "enabled", &JsonValue::Bool(true))
-            .expect("enable logging");
-        let _ = core
-            .set_config_option(
-                logging_scope.clone(),
-                "level",
-                &JsonValue::String("info".into()),
-            )
-            .expect("set info level");
+        set_device_global(core, "logging", "enabled", SettingsValue::Bool(true));
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("info".into()),
+        );
 
         record_external_open_log(core, "transport.open_file_externally", &Ok(()));
         record_external_open_log(
@@ -921,9 +910,12 @@ mod tests {
         }));
 
         // Raising threshold to `warn` suppresses `Ok(())` info entries while retaining warnings.
-        let _ = core
-            .set_config_option(logging_scope, "level", &JsonValue::String("warn".into()))
-            .expect("set warn level");
+        set_device_global(
+            core,
+            "logging",
+            "level",
+            SettingsValue::String("warn".into()),
+        );
         record_external_open_log(core, "transport.open_file_suppressed", &Ok(()));
         let warn_logs = core.get_logs().expect("get warn logs");
         assert!(warn_logs
@@ -938,19 +930,12 @@ mod tests {
         let state = AppState::new(RuntimeMode::LocalVault);
         assert_eq!(state.cached_window_frame_mode(), "custom");
 
-        let app_scope = ConfigScopeDto {
-            kind: "module".to_owned(),
-            name: "app".to_owned(),
-            tier: None,
-        };
-        let _ = state
-            .core()
-            .set_config_option(
-                app_scope.clone(),
-                "window_frame",
-                &JsonValue::String("native".into()),
-            )
-            .expect("set native window_frame");
+        set_device_global(
+            state.core(),
+            "app",
+            "window_frame",
+            SettingsValue::String("native".into()),
+        );
         assert_eq!(configured_window_frame_mode(&state), "native");
 
         // Must return cached mode lock-free while CoreApi mutex is actively held.
@@ -958,10 +943,16 @@ mod tests {
         assert_eq!(state.cached_window_frame_mode(), "native");
         drop(held_guard);
 
-        let _ = state
-            .core()
-            .remove_config_option(app_scope, "window_frame")
-            .expect("reset window_frame");
+        {
+            let mut core = state.core().lock_core().expect("lock core");
+            let _ = core
+                .settings_remove(
+                    &SettingsScope::global("app").expect("app scope"),
+                    "window_frame",
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
+                .expect("reset window_frame");
+        }
         assert_eq!(configured_window_frame_mode(&state), "custom");
         let held_again = state.core().lock_core().expect("re-lock CoreApi mutex");
         assert_eq!(state.cached_window_frame_mode(), "custom");

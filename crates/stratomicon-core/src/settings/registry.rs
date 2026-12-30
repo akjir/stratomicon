@@ -7,7 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
-use stratomicon_library::{is_valid_path_exclusion_pattern, MAX_PATH_EXCLUSION_PATTERNS};
+use stratomicon_library::{
+    is_valid_entity_id, is_valid_path_exclusion_pattern, NomUtcTimestamp,
+    MAX_PATH_EXCLUSION_PATTERNS,
+};
 
 use crate::error::CoreError;
 use crate::history::{
@@ -16,6 +19,7 @@ use crate::history::{
     MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
     MIN_HISTORY_TOTAL_BYTES,
 };
+use crate::runtime::VaultPath;
 use crate::sync::webdav_config::{
     normalize_webdav_base_path, validate_webdav_url, validate_webdav_username,
     DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS, MAX_WEBDAV_SYNC_INTERVAL_SECONDS,
@@ -28,7 +32,7 @@ use crate::thumbnails::{
 
 use super::types::{
     is_valid_plugin_scope_name, SettingsBucket, SettingsCaller, SettingsScope, SettingsValue,
-    MAX_SETTINGS_LIST_ITEMS,
+    MAX_KNOWN_VAULTS, MAX_SETTINGS_LIST_ITEMS,
 };
 
 /// Default loopback bind address for embedded and standalone HTTP/MCP server.
@@ -569,6 +573,7 @@ pub(crate) fn validate_global_option(
             }
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
         },
+        ("plugins", "policies") => validate_plugin_policies_record(value),
         ("server", "bind_address") => match value {
             SettingsValue::String(address) if is_valid_loopback_bind_address(address) => Ok(()),
             _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
@@ -643,8 +648,25 @@ pub(crate) fn validate_global_option(
                 _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
             }
         }
+        ("vaults", "active_id") => match value {
+            SettingsValue::String(id) if is_valid_entity_id(id) => Ok(()),
+            _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
+        },
+        ("vaults", "entries") => validate_vault_entries_value(value),
         _ => Ok(()),
     }
+}
+
+/// Extracts the owning `plugin_id` from a canonical `app.ribbon_order` entry
+/// (`window:<plugin_id>:<id>` or `action:<plugin_id>:<id>`).
+#[must_use]
+pub(crate) fn ribbon_order_entry_plugin_id(entry: &str) -> Option<&str> {
+    if !is_valid_ribbon_order_entry(entry) {
+        return None;
+    }
+    let (_, rest) = entry.split_once(':')?;
+    let (plugin_id, _) = rest.split_once(':')?;
+    Some(plugin_id)
 }
 
 /// Returns `true` when `text` contains ASCII/C1 control characters or Unicode `BiDi` controls.
@@ -1023,6 +1045,109 @@ fn validate_handler_entry(domain: &str, key: &str, value: &SettingsValue) -> Res
         }
         _ => Err(CoreError::ConfigInvalidValue { line: 1 }),
     }
+}
+
+/// Validates a `global:plugins.policies` record containing per-plugin trust/enablement records.
+fn validate_plugin_policies_record(value: &SettingsValue) -> Result<(), CoreError> {
+    let SettingsValue::Record(policies) = value else {
+        return Err(CoreError::ConfigInvalidValue { line: 1 });
+    };
+    for (plugin_id, entry_val) in policies {
+        if !is_valid_plugin_scope_name(plugin_id) {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        let SettingsValue::Record(fields) = entry_val else {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        };
+        for (field_name, field_val) in fields {
+            match field_name.as_str() {
+                "enabled" | "wasm_approved" => {
+                    if !matches!(field_val, SettingsValue::Bool(_)) {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    }
+                }
+                "permissions_sha256" | "wasm_sha256" => {
+                    let SettingsValue::String(hex) = field_val else {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    };
+                    if !is_valid_sha256_hex(hex) {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    }
+                }
+                "permissions_approved_at" | "wasm_approved_at" => {
+                    let SettingsValue::String(timestamp) = field_val else {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    };
+                    if NomUtcTimestamp::parse_strict(timestamp).is_none() {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    }
+                }
+                "approved_permissions" => {
+                    let SettingsValue::StringList(perms) = field_val else {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    };
+                    if perms.iter().any(|item| item.trim().is_empty()) {
+                        return Err(CoreError::ConfigInvalidValue { line: 1 });
+                    }
+                }
+                _ => return Err(CoreError::ConfigInvalidKey),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a `global:vaults.entries` list of `{ id, name, path }` vault records.
+fn validate_vault_entries_value(value: &SettingsValue) -> Result<(), CoreError> {
+    let items: &[SettingsValue] = match value {
+        SettingsValue::Array(list) => list.as_slice(),
+        SettingsValue::StringList(list) if list.is_empty() => &[],
+        _ => return Err(CoreError::ConfigInvalidValue { line: 1 }),
+    };
+    if items.len() > MAX_KNOWN_VAULTS {
+        return Err(CoreError::VaultLimitExceeded {
+            max_vaults: MAX_KNOWN_VAULTS,
+        });
+    }
+    let mut seen_ids = BTreeSet::new();
+    for entry in items {
+        let SettingsValue::Record(fields) = entry else {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        };
+        if fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "id" | "name" | "path"))
+        {
+            return Err(CoreError::ConfigInvalidKey);
+        }
+        let Some(SettingsValue::String(id)) = fields.get("id") else {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        };
+        if !is_valid_entity_id(id) || !seen_ids.insert(id.as_str()) {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        }
+        let Some(SettingsValue::String(path)) = fields.get("path") else {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        };
+        if path.trim().is_empty() || VaultPath::parse(path).is_err() {
+            return Err(CoreError::ConfigInvalidValue { line: 1 });
+        }
+        if let Some(name_val) = fields.get("name") {
+            if !matches!(name_val, SettingsValue::String(_)) {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when `raw` is a canonical 64-character lowercase hexadecimal SHA-256 digest.
+#[must_use]
+pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validates a unique bounded `app.ribbon_order` list.

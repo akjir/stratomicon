@@ -131,7 +131,7 @@ impl CoreApi {
                 None,
                 self.plugins.registry(),
                 self.plugins.ruleset_registry(),
-                &self.config,
+                &self.settings,
             ) {
                 return Ok(build_nom_entity_preview_with_exclusions(
                     &detail,
@@ -262,19 +262,19 @@ impl CoreApi {
         self.thumbnails.set_cache_root(directory);
     }
 
-    /// Returns the effective `device_only` thumbnail disk-cache and source-size bounds from `config.nom`.
+    /// Returns the effective `device` thumbnail disk-cache and source-size bounds from `settings.json`.
     #[must_use]
     pub fn thumbnail_config(&self) -> ThumbnailConfig {
-        let doc = self.config.document();
+        let doc = self.settings.effective();
         let max_cache_mb = doc
-            .get_module_i64("thumbnails", "max_cache_mb")
+            .get_global_i64("thumbnails", "max_cache_mb")
             .and_then(|value| u64::try_from(value).ok())
             .filter(|value| {
                 (MIN_THUMBNAIL_CACHE_MAX_MB..=MAX_THUMBNAIL_CACHE_MAX_MB).contains(value)
             })
             .unwrap_or(DEFAULT_THUMBNAIL_CACHE_MAX_MB);
         let max_source_mb = doc
-            .get_module_i64("thumbnails", "max_source_file_mb")
+            .get_global_i64("thumbnails", "max_source_file_mb")
             .and_then(|value| u64::try_from(value).ok())
             .filter(|value| {
                 (MIN_THUMBNAIL_MAX_SOURCE_MB..=MAX_THUMBNAIL_MAX_SOURCE_MB).contains(value)
@@ -294,7 +294,7 @@ impl CoreApi {
 
     /// Computes the safe partition key identifying the currently open vault inside `vault/`.
     pub(crate) fn active_vault_thumbnail_partition_id(&self) -> Result<String, CoreError> {
-        if let Some(vault_id) = self.config.vault_local_id() {
+        if let Some(vault_id) = self.settings.vault_local_id() {
             return Ok(vault_id.to_owned());
         }
         let open_vault = self.vault_session.open_vault_ref()?;

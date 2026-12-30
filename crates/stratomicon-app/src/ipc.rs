@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase,
-    MutationSource, PluginPermission, RuntimeMode, SystemFileDispatch, VaultContainmentCheck,
-    DEFAULT_SERVER_BIND_ADDRESS,
+    CoreError, CoreEvent, CoreEventEnvelope, CoreVaultPhase, MutationSource, PluginPermission,
+    RuntimeMode, SystemFileDispatch, VaultContainmentCheck, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
 };
 use stratomicon_protocol::{
     ConditionalBinaryResponse, CoreBridge, FilePreviewDto, ThumbnailResolutionDto,
@@ -133,7 +132,7 @@ impl AppState {
         self.allow_window_close.store(true, Ordering::SeqCst);
     }
 
-    /// Starts the embedded desktop server automatically if `server.auto_start` is true in `config.nom`.
+    /// Starts the embedded desktop server automatically if `server.auto_start` is true in settings.
     ///
     /// Always returns `Ok(None)` on Android mobile.
     ///
@@ -144,11 +143,12 @@ impl AppState {
         if !EmbeddedServerManager::is_desktop_supported() {
             return Ok(None);
         }
-        let server_scope = ConfigScope::Module("server".to_owned());
-        let should_auto_start = matches!(
-            self.bridge.get_config_option(&server_scope, "auto_start")?,
-            Some(ConfigValue::Bool(true))
-        );
+        let should_auto_start = {
+            let core = self.bridge.lock_core()?;
+            core.settings_document()
+                .get_global_bool("server", "auto_start")
+                .unwrap_or(false)
+        };
         if should_auto_start {
             Ok(Some(self.start_server()?))
         } else {
@@ -623,7 +623,7 @@ impl AppState {
     ///
     /// # Errors
     ///
-    /// Returns [`IpcError`] when state locking or `config.nom` persistence fails.
+    /// Returns [`IpcError`] when state locking or settings persistence fails.
     pub fn set_allow_external_plugins(
         &self,
         allowed: bool,
@@ -706,7 +706,7 @@ impl AppState {
         Ok(descriptor)
     }
 
-    /// Starts the embedded HTTP/MCP server on desktop targets using `server.bind_address` from `config.nom`.
+    /// Starts the embedded HTTP/MCP server on desktop targets using `server.bind_address` from settings.
     ///
     /// # Errors
     ///
@@ -714,13 +714,14 @@ impl AppState {
     /// [`IpcError::InvalidServerBindAddress`] for invalid addresses, or
     /// [`IpcError::ServerStartFailed`] when socket binding fails.
     pub fn start_server(&self) -> Result<ServerStatusDto, IpcError> {
-        let server_scope = ConfigScope::Module("server".to_owned());
-        let bind_address = match self
-            .bridge
-            .get_config_option(&server_scope, "bind_address")?
-        {
-            Some(ConfigValue::String(address)) => address,
-            _ => DEFAULT_SERVER_BIND_ADDRESS.to_owned(),
+        let bind_address = {
+            let core = self.bridge.lock_core()?;
+            core.settings_document()
+                .get_global_str("server", "bind_address")
+                .map_or_else(
+                    || DEFAULT_SETTINGS_SERVER_BIND_ADDRESS.to_owned(),
+                    str::to_owned,
+                )
         };
         let listen_address = self
             .lock_server()?

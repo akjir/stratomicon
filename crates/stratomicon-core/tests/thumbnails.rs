@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, LinuxOsThumbnailBackend, OsThumbnailBackend,
-    OsThumbnailOutcome, OsThumbnailRequest, PreviewKind, RuntimeMode, ThumbnailBucket,
-    ThumbnailResolution,
+    CoreApi, CoreError, LinuxOsThumbnailBackend, OsThumbnailBackend, OsThumbnailOutcome,
+    OsThumbnailRequest, PreviewKind, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue,
+    SettingsWriteOptions, ThumbnailBucket, ThumbnailResolution, LOCAL_SETTINGS_FILE_NAME,
 };
 use stratomicon_library::{encode_base64, sha256_bytes};
 use stratomicon_plugin::{
@@ -205,8 +205,8 @@ fn vault_thumbnail_caches_sanitized_png_detects_animation_and_respects_exclusion
     fs::write(secret_dir.join("hidden.png"), sample_valid_png_2x2()?)?;
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let config_path = cache_dir.join("config.nom");
-    core.configure_config_path(&config_path)?;
+    let settings_path = cache_dir.join(LOCAL_SETTINGS_FILE_NAME);
+    core.configure_settings_path(&settings_path)?;
     core.set_thumbnail_cache_dir(cache_dir.join("thumbs"));
     let fake_backend = Arc::new(FakeOsThumbnailBackend::new(
         FakeBackendMode::ValidPngWithMetadata(sample_valid_png_2x2()?),
@@ -243,10 +243,11 @@ fn vault_thumbnail_caches_sanitized_png_detects_animation_and_respects_exclusion
 
     // Excluding `private/` must reject both existing and non-existing paths identically (zero oracle)
     // and purge the active vault's thumbnail cache.
-    core.set_config_option(
-        ConfigScope::module("core")?,
+    core.settings_set(
+        &SettingsScope::global("core")?,
         "excluded_paths",
-        ConfigValue::StringList(vec!["private/".to_owned()]),
+        SettingsValue::StringList(vec!["private/".to_owned()]),
+        SettingsWriteOptions::new(SettingsBucket::VaultLocal),
     )?;
     assert_eq!(core.get_thumbnail_cache_stats().vault_entries, 0);
 
@@ -630,12 +631,13 @@ document 1cOvFbCk02 2026-12-28T00:00:00Z {
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let config_guard = TempDirGuard::create("thumb-preview-excl-cfg")?;
-    core.configure_config_path(&config_guard.path().join("config.nom"))?;
+    core.configure_settings_path(&config_guard.path().join(LOCAL_SETTINGS_FILE_NAME))?;
     core.open_vault(&vault_dir.to_string_lossy(), false)?;
-    core.set_config_option(
-        ConfigScope::module("core")?,
+    core.settings_set(
+        &SettingsScope::global("core")?,
         "excluded_paths",
-        ConfigValue::StringList(vec!["private/".to_owned(), "notes/secret.txt".to_owned()]),
+        SettingsValue::StringList(vec!["private/".to_owned(), "notes/secret.txt".to_owned()]),
+        SettingsWriteOptions::new(SettingsBucket::VaultLocal),
     )?;
 
     // Vault root folder preview must skip `.stratomicon` and excluded `private/`.

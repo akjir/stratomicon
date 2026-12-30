@@ -58,10 +58,12 @@ function createAppLogDescriptor() {
         description: "Core diagnostic log viewer.",
         enabled: true,
         fileHandlers: [],
+        globalReadDomains: ["logging"],
+        globalWriteDomains: ["logging"],
         id: "app-log",
         name: "Diagnostics",
         origin: "core",
-        permissions: ["config:read", "config:write", "log:manage", "log:read"],
+        permissions: ["settings:read", "settings:write", "log:manage", "log:read"],
         required: true,
         riskCategory: "inspectable_script",
         riskLabel: "Medium",
@@ -273,19 +275,31 @@ function createMultiVaultWorkspaceTransport(options = {}) {
         async getActiveSchema() {
             return activeVault().base.getActiveSchema();
         },
-        async getConfig() {
+        async getSettings() {
             const vault = activeVault();
-            const baseConfig = await vault.base.getConfig();
+            const baseSettings = await vault.base.getSettings();
+            const mergedGlobal = {
+                ...(baseSettings.effective?.global ?? {}),
+                app: {
+                    ...appDeviceConfig,
+                    restore_workspace_state: vault.restoreEnabled,
+                },
+                global: { theme: "dark" },
+                logging: { ...loggingConfig },
+            };
             return {
-                ...baseConfig,
-                modules: {
-                    ...baseConfig.modules,
-                    app: {
-                        ...appDeviceConfig,
-                        restore_workspace_state: vault.restoreEnabled,
-                    },
-                    global: { theme: "dark" },
-                    logging: { ...loggingConfig },
+                ...baseSettings,
+                device: {
+                    global: structuredClone(mergedGlobal),
+                    plugins: structuredClone(baseSettings.device?.plugins ?? {}),
+                },
+                effective: {
+                    global: structuredClone(mergedGlobal),
+                    plugins: structuredClone(baseSettings.effective?.plugins ?? {}),
+                },
+                vaultLocal: {
+                    global: { app: { restore_workspace_state: vault.restoreEnabled } },
+                    plugins: {},
                 },
             };
         },
@@ -399,11 +413,21 @@ function createMultiVaultWorkspaceTransport(options = {}) {
             delete activeVault().state.plugins[pluginId];
             return { saved: true };
         },
-        async pluginGetConfig(pluginId, scope, key = null) {
-            if (scope?.kind === "module" && scope.name === "logging") {
-                return key ? (loggingConfig[key] ?? null) : { ...loggingConfig };
+        async pluginSettingsGet(request) {
+            const scope = request?.scope;
+            const key = request?.key ?? null;
+            const view = request?.view ?? "effective";
+            if (scope?.kind === "global" && scope.name === "logging") {
+                if (key !== null) {
+                    return {
+                        entries: {},
+                        value: Object.hasOwn(loggingConfig, key) ? loggingConfig[key] : null,
+                        view,
+                    };
+                }
+                return { entries: { ...loggingConfig }, value: null, view };
             }
-            return activeVault().base.pluginGetConfig(pluginId, scope, key);
+            return activeVault().base.pluginSettingsGet(request);
         },
         async pluginGetLogs() {
             return {
@@ -511,9 +535,13 @@ function createMultiVaultWorkspaceTransport(options = {}) {
             }
             return { saved: true };
         },
-        async setConfigOption(scope, key, value) {
-            configWrites.push({ key, scope, value });
-            if (scope?.kind === "module" && scope.name === "app") {
+        async settingsSet(request) {
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope;
+            const key = request?.key;
+            const value = request?.value;
+            configWrites.push({ bucket, key, scope, value });
+            if (scope?.kind === "global" && scope.name === "app") {
                 if (key === "restore_workspace_state") {
                     const vault = activeVault();
                     vault.restoreEnabled = Boolean(value);
@@ -524,7 +552,16 @@ function createMultiVaultWorkspaceTransport(options = {}) {
                     appDeviceConfig[key] = value;
                 }
             }
-            return this.getConfig();
+            const effectiveApp = {
+                ...appDeviceConfig,
+                restore_workspace_state: activeVault().restoreEnabled,
+            };
+            return {
+                bucket,
+                bucketEntries: { [key]: value },
+                effectiveEntries: scope?.kind === "global" && scope.name === "app" ? effectiveApp : { [key]: value },
+                scope,
+            };
         },
     };
     return transport;
@@ -1945,19 +1982,22 @@ test("shell restores plugin providers and awaits app-log vault:opened before fin
     // Also verify app-log vault:opened config reload flipping enabled=true -> false closes app-log and restores default app-base window.
     const logTransport = createMultiVaultWorkspaceTransport({ loggingEnabled: true });
     let readCount = 0;
-    const origPluginGetConfig = logTransport.pluginGetConfig.bind(logTransport);
-    logTransport.pluginGetConfig = async (pluginId, scope, key) => {
-        if (scope?.kind === "module" && scope.name === "logging") {
+    const origPluginSettingsGet = logTransport.pluginSettingsGet.bind(logTransport);
+    logTransport.pluginSettingsGet = async (request) => {
+        const scope = request?.scope;
+        const key = request?.key ?? null;
+        const view = request?.view ?? "effective";
+        if (scope?.kind === "global" && scope.name === "logging") {
             readCount += 1;
             // First read during plugin activate sees enabled=true; second read during vault:opened sees enabled=false!
             const enabledNow = readCount === 1;
-            return key
-                ? key === "enabled"
-                    ? enabledNow
-                    : "debug"
-                : { enabled: enabledNow, include_plugins: true, level: "debug" };
+            const entries = { enabled: enabledNow, include_plugins: true, level: "debug" };
+            if (key !== null) {
+                return { entries: {}, value: Object.hasOwn(entries, key) ? entries[key] : null, view };
+            }
+            return { entries, value: null, view };
         }
-        return origPluginGetConfig(pluginId, scope, key);
+        return origPluginSettingsGet(request);
     };
     logTransport.vaults.get("/tmp/vault-a").state = {
         plugins: {},
@@ -2043,22 +2083,32 @@ test("re-enabling restore_workspace_state re-initializes null-prototype cache, d
         await flushMicrotasks();
 
         const toggle = session.doc.getElementById("settings-restore-workspace-state-checkbox");
-        // Disable via Settings UI, then echo core:config:changed -> event emitted once.
+        // Disable via Settings UI, then echo core:settings:changed -> event emitted once.
         toggle.checked = false;
         toggle.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         coreEventListener?.({
-            event: { keys: ["restore_workspace_state"], scope: { kind: "module", name: "app" }, type: "config_changed" },
+            event: {
+                bucket: "vault_local",
+                keys: ["restore_workspace_state"],
+                scope: { kind: "global", name: "app" },
+                type: "settings_changed",
+            },
             seq: 20,
             source: "ui",
             vaultEpoch: 1,
         });
         await flushMicrotasks();
 
-        // Re-enable externally via core:config:changed -> must capture & flush AND re-initialize cache.
+        // Re-enable externally via core:settings:changed -> must capture & flush AND re-initialize cache.
         transport.vaults.get("/tmp/vault-a").restoreEnabled = true;
         coreEventListener?.({
-            event: { keys: ["restore_workspace_state"], scope: { kind: "module", name: "app" }, type: "config_changed" },
+            event: {
+                bucket: "vault_local",
+                keys: ["restore_workspace_state"],
+                scope: { kind: "global", name: "app" },
+                type: "settings_changed",
+            },
             seq: 21,
             source: "api",
             vaultEpoch: 1,
@@ -2732,10 +2782,14 @@ test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateCha
         openingVaultToken: null,
         restoreWorkspaceState: true,
         transport: {
-            getConfig() {
-                startedRpcOrder.push("getConfig");
+            getSettings() {
+                startedRpcOrder.push("getSettings");
                 return new Promise((resolve) => {
-                    resolvers.getConfig = () => resolve({ modules: {}, plugins: {} });
+                    resolvers.getSettings = () =>
+                        resolve({
+                            device: { global: {}, plugins: {} },
+                            effective: { global: {}, plugins: {} },
+                        });
                 });
             },
             getRuntimeStatus() {
@@ -2749,7 +2803,7 @@ test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateCha
                     resolveRebuild = resolve;
                 });
             },
-            setConfigOption() {
+            settingsSet() {
                 return new Promise((resolve) => {
                     resolveSetConfig = resolve;
                 });
@@ -2851,8 +2905,8 @@ test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateCha
     assert.deepEqual(
         [...startedRpcOrder].sort(),
         [
-            "getConfig",
             "getRuntimeStatus",
+            "getSettings",
             "refreshFileHandlers",
             "refreshPluginsList",
             "refreshVaults",
@@ -2860,7 +2914,7 @@ test("vault lifecycle guards triggerRebuildIndex, handleRestoreWorkspaceStateCha
         "activateVaultSnapshot must issue read-only RPCs concurrently via Promise.all"
     );
     resolvers.getRuntimeStatus();
-    resolvers.getConfig();
+    resolvers.getSettings();
     resolvers.refreshVaults();
     resolvers.refreshPluginsList();
     resolvers.refreshFileHandlers();

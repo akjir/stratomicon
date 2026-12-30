@@ -518,22 +518,26 @@ test("createShellHost hydrates radial context menu settings, persists changes, a
     const host = createShellHost({ documentObject, globalObject });
     t.after(() => host.dispose());
 
-    /** @type {Array<{ key: string, scope: string, value: unknown }>} */
+    /** @type {Array<{ bucket: string, key: string, scope: string, value: unknown }>} */
     const configWrites = [];
     await host.bootstrap(
         /** @type {any} */ ({
-            async getConfig() {
+            async getSettings() {
+                const app = {
+                    context_menu_mode: "radial_trigger",
+                    radial_marking_mode: true,
+                    radial_menu_trigger: "alt+right-click",
+                };
+                const globalDomain = { theme: "dark" };
                 return {
-                    modules: {
-                        app: {
-                            context_menu_mode: "radial_trigger",
-                            radial_marking_mode: true,
-                            radial_menu_trigger: "alt+right-click",
-                        },
-                        global: { theme: "dark" },
-                    },
-                    plugins: {},
-                    rawNom: "",
+                    device: { global: { app, global: globalDomain }, plugins: {} },
+                    devicePath: "/tmp/settings.json",
+                    effective: { global: { app, global: globalDomain }, plugins: {} },
+                    vaultLocal: null,
+                    vaultLocalPath: null,
+                    vaultShared: null,
+                    vaultSharedPath: null,
+                    vaultSharedWarning: null,
                 };
             },
             async getPlatformCapabilities() {
@@ -573,9 +577,15 @@ test("createShellHost hydrates radial context menu settings, persists changes, a
             async listVaults() {
                 return { activeVaultId: null, activeVaultPath: null, vaults: [] };
             },
-            async setConfigOption(scope, key, value) {
-                configWrites.push({ key, scope: `${scope.kind}:${scope.name}`, value });
-                return { saved: true };
+            async settingsSet(request) {
+                const { bucket, key, scope, value } = request;
+                configWrites.push({ bucket, key, scope: `${scope.kind}:${scope.name}`, value });
+                return {
+                    bucket,
+                    bucketEntries: { [key]: value },
+                    effectiveEntries: { [key]: value },
+                    scope,
+                };
             },
         })
     );
@@ -592,7 +602,7 @@ test("createShellHost hydrates radial context menu settings, persists changes, a
     assert.equal(markingCheckbox?.checked, true);
     assert.equal(markingRow?.hidden, false);
 
-    // Changing Settings -> Appearance switches mode to radial_default, hides trigger row, and persists to module:app.
+    // Changing Settings -> Appearance switches mode to radial_default, hides trigger row, and persists to global:app.
     modeSelect.value = "radial_default";
     modeSelect.dispatchEvent({ type: "change" });
     await flushMicrotasks();
@@ -602,7 +612,7 @@ test("createShellHost hydrates radial context menu settings, persists changes, a
     assert.equal(
         configWrites.some(
             (entry) =>
-                entry.scope === "module:app" &&
+                entry.scope === "global:app" &&
                 entry.key === "context_menu_mode" &&
                 entry.value === "radial_default"
         ),

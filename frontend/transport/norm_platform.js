@@ -19,10 +19,11 @@ const LOCK_STAT_NUMERIC_FIELDS = Object.freeze([
 ]);
 
 export {
-    normalizeConfigSnapshot,
-    normalizeContextMenusSnapshot,
     normalizePluginDescriptor,
     normalizePluginList,
+    normalizeSettingsReadResult,
+    normalizeSettingsScopeSnapshot,
+    normalizeSettingsSnapshot,
     normalizeWorkspaceStateEntry,
     normalizeWorkspaceStateMutation,
     normalizeWorkspaceStateSnapshot,

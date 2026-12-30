@@ -25,6 +25,7 @@ import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
 import { projectSystemFsJobProgressForPlugin } from "../plugin-host/sandbox_system_fs.js";
 import { withRetainedPluginStylesheets } from "../plugin-host/style_registry.js";
 import { createShellIcon } from "../shared/icons.js";
+import { isPluginReadableSettingsScope } from "../shared/plugin_config_watch.js";
 import { createPluginVaultWatcher } from "../shared/plugin_vault_watch.js";
 import {
     normalizeContextMenuTrigger,
@@ -742,10 +743,51 @@ export function createShellApiForPlugin(
                     })
                 );
             }
+            if (eventName === "core:settings:changed") {
+                return trackDisposer(
+                    on(eventName, (envelope) => {
+                        const latestDescriptor =
+                            state.pluginDescriptors instanceof Map
+                                ? (state.pluginDescriptors.get(pluginId) ?? plugin)
+                                : plugin;
+                        const declared = Array.isArray(latestDescriptor?.permissions)
+                            ? latestDescriptor.permissions
+                            : [];
+                        if (
+                            declared.includes("settings:read") &&
+                            isPluginReadableSettingsScope(
+                                latestDescriptor,
+                                envelope?.event?.scope
+                            )
+                        ) {
+                            handler(envelope);
+                        }
+                    })
+                );
+            }
             if (eventName === "core:event") {
                 return trackDisposer(
                     on(eventName, (envelope) => {
                         const eventType = envelope?.event?.type;
+                        if (eventType === "settings_changed") {
+                            const latestDescriptor =
+                                state.pluginDescriptors instanceof Map
+                                    ? (state.pluginDescriptors.get(pluginId) ?? plugin)
+                                    : plugin;
+                            const declared = Array.isArray(latestDescriptor?.permissions)
+                                ? latestDescriptor.permissions
+                                : [];
+                            if (
+                                declared.includes("settings:read") &&
+                                isPluginReadableSettingsScope(
+                                    latestDescriptor,
+                                    envelope?.event?.scope
+                                )
+                            ) {
+                                handler(envelope);
+                            }
+                            return;
+                        }
                         if (
                             eventType === "system_fs_changed" ||
                             eventType === "system_devices_changed"

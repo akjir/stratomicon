@@ -9,8 +9,6 @@
 
 mod bridge;
 mod change_groups;
-mod config;
-mod context_menus;
 mod contract;
 mod entities;
 mod entity_patches;
@@ -23,6 +21,7 @@ mod plugins;
 mod query;
 mod ruleset_schema;
 mod ruleset_validation;
+mod settings;
 mod sync;
 mod telemetry;
 mod thumbnails;
@@ -35,14 +34,6 @@ use stratomicon_core::CoreError;
 pub use crate::bridge::{CoreBridge, CoreBridgeError};
 pub use crate::change_groups::{
     BeginChangeGroupRequestDto, ChangeGroupEntryDto, ChangeGroupSummaryDto,
-};
-pub use crate::config::{
-    config_section_to_json, config_value_to_json, json_to_config_value, ConfigScopeDto,
-    ConfigSnapshotDto,
-};
-pub use crate::context_menus::{
-    ContextMenuNodeDto, ContextMenuNodeKindDto, ContextMenuProfileDto, ContextMenusConfigDto,
-    ContextMenusSnapshotDto,
 };
 pub use crate::contract::{
     load_api_contract, ApiCategory, ApiCommandContract, ApiContract, ApiContractError,
@@ -97,6 +88,15 @@ pub use crate::ruleset_schema::{
 };
 pub use crate::ruleset_validation::{
     CompileErrorDto, EntityValidationStatusDto, ValidationDiagnosticDto, ValidationReportDto,
+};
+pub use crate::settings::{
+    convert_settings_batch_entries, json_to_settings_value, parse_settings_bucket,
+    parse_settings_read_view, settings_value_to_json, PluginSettingsGetRequestDto,
+    PluginSettingsRemoveRequestDto, PluginSettingsSetBatchRequestDto, PluginSettingsSetRequestDto,
+    SettingsBatchEntryDto, SettingsGetRequestDto, SettingsReadResultDto, SettingsRemoveRequestDto,
+    SettingsResetScopeRequestDto, SettingsScopeDto, SettingsScopeSnapshotDto,
+    SettingsSetBatchRequestDto, SettingsSetRequestDto, SettingsSnapshotDto,
+    SettingsTierSnapshotDto,
 };
 pub use crate::sync::{
     ConfigureWebDavSyncRequestDto, ConflictKindDto, CredentialStorageBackendDto,

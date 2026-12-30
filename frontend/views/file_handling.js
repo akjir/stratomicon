@@ -27,6 +27,7 @@ const MOUNT_STATE_BY_CONTAINER = new WeakMap();
  * @param {{
  *   elements: Record<string, any>,
  *   formatError: (error: unknown) => string,
+ *   getVaultEpoch?: (() => number | null) | null,
  *   onFileHandlersChanged?: (handlers: Array<FileHandlerPreference>) => void,
  *   onLinkHandlersChanged?: (handlers: Array<LinkHandlerPreference>) => void,
  *   onLinkHandlersSync?: (handlers: Array<LinkHandlerPreference>) => void,
@@ -40,6 +41,7 @@ export function createSettingsFileHandlingController(context) {
     const {
         elements,
         formatError,
+        getVaultEpoch = null,
         onFileHandlersChanged,
         onLinkHandlersChanged,
         onLinkHandlersSync,
@@ -209,7 +211,8 @@ export function createSettingsFileHandlingController(context) {
             state.thumbnailLimitsSaving ||
             state.thumbnailCacheClearing ||
             !state.transport ||
-            typeof state.transport.setConfigOption !== "function"
+            (typeof state.transport.settingsSetBatch !== "function" &&
+                typeof state.transport.settingsSet !== "function")
         ) {
             return;
         }
@@ -217,17 +220,44 @@ export function createSettingsFileHandlingController(context) {
         state.thumbnailLimitsError = null;
         renderFileHandlers();
         try {
-            const scope = { kind: "module", name: "thumbnails" };
-            await state.transport.setConfigOption(scope, "max_cache_mb", maxCacheMb);
-            if (state.disposed) {
-                return;
+            /** @type {SettingsScope} */
+            const scope = { kind: "global", name: "thumbnails" };
+            if (typeof state.transport.settingsSetBatch === "function") {
+                await state.transport.settingsSetBatch({
+                    bucket: "device",
+                    entries: [
+                        { key: "max_cache_mb", value: maxCacheMb },
+                        { key: "max_source_file_mb", value: maxSourceFileMb },
+                    ],
+                    scope,
+                });
+                if (state.disposed) {
+                    return;
+                }
+                state.thumbnailMaxCacheMb = maxCacheMb;
+                state.thumbnailMaxSourceFileMb = maxSourceFileMb;
+            } else {
+                await state.transport.settingsSet({
+                    bucket: "device",
+                    key: "max_cache_mb",
+                    scope,
+                    value: maxCacheMb,
+                });
+                if (state.disposed) {
+                    return;
+                }
+                state.thumbnailMaxCacheMb = maxCacheMb;
+                await state.transport.settingsSet({
+                    bucket: "device",
+                    key: "max_source_file_mb",
+                    scope,
+                    value: maxSourceFileMb,
+                });
+                if (state.disposed) {
+                    return;
+                }
+                state.thumbnailMaxSourceFileMb = maxSourceFileMb;
             }
-            state.thumbnailMaxCacheMb = maxCacheMb;
-            await state.transport.setConfigOption(scope, "max_source_file_mb", maxSourceFileMb);
-            if (state.disposed) {
-                return;
-            }
-            state.thumbnailMaxSourceFileMb = maxSourceFileMb;
             if (typeof state.transport.getThumbnailCacheStats === "function") {
                 state.thumbnailStats = await state.transport
                     .getThumbnailCacheStats()
@@ -253,7 +283,7 @@ export function createSettingsFileHandlingController(context) {
             state.vaultExcludedPathsSaving ||
             !state.hasActiveVault ||
             !state.transport ||
-            typeof state.transport.setConfigOption !== "function"
+            typeof state.transport.settingsSet !== "function"
         ) {
             return;
         }
@@ -262,11 +292,13 @@ export function createSettingsFileHandlingController(context) {
         state.vaultExcludedPathsError = null;
         renderFileHandlers();
         try {
-            const snapshot = await state.transport.setConfigOption(
-                { kind: "module", name: "core" },
-                "excluded_paths",
-                patterns
-            );
+            const snapshot = await state.transport.settingsSet({
+                bucket: "vault_shared",
+                expectedVaultEpoch: typeof getVaultEpoch === "function" ? getVaultEpoch() : null,
+                key: "excluded_paths",
+                scope: { kind: "global", name: "core" },
+                value: patterns,
+            });
             if (
                 state.disposed ||
                 !state.hasActiveVault ||
@@ -275,7 +307,9 @@ export function createSettingsFileHandlingController(context) {
                 return;
             }
             const persisted = normalizeVaultExclusionList(
-                snapshot?.modules?.core?.excluded_paths ?? patterns
+                snapshot?.effectiveEntries?.excluded_paths ??
+                    snapshot?.bucketEntries?.excluded_paths ??
+                    patterns
             );
             state.vaultExcludedPaths = persisted;
             state.vaultExcludedPathsError = null;
@@ -369,7 +403,7 @@ export function createSettingsFileHandlingController(context) {
             !state.vaultWatchSupported ||
             state.vaultWatchSaving ||
             !state.transport ||
-            typeof state.transport.setConfigOption !== "function"
+            typeof state.transport.settingsSet !== "function"
         ) {
             return;
         }
@@ -382,11 +416,16 @@ export function createSettingsFileHandlingController(context) {
         state.vaultWatchError = null;
         renderFileHandlers();
         try {
-            const snapshot = await state.transport.setConfigOption(
-                { kind: "module", name: "app" },
-                "vault_watch_enabled",
-                targetEnabled
-            );
+            const snapshot = await state.transport.settingsSet({
+                bucket: savedHasActiveVault ? "vault_local" : "device",
+                expectedVaultEpoch:
+                    savedHasActiveVault && typeof getVaultEpoch === "function"
+                        ? getVaultEpoch()
+                        : null,
+                key: "vault_watch_enabled",
+                scope: { kind: "global", name: "app" },
+                value: targetEnabled,
+            });
             if (
                 state.disposed ||
                 Boolean(state.hasActiveVault) !== savedHasActiveVault ||
@@ -394,10 +433,11 @@ export function createSettingsFileHandlingController(context) {
             ) {
                 return;
             }
+            const persistedValue =
+                snapshot?.effectiveEntries?.vault_watch_enabled ??
+                snapshot?.bucketEntries?.vault_watch_enabled;
             const persisted =
-                typeof snapshot?.modules?.app?.vault_watch_enabled === "boolean"
-                    ? snapshot.modules.app.vault_watch_enabled
-                    : targetEnabled;
+                typeof persistedValue === "boolean" ? persistedValue : targetEnabled;
             state.vaultWatchEnabled = persisted;
             state.vaultWatchError = null;
             state.vaultWatchSaving = false;

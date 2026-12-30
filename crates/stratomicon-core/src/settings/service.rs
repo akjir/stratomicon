@@ -4,22 +4,33 @@
 //! Mediated unified settings service ([`SettingsService`]) enforcing caller ACLs, zero cross-plugin
 //! access, `expected_vault_epoch` freshness guards, bucket policies, quotas, and domain validation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use stratomicon_library::NomUtcTimestamp;
+use stratomicon_library::{NomUtcTimestamp, PathExclusionSet};
+use stratomicon_plugin::{FileDispatchResult, PluginRegistry};
 
 use crate::error::CoreError;
+use crate::history::HistoryRetentionPolicy;
 use crate::revision::Revision;
+use crate::storage::files::{
+    FileHandlerPreferenceEntry, LinkHandlerPreferenceEntry, SystemFileDispatch,
+};
+use crate::sync::webdav_config::WebDavConfig;
 
+use super::domains::{
+    self, encode_webdav_sync_batch, validate_file_handler_mutation, validate_link_handler_mutation,
+    FILE_HANDLING_DOMAIN, LINK_HANDLING_DOMAIN,
+};
 use super::registry::{
     default_global_write_bucket, ensure_can_read, ensure_can_write, validate_global_option,
 };
 use super::store::{AppliedVaultSharedResult, SettingsStore};
 use super::types::{
-    validate_scope_key, SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult,
-    SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsSnapshot, SettingsValue,
-    SettingsWriteOptions,
+    validate_scope_key, McpEnabledGate, NomFormatOptions, SettingsBucket, SettingsCaller,
+    SettingsDocument, SettingsReadResult, SettingsReadView, SettingsScope, SettingsScopeSnapshot,
+    SettingsSnapshot, SettingsValue, SettingsWriteOptions, StoredPluginPolicy, StoredVaultRecord,
+    VaultLocalPluginPolicyRevocation,
 };
 
 /// Result returned by a committed [`SettingsService`] mutation for reactive hooks and events.
@@ -73,6 +84,301 @@ impl SettingsService {
         self.store.attach_vault(vault_id, local_path, shared_path)
     }
 
+    /// Classifies an out-of-vault desktop file honoring `global:file-handling` overrides.
+    #[must_use]
+    pub(crate) fn classify_system_file(
+        &self,
+        plugins: &PluginRegistry,
+        file_name: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> SystemFileDispatch {
+        domains::classify_system_file(
+            self.store.effective(),
+            plugins,
+            file_name,
+            mime_type,
+            sample,
+            size_bytes,
+        )
+    }
+
+    /// Classifies a non-`.nom` vault file honoring an optional local `file-handling` override.
+    #[must_use]
+    pub(crate) fn classify_with_file_handler_override(
+        plugins: &PluginRegistry,
+        configured_override: Option<&str>,
+        normalized_path: &str,
+        mime_type: Option<&str>,
+        sample: &[u8],
+        size_bytes: u64,
+    ) -> FileDispatchResult {
+        domains::classify_with_file_handler_override(
+            plugins,
+            configured_override,
+            normalized_path,
+            mime_type,
+            sample,
+            size_bytes,
+        )
+    }
+
+    /// Reads the validated local file-handling override token for `extension`.
+    #[must_use]
+    pub(crate) fn configured_file_handler_override(&self, extension: Option<&str>) -> Option<&str> {
+        domains::configured_file_handler_override(self.store.effective(), extension)
+    }
+
+    /// Resolves built-in defaults plus `device`-tier settings only.
+    #[must_use]
+    pub(crate) fn device_document_snapshot(&self) -> SettingsDocument {
+        self.store.device_document_snapshot()
+    }
+
+    /// Returns the attached `device` `settings.json` path when configured.
+    #[must_use]
+    pub(crate) fn device_path(&self) -> Option<&Path> {
+        self.store.device_path()
+    }
+
+    /// Returns the `core.excluded_paths` patterns persisted in the `device` tier.
+    #[must_use]
+    pub(crate) fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.store.device_vault_excluded_paths()
+    }
+
+    /// Returns active raw `.nom` editor formatting options (`auto_format`, `tab_width`).
+    #[must_use]
+    pub(crate) fn editor_format_options(&self) -> NomFormatOptions {
+        domains::editor_format_options(self.store.effective())
+    }
+
+    /// Returns effective local document version history retention and exclusion policy.
+    #[must_use]
+    pub(crate) fn history_retention_policy(&self) -> HistoryRetentionPolicy {
+        self.store.effective().history_retention_policy()
+    }
+
+    /// Returns whether desktop live vault filesystem watching is enabled (`app.vault_watch_enabled`).
+    #[must_use]
+    pub(crate) fn is_vault_watch_enabled(&self) -> bool {
+        self.store
+            .effective()
+            .get_global_bool("app", "vault_watch_enabled")
+            .unwrap_or(true)
+    }
+
+    /// Returns whether per-vault workspace state restoration is enabled (`app.restore_workspace_state`).
+    #[must_use]
+    pub(crate) fn is_workspace_state_enabled(&self) -> bool {
+        self.store
+            .effective()
+            .get_global_bool("app", "restore_workspace_state")
+            .unwrap_or(true)
+    }
+
+    /// Lists all known non-`.nom` extensions with active plugin options and local overrides.
+    #[must_use]
+    pub(crate) fn list_file_handlers(
+        &self,
+        plugins: &PluginRegistry,
+    ) -> Vec<FileHandlerPreferenceEntry> {
+        domains::list_file_handlers(self.store.effective(), plugins)
+    }
+
+    /// Lists all supported external link targets with active plugin options and local overrides.
+    #[must_use]
+    pub(crate) fn list_link_handlers(
+        &self,
+        plugins: &PluginRegistry,
+    ) -> Vec<LinkHandlerPreferenceEntry> {
+        domains::list_link_handlers(self.store.effective(), plugins)
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking `server.mcp_enabled`.
+    #[must_use]
+    pub(crate) fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.store.mcp_enabled_gate()
+    }
+
+    /// Persists `WebDAV` sync transport settings into `vault_local` (when vault open) or `device`,
+    /// returning the target bucket written so callers can emit events after credential commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic persistence fails.
+    pub(crate) fn persist_webdav_sync_config_quiet(
+        &mut self,
+        config: &WebDavConfig,
+        now: NomUtcTimestamp,
+    ) -> Result<SettingsBucket, CoreError> {
+        let bucket = if self.store.vault_local_id().is_some() {
+            SettingsBucket::VaultLocal
+        } else {
+            SettingsBucket::Device
+        };
+        let scope = SettingsScope::Global("sync".to_owned());
+        let batch = encode_webdav_sync_batch(config);
+        let _ = self.store.set_batch(&scope, &batch, bucket, false, now)?;
+        Ok(bucket)
+    }
+
+    /// Prunes `disabled_plugins` from `app.ribbon_order` in `Device`, returning `true` on change.
+    pub(crate) fn prune_ribbon_order_plugins(
+        &mut self,
+        disabled_plugins: &BTreeSet<String>,
+        now: NomUtcTimestamp,
+    ) -> bool {
+        self.store.prune_ribbon_order_plugins(disabled_plugins, now)
+    }
+
+    /// Reads effective per-plugin policies (`device` + `vault_local` overlay).
+    #[must_use]
+    pub(crate) fn read_effective_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        self.store.read_effective_plugin_policies()
+    }
+
+    /// Reads `device`-tier per-plugin policies.
+    #[must_use]
+    pub(crate) fn read_stored_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        self.store.read_stored_plugin_policies()
+    }
+
+    /// Reads `(active_id, entries)` from `global:vaults`.
+    #[must_use]
+    pub(crate) fn read_vault_entries(&self) -> (Option<String>, Vec<StoredVaultRecord>) {
+        self.store.read_vault_entries()
+    }
+
+    /// Atomically persists the known vault registry (`global:vaults`) into `Device` `settings.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic persistence fails.
+    pub(crate) fn replace_vault_entries(
+        &mut self,
+        entries: &[StoredVaultRecord],
+        active_id: Option<&str>,
+        now: NomUtcTimestamp,
+    ) -> Result<(), CoreError> {
+        self.store.replace_vault_entries(entries, active_id, now)
+    }
+
+    /// Sets or clears a local file-handling override in `Device` `global:file-handling`, returning
+    /// `(normalized_extension, config_key, logged_handler, refreshed_entries)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on unsupported extension, invalid handler, or persistence failure.
+    pub(crate) fn set_file_handler(
+        &mut self,
+        plugins: &PluginRegistry,
+        extension: &str,
+        handler: &str,
+        now: NomUtcTimestamp,
+    ) -> Result<(String, String, String, Vec<FileHandlerPreferenceEntry>), CoreError> {
+        let (normalized_ext, config_key, validated) =
+            validate_file_handler_mutation(plugins, extension, handler)?;
+        let scope = SettingsScope::Global(FILE_HANDLING_DOMAIN.to_owned());
+        let logged = if let Some(ref value) = validated {
+            let batch = [(
+                config_key.clone(),
+                Some(SettingsValue::String(value.clone())),
+            )];
+            let _ = self
+                .store
+                .set_batch(&scope, &batch, SettingsBucket::Device, false, now)?;
+            value.clone()
+        } else {
+            let _ = self
+                .store
+                .remove_key(&scope, &config_key, SettingsBucket::Device, now)?;
+            domains::FILE_HANDLER_AUTO.to_owned()
+        };
+        Ok((
+            normalized_ext,
+            config_key,
+            logged,
+            self.list_file_handlers(plugins),
+        ))
+    }
+
+    /// Sets or clears a local link-handling override in `Device` `global:link-handling`, returning
+    /// `(config_key, logged_handler, refreshed_entries)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on unsupported target, invalid handler, or persistence failure.
+    pub(crate) fn set_link_handler(
+        &mut self,
+        plugins: &PluginRegistry,
+        target: &str,
+        handler: &str,
+        now: NomUtcTimestamp,
+    ) -> Result<(String, String, Vec<LinkHandlerPreferenceEntry>), CoreError> {
+        let (config_key, validated) = validate_link_handler_mutation(plugins, target, handler)?;
+        let scope = SettingsScope::Global(LINK_HANDLING_DOMAIN.to_owned());
+        let logged = if let Some(ref value) = validated {
+            let batch = [(
+                config_key.clone(),
+                Some(SettingsValue::String(value.clone())),
+            )];
+            let _ = self
+                .store
+                .set_batch(&scope, &batch, SettingsBucket::Device, false, now)?;
+            value.clone()
+        } else {
+            let _ = self
+                .store
+                .remove_key(&scope, &config_key, SettingsBucket::Device, now)?;
+            domains::FILE_HANDLER_AUTO.to_owned()
+        };
+        Ok((config_key, logged, self.list_link_handlers(plugins)))
+    }
+
+    /// Persists privileged `global:plugins` policies, returning `(changed_plugins, ribbon_pruned)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when disk persistence fails.
+    pub(crate) fn set_plugin_policies_quiet(
+        &mut self,
+        allow_external: bool,
+        wasm_enabled: bool,
+        policies: &BTreeMap<String, StoredPluginPolicy>,
+        vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
+        prune_ribbon_plugin_ids: &BTreeSet<String>,
+        now: NomUtcTimestamp,
+    ) -> Result<bool, CoreError> {
+        self.store.set_plugin_policies_quiet(
+            allow_external,
+            wasm_enabled,
+            policies,
+            vault_local_revocation,
+            prune_ribbon_plugin_ids,
+            now,
+        )
+    }
+
+    /// Resolves effective `sync.tombstone_retention_days`.
+    #[must_use]
+    pub(crate) fn tombstone_retention_days(&self) -> i64 {
+        self.store.effective().tombstone_retention_days()
+    }
+
+    /// Compiles effective `core.excluded_paths` into a [`PathExclusionSet`].
+    #[must_use]
+    pub(crate) fn vault_exclusion_rules(&self) -> PathExclusionSet {
+        self.store.effective().vault_exclusion_rules()
+    }
+
+    /// Resolves effective `WebDAV` transport configuration from `global:sync`.
+    #[must_use]
+    pub(crate) fn webdav_sync_config(&self) -> WebDavConfig {
+        self.store.effective().webdav_sync_config()
+    }
+
     /// Attaches `<app_local_data_dir>/settings.json` (or explicit CLI path) as the `device` tier.
     ///
     /// # Errors
@@ -108,12 +414,6 @@ impl SettingsService {
     #[must_use]
     pub(crate) const fn effective(&self) -> &SettingsDocument {
         self.store.effective()
-    }
-
-    /// Returns `true` when any tier explicitly stores `(scope, key)`.
-    #[must_use]
-    pub(crate) fn has_explicit_setting(&self, scope: &SettingsScope, key: &str) -> bool {
-        self.store.has_explicit_setting(scope, key)
     }
 
     /// Reads raw bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.

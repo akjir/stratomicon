@@ -502,15 +502,20 @@ test("embedded desktop server controls support manual start/stop and auto_start 
                 state: serverRunning ? "running" : "stopped",
             };
         },
-        async setConfigOption(scope, key, value) {
-            configWrites.push({ key, scope, value });
-            if (scope.kind === "module" && scope.name === "server" && key === "auto_start") {
+        async settingsSet({ bucket, key, scope, value }) {
+            configWrites.push({ bucket, key, scope, value });
+            if (scope.kind === "global" && scope.name === "server" && key === "auto_start") {
                 autoStart = Boolean(value);
             }
-            if (scope.kind === "module" && scope.name === "server" && key === "bind_address") {
+            if (scope.kind === "global" && scope.name === "server" && key === "bind_address") {
                 bindAddress = String(value);
             }
-            return { configPath: "/tmp/config.nom", modules: {}, plugins: {}, rawNom: "" };
+            return {
+                bucket: bucket ?? "device",
+                bucketEntries: { [key]: value },
+                effectiveEntries: { [key]: value },
+                scope,
+            };
         },
         async startServer() {
             serverRunning = true;
@@ -548,11 +553,10 @@ test("embedded desktop server controls support manual start/stop and auto_start 
         autoStartCheckbox.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         assert.equal(autoStart, true);
-        assert.deepEqual(configWrites[0], {
-            key: "auto_start",
-            scope: { kind: "module", name: "server" },
-            value: true,
-        });
+        assert.equal(configWrites[0].key, "auto_start");
+        assert.deepEqual(configWrites[0].scope, { kind: "global", name: "server" });
+        assert.equal(configWrites[0].value, true);
+        assert.equal(configWrites[0].bucket, "device");
 
         toggleButton.dispatchEvent({ type: "click" });
         await flushMicrotasks();

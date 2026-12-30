@@ -15,7 +15,8 @@ use crate::api::CoreApi;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, MutationSource};
 use crate::logging::LogLevel;
-use crate::services::{ConfigService, EventLogSink};
+use crate::services::EventLogSink;
+use crate::settings::{SettingsScope, WEBDAV_SYNC_CONFIG_KEYS};
 use crate::sync::conflict::SyncStatusSnapshot;
 use crate::sync::credentials::{SecretString, WebDavAuth};
 use crate::sync::error::SyncError;
@@ -57,7 +58,7 @@ impl CoreApi {
         request: &ConfigureWebDavSyncRequest,
     ) -> Result<WebDavSyncConfigSnapshot, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        let previous_config = self.config.webdav_sync_config();
+        let previous_config = self.settings.webdav_sync_config();
 
         let trimmed_url = request.url.trim();
         let trimmed_username = request.username.trim();
@@ -115,11 +116,12 @@ impl CoreApi {
             ..WebDavConfig::default()
         };
 
-        // Persist config.nom FIRST so persistence failures never wipe or desynchronize stored
-        // runtime credentials. Roll back config.nom if updating credentials subsequently fails.
-        let _ = self
-            .config
-            .persist_webdav_sync_config_quiet(&validated_config)?;
+        // Persist settings FIRST so persistence failures never wipe or desynchronize stored
+        // runtime credentials. Roll back settings if updating credentials subsequently fails.
+        let now = self.now_utc();
+        let written_bucket = self
+            .settings
+            .persist_webdav_sync_config_quiet(&validated_config, now)?;
 
         let credential_update = if should_clear_credentials {
             self.sync_credentials.clear(&vault_key).map(|_| ())
@@ -130,8 +132,8 @@ impl CoreApi {
         };
         if let Err(sync_error) = credential_update {
             let _ = self
-                .config
-                .persist_webdav_sync_config_quiet(&previous_config);
+                .settings
+                .persist_webdav_sync_config_quiet(&previous_config, now);
             return Err(sync_error.into_core_error());
         }
 
@@ -144,7 +146,14 @@ impl CoreApi {
                 vault_epoch,
                 active_source,
             );
-            ConfigService::emit_webdav_sync_config_changed(&mut sink);
+            sink.emit(CoreEvent::SettingsChanged {
+                bucket: written_bucket,
+                keys: WEBDAV_SYNC_CONFIG_KEYS
+                    .iter()
+                    .map(|key| (*key).to_owned())
+                    .collect(),
+                scope: SettingsScope::Global("sync".to_owned()),
+            });
         }
 
         let snapshot = self.get_webdav_sync_config()?;
@@ -183,7 +192,7 @@ impl CoreApi {
     /// Returns [`CoreError::VaultNotOpen`] when no vault is open.
     pub fn get_webdav_sync_config(&self) -> Result<WebDavSyncConfigSnapshot, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        let config = self.config.webdav_sync_config();
+        let config = self.settings.webdav_sync_config();
         let configured = !config.endpoint_url.trim().is_empty();
         let has_credentials = self
             .sync_credentials
@@ -217,7 +226,7 @@ impl CoreApi {
         request: &TestWebDavConnectionRequest,
     ) -> Result<WebDavRemote, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        let saved = self.config.webdav_sync_config();
+        let saved = self.settings.webdav_sync_config();
 
         let effective_url = request
             .url
@@ -330,7 +339,7 @@ impl CoreApi {
     /// Returns a stable vault credential lookup key (`vault_id` when registered, else normalized vault path).
     pub(crate) fn active_vault_credential_key(&self) -> Result<String, CoreError> {
         let _ = self.vault_session.open_vault_ref()?;
-        if let Some(vault_id) = self.config.vault_local_id() {
+        if let Some(vault_id) = self.settings.vault_local_id() {
             return Ok(vault_id.to_owned());
         }
         self.vault_session
@@ -377,7 +386,7 @@ impl CoreApi {
     /// redaction tokens with [`crate::logging::LogStore`].
     pub(crate) fn build_configured_webdav_remote(&mut self) -> Result<WebDavRemote, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        let config = self.config.webdav_sync_config();
+        let config = self.settings.webdav_sync_config();
         if !config.enabled || config.endpoint_url.trim().is_empty() {
             return Err(CoreError::SyncNotConfigured);
         }
@@ -393,11 +402,11 @@ impl CoreApi {
     }
 
     /// Captures the active vault's credential key and effective `WebDAV` configuration before a
-    /// generic `config.nom` mutation or reload so origin changes purge stale credentials.
+    /// generic settings mutation or reload so origin changes purge stale credentials.
     pub(crate) fn capture_active_webdav_origin_state(&self) -> Option<(String, WebDavConfig)> {
         self.active_vault_credential_key()
             .ok()
-            .map(|vault_key| (vault_key, self.config.webdav_sync_config()))
+            .map(|vault_key| (vault_key, self.settings.webdav_sync_config()))
     }
 
     /// Clears stored `WebDAV` credentials for the active vault whenever a configuration mutation
@@ -413,7 +422,7 @@ impl CoreApi {
         if previous_url.is_empty() {
             return;
         }
-        let next_config = self.config.webdav_sync_config();
+        let next_config = self.settings.webdav_sync_config();
         let next_url = next_config.endpoint_url.trim();
         let origin_changed = next_url.is_empty()
             || !webdav_urls_share_origin(
@@ -485,7 +494,7 @@ impl CoreApi {
         mut status: SyncStatusSnapshot,
     ) -> Result<SyncStatusSnapshot, CoreError> {
         let vault_key = self.active_vault_credential_key()?;
-        let config = self.config.webdav_sync_config();
+        let config = self.settings.webdav_sync_config();
         let configured = !config.endpoint_url.trim().is_empty();
         let has_credentials = self
             .sync_credentials
@@ -747,8 +756,11 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
-    use crate::config::{ConfigScope, ConfigValue};
     use crate::runtime::RuntimeMode;
+    use crate::settings::{
+        SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+        LOCAL_SETTINGS_FILE_NAME,
+    };
     use crate::sync::credentials::DefaultSyncCredentialProvider;
     use crate::sync::webdav_config::WebDavSyncMode;
 
@@ -782,8 +794,8 @@ mod tests {
             }),
         ));
         let _ = core
-            .configure_config_path(&app_dir.join("config.nom"))
-            .expect("configure config path");
+            .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings path");
         let _ = core
             .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
             .expect("open vault");
@@ -881,24 +893,25 @@ mod tests {
                 username: String::new(),
             })
             .expect("store explicit token on origin-b");
-        let sync_scope = ConfigScope::module("sync").expect("sync scope");
+        let sync_scope = SettingsScope::global("sync").expect("sync scope");
         let _ = core
-            .set_config_option(
-                sync_scope,
+            .settings_set(
+                &sync_scope,
                 "webdav_url",
-                ConfigValue::String("https://origin-c.example/dav".to_owned()),
+                SettingsValue::String("https://origin-c.example/dav".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
-            .expect("redirect webdav_url via set_config_option");
+            .expect("redirect webdav_url via settings_set");
         assert!(
             !core
                 .get_webdav_sync_config()
                 .expect("config snapshot")
                 .has_credentials,
-            "origin change via set_config_option must suppress env credentials"
+            "origin change via settings_set must suppress env credentials"
         );
         let remote_after_config_change = core
             .build_configured_webdav_remote()
-            .expect("build remote after set_config_option");
+            .expect("build remote after settings_set");
         assert_eq!(remote_after_config_change.redaction_tokens(), empty_tokens);
 
         let _ = fs::remove_dir_all(&root);

@@ -21,10 +21,10 @@ const MAX_ENTITY_CATALOG_PAGES = 1_250;
  */
 
 /**
- * Applies normalized `section "editor"` options from `config.nom` and refreshes Raw editor visuals on all mounted panes.
+ * Applies normalized `global:editor` options and refreshes Raw editor visuals on all mounted panes.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
- * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` config section.
+ * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` settings map.
  */
 export function applyEditorConfig(runtime, controllers, rawSection) {
     runtime.state.editorConfig = normalizeEditorConfig(rawSection);
@@ -178,7 +178,7 @@ export function runCoalescedCatalogResync(runtime, controllers, preloadedSnapsho
 }
 
 /**
- * Loads `section "editor"` from `config.nom` via plugin config API and applies it.
+ * Loads `global:editor` settings via plugin settings API and applies them.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -188,9 +188,9 @@ export async function refreshEditorConfig(runtime, controllers) {
     let section = null;
     let hasSource = false;
     try {
-        if (typeof runtime.configApi?.get === "function") {
+        if (typeof runtime.settingsApi?.get === "function") {
             hasSource = true;
-            const fetched = await runtime.configApi.get({ kind: "module", name: "editor" });
+            const fetched = await runtime.settingsApi.get(null, { global: "editor" });
             if (fetched && typeof fetched === "object") {
                 section = /** @type {Record<string, unknown>} */ (fetched);
             }
@@ -205,18 +205,18 @@ export async function refreshEditorConfig(runtime, controllers) {
 }
 
 /**
- * Loads `section "history"` from `config.nom` via plugin config API and syncs Editor settings.
+ * Loads `global:history` settings via plugin settings API and syncs Editor settings.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @returns {Promise<void>}
  */
 export async function refreshHistoryConfig(runtime) {
-    const { configApi, state } = runtime;
+    const { settingsApi, state } = runtime;
     const capturedGeneration = state.vaultGeneration;
-    if (typeof configApi?.get !== "function") {
+    if (typeof settingsApi?.get !== "function") {
         return;
     }
     try {
-        const section = await configApi.get({ kind: "module", name: "history" });
+        const section = await settingsApi.get(null, { global: "history" });
         if (
             runtime.disposed ||
             state.vaultGeneration !== capturedGeneration ||
@@ -249,7 +249,7 @@ export async function refreshHistoryConfig(runtime) {
 }
 
 /**
- * Toggles `editor.word_wrap` in `config.nom` (or locally when `configApi` is absent) and updates all mounted Raw editors.
+ * Toggles `editor.word_wrap` in device settings (or locally when `settingsApi` is absent) and updates all mounted Raw editors.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -262,15 +262,15 @@ export async function toggleRawWordWrap(runtime, controllers) {
         ...runtime.state.editorConfig,
         wordWrap: nextWordWrap,
     });
-    const { configApi } = runtime;
-    if (typeof configApi?.setOption !== "function") {
+    const { settingsApi } = runtime;
+    if (typeof settingsApi?.set !== "function") {
         return;
     }
     const capturedGeneration = runtime.state.vaultGeneration;
     try {
-        const updatedSection = await configApi.setOption("word_wrap", nextWordWrap, {
-            kind: "module",
-            name: "editor",
+        const snapshot = await settingsApi.set("word_wrap", nextWordWrap, {
+            bucket: "device",
+            global: "editor",
         });
         if (
             runtime.disposed ||
@@ -279,11 +279,15 @@ export async function toggleRawWordWrap(runtime, controllers) {
         ) {
             return;
         }
-        if (updatedSection && typeof updatedSection === "object") {
+        const updatedEntries =
+            snapshot && typeof snapshot === "object"
+                ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                : null;
+        if (updatedEntries && typeof updatedEntries === "object") {
             applyEditorConfig(
                 runtime,
                 controllers,
-                /** @type {Record<string, unknown>} */ (updatedSection)
+                /** @type {Record<string, unknown>} */ (updatedEntries)
             );
         }
     } catch (error) {

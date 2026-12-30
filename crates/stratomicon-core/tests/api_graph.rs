@@ -12,7 +12,8 @@ use std::fs;
 
 use stratomicon_core::{
     CoreApi, CoreError, IndexHealthStatus, LinkGraphDirection, LinkGraphRequest, RuntimeMode,
-    MAX_GRAPH_HOPS, MAX_GRAPH_NODES, MAX_GRAPH_UNRESOLVED_LINKS,
+    SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions, MAX_GRAPH_HOPS,
+    MAX_GRAPH_NODES, MAX_GRAPH_UNRESOLVED_LINKS,
 };
 
 use crate::common::{core_with_app_plugins, unique_temp_vault};
@@ -703,10 +704,11 @@ fn local_link_graph_respects_direction_and_projects_validation_counts_and_unreso
         "NOM 1.0.0\n\ndocument 4sEcReT001 2026-12-29T19:00:00Z {\n    doc_spec 0.1.0\n    text b1 2026-12-29T19:00:00Z {\n        body \"Links to [[4gRpHa0001]] and missing [[9sEcBrK001]]\"\n    }\n}\n",
     )
     .expect("write excluded doc");
-    core.set_config_option(
-        stratomicon_core::ConfigScope::module("core").expect("valid core scope"),
+    core.settings_set(
+        &SettingsScope::global("core").expect("valid core scope"),
         "excluded_paths",
-        stratomicon_core::ConfigValue::StringList(vec!["private/".to_owned()]),
+        SettingsValue::StringList(vec!["private/".to_owned()]),
+        SettingsWriteOptions::new(SettingsBucket::VaultShared),
     )
     .expect("set excluded_paths");
     core.rebuild_index().expect("rebuild index with exclusions");

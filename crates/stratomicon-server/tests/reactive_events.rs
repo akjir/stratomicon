@@ -18,7 +18,10 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use stratomicon_core::{ConfigScope, ConfigValue, CoreApi, RuntimeMode, MAX_EVENT_SUBSCRIBERS};
+use stratomicon_core::{
+    CoreApi, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    LOCAL_SETTINGS_FILE_NAME, MAX_EVENT_SUBSCRIBERS,
+};
 use stratomicon_server::{
     build_router, spawn_http_server, ServerHostMode, ServerState, MAX_SSE_CONNECTIONS,
 };
@@ -236,16 +239,17 @@ async fn embedded_mode_blocks_remote_vault_switching_until_config_opt_in() {
         .await
         .expect("embedded lock verification");
 
-    // Explicit opt-in via config.nom unlocks remote vault switching in embedded mode.
+    // Explicit opt-in via device settings unlocks remote vault switching in embedded mode.
     {
         let mut core = shared_core.lock().expect("core lock");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("server").expect("scope"),
+            .settings_set(
+                &SettingsScope::global("server").expect("scope"),
                 "allow_remote_vault_switch",
-                ConfigValue::Bool(true),
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
-            .expect("opt-in config update");
+            .expect("opt-in settings update");
     }
 
     let (unlocked_status, unlocked_server) =
@@ -529,8 +533,8 @@ async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
     let active_vault_id = {
         let mut core = shared_core.lock().expect("core lock");
         let _ = core
-            .configure_config_path(&config_directory.join("config.nom"))
-            .expect("attach config.nom");
+            .configure_settings_path(&config_directory.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("attach settings.json");
         let _ = core
             .open_vault(vault_directory.to_str().expect("utf8"), true)
             .expect("open desktop vault");
@@ -580,10 +584,11 @@ async fn embedded_mode_blocks_remote_vault_removal_until_config_opt_in() {
     {
         let mut core = shared_core.lock().expect("core lock");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("server").expect("server scope"),
+            .settings_set(
+                &SettingsScope::global("server").expect("server scope"),
                 "allow_remote_vault_switch",
-                ConfigValue::Bool(true),
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
             .expect("enable remote vault switch");
     }

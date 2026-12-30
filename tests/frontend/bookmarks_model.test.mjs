@@ -174,7 +174,7 @@ test("file move and folder rename rewrite non-.nom and folder bookmarks without 
     assert.equal(findBookmarkItem(removed.store, "entity", "4wElC0mE1a"), null);
 });
 
-test("config.nom codec handles empty, single-string, multi-chunk UTF-8 payloads, and malformed input safely", () => {
+test("bookmarks settings codec handles empty, single-string, multi-chunk UTF-8 payloads, and malformed input safely", () => {
     assert.equal(serializeBookmarksConfigValue(createEmptyBookmarksStore()), null);
 
     let smallStore = createEmptyBookmarksStore();

@@ -542,18 +542,18 @@ export function createShellViewportController(context) {
 }
 
 /**
- * Fetches optional `config.nom` snapshot during shell bootstrap, returning `null` if unavailable.
+ * Fetches the optional unified settings snapshot during shell bootstrap, returning `null` if unavailable.
  * @param {StratomiconTransport} transport Active transport adapter.
- * @returns {Promise<ConfigSnapshot | null>}
+ * @returns {Promise<SettingsSnapshot | null>}
  */
 export async function fetchOptionalBootstrapConfig(transport) {
-    if (typeof transport?.getConfig !== "function") {
+    if (typeof transport?.getSettings !== "function") {
         return null;
     }
     try {
-        return await transport.getConfig();
+        return await transport.getSettings();
     } catch {
-        // Preserve default shell preferences when config endpoint is unavailable.
+        // Preserve default shell preferences when settings endpoint is unavailable.
         return null;
     }
 }

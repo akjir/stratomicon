@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use stratomicon_core::EXCLUDE_REQUIRED_CORE_PLUGINS;
+use stratomicon_core::{DEFAULT_SETTINGS_SERVER_BIND_ADDRESS, EXCLUDE_REQUIRED_CORE_PLUGINS};
 use stratomicon_library::is_truthy_env_flag;
 
 use crate::error::ServerError;
@@ -18,7 +18,7 @@ use crate::error::ServerError;
 /// Environment variable configuring an optional bearer token for HTTP and MCP endpoints.
 pub const API_TOKEN_ENV_VAR: &str = "STRATOMICON_API_TOKEN";
 
-/// Environment variable configuring an explicit `config.nom` path.
+/// Environment variable configuring an explicit device `settings.json` path.
 pub const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
 
 /// Environment variable overriding the bundled Core plugins directory path.
@@ -28,7 +28,7 @@ pub const CORE_PLUGINS_DIR_ENV_VAR: &str = "STRATOMICON_CORE_PLUGINS_DIR";
 pub const DATA_DIR_ENV_VAR: &str = "STRATOMICON_DATA_DIR";
 
 /// Default local loopback socket address used by the HTTP API and Streamable HTTP MCP server.
-pub const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:3847";
+pub const DEFAULT_BIND_ADDRESS: &str = DEFAULT_SETTINGS_SERVER_BIND_ADDRESS;
 
 /// Environment variable disabling all mandatory (`required true`) bundled Core plugins in bare App Shell skeleton mode.
 pub const DISABLE_APP_PLUGINS_ENV_VAR: &str = "STRATOMICON_DISABLE_APP_PLUGINS";
@@ -73,7 +73,7 @@ pub struct ServerConfig {
     pub auth_token: Option<String>,
     /// Local socket address bound in HTTP transport mode.
     pub bind_address: SocketAddr,
-    /// Optional explicit `config.nom` path overriding vault-local configuration discovery.
+    /// Optional explicit device `settings.json` path overriding default data-dir settings discovery.
     pub config_path: Option<PathBuf>,
     /// Optional directory containing bundled Core plugins.
     pub core_plugins_dir: Option<PathBuf>,
@@ -349,9 +349,9 @@ pub fn parse_loopback_bind_address(raw_value: &str) -> Result<SocketAddr, Server
 pub const fn usage_text() -> &'static str {
     "Usage: stratomicon-server [OPTIONS]\n\
      Options:\n\
-       --bind <ADDR>              HTTP bind address (default: 127.0.0.1:3847 or config.nom)\n\
-       --config <PATH>            Explicit config.nom file path\n\
-       --data-dir <PATH>          Local device data directory for vault index, history, and sync\n\
+       --bind <ADDR>              HTTP bind address (default: 127.0.0.1:3847 or settings.json)\n\
+       --config <PATH>            Explicit device settings.json file path\n\
+       --data-dir <PATH>          Local device data directory for settings, index, history, and sync\n\
        --vault <PATH>             Vault directory to open at startup\n\
        --core-plugins-dir <PATH>  Directory containing bundled Core plugins\n\
        --frontend-dir <PATH>      Optional static frontend directory for local browser debug\n\

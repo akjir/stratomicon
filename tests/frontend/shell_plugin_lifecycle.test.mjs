@@ -64,11 +64,12 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
             description: "Default workspace.",
             enabled: true,
             fileHandlers: [],
-            configModules: ["editor", "history"],
+            globalReadDomains: ["core", "editor", "global", "history"],
+            globalWriteDomains: ["editor", "history"],
             id: "app-docs",
             name: "Documents",
             origin: "core",
-            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            permissions: ["settings:read", "settings:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
@@ -201,21 +202,24 @@ test("disabling Core pdf and UI plugins unloads active viewers, stylesheets, and
     ]);
 
     const transport = createSkeletonTransport({
-        async getConfig() {
-            return {
-                configPath: "/tmp/config.nom",
-                modules: {
-                    app: { window_frame: "custom", window_header_mode: "auto" },
-                    global: { theme: "dark" },
-                    plugins: {
-                        allow_external: allowExternalPlugins,
-                        approved_external_wasm: [],
-                        disabled: [],
-                        wasm_enabled: globalWasmEnabled,
-                    },
+        async getSettings() {
+            const globalEntries = {
+                app: { window_frame: "custom", window_header_mode: "auto" },
+                global: { theme: "dark" },
+                plugins: {
+                    allow_external: allowExternalPlugins,
+                    wasm_enabled: globalWasmEnabled,
                 },
-                plugins: {},
-                rawNom: "config {\n}\n",
+            };
+            return {
+                device: { global: structuredClone(globalEntries), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(globalEntries), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: "/tmp/vault-local/settings.json",
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: "/tmp/demo-vault/.stratomicon/config.nom",
+                vaultSharedWarning: null,
             };
         },
         async listDocuments() {
@@ -462,7 +466,7 @@ test("Allow external plugins shows path, gates enablement behind security warnin
             id: "mock-external",
             name: "Mock external plugin",
             origin: "external",
-            permissions: ["config:read", "config:write"],
+            permissions: ["settings:read", "settings:write"],
             required: false,
             riskLabel: "Medium",
             riskLevel: "medium",
@@ -489,14 +493,21 @@ test("Allow external plugins shows path, gates enablement behind security warnin
 
     const transport = {
         kind: "tauri",
-        async getConfig() {
+        async getSettings() {
+            const globalEntries = {
+                app: { window_frame: "custom", window_header_mode: "auto" },
+                global: { language: "en", theme: "dark" },
+                plugins: { allow_external: allowExternal, wasm_enabled: true },
+            };
             return {
-                modules: {
-                    app: { window_frame: "custom", window_header_mode: "auto" },
-                    global: { language: "en", theme: "dark" },
-                    plugins: { allow_external: allowExternal, wasm_enabled: true },
-                },
-                plugins: {},
+                device: { global: structuredClone(globalEntries), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(globalEntries), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: "/tmp/vault-local/settings.json",
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: "/vault/test/.stratomicon/config.nom",
+                vaultSharedWarning: null,
             };
         },
         async getRuntimeStatus() {
@@ -536,19 +547,29 @@ test("Allow external plugins shows path, gates enablement behind security warnin
                 vaultPath: "/vault/test",
             };
         },
-        async pluginGetConfig(pluginId, scope, key) {
-            assert.equal(pluginId, "mock-external");
-            assert.deepEqual(scope, { kind: "plugin", name: "mock-external" });
-            return pluginConfigStore.get(key) ?? null;
+        async pluginSettingsGet(request) {
+            assert.equal(request.pluginId, "mock-external");
+            assert.deepEqual(request.scope, { kind: "plugin", name: "mock-external" });
+            const view = request.view ?? "effective";
+            if (typeof request.key === "string" && request.key.length > 0) {
+                return { entries: {}, value: pluginConfigStore.get(request.key) ?? null, view };
+            }
+            return { entries: Object.fromEntries(pluginConfigStore.entries()), value: null, view };
         },
         async pluginLogEvent(pluginId, level, event, fields, message) {
             pluginLogCalls.push({ event, fields, level, message, pluginId });
             return { recorded: true };
         },
-        async pluginSetConfigOption(pluginId, key, value) {
-            assert.equal(pluginId, "mock-external");
-            pluginConfigStore.set(key, value);
-            return Object.fromEntries(pluginConfigStore.entries());
+        async pluginSettingsSet(request) {
+            assert.equal(request.pluginId, "mock-external");
+            pluginConfigStore.set(request.key, request.value);
+            const entries = Object.fromEntries(pluginConfigStore.entries());
+            return {
+                bucket: request.bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: request.scope,
+            };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;
@@ -908,11 +929,12 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
             enabled: true,
             entityHandlers: [],
             fileHandlers: [],
-            configModules: ["editor", "history"],
+            globalReadDomains: ["core", "editor", "global", "history"],
+            globalWriteDomains: ["editor", "history"],
             id: "app-docs",
             name: "Documents",
             origin: "core",
-            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            permissions: ["settings:read", "settings:write", "file:read", "file:write"],
             required: true,
             riskLevel: "medium",
             status: "active",
@@ -1028,16 +1050,21 @@ test("lazy block-handler plugins invoke disposePluginRuntime on disable and trim
                 subBlockRules: [],
             };
         },
-        async getConfig() {
+        async getSettings() {
+            const globalEntries = {
+                app: { window_frame: "custom", window_header_mode: "auto" },
+                global: { theme: "dark" },
+                plugins: { allow_external: false, wasm_enabled: true },
+            };
             return {
-                configPath: "/tmp/config.nom",
-                modules: {
-                    app: { window_frame: "custom", window_header_mode: "auto" },
-                    global: { theme: "dark" },
-                    plugins: { allow_external: false, approved_external_wasm: [], disabled: [], wasm_enabled: true },
-                },
-                plugins: {},
-                rawNom: "config {}\n",
+                device: { global: structuredClone(globalEntries), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(globalEntries), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: "/tmp/vault-local/settings.json",
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: "/tmp/demo-vault/.stratomicon/config.nom",
+                vaultSharedWarning: null,
             };
         },
         async getEntity() {
@@ -1638,7 +1665,7 @@ test("external warning dialog and per-plugin external JS UI enablement require e
             isolationLevel: "iframe_sandbox",
             name: "External sandboxed UI",
             origin: "external",
-            permissions: ["config:read"],
+            permissions: ["settings:read"],
             required: false,
             riskCategory: "isolated_ui_context",
             riskLabel: "Medium (Sandboxed UI)",
@@ -1662,14 +1689,21 @@ test("external warning dialog and per-plugin external JS UI enablement require e
         },
         transport: {
             kind: "tauri",
-            async getConfig() {
+            async getSettings() {
+                const globalEntries = {
+                    app: { window_frame: "custom", window_header_mode: "auto" },
+                    global: { language: "en", theme: "dark" },
+                    plugins: { allow_external: true, wasm_enabled: true },
+                };
                 return {
-                    modules: {
-                        app: { window_frame: "custom", window_header_mode: "auto" },
-                        global: { language: "en", theme: "dark" },
-                        plugins: { allow_external: true, wasm_enabled: true },
-                    },
-                    plugins: {},
+                    device: { global: structuredClone(globalEntries), plugins: {} },
+                    devicePath: "/tmp/settings.json",
+                    effective: { global: structuredClone(globalEntries), plugins: {} },
+                    vaultLocal: { global: {}, plugins: {} },
+                    vaultLocalPath: "/tmp/vault-local/settings.json",
+                    vaultShared: { global: {}, plugins: {} },
+                    vaultSharedPath: "/vault/test/.stratomicon/config.nom",
+                    vaultSharedWarning: null,
                 };
             },
             async getRuntimeStatus() {
@@ -2073,7 +2107,7 @@ test("shell_plugins isolates throwing overlay/contextMenu teardown, freezes plug
         id: "empty-style",
         name: "Empty style",
         origin: "core",
-        permissions: ["config:read"],
+        permissions: ["settings:read"],
         required: false,
         riskLevel: "low",
         status: "active",
@@ -2098,7 +2132,7 @@ test("shell_plugins isolates throwing overlay/contextMenu teardown, freezes plug
     assert.throws(() => {
         capturedCorePluginObj.permissions.push("file:write");
     });
-    assert.deepEqual(emptyStylePlugin.permissions, ["config:read"]);
+    assert.deepEqual(emptyStylePlugin.permissions, ["settings:read"]);
 
     // 2. Throwing overlayController.closeForOwner AND contextMenu.closeForOwner must NEVER abort unload cleanup.
     const styleLink = doc.createElement("link");

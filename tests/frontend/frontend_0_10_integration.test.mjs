@@ -49,7 +49,7 @@ function createCoreWindowPluginDescriptor(id, title, slotId, isDefault = false) 
         name: title,
         origin: "core",
         packageFormat: "directory",
-        permissions: ["config:read", "file:read"],
+        permissions: ["settings:read", "file:read"],
         required: isDefault,
         riskCategory: "inspectable_script",
         riskLabel: "Medium",
@@ -101,7 +101,7 @@ function createExternalWindowPluginDescriptor(id, title, slotId) {
         name: title,
         origin: "external",
         packageFormat: "directory",
-        permissions: ["config:read"],
+        permissions: ["settings:read"],
         required: false,
         riskCategory: "isolated_ui_context",
         riskLabel: "Medium (Sandboxed UI)",
@@ -697,7 +697,7 @@ test("system theme tracks prefers-color-scheme live while reduced motion persist
         assert.ok(
             transport.configWrites.some(
                 (entry) =>
-                    entry.scope.kind === "module" &&
+                    entry.scope.kind === "global" &&
                     entry.scope.name === "global" &&
                     entry.key === "theme" &&
                     entry.value === "system"
@@ -735,7 +735,7 @@ test("system theme tracks prefers-color-scheme live while reduced motion persist
         assert.ok(
             transport.configWrites.some(
                 (entry) =>
-                    entry.scope.kind === "module" &&
+                    entry.scope.kind === "global" &&
                     entry.scope.name === "app" &&
                     entry.key === "reduced_motion" &&
                     entry.value === "reduce"
@@ -773,7 +773,7 @@ test("live i18n language switching persists global.language, translates DOM labe
         assert.ok(
             transport.configWrites.some(
                 (entry) =>
-                    entry.scope.kind === "module" &&
+                    entry.scope.kind === "global" &&
                     entry.scope.name === "global" &&
                     entry.key === "language" &&
                     entry.value === "de"

@@ -65,10 +65,10 @@ impl CoreApi {
         QueryService::new(open_vault).snapshot()
     }
 
-    /// Lists all known registered vaults from `config.nom` together with the active selection.
+    /// Lists all known registered vaults from `settings.json` together with the active selection.
     #[must_use]
     pub fn list_vaults(&self) -> VaultRegistrySnapshot {
-        self.vault_session.list_vaults(&self.config)
+        self.vault_session.list_vaults(&self.settings)
     }
 
     /// Moves a registered vault directory into `new_parent_path` while preserving its stable vault ID.
@@ -120,10 +120,10 @@ impl CoreApi {
     #[must_use]
     pub fn preferred_startup_vault_path(&self) -> Option<String> {
         self.vault_session
-            .preferred_startup_vault_path(&self.config)
+            .preferred_startup_vault_path(&self.settings)
     }
 
-    /// Removes `vault_id` from the saved vault list in `config.nom` without deleting files on disk.
+    /// Removes `vault_id` from the saved vault list in `settings.json` without deleting files on disk.
     ///
     /// # Errors
     ///
@@ -132,7 +132,7 @@ impl CoreApi {
         &mut self,
         vault_id: &str,
     ) -> Result<VaultRegistrySnapshot, CoreError> {
-        let removed_active_vault_local = self.config.vault_local_id() == Some(vault_id);
+        let removed_active_vault_local = self.settings.vault_local_id() == Some(vault_id);
         let previous_webdav = self.capture_active_webdav_origin_state();
         let snapshot = self.with_vault_lifecycle(|vault_session, deps| {
             vault_session.remove_vault_from_list(vault_id, deps)
@@ -192,7 +192,7 @@ impl CoreApi {
     /// Returns [`CoreError::VaultNotFound`] when the vault ID or its directory is missing.
     pub fn resolve_vault_directory_path(&self, vault_id: &str) -> Result<PathBuf, CoreError> {
         self.vault_session
-            .resolve_vault_directory_path(&self.config, vault_id)
+            .resolve_vault_directory_path(&self.settings, vault_id)
     }
 
     /// Validates and updates the configured vault path without opening files on disk.

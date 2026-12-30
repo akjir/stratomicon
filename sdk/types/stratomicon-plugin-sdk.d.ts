@@ -2243,33 +2243,49 @@ interface UiToolbarOptions {
     right?: UiChildInput;
 }
 
-/** Optional live config store adapter accepted by `UiConfigFormOptions.bindConfig`. */
+/** Optional live settings store adapter accepted by `UiConfigFormOptions.bindSettings`. */
 interface UiConfigFormBinding {
-    config: {
-        get?: (scope?: ConfigScope | null, key?: string | null) => Promise<unknown> | unknown;
-        setOption?: (
+    bucket?: SettingsBucket;
+    debounceMs?: number;
+    global?: string | null;
+    settings: {
+        get?: (
+            key?: string | null,
+            options?: PluginSettingsReadOptions | null
+        ) =>
+            | Promise<Record<string, SettingsValue> | SettingsValue | undefined>
+            | Record<string, SettingsValue>
+            | SettingsValue
+            | undefined;
+        getAll?: (
+            options?: PluginSettingsReadOptions | null
+        ) => Promise<Record<string, SettingsValue>> | Record<string, SettingsValue>;
+        set?: (
             key: string,
-            value: ConfigValue,
-            scope?: ConfigScope | null
+            value: SettingsValue,
+            options?: PluginSettingsWriteOptions
+        ) => Promise<unknown> | unknown;
+        setBatch?: (
+            entries: SettingsBatchEntry[] | Record<string, SettingsValue | null>,
+            options?: PluginSettingsWriteOptions
         ) => Promise<unknown> | unknown;
         watch?: (
-            scope: ConfigScope | null | undefined,
-            listener: (nextValues: Record<string, unknown>) => void
+            callback: PluginSettingsWatchCallback,
+            options?: PluginSettingsWatchOptions
         ) =>
             | (() => void)
             | { dispose: () => void }
             | Promise<(() => void) | { dispose: () => void }>
             | void;
     };
-    debounceMs?: number;
-    scope?: ConfigScope | null;
+    view?: SettingsReadView;
 }
 
 /** Schema-driven configuration form options accepted by `context.ui.components.createConfigForm`. */
 interface UiConfigFormOptions {
     activeSchema?: ActiveSchema | null;
     attrs?: Readonly<Record<string, string | null | undefined>>;
-    bindConfig?: UiConfigFormBinding | null;
+    bindSettings?: UiConfigFormBinding | null;
     blockRule?: BlockRule | EntityRule | SubBlockRule | null;
     className?: string | ReadonlyArray<string | false | null | undefined>;
     debounceMs?: number;
@@ -2929,11 +2945,6 @@ interface ScopedPluginTransport {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
-    pluginGetConfig: (
-        pluginId: string,
-        scope: ConfigScope,
-        key?: string | null
-    ) => Promise<unknown>;
     pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
@@ -2985,11 +2996,6 @@ interface ScopedPluginTransport {
     ) => Promise<MovedVaultFile>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
-    pluginRemoveConfigOption: (
-        pluginId: string,
-        key: string,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
     pluginRenameFolder: (
         pluginId: string,
         oldRelativePath: string,
@@ -3022,12 +3028,14 @@ interface ScopedPluginTransport {
         expectedVaultEpoch?: number | null,
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
-    pluginSetConfigOption: (
-        pluginId: string,
-        key: string,
-        value: ConfigValue,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
+    pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
+    pluginSettingsRemove: (
+        request: PluginSettingsRemoveRequest
+    ) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSet: (request: PluginSettingsSetRequest) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSetBatch: (
+        request: PluginSettingsSetBatchRequest
+    ) => Promise<SettingsScopeSnapshot>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
@@ -3077,32 +3085,92 @@ interface ScopedPluginTransport {
     ) => Promise<RawNomValidation>;
 }
 
-/** Configuration scope selector DTO. */
-interface ConfigScope {
-    kind: string;
+/** Physical storage bucket for unified settings persistence (`device`, `vault_local`, or `vault_shared`). */
+type SettingsBucket = "device" | "vault_local" | "vault_shared";
+
+/** Read view selector across merged effective settings or a specific storage bucket. */
+type SettingsReadView = "device" | "effective" | "vault_local" | "vault_shared";
+
+/** Settings scope selector targeting a Global Store domain (`"global"`) or Plugin namespace (`"plugin"`). */
+interface SettingsScope {
+    kind: "global" | "plugin";
     name: string;
-    tier?: "device" | "vault_local";
 }
 
-/** Supported `config.nom` scalar or string-list option value. */
-type ConfigValue = boolean | number | string | string[];
+/** Supported unified settings value (JSON-compatible scalar, array, or record). */
+type SettingsValue =
+    | boolean
+    | number
+    | string
+    | SettingsValue[]
+    | { [key: string]: SettingsValue };
 
-/** Serialized `config.nom` snapshot DTO. */
-interface ConfigSnapshot {
-    configPath: string | null;
-    modules: Record<string, Record<string, ConfigValue>>;
-    plugins: Record<string, Record<string, ConfigValue>>;
-    rawNom: string;
+/** Single set or remove entry inside a batch settings mutation request. */
+interface SettingsBatchEntry {
+    key: string;
+    remove?: boolean | null;
+    value?: SettingsValue | null;
 }
 
-/** Declarative `STRAT-CONFIG 0.9.0` section and tier policy override from `plugin.nom`. */
+/** Single-key or full-scope read result returned by `settingsGet` and `pluginSettingsGet`. */
+interface SettingsReadResult {
+    entries: Record<string, SettingsValue>;
+    value: SettingsValue | null;
+    view: SettingsReadView;
+}
+
+/** Mutated scope snapshot returned after writing, removing, or resetting settings. */
+interface SettingsScopeSnapshot {
+    bucket: SettingsBucket;
+    bucketEntries: Record<string, SettingsValue>;
+    effectiveEntries: Record<string, SettingsValue>;
+    scope: SettingsScope;
+}
+
+/** Plugin-scoped request DTO for reading one key or a full scope via `pluginSettingsGet`. */
+interface PluginSettingsGetRequest {
+    key?: string | null;
+    pluginId?: string;
+    scope: SettingsScope;
+    view?: SettingsReadView | null;
+}
+
+/** Plugin-scoped request DTO for setting one key via `pluginSettingsSet`. */
+interface PluginSettingsSetRequest {
+    bucket: SettingsBucket;
+    expectedVaultEpoch?: number | null;
+    key: string;
+    pluginId?: string;
+    scope: SettingsScope;
+    value: SettingsValue;
+}
+
+/** Plugin-scoped request DTO for applying an atomic batch via `pluginSettingsSetBatch`. */
+interface PluginSettingsSetBatchRequest {
+    bucket: SettingsBucket;
+    entries: SettingsBatchEntry[];
+    expectedVaultEpoch?: number | null;
+    pluginId?: string;
+    scope: SettingsScope;
+}
+
+/** Plugin-scoped request DTO for removing one key via `pluginSettingsRemove`. */
+interface PluginSettingsRemoveRequest {
+    bucket: SettingsBucket;
+    expectedVaultEpoch?: number | null;
+    key: string;
+    pluginId?: string;
+    scope: SettingsScope;
+}
+
+/** Declarative `STRAT-PLUGIN 0.5.0` settings section and storage bucket declaration from `plugin.nom`. */
 interface ConfigSectionSpec {
     autoForm?: boolean;
     description: string | null;
     section: string;
     settingsOrder?: number | null;
     settingsTitle?: string | null;
-    tierPolicy: string;
+    storageBucket: SettingsBucket;
 }
 
 /** Declarative `STRAT-RULESET 0.5.0` `.nom` file reference from `plugin.nom`. */
@@ -3278,7 +3346,6 @@ interface PluginDescriptor {
     approvedHostPermissions?: string[];
     blockHandlers?: BlockHandlerSpec[];
     codeAuditability?: PluginCodeAuditability | string;
-    configModules?: string[];
     configSections?: ConfigSectionSpec[];
     declarativeViewDiagnostics?: DeclarativeViewDiagnostic[];
     declarativeViews?: DeclarativeViewSpec[];
@@ -3289,6 +3356,8 @@ interface PluginDescriptor {
     entityHandlers?: EntityHandlerSpec[];
     executionModel?: PluginExecutionModel | string;
     fileHandlers?: FileHandlerSpec[];
+    globalReadDomains?: string[];
+    globalWriteDomains?: string[];
     hostPermissionsDeclared?: ReadonlyArray<string>;
     id: string;
     isolationLevel?: PluginIsolationLevel | string;
@@ -3426,6 +3495,7 @@ interface LogDeltaSnapshot extends LogSnapshot {
 /** Tagged core domain event payload delivered inside `CoreEventEnvelope`. */
 interface CoreEvent {
     blockCount?: number | null;
+    bucket?: SettingsBucket;
     busType?: string;
     changeKind?: string;
     crashCount?: number;
@@ -3449,7 +3519,7 @@ interface CoreEvent {
     reason?: string;
     relativePath?: string;
     revision?: number | string | null;
-    scope?: ConfigScope;
+    scope?: SettingsScope;
     stats?: IndexStats;
     title?: string;
     totalEntries?: number;
@@ -4040,39 +4110,81 @@ interface NomHandlerViewContext {
     [key: string]: unknown;
 }
 
-/** Options accepted by `context.config.watch`. */
-interface PluginConfigWatchOptions {
-    immediate?: boolean;
-    tier?: "device" | "vault_local";
+/** Read options accepted by `context.settings.get` and `context.settings.getAll`. */
+interface PluginSettingsReadOptions {
+    bucket?: SettingsBucket;
+    global?: string | null;
+    view?: SettingsReadView;
 }
 
-/** Metadata delivered alongside section values to `context.config.watch` callbacks. */
-interface PluginConfigWatchMeta {
+/** Write options accepted by `context.settings.set`, `context.settings.setBatch`, and `context.settings.remove`. */
+interface PluginSettingsWriteOptions {
+    bucket?: SettingsBucket;
+    expectedVaultEpoch?: number | null;
+    global?: string | null;
+}
+
+/** Options accepted by `context.settings.watch`. */
+interface PluginSettingsWatchOptions {
+    bucket?: SettingsBucket;
+    global?: string | null;
+    immediate?: boolean;
+    keys?: ReadonlyArray<string>;
+    signal?: AbortSignal | null;
+    view?: SettingsReadView;
+}
+
+/** Metadata delivered alongside frozen entries to `context.settings.watch` callbacks. */
+interface PluginSettingsWatchMeta {
+    readonly bucket: SettingsBucket | null;
     readonly keys: ReadonlyArray<string>;
-    readonly reason: "config_changed" | "immediate" | "resync";
-    readonly scope: Readonly<ConfigScope>;
+    readonly reason: "immediate" | "resync" | "settings_changed";
+    readonly scope: Readonly<SettingsScope>;
     readonly vaultEpoch: number | null;
 }
 
-/** Listener callback invoked by `context.config.watch` with frozen section values. */
-type PluginConfigWatchCallback = (
-    sectionValues: Readonly<Record<string, ConfigValue>>,
-    meta: Readonly<PluginConfigWatchMeta>
+/** Listener callback invoked by `context.settings.watch` with frozen scope entries. */
+type PluginSettingsWatchCallback = (
+    entries: Readonly<Record<string, SettingsValue>>,
+    meta: Readonly<PluginSettingsWatchMeta>
 ) => void;
 
-/** Plugin-scoped `config.nom` helper attached to `pluginContext.config`. */
-interface PluginConfigApi {
-    get: (scope: ConfigScope, key?: string | null) => Promise<unknown>;
-    removeOption: (key: string, scope?: ConfigScope | null) => Promise<unknown>;
-    setOption: (key: string, value: ConfigValue, scope?: ConfigScope | null) => Promise<unknown>;
-    watch: {
-        (callback: PluginConfigWatchCallback, options?: PluginConfigWatchOptions): () => void;
+/** Plugin-scoped unified settings helper attached to `pluginContext.settings`. */
+interface PluginSettingsApi {
+    get: {
         (
-            scopeOrSection: ConfigScope | string,
-            callback: PluginConfigWatchCallback,
-            options?: PluginConfigWatchOptions
-        ): () => void;
+            key?: null,
+            options?: PluginSettingsReadOptions | null
+        ): Promise<Record<string, SettingsValue>>;
+        (
+            key: string,
+            options?: PluginSettingsReadOptions | null
+        ): Promise<SettingsValue | undefined>;
+        (
+            key?: string | null,
+            options?: PluginSettingsReadOptions | null
+        ): Promise<Record<string, SettingsValue> | SettingsValue | undefined>;
     };
+    getAll: (
+        options?: PluginSettingsReadOptions | null
+    ) => Promise<Record<string, SettingsValue>>;
+    remove: (
+        key: string,
+        options?: PluginSettingsWriteOptions
+    ) => Promise<SettingsScopeSnapshot>;
+    set: (
+        key: string,
+        value: SettingsValue,
+        options?: PluginSettingsWriteOptions
+    ) => Promise<SettingsScopeSnapshot>;
+    setBatch: (
+        entries: SettingsBatchEntry[] | Record<string, SettingsValue | null>,
+        options?: PluginSettingsWriteOptions
+    ) => Promise<SettingsScopeSnapshot>;
+    watch: (
+        callback: PluginSettingsWatchCallback,
+        options?: PluginSettingsWatchOptions
+    ) => () => void;
 }
 
 /** Options accepted by `context.files.createMediaUrlPool`. */
@@ -4420,7 +4532,6 @@ interface ShellPluginContext {
         protocol: string;
         request: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
     }>;
-    config: Readonly<PluginConfigApi>;
     documentObject: Document;
     files?: Readonly<PluginFilesApi>;
     globalObject: StratomiconGlobalObject;
@@ -4430,6 +4541,7 @@ interface ShellPluginContext {
     pluginId?: string;
     previews?: Readonly<PluginPreviewsApi>;
     secrets?: Readonly<PluginSecretsApi>;
+    settings: Readonly<PluginSettingsApi>;
     shell: Readonly<ShellPluginApi>;
     readonly signal: AbortSignal;
     state?: Readonly<PluginStateApi>;

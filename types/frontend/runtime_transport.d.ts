@@ -309,8 +309,6 @@ interface StratomiconTransport {
     finishChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
     getActiveSchema: () => Promise<ActiveSchema>;
     getChangeGroup?: (changeGroupId: string) => Promise<ChangeGroupSummary>;
-    getConfig: () => Promise<ConfigSnapshot>;
-    getContextMenus?: () => Promise<ContextMenusSnapshot>;
     getEntity: (entityId: string) => Promise<EntityDetail>;
     getHistorySnapshot?: (entryId: string) => Promise<HistorySnapshot>;
     getIndexHealth?: () => Promise<IndexHealthSnapshot>;
@@ -320,6 +318,7 @@ interface StratomiconTransport {
     getPlatformCapabilities: () => Promise<PlatformCapabilities>;
     getRuntimeStatus: () => Promise<RuntimeStatus>;
     getServerStatus: () => Promise<ServerStatus>;
+    getSettings: () => Promise<SettingsSnapshot>;
     getSyncConflict?: (conflictId: string) => Promise<SyncConflictDetail>;
     getSyncRulesFor: (relativePath: string) => Promise<ResolvedSyncRules>;
     getSyncStatus?: () => Promise<SyncStatus>;
@@ -424,11 +423,6 @@ interface StratomiconTransport {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
-    pluginGetConfig: (
-        pluginId: string,
-        scope: ConfigScope,
-        key?: string | null
-    ) => Promise<unknown>;
     pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
@@ -490,11 +484,6 @@ interface StratomiconTransport {
     ) => Promise<MovedVaultFile>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
-    pluginRemoveConfigOption: (
-        pluginId: string,
-        key: string,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
     pluginRenameFolder: (
         pluginId: string,
         oldRelativePath: string,
@@ -531,18 +520,20 @@ interface StratomiconTransport {
         pluginId: string,
         scope?: PluginSecretScope | null
     ) => Promise<CredentialStorageStatus>;
-    pluginSetConfigOption: (
-        pluginId: string,
-        key: string,
-        value: ConfigValue,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
     pluginSetSecret?: (
         pluginId: string,
         key: string,
         value: string,
         scope?: PluginSecretScope | null
     ) => Promise<CredentialStorageStatus>;
+    pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
+    pluginSettingsRemove: (
+        request: PluginSettingsRemoveRequest
+    ) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSet: (request: PluginSettingsSetRequest) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSetBatch: (
+        request: PluginSettingsSetBatchRequest
+    ) => Promise<SettingsScopeSnapshot>;
     pluginSystemFsCancelJob?: (pluginId: string, jobId: string) => Promise<boolean>;
     pluginSystemFsCompressEntries?: (
         pluginId: string,
@@ -661,13 +652,11 @@ interface StratomiconTransport {
     readVaultFileBase64: (relativePath: string) => Promise<VaultBinaryFile>;
     rebuildIndex: () => Promise<IndexStats>;
     reloadExternalPlugins: () => Promise<PluginDescriptor[]>;
-    removeConfigOption: (scope: ConfigScope, key: string) => Promise<ConfigSnapshot>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;
     removeVaultFromList: (vaultId: string) => Promise<VaultRegistrySnapshot>;
     renameFolder: (oldRelativePath: string, newName: string) => Promise<RenamedFolder>;
     renameVault: (vaultId: string, newName: string) => Promise<VaultMutationResult>;
     repairIndex?: (forceRebuild?: boolean) => Promise<IndexRepairReport>;
-    resetContextMenus?: () => Promise<ContextMenusSnapshot>;
     resetLockTelemetry?: () => Promise<LockTelemetrySnapshot>;
     resolveSyncConflict?: (
         request: ResolveSyncConflictRequest
@@ -691,14 +680,12 @@ interface StratomiconTransport {
         token: string,
         offset: -1 | 1
     ) => Promise<ResolvedSystemFileOpen>;
-    saveContextMenus?: (config: ContextMenusConfig) => Promise<ContextMenusSnapshot>;
     saveEntity: (
         file: NomFile,
         expectedRevision: string,
         changeGroupId?: string | null
     ) => Promise<EntityDetail>;
     saveFile: (options?: FilePickerOptions) => Promise<string | null>;
-    saveRawConfigNom: (rawSource: string) => Promise<ConfigSnapshot>;
     saveRawNom: (
         entityId: string,
         rawSource: string,
@@ -725,11 +712,6 @@ interface StratomiconTransport {
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
     setAllowExternalPlugins: (allowed: boolean) => Promise<PluginDescriptor[]>;
-    setConfigOption: (
-        scope: ConfigScope,
-        key: string,
-        value: ConfigValue
-    ) => Promise<ConfigSnapshot>;
     setEntityField?: (request: SetEntityFieldRequest) => Promise<EntityMutationResult>;
     setFileHandler: (extension: string, handler: string) => Promise<FileHandlerPreference[]>;
     setGlobalWasmEnabled: (enabled: boolean) => Promise<PluginDescriptor[]>;
@@ -741,6 +723,11 @@ interface StratomiconTransport {
     ) => Promise<PluginDescriptor>;
     setPluginWasmApproval: (pluginId: string, approved: boolean) => Promise<PluginDescriptor>;
     setVaultPath: (rawPath: string) => Promise<RuntimeStatus>;
+    settingsGet: (request: SettingsGetRequest) => Promise<SettingsReadResult>;
+    settingsRemove: (request: SettingsRemoveRequest) => Promise<SettingsScopeSnapshot>;
+    settingsResetScope: (request: SettingsResetScopeRequest) => Promise<SettingsScopeSnapshot>;
+    settingsSet: (request: SettingsSetRequest) => Promise<SettingsScopeSnapshot>;
+    settingsSetBatch: (request: SettingsSetBatchRequest) => Promise<SettingsScopeSnapshot>;
     startServer: () => Promise<ServerStatus>;
     startWindowDragging: () => Promise<null>;
     stopServer: () => Promise<ServerStatus>;
@@ -863,11 +850,6 @@ interface ScopedPluginTransport {
         relativePath: string,
         expectedRevision?: string | null
     ) => Promise<IndexStats>;
-    pluginGetConfig: (
-        pluginId: string,
-        scope: ConfigScope,
-        key?: string | null
-    ) => Promise<unknown>;
     pluginGetLockTelemetry?: (pluginId: string) => Promise<LockTelemetrySnapshot>;
     pluginGetLogs: (pluginId: string) => Promise<LogSnapshot>;
     pluginGetLogsSince?: (pluginId: string, afterSeq?: number) => Promise<LogDeltaSnapshot>;
@@ -919,11 +901,6 @@ interface ScopedPluginTransport {
     ) => Promise<MovedVaultFile>;
     pluginReadLogFile?: (pluginId: string, fileName: string) => Promise<LogFileContent>;
     pluginReadVaultFileBase64: (pluginId: string, relativePath: string) => Promise<VaultBinaryFile>;
-    pluginRemoveConfigOption: (
-        pluginId: string,
-        key: string,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
     pluginRenameFolder: (
         pluginId: string,
         oldRelativePath: string,
@@ -956,12 +933,14 @@ interface ScopedPluginTransport {
         expectedVaultEpoch?: number | null,
         requestOptions?: { keepalive?: boolean } | null
     ) => Promise<WorkspaceStateMutation>;
-    pluginSetConfigOption: (
-        pluginId: string,
-        key: string,
-        value: ConfigValue,
-        scope?: ConfigScope | null
-    ) => Promise<unknown>;
+    pluginSettingsGet: (request: PluginSettingsGetRequest) => Promise<SettingsReadResult>;
+    pluginSettingsRemove: (
+        request: PluginSettingsRemoveRequest
+    ) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSet: (request: PluginSettingsSetRequest) => Promise<SettingsScopeSnapshot>;
+    pluginSettingsSetBatch: (
+        request: PluginSettingsSetBatchRequest
+    ) => Promise<SettingsScopeSnapshot>;
     queryVault?: (query?: VaultQuery) => Promise<QueryResult>;
     readVaultFileBase64?: (relativePath: string) => Promise<VaultBinaryFile>;
     removeEntityField?: (request: RemoveEntityFieldRequest) => Promise<EntityMutationResult>;

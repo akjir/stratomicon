@@ -213,7 +213,7 @@ function mountViewerIntoHost(host, pluginContext) {
     });
     state.controller = controller;
 
-    void readPluginPreferences(pluginContext?.config).then((preferences) => {
+    void readPluginPreferences(pluginContext?.settings).then((preferences) => {
         if (preferences === null || state.generation !== mountGeneration || signal?.aborted) {
             return;
         }

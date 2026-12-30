@@ -10,10 +10,10 @@ use std::sync::Arc;
 use stratomicon_library::PathExclusionSet;
 
 use crate::change_group::ChangeGroupStatus;
-use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::index_health::IndexHealthSnapshot;
 use crate::nom::IndexStats;
+use crate::settings::{SettingsBucket, SettingsScope};
 
 /// Maximum unique vault-relative paths reconciled individually before escalating to a bulk rescan.
 pub const MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS: usize = 64;
@@ -46,12 +46,14 @@ pub enum CoreEvent {
         /// Short title identifying the change group.
         title: String,
     },
-    /// One or more configuration options changed in `config.nom`.
-    ConfigChanged {
-        /// Option keys changed inside `scope` (empty when raw `config.nom` was replaced).
+    /// One or more settings keys changed in a `SettingsStore` bucket.
+    SettingsChanged {
+        /// Storage bucket modified (`Device`, `VaultLocal`, or `VaultShared`).
+        bucket: SettingsBucket,
+        /// Option keys changed inside `scope`.
         keys: Vec<String>,
-        /// Target configuration scope (`section` or `plugin`).
-        scope: ConfigScope,
+        /// Target settings scope (`Global` domain or `Plugin` namespace).
+        scope: SettingsScope,
     },
     /// A new `.nom` entity was created and indexed.
     EntityCreated {
@@ -282,7 +284,6 @@ impl CoreEvent {
     pub const fn event_type(&self) -> &'static str {
         match self {
             Self::ChangeGroupUpdated { .. } => "change_group_updated",
-            Self::ConfigChanged { .. } => "config_changed",
             Self::EntityCreated { .. } => "entity_created",
             Self::EntityDeleted { .. } => "entity_deleted",
             Self::EntityMoved { .. } => "entity_moved",
@@ -296,6 +297,7 @@ impl CoreEvent {
             Self::LogsUpdated { .. } => "logs_updated",
             Self::PluginsChanged => "plugins_changed",
             Self::ResyncRequired { .. } => "resync_required",
+            Self::SettingsChanged { .. } => "settings_changed",
             Self::SyncCompleted { .. } => "sync_completed",
             Self::SyncConflictsChanged { .. } => "sync_conflicts_changed",
             Self::SyncConflictsDetected { .. } => "sync_conflicts_detected",
@@ -784,11 +786,12 @@ mod tests {
                 "change_group_updated",
             ),
             (
-                CoreEvent::ConfigChanged {
+                CoreEvent::SettingsChanged {
+                    bucket: SettingsBucket::Device,
                     keys: vec!["theme".to_owned()],
-                    scope: ConfigScope::Module("global".to_owned()),
+                    scope: SettingsScope::Global("global".to_owned()),
                 },
-                "config_changed",
+                "settings_changed",
             ),
             (
                 CoreEvent::EntityCreated {

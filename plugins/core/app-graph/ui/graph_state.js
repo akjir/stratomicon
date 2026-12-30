@@ -906,19 +906,16 @@ export function normalizeWindowState(raw, preferences) {
 }
 
 /**
- * Reads device-local `app-graph` preferences from `config.nom`.
- * @param {Readonly<PluginConfigApi> | null | undefined} configApi Plugin config API.
+ * Reads device-local `app-graph` preferences from plugin settings.
+ * @param {ShellPluginContext["settings"] | null | undefined} settingsApi Plugin settings API.
  * @returns {Promise<GraphPreferences | null>}
  */
-export async function readGraphPreferences(configApi) {
-    if (!configApi || typeof configApi.get !== "function") {
+export async function readGraphPreferences(settingsApi) {
+    if (!settingsApi || typeof settingsApi.get !== "function") {
         return null;
     }
     try {
-        const rawSection = await configApi.get({
-            kind: "plugin",
-            name: APP_GRAPH_PLUGIN_ID,
-        });
+        const rawSection = await settingsApi.get(null);
         return normalizeGraphPreferences(rawSection);
     } catch {
         return null;

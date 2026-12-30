@@ -30,8 +30,8 @@ import { canAcceptSandboxFocus } from "../../frontend/plugin-host/iframe_slots.j
 import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "../../frontend/plugin-host/sandbox.js";
@@ -240,7 +240,7 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
         approvedHostPermissions: [],
         id: "ext-rpc",
         origin: "external",
-        permissions: ["config:read", "config:write", "file:read", "file:write"],
+        permissions: ["settings:read", "settings:write", "file:read", "file:write"],
     };
     const rawTransport = {
         kind: "tauri",
@@ -252,9 +252,13 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
             calls.push({ command, op: "invokePluginCommand", pluginId });
             return { ok: true };
         },
-        async pluginGetConfig(pluginId, scope, key) {
-            calls.push({ key, op: "pluginGetConfig", pluginId, scope });
-            return "dark";
+        async pluginSettingsGet(request) {
+            calls.push({ key: request?.key, op: "pluginSettingsGet", pluginId: request?.pluginId, scope: request?.scope });
+            return {
+                entries: request?.key ? {} : { theme: "dark" },
+                value: request?.key ? "dark" : null,
+                view: request?.view ?? "effective",
+            };
         },
         async pluginGetWorkspaceState(pluginId) {
             return { data: { tab: 2 }, updatedUtc: null, version: 1, pluginId };
@@ -271,9 +275,21 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
             calls.push({ data, op: "pluginSaveWorkspaceState", pluginId, version });
             return { saved: true };
         },
-        async pluginSetConfigOption(pluginId, key, value, scope) {
-            calls.push({ key, op: "pluginSetConfigOption", pluginId, scope, value });
-            return { [key]: value };
+        async pluginSettingsSet(request) {
+            calls.push({
+                bucket: request?.bucket,
+                key: request?.key,
+                op: "pluginSettingsSet",
+                pluginId: request?.pluginId,
+                scope: request?.scope,
+                value: request?.value,
+            });
+            return {
+                bucket: request?.bucket ?? "device",
+                bucketEntries: { [request?.key]: request?.value },
+                effectiveEntries: { [request?.key]: request?.value },
+                scope: request?.scope ?? { kind: "plugin", name: request?.pluginId },
+            };
         },
         async saveEntity() {
             throw new TransportError("revision_conflict", "Entity changed externally.", "tauri", {
@@ -287,7 +303,7 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
     };
 
     const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
-    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedFiles = createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
     const scopedSystemFs = createScopedPluginSystemFsApi(rawTransport, plugin);
@@ -327,9 +343,9 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
         now: () => fakeNow,
         plugin,
         rpcTimeoutMs: 25,
-        scopedConfig,
         scopedFiles,
         scopedLog,
+        scopedSettings,
         scopedSystemFs,
         scopedTransport,
         shellApi,
@@ -338,13 +354,13 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
     // Allowed calls route through ScopedPluginTransport and pin pluginId.
     const cfgWrite = await dispatcher.handleRequest({
         id: 1,
-        method: "config.setOption",
-        params: { key: "viewMode", value: "grid" },
+        method: "settings.set",
+        params: { bucket: "device", key: "viewMode", value: "grid" },
         protocol: PLUGIN_BRIDGE_PROTOCOL,
         type: "rpc:request",
     });
     assert.equal(cfgWrite.ok, true);
-    assert.deepEqual(cfgWrite.result, { viewMode: "grid" });
+    assert.deepEqual(cfgWrite.result.effectiveEntries, { viewMode: "grid" });
 
     const moveRes = await dispatcher.handleRequest({
         id: 2,
@@ -391,11 +407,11 @@ test("plugin-bridge/1 RPC dispatcher enforces permissions, allowlists, OCC confl
     assert.equal(sysFsDenied.ok, false);
     assert.equal(sysFsDenied.error.code, "permission_denied");
 
-    // Cross-scope config write rejected.
+    // Cross-scope settings write rejected.
     const crossScope = await dispatcher.handleRequest({
         id: 6,
-        method: "config.setOption",
-        params: { key: "theme", scope: { kind: "module", name: "global" }, value: "light" },
+        method: "settings.set",
+        params: { bucket: "device", key: "theme", scope: { kind: "global", name: "global" }, value: "light" },
         protocol: PLUGIN_BRIDGE_PROTOCOL,
         type: "rpc:request",
     });
@@ -556,7 +572,7 @@ test("filterCoreEventForPlugin and host event push enforce permission-scoped del
     const fullPermsPlugin = {
         approvedHostPermissions: ["system_fs:read"],
         id: "ext-full",
-        permissions: ["config:read", "file:read", "system_fs:read"],
+        permissions: ["settings:read", "file:read", "system_fs:read"],
     };
 
     const entityEnvelope = {
@@ -569,19 +585,19 @@ test("filterCoreEventForPlugin and host event push enforce permission-scoped del
     assert.equal(filterCoreEventForPlugin(entityEnvelope, fullPermsPlugin)?.topic, "core:entity:updated");
 
     const ownConfigEnvelope = {
-        event: { keys: ["k"], scope: { kind: "plugin", name: "ext-full" }, type: "config_changed" },
+        event: { bucket: "vault_shared", keys: ["k"], scope: { kind: "plugin", name: "ext-full" }, type: "settings_changed" },
         seq: 2,
         source: "ui",
         vaultEpoch: 2,
     };
     const privateServerConfigEnvelope = {
-        event: { keys: ["token"], scope: { kind: "module", name: "server" }, type: "config_changed" },
+        event: { bucket: "device", keys: ["token"], scope: { kind: "global", name: "server" }, type: "settings_changed" },
         seq: 3,
         source: "ui",
         vaultEpoch: 2,
     };
     assert.equal(filterCoreEventForPlugin(ownConfigEnvelope, noPermsPlugin), null);
-    assert.equal(filterCoreEventForPlugin(ownConfigEnvelope, fullPermsPlugin)?.topic, "core:config:changed");
+    assert.equal(filterCoreEventForPlugin(ownConfigEnvelope, fullPermsPlugin)?.topic, "core:settings:changed");
     assert.equal(filterCoreEventForPlugin(privateServerConfigEnvelope, fullPermsPlugin), null);
 
     const sysFsEnvelope = {
@@ -812,12 +828,13 @@ test("real mock-external plugin executes strictly inside sandboxed iframe over M
         isolationLevel: "iframe_sandbox",
         name: "Mock external plugin",
         origin: "external",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
         required: false,
         riskCategory: "isolated_ui_context",
         riskLabel: "Medium (Sandboxed UI)",
         riskLevel: "medium",
         status: "active",
+        storageBucket: "vault_shared",
         trustRequirement: "explicit_user_trust",
         ui: { entry: "ui/mock-external.js", styles: "ui/mock-external.css", tagName: null },
         uiSlots: [
@@ -833,19 +850,29 @@ test("real mock-external plugin executes strictly inside sandboxed iframe over M
         async listPlugins() {
             return allowExternal ? [descriptor] : [{ ...descriptor, active: false, status: "disabled_by_external_policy" }];
         },
-        async pluginGetConfig(pluginId, scope, key) {
-            assert.equal(pluginId, "mock-external");
-            assert.deepEqual(scope, { kind: "plugin", name: "mock-external" });
-            return configStore.get(key) ?? null;
+        async pluginSettingsGet(request) {
+            assert.equal(request.pluginId, "mock-external");
+            assert.deepEqual(request.scope, { kind: "plugin", name: "mock-external" });
+            const view = request.view ?? "effective";
+            if (request.key !== null && request.key !== undefined) {
+                return { entries: {}, value: configStore.get(request.key) ?? null, view };
+            }
+            return { entries: Object.fromEntries(configStore.entries()), value: null, view };
         },
         async pluginLogEvent(pluginId, level, event, fields, message) {
             recordedLogs.push({ event, fields, level, message, pluginId });
             return { recorded: true };
         },
-        async pluginSetConfigOption(pluginId, key, value) {
-            assert.equal(pluginId, "mock-external");
-            configStore.set(key, value);
-            return Object.fromEntries(configStore.entries());
+        async pluginSettingsSet(request) {
+            assert.equal(request.pluginId, "mock-external");
+            configStore.set(request.key, request.value);
+            const entries = Object.fromEntries(configStore.entries());
+            return {
+                bucket: request.bucket ?? "vault_shared",
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: request.scope ?? { kind: "plugin", name: "mock-external" },
+            };
         },
         async setAllowExternalPlugins(next) {
             allowExternal = Boolean(next);
@@ -1090,7 +1117,7 @@ test("RPC dispatcher guards rate/inflight/disposed before deep validation, enfor
         approvedHostPermissions: [],
         id: "ext-rpc-hardening",
         origin: "external",
-        permissions: ["config:read"],
+        permissions: ["settings:read"],
     };
     let resolvePendingCall = null;
     let resolveConfirm = null;
@@ -1104,7 +1131,7 @@ test("RPC dispatcher guards rate/inflight/disposed before deep validation, enfor
         },
     };
     const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
-    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
 
     let alive = true;
@@ -1135,9 +1162,9 @@ test("RPC dispatcher guards rate/inflight/disposed before deep validation, enfor
         now: () => fakeNow,
         plugin,
         rpcTimeoutMs: 20,
-        scopedConfig,
         scopedFiles: null,
         scopedLog,
+        scopedSettings,
         scopedSystemFs: null,
         scopedTransport,
         shellApi,
@@ -2056,42 +2083,47 @@ test("TilingStage preserves gutter elements across reconciles, handles nested if
     }
 });
 
-test("mock-external plugin tracks multiple open windows in a Set, reloads on core:config:changed, and guards concurrent ping writes", async () => {
+test("mock-external plugin tracks multiple open windows in a Set, reloads on core:settings:changed, and guards concurrent ping writes", async () => {
     const mockExternalModule = await import("../../plugins/examples/mock-external/ui/mock-external.js");
     const doc = createMockDocument();
     let storedPingCount = 0;
-    let setOptionCalls = 0;
+    let setCalls = 0;
     let resolvePendingWrite = null;
-    let configChangedHandler = null;
+    let settingsChangedHandler = null;
     let windowMountSpec = null;
 
     const activated = await mockExternalModule.activate({
-        config: {
+        documentObject: doc,
+        log: { info: async () => {} },
+        plugin: { id: "mock-external" },
+        settings: {
             async get() {
                 return storedPingCount;
             },
-            async setOption(_key, value) {
-                setOptionCalls += 1;
+            async set(_key, value) {
+                setCalls += 1;
                 return new Promise((resolve) => {
                     resolvePendingWrite = () => {
                         storedPingCount = value;
-                        resolve({ ping_count: storedPingCount });
+                        resolve({
+                            bucket: "vault_shared",
+                            bucketEntries: { ping_count: storedPingCount },
+                            effectiveEntries: { ping_count: storedPingCount },
+                            scope: { kind: "plugin", name: "mock-external" },
+                        });
                     };
                 });
             },
         },
-        documentObject: doc,
-        log: { info: async () => {} },
-        plugin: { id: "mock-external" },
         shell: {
             notify() {},
             on(topic, handler) {
-                if (topic === "core:config:changed") {
-                    configChangedHandler = handler;
+                if (topic === "core:settings:changed") {
+                    settingsChangedHandler = handler;
                 }
                 return () => {
-                    if (configChangedHandler === handler) {
-                        configChangedHandler = null;
+                    if (settingsChangedHandler === handler) {
+                        settingsChangedHandler = null;
                     }
                 };
             },
@@ -2124,12 +2156,12 @@ test("mock-external plugin tracks multiple open windows in a Set, reloads on cor
     // Closing window 1 must not drop window 2's counter ref.
     disposeWin1();
 
-    // Concurrent clicks while write is in flight must trigger only one setOption call.
+    // Concurrent clicks while write is in flight must trigger only one settings.set call.
     const pingBtn2 = winContainer2.querySelector('[data-action="mock-external-ping"]');
     pingBtn2.click();
     pingBtn2.click();
     await flushMicrotasks();
-    assert.equal(setOptionCalls, 1, "concurrent clicks must be guarded while ping write is in flight");
+    assert.equal(setCalls, 1, "concurrent clicks must be guarded while ping write is in flight");
     resolvePendingWrite();
     await flushMicrotasks();
     assert.equal(
@@ -2137,11 +2169,16 @@ test("mock-external plugin tracks multiple open windows in a Set, reloads on cor
         "Recorded test pings: 1"
     );
 
-    // core:config:changed for own plugin reloads persisted ping_count across remaining open windows.
-    assert.equal(typeof configChangedHandler, "function");
+    // core:settings:changed for own plugin reloads persisted ping_count across remaining open windows.
+    assert.equal(typeof settingsChangedHandler, "function");
     storedPingCount = 5;
-    configChangedHandler({
-        event: { scope: { kind: "plugin", name: "mock-external" }, type: "config_changed" },
+    settingsChangedHandler({
+        event: {
+            bucket: "vault_shared",
+            keys: ["ping_count"],
+            scope: { kind: "plugin", name: "mock-external" },
+            type: "settings_changed",
+        },
     });
     await flushMicrotasks();
     assert.equal(
@@ -2631,8 +2668,8 @@ test("RPC dispatcher caps concurrent modals, clamps payload strings, forwards se
             onMutateFile() {},
         },
         plugin,
-        scopedConfig: createScopedPluginConfigApi(scopedTransport, plugin),
         scopedLog: createPluginLogApi(scopedTransport, plugin.id),
+        scopedSettings: createScopedPluginSettingsApi(scopedTransport, plugin),
         scopedTransport,
         shellApi: {
             isModalOpen: () => isModalOpenFlag,
@@ -2830,15 +2867,20 @@ test("RPC dispatcher caps concurrent modals, clamps payload strings, forwards se
     assert.equal(
         filterCoreEventForPlugin(
             {
-                event: { scope: { kind: "plugin", name: "::other" }, type: "config_changed" },
+                event: {
+                    bucket: "vault_shared",
+                    keys: ["k"],
+                    scope: { kind: "plugin", name: "::other" },
+                    type: "settings_changed",
+                },
                 seq: 1,
                 source: "core",
                 vaultEpoch: 1,
             },
-            { id: "", permissions: ["config:read"] }
+            { id: "", permissions: ["settings:read"] }
         ),
         null,
-        "empty pluginId must never match ::-prefixed plugin config scopes"
+        "empty pluginId must never match ::-prefixed plugin settings scopes"
     );
     dispatcher.dispose();
 });

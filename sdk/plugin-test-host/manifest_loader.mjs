@@ -30,6 +30,7 @@ const MAX_MANIFEST_BYTES = 262_144;
 const MAX_RULESET_BYTES = 262_144;
 const PLUGIN_PACKAGE_HASH_DOMAIN = "stratomicon-plugin-sha256-v1\n";
 const SAFE_REL_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
+const VALID_STORAGE_BUCKETS = new Set(["device", "vault_local", "vault_shared"]);
 
 /**
  * Loads `plugin.nom`, declared `rulesets/*.nom`, canonical package SHA-256, and verified runtime
@@ -144,7 +145,6 @@ export function loadPluginDescriptorFromDir(pluginDir, options = {}) {
         active: enabled,
         approvedHostPermissions,
         blockHandlers: parsedManifest.blockHandlers,
-        configModules: parsedManifest.configModules,
         configSections: parsedManifest.configSections,
         description: parsedManifest.description,
         devMode: Boolean(options.devMode),
@@ -152,6 +152,8 @@ export function loadPluginDescriptorFromDir(pluginDir, options = {}) {
         enabled,
         entityHandlers: parsedManifest.entityHandlers,
         fileHandlers: parsedManifest.fileHandlers,
+        globalReadDomains: parsedManifest.globalReadDomains,
+        globalWriteDomains: parsedManifest.globalWriteDomains,
         hasUi: Boolean(
             parsedManifest.ui ||
                 parsedManifest.uiSlots.some((slot) => Boolean(slot.entry)) ||
@@ -377,11 +379,17 @@ function parsePluginManifestNom(rawManifest) {
         throw new Error("plugin.nom is missing required id, name, version, or valid origin field.");
     }
 
+    if (pluginBlock.fields.has("config_modules")) {
+        throw new Error(
+            "plugin.nom uses removed field 'config_modules'; use 'global_read_domains' and 'global_write_domains'."
+        );
+    }
     const description = firstFieldScalar(pluginBlock, "description") ?? "";
     const required = firstFieldScalar(pluginBlock, "required") === "true";
     const permissions = flattenFieldValues(pluginBlock, "permissions");
     const requires = flattenFieldValues(pluginBlock, "requires");
-    const configModules = flattenFieldValues(pluginBlock, "config_modules");
+    const globalReadDomains = flattenFieldValues(pluginBlock, "global_read_domains");
+    const globalWriteDomains = flattenFieldValues(pluginBlock, "global_write_domains");
 
     let ui = null;
     let wasm = null;
@@ -444,6 +452,11 @@ function parsePluginManifestNom(rawManifest) {
                 break;
             }
             case "config_section": {
+                if (block.fields.has("tier_policy")) {
+                    throw new Error(
+                        "config_section uses removed field 'tier_policy'; use 'storage_bucket'."
+                    );
+                }
                 const section = firstFieldScalar(block, "section");
                 if (section) {
                     const rawOrder = firstFieldScalar(block, "settings_order");
@@ -451,13 +464,19 @@ function parsePluginManifestNom(rawManifest) {
                         rawOrder !== null && /^\d+$/.test(rawOrder)
                             ? Number.parseInt(rawOrder, 10)
                             : null;
+                    const rawBucket = firstFieldScalar(block, "storage_bucket") ?? "device";
+                    if (!VALID_STORAGE_BUCKETS.has(rawBucket)) {
+                        throw new Error(
+                            `config_section '${section}' declares invalid storage_bucket '${rawBucket}'.`
+                        );
+                    }
                     configSections.push({
                         autoForm: firstFieldScalar(block, "auto_form") === "true",
                         description: firstFieldScalar(block, "description") ?? null,
                         section,
                         settingsOrder: parsedOrder,
                         settingsTitle: firstFieldScalar(block, "settings_title") ?? null,
-                        tierPolicy: firstFieldScalar(block, "tier_policy") ?? "portable",
+                        storageBucket: rawBucket,
                     });
                 }
                 break;
@@ -531,11 +550,12 @@ function parsePluginManifestNom(rawManifest) {
 
     return {
         blockHandlers,
-        configModules,
         configSections,
         description,
         entityHandlers,
         fileHandlers,
+        globalReadDomains,
+        globalWriteDomains,
         id,
         linkHandlers,
         name,

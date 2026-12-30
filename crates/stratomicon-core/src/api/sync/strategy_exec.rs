@@ -803,8 +803,8 @@ mod tests {
 
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
         let _ = core
-            .configure_config_path(&app_dir.join("config.nom"))
-            .expect("configure config path");
+            .configure_settings_path(&app_dir.join("settings.json"))
+            .expect("configure settings path");
         let _ = core
             .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
             .expect("open vault");

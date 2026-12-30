@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free data model, `vault_local` `config.nom` codec, hierarchical `group/subgroup` tree
+ * Pure DOM-free data model, `vault_local` settings codec, hierarchical `group/subgroup` tree
  * builder, and path-rewrite mutators for `app-docs` bookmarks.
  */
 
@@ -301,9 +301,9 @@ export function deleteBookmarkGroup(store, rawGroupPath, mode = "keep_items") {
 }
 
 /**
- * Decodes a `vault_local` `config.nom` `"bookmarks"` option (`string` or `string[]`) safely.
+ * Decodes a `vault_local` settings `"bookmarks"` option (`string` or `string[]`) safely.
  * Malformed or oversized payloads degrade cleanly to an empty store without throwing.
- * @param {unknown} rawConfigValue Stored `config.nom` option value.
+ * @param {unknown} rawConfigValue Stored settings option value.
  * @returns {BookmarksStore}
  */
 export function deserializeBookmarksConfigValue(rawConfigValue) {
@@ -709,7 +709,7 @@ export function rewriteBookmarksForFolderRename(store, rawOldFolder, rawNewFolde
 }
 
 /**
- * Serializes `store` into a bounded `config.nom` value (`string`, `string[]`, or `null` when empty).
+ * Serializes `store` into a bounded settings value (`string`, `string[]`, or `null` when empty).
  * Splits UTF-8 payloads larger than `MAX_CONFIG_CHUNK_UTF8_BYTES` cleanly on code-point boundaries.
  * @param {BookmarksStore | null | undefined} store Bookmarks store.
  * @returns {string | Array<string> | null}

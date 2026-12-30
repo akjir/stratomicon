@@ -4,17 +4,17 @@
 //! Integration tests for per-vault `vault_local` `app.restore_workspace_state`, disposable
 //! `workspace_state.json` persistence, plugin quotas, epoch guards, and fault-tolerant recovery.
 
-use crate::common;
-
 use std::collections::BTreeMap;
 use std::fs;
 
 use serde_json::json;
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreError, PluginError, WorkspaceStateBatchUpdate,
-    WorkspaceStatePayload, CONFIG_FILE_NAME, MAX_EXTERNAL_PLUGIN_STATE_BYTES,
-    WORKSPACE_STATE_FILE_NAME,
+    CoreError, PluginError, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    WorkspaceStateBatchUpdate, WorkspaceStatePayload, LOCAL_SETTINGS_FILE_NAME,
+    MAX_EXTERNAL_PLUGIN_STATE_BYTES, WORKSPACE_STATE_FILE_NAME,
 };
+
+use crate::common;
 
 fn seed_primary_and_secondary_vault_states(
     core: &mut stratomicon_core::CoreApi,
@@ -76,20 +76,21 @@ fn seed_primary_and_secondary_vault_states(
 #[test]
 fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault_state() {
     let root = common::unique_temp_vault("ws-per-vault");
-    let config_path = root.join(CONFIG_FILE_NAME);
+    let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
     let primary_vault = root.join("vault-a");
     let secondary_vault = root.join("vault-b");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_path)
-        .expect("configure device config.nom");
+    core.configure_settings_path(&settings_path)
+        .expect("configure device settings.json");
 
-    let app_scope = ConfigScope::module("app").expect("app scope");
+    let app_scope = SettingsScope::global("app").expect("app scope");
     assert!(matches!(
-        core.set_config_option(
-            app_scope.clone(),
+        core.settings_set(
+            &app_scope,
             "restore_workspace_state",
-            ConfigValue::Bool(false)
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         ),
         Err(CoreError::VaultNotOpen)
     ));
@@ -120,18 +121,19 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
         Some(&json!({ "left": 300, "right": 320 }))
     );
 
-    let updated_cfg = core
-        .set_config_option(
-            app_scope,
+    let updated_settings = core
+        .settings_set(
+            &app_scope,
             "restore_workspace_state",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
         .expect("disable restore_workspace_state for primary vault");
     assert_eq!(
-        updated_cfg
-            .document
-            .get_module_bool("app", "restore_workspace_state"),
-        Some(false)
+        updated_settings
+            .effective_entries
+            .get("restore_workspace_state"),
+        Some(&SettingsValue::Bool(false))
     );
     assert!(!primary_state_path.exists());
     assert!(secondary_state_path.is_file());
@@ -167,8 +169,8 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
     // Fresh CoreApi reopening primary vault still sees vault_local restore_workspace_state = false.
     let mut fresh = common::core_with_app_plugins();
     fresh
-        .configure_config_path(&config_path)
-        .expect("configure fresh device config");
+        .configure_settings_path(&settings_path)
+        .expect("configure fresh device settings");
     fresh
         .open_vault(&primary_vault.to_string_lossy(), false)
         .expect("open primary vault in fresh core");
@@ -183,12 +185,12 @@ fn per_vault_restore_option_persists_independently_and_deletes_only_target_vault
 #[test]
 fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
     let root = common::unique_temp_vault("ws-rename-remove");
-    let config_path = root.join(CONFIG_FILE_NAME);
+    let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = root.join("original-vault");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_path)
-        .expect("configure config");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings");
     core.open_vault(&vault_dir.to_string_lossy(), false)
         .expect("open vault");
     let initial = core.get_workspace_state();
@@ -237,7 +239,7 @@ fn workspace_state_survives_vault_rename_and_cleans_up_on_remove_from_list() {
 #[test]
 fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt_recovery() {
     let root = common::unique_temp_vault("ws-security");
-    let config_path = root.join(CONFIG_FILE_NAME);
+    let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = root.join("vault");
     let external_plugin_dir = vault_dir
         .join(".stratomicon")
@@ -251,8 +253,8 @@ fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt
     .expect("write external manifest");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_path)
-        .expect("configure config");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings");
     core.open_vault(&vault_dir.to_string_lossy(), false)
         .expect("open vault");
     let epoch = core.vault_epoch();
@@ -313,12 +315,12 @@ fn workspace_state_enforces_stale_epoch_active_plugin_external_quota_and_corrupt
 #[test]
 fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state() {
     let root = common::unique_temp_vault("ws-remove-open");
-    let config_path = root.join(CONFIG_FILE_NAME);
+    let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = root.join("open-vault");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_path)
-        .expect("configure config");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings");
     core.open_vault(&vault_dir.to_string_lossy(), false)
         .expect("open vault");
     let initial = core.get_workspace_state();
@@ -336,8 +338,8 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
         .expect("remove open vault from list");
     assert!(!state_file.exists(), "workspace_state.json must be removed");
     assert!(
-        !vault_local_dir.join(CONFIG_FILE_NAME).exists(),
-        "vault_local config.nom must be removed"
+        !vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME).exists(),
+        "vault_local settings.json must be removed"
     );
     assert!(
         vault_local_dir.join("index.sqlite3").is_file(),
@@ -387,7 +389,7 @@ fn removing_open_vault_detaches_local_storage_without_recreating_deleted_state()
 #[test]
 fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
     let root = common::unique_temp_vault("ws-load-quota-clear-log");
-    let config_path = root.join(CONFIG_FILE_NAME);
+    let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = root.join("vault");
     let external_plugin_dir = vault_dir
         .join(".stratomicon")
@@ -401,8 +403,8 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
     .expect("write external manifest");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_path)
-        .expect("configure config");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings");
     core.open_vault(&vault_dir.to_string_lossy(), false)
         .expect("open vault");
     let vault_id = core.get_workspace_state().vault_id.expect("vault id");
@@ -441,26 +443,30 @@ fn load_enforces_external_64kib_quota_and_disable_logs_clear_failure() {
 
     // Enable logging, replace workspace_state.json with a directory so clear_active fails,
     // and verify disabling restore_workspace_state logs workspace_state.clear_failed instead of failing silently.
-    let logging_scope = ConfigScope::module("logging").expect("logging scope");
+    let logging_scope = SettingsScope::global("logging").expect("logging scope");
     let _ = core
-        .set_config_option(logging_scope, "enabled", ConfigValue::Bool(true))
+        .settings_set(
+            &logging_scope,
+            "enabled",
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
         .expect("enable diagnostic logging");
     fs::remove_file(&state_file).expect("remove regular state file");
     fs::create_dir(&state_file).expect("replace state file with directory");
 
-    let app_scope = ConfigScope::module("app").expect("app scope");
+    let app_scope = SettingsScope::global("app").expect("app scope");
     let updated = core
-        .set_config_option(
-            app_scope,
+        .settings_set(
+            &app_scope,
             "restore_workspace_state",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
-        .expect("config disable must still succeed when state path is non-regular");
+        .expect("settings disable must still succeed when state path is non-regular");
     assert_eq!(
-        updated
-            .document
-            .get_module_bool("app", "restore_workspace_state"),
-        Some(false)
+        updated.effective_entries.get("restore_workspace_state"),
+        Some(&SettingsValue::Bool(false))
     );
     let logs = core.get_log_snapshot();
     assert!(

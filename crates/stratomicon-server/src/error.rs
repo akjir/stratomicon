@@ -880,7 +880,7 @@ mod tests {
 
         let io_err = McpRpcError::from_resource_error(
             &ServerError::Io(IoError::other("disk failure")),
-            Some("stratomicon://config"),
+            Some("stratomicon://settings"),
         );
         assert_eq!(io_err.code, JSONRPC_INTERNAL_ERROR);
 

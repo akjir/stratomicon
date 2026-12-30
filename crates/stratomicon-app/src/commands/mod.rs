@@ -4,14 +4,13 @@
 //! Tauri v2 IPC command handlers and audited invoke-handler registration grouped by domain.
 
 pub(crate) mod change_groups;
-pub(crate) mod config_logs;
-pub(crate) mod context_menus;
 pub(crate) mod entities;
 pub(crate) mod entity_patches;
 pub(crate) mod files;
 pub(crate) mod history;
 pub(crate) mod platform_window;
 pub(crate) mod plugins;
+pub(crate) mod settings_logs;
 pub(crate) mod sync;
 pub(crate) mod system_fs;
 pub(crate) mod thumbnails;
@@ -42,31 +41,6 @@ macro_rules! build_tauri_invoke_handler {
             change_groups::cancel_change_group,
             change_groups::finish_change_group,
             change_groups::get_change_group,
-            config_logs::clear_logs,
-            config_logs::get_config,
-            config_logs::get_lock_telemetry,
-            config_logs::get_logs,
-            config_logs::log_event,
-            config_logs::plugin_clear_logs,
-            config_logs::plugin_get_config,
-            config_logs::plugin_get_lock_telemetry,
-            config_logs::plugin_get_logs,
-            config_logs::plugin_get_logs_since,
-            config_logs::plugin_list_log_files,
-            config_logs::plugin_log_batch,
-            config_logs::plugin_log_event,
-            config_logs::plugin_read_log_file,
-            config_logs::plugin_remove_config_option,
-            config_logs::plugin_reset_lock_telemetry,
-            config_logs::plugin_reveal_logs_directory,
-            config_logs::plugin_set_config_option,
-            config_logs::remove_config_option,
-            config_logs::reset_lock_telemetry,
-            config_logs::save_raw_config_nom,
-            config_logs::set_config_option,
-            context_menus::get_context_menus,
-            context_menus::reset_context_menus,
-            context_menus::save_context_menus,
             entities::copy_folder,
             entities::create_entity,
             entities::create_folder,
@@ -161,6 +135,31 @@ macro_rules! build_tauri_invoke_handler {
             plugins::set_plugin_enabled,
             plugins::set_plugin_host_permissions,
             plugins::set_plugin_wasm_approval,
+            settings_logs::clear_logs,
+            settings_logs::get_lock_telemetry,
+            settings_logs::get_logs,
+            settings_logs::get_settings,
+            settings_logs::log_event,
+            settings_logs::plugin_clear_logs,
+            settings_logs::plugin_get_lock_telemetry,
+            settings_logs::plugin_get_logs,
+            settings_logs::plugin_get_logs_since,
+            settings_logs::plugin_list_log_files,
+            settings_logs::plugin_log_batch,
+            settings_logs::plugin_log_event,
+            settings_logs::plugin_read_log_file,
+            settings_logs::plugin_reset_lock_telemetry,
+            settings_logs::plugin_reveal_logs_directory,
+            settings_logs::plugin_settings_get,
+            settings_logs::plugin_settings_remove,
+            settings_logs::plugin_settings_set,
+            settings_logs::plugin_settings_set_batch,
+            settings_logs::reset_lock_telemetry,
+            settings_logs::settings_get,
+            settings_logs::settings_remove,
+            settings_logs::settings_reset_scope,
+            settings_logs::settings_set,
+            settings_logs::settings_set_batch,
             sync::configure_webdav_sync,
             sync::get_sync_conflict,
             sync::get_sync_status,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Configuration and diagnostic log IPC commands.
+//! Unified settings store and diagnostic log IPC commands.
 
 use std::collections::BTreeMap;
 
@@ -11,7 +11,12 @@ use tauri::ipc::Response;
 use tauri::{AppHandle, State};
 
 use crate::commands::{self, platform_window};
-use crate::dto::{ConfigScopeDto, PluginLogBatchEntryDto};
+use crate::dto::{
+    PluginLogBatchEntryDto, PluginSettingsGetRequestDto, PluginSettingsRemoveRequestDto,
+    PluginSettingsSetBatchRequestDto, PluginSettingsSetRequestDto, SettingsGetRequestDto,
+    SettingsRemoveRequestDto, SettingsResetScopeRequestDto, SettingsScopeDto,
+    SettingsSetBatchRequestDto, SettingsSetRequestDto,
+};
 use crate::ipc::{AppState, IpcError};
 use crate::platform_os;
 
@@ -23,18 +28,6 @@ pub(crate) async fn clear_logs(state: State<'_, AppState>) -> Result<Response, I
         "core",
         "Handled clear_logs IPC request.",
         |app_state| app_state.core().clear_logs(),
-    )
-    .await
-}
-
-/// Handles the `get_config` IPC command.
-#[tauri::command]
-pub(crate) async fn get_config(state: State<'_, AppState>) -> Result<Response, IpcError> {
-    commands::run_blocking_ipc(
-        state.inner(),
-        "core",
-        "Handled get_config IPC request.",
-        |app_state| app_state.core().get_config(),
     )
     .await
 }
@@ -57,10 +50,16 @@ pub(crate) async fn get_logs(state: State<'_, AppState>) -> Result<Response, Ipc
     .await
 }
 
-/// Handles the `reset_lock_telemetry` IPC command without locking `CoreApi`.
+/// Handles the `get_settings` IPC command.
 #[tauri::command]
-pub(crate) async fn reset_lock_telemetry(state: State<'_, AppState>) -> Result<Response, IpcError> {
-    commands::encode_ipc_json(&state.inner().core().reset_lock_telemetry())
+pub(crate) async fn get_settings(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled get_settings IPC request.",
+        |app_state| app_state.core().get_settings(),
+    )
+    .await
 }
 
 /// Handles the `log_event` IPC command for shell and UI diagnostic events.
@@ -95,27 +94,6 @@ pub(crate) async fn plugin_clear_logs(
     commands::run_blocking_ipc(state.inner(), "plugin", "", move |app_state| {
         app_state.core().plugin_clear_logs(&plugin_id)
     })
-    .await
-}
-
-/// Handles the `plugin_get_config` IPC command enforcing `config:read`.
-#[tauri::command]
-pub(crate) async fn plugin_get_config(
-    plugin_id: String,
-    scope: ConfigScopeDto,
-    key: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<Response, IpcError> {
-    commands::run_blocking_ipc(
-        state.inner(),
-        "plugin",
-        "Handled plugin_get_config IPC request.",
-        move |app_state| {
-            app_state
-                .core()
-                .plugin_get_config(&plugin_id, scope, key.as_deref())
-        },
-    )
     .await
 }
 
@@ -247,64 +225,101 @@ pub(crate) async fn plugin_reveal_logs_directory(
     .await
 }
 
-/// Handles the `plugin_remove_config_option` IPC command enforcing `config:write` on writable scope.
+/// Handles the `plugin_settings_get` IPC command enforcing `settings:read` and ACL isolation.
 #[tauri::command]
-pub(crate) async fn plugin_remove_config_option(
-    plugin_id: String,
-    scope: Option<ConfigScopeDto>,
-    key: String,
+pub(crate) async fn plugin_settings_get(
+    request: PluginSettingsGetRequestDto,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
-        "Handled plugin_remove_config_option IPC request.",
-        move |app_state| {
-            app_state
-                .core()
-                .plugin_remove_config_option(&plugin_id, scope, &key)
-        },
+        "Handled plugin_settings_get IPC request.",
+        move |app_state| app_state.core().plugin_settings_get(request),
     )
     .await
 }
 
-/// Handles the `plugin_set_config_option` IPC command enforcing `config:write` on writable scope.
+/// Handles the `plugin_settings_remove` IPC command enforcing `settings:write` on writable scopes.
 #[tauri::command]
-pub(crate) async fn plugin_set_config_option(
-    plugin_id: String,
-    scope: Option<ConfigScopeDto>,
-    key: String,
-    value: JsonValue,
+pub(crate) async fn plugin_settings_remove(
+    request: PluginSettingsRemoveRequestDto,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
     commands::run_blocking_ipc(
         state.inner(),
         "plugin",
-        "Handled plugin_set_config_option IPC request.",
-        move |app_state| {
-            app_state
-                .core()
-                .plugin_set_config_option(&plugin_id, scope, &key, &value)
-        },
+        "Handled plugin_settings_remove IPC request.",
+        move |app_state| app_state.core().plugin_settings_remove(request),
     )
     .await
 }
 
-/// Handles the `remove_config_option` IPC command and reapplies window frame mode when needed.
+/// Handles the `plugin_settings_set` IPC command enforcing `settings:write` on writable scopes.
 #[tauri::command]
-pub(crate) async fn remove_config_option(
-    scope: ConfigScopeDto,
-    key: String,
+pub(crate) async fn plugin_settings_set(
+    request: PluginSettingsSetRequestDto,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_settings_set IPC request.",
+        move |app_state| app_state.core().plugin_settings_set(request),
+    )
+    .await
+}
+
+/// Handles the `plugin_settings_set_batch` IPC command enforcing `settings:write` on writable scopes.
+#[tauri::command]
+pub(crate) async fn plugin_settings_set_batch(
+    request: PluginSettingsSetBatchRequestDto,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "plugin",
+        "Handled plugin_settings_set_batch IPC request.",
+        move |app_state| app_state.core().plugin_settings_set_batch(request),
+    )
+    .await
+}
+
+/// Handles the `reset_lock_telemetry` IPC command without locking `CoreApi`.
+#[tauri::command]
+pub(crate) async fn reset_lock_telemetry(state: State<'_, AppState>) -> Result<Response, IpcError> {
+    commands::encode_ipc_json(&state.inner().core().reset_lock_telemetry())
+}
+
+/// Handles the `settings_get` IPC command for Host scope and key reads.
+#[tauri::command]
+pub(crate) async fn settings_get(
+    request: SettingsGetRequestDto,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled settings_get IPC request.",
+        move |app_state| app_state.core().settings_get(request),
+    )
+    .await
+}
+
+/// Handles the `settings_remove` IPC command and reapplies desktop window frame mode when needed.
+#[tauri::command]
+pub(crate) async fn settings_remove(
+    request: SettingsRemoveRequestDto,
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
-    let is_window_frame = is_window_frame_config_target(&scope, &key);
+    let is_window_frame = is_window_frame_settings_target(&request.scope, &request.key);
     let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
-        "Handled remove_config_option IPC request.",
+        "Handled settings_remove IPC request.",
         move |app_state| {
-            let snapshot = app_state.core().remove_config_option(scope, &key)?;
+            let snapshot = app_state.core().settings_remove(request)?;
             if is_window_frame {
                 let _ = platform_window::configured_window_frame_mode(&app_state);
             }
@@ -321,44 +336,20 @@ pub(crate) async fn remove_config_option(
     Ok(response)
 }
 
-/// Handles the `save_raw_config_nom` IPC command and applies desktop window frame updates live.
+/// Handles the `settings_reset_scope` IPC command and reapplies desktop window frame mode when needed.
 #[tauri::command]
-pub(crate) async fn save_raw_config_nom(
-    raw_source: String,
+pub(crate) async fn settings_reset_scope(
+    request: SettingsResetScopeRequestDto,
     app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Response, IpcError> {
+    let is_window_frame = is_app_global_scope(&request.scope);
     let response = commands::run_blocking_ipc(
         state.inner(),
         "core",
-        "Handled save_raw_config_nom IPC request.",
+        "Handled settings_reset_scope IPC request.",
         move |app_state| {
-            let snapshot = app_state.core().save_raw_config_nom(&raw_source)?;
-            let _ = platform_window::configured_window_frame_mode(&app_state);
-            Ok::<_, IpcError>(snapshot)
-        },
-    )
-    .await?;
-    platform_window::apply_window_frame_mode(&app_handle, state.inner().cached_window_frame_mode());
-    Ok(response)
-}
-
-/// Handles the `set_config_option` IPC command and applies desktop window frame updates live.
-#[tauri::command]
-pub(crate) async fn set_config_option(
-    scope: ConfigScopeDto,
-    key: String,
-    value: JsonValue,
-    app_handle: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Response, IpcError> {
-    let is_window_frame = is_window_frame_config_target(&scope, &key);
-    let response = commands::run_blocking_ipc(
-        state.inner(),
-        "core",
-        "Handled set_config_option IPC request.",
-        move |app_state| {
-            let snapshot = app_state.core().set_config_option(scope, &key, &value)?;
+            let snapshot = app_state.core().settings_reset_scope(request)?;
             if is_window_frame {
                 let _ = platform_window::configured_window_frame_mode(&app_state);
             }
@@ -375,19 +366,86 @@ pub(crate) async fn set_config_option(
     Ok(response)
 }
 
-/// Returns true when `(scope, key)` targets desktop `app.window_frame`, matching the trimmed
-/// `ConfigScope::try_from` semantics on `scope.kind`.
-fn is_window_frame_config_target(scope: &ConfigScopeDto, key: &str) -> bool {
-    matches!(scope.kind.trim(), "module" | "section")
-        && scope.name == "app"
-        && key == "window_frame"
+/// Handles the `settings_set` IPC command and applies desktop window frame updates live.
+#[tauri::command]
+pub(crate) async fn settings_set(
+    request: SettingsSetRequestDto,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let is_window_frame = is_window_frame_settings_target(&request.scope, &request.key);
+    let response = commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled settings_set IPC request.",
+        move |app_state| {
+            let snapshot = app_state.core().settings_set(request)?;
+            if is_window_frame {
+                let _ = platform_window::configured_window_frame_mode(&app_state);
+            }
+            Ok::<_, IpcError>(snapshot)
+        },
+    )
+    .await?;
+    if is_window_frame {
+        platform_window::apply_window_frame_mode(
+            &app_handle,
+            state.inner().cached_window_frame_mode(),
+        );
+    }
+    Ok(response)
+}
+
+/// Handles the `settings_set_batch` IPC command and applies desktop window frame updates live.
+#[tauri::command]
+pub(crate) async fn settings_set_batch(
+    request: SettingsSetBatchRequestDto,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Response, IpcError> {
+    let is_window_frame = is_app_global_scope(&request.scope)
+        && request
+            .entries
+            .iter()
+            .any(|entry| entry.key == "window_frame");
+    let response = commands::run_blocking_ipc(
+        state.inner(),
+        "core",
+        "Handled settings_set_batch IPC request.",
+        move |app_state| {
+            let snapshot = app_state.core().settings_set_batch(request)?;
+            if is_window_frame {
+                let _ = platform_window::configured_window_frame_mode(&app_state);
+            }
+            Ok::<_, IpcError>(snapshot)
+        },
+    )
+    .await?;
+    if is_window_frame {
+        platform_window::apply_window_frame_mode(
+            &app_handle,
+            state.inner().cached_window_frame_mode(),
+        );
+    }
+    Ok(response)
+}
+
+/// Returns true when `scope` targets the global `app` domain (`global:app`), matching the trimmed
+/// `SettingsScopeDto::into_core` semantics on `scope.kind`.
+fn is_app_global_scope(scope: &SettingsScopeDto) -> bool {
+    scope.kind.trim() == "global" && scope.name == "app"
+}
+
+/// Returns true when `(scope, key)` targets desktop `global:app.window_frame`.
+fn is_window_frame_settings_target(scope: &SettingsScopeDto, key: &str) -> bool {
+    is_app_global_scope(scope) && key == "window_frame"
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::Value as JsonValue;
     use stratomicon_core::RuntimeMode;
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
 
     use crate::commands::platform_window;
     use crate::ipc::AppState;
@@ -396,46 +454,42 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn padded_module_scope_kind_updates_config_and_must_match_window_frame_target() {
+    fn padded_global_scope_kind_updates_settings_and_matches_window_frame_target() {
         let state = AppState::new(RuntimeMode::LocalVault);
-        for padded_kind in [" module ", "  section\t", "module", "section"] {
-            let scope = ConfigScopeDto {
+        for padded_kind in [" global ", "  global\t", "global"] {
+            let scope = SettingsScopeDto {
                 kind: padded_kind.to_owned(),
                 name: "app".to_owned(),
-                tier: None,
             };
             assert!(
-                is_window_frame_config_target(&scope, "window_frame"),
-                "scope.kind `{padded_kind:?}` must match app.window_frame"
+                is_window_frame_settings_target(&scope, "window_frame"),
+                "scope.kind `{padded_kind:?}` must match global:app.window_frame"
             );
         }
-        assert!(!is_window_frame_config_target(
-            &ConfigScopeDto {
+        assert!(!is_window_frame_settings_target(
+            &SettingsScopeDto {
                 kind: " plugin ".to_owned(),
                 name: "app".to_owned(),
-                tier: None,
             },
             "window_frame"
         ));
 
-        let padded_scope = ConfigScopeDto {
-            kind: " module ".to_owned(),
+        let padded_scope = SettingsScopeDto {
+            kind: " global ".to_owned(),
             name: "app".to_owned(),
-            tier: None,
         };
         let snapshot = state
             .core()
-            .set_config_option(
-                padded_scope,
-                "window_frame",
-                &JsonValue::String("native".into()),
-            )
-            .expect("padded scope.kind is accepted by ConfigScope::try_from");
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "window_frame".to_owned(),
+                scope: padded_scope,
+                value: JsonValue::String("native".into()),
+            })
+            .expect("padded scope.kind is accepted by SettingsScopeDto::into_core");
         assert_eq!(
-            snapshot
-                .modules
-                .get("app")
-                .and_then(|section| section.get("window_frame")),
+            snapshot.effective_entries.get("window_frame"),
             Some(&JsonValue::String("native".into()))
         );
         assert_eq!(
@@ -448,15 +502,16 @@ mod tests {
         // post-await always observes the latest committed value ("custom") instead of stale "native".
         let _ = state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "section".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "window_frame".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "app".to_owned(),
-                    tier: None,
                 },
-                "window_frame",
-                &JsonValue::String("custom".into()),
-            )
+                value: JsonValue::String("custom".into()),
+            })
             .expect("set custom frame mode");
         assert_eq!(
             platform_window::configured_window_frame_mode(&state),

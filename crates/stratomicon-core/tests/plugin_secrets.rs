@@ -7,8 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -16,11 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, ConfigureWebDavSyncRequest, CoreApi, CoreError,
-    CredentialStorageBackend, HostSecretStore, HostSecretStoreError, PluginError, PluginPermission,
-    PluginSecretScope, RuntimeMode, SecretString, WebDavSyncMode, MAX_SESSION_SECRETS_PER_PLUGIN,
+    ConfigureWebDavSyncRequest, CoreApi, CoreError, CredentialStorageBackend, HostSecretStore,
+    HostSecretStoreError, PluginError, PluginPermission, PluginSecretScope, RuntimeMode,
+    SecretString, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, MAX_SESSION_SECRETS_PER_PLUGIN,
     PLUGIN_SECRET_NAMESPACE, WEBDAV_SECRET_NAMESPACE,
 };
+
+use crate::common;
 
 struct SimulatedHostSecretStore {
     entries: Mutex<BTreeMap<(String, String), SecretString>>,
@@ -165,7 +166,7 @@ fn directory_contains_text(root: &Path, needle: &str) -> bool {
 fn plugin_secrets_enforce_cross_plugin_and_webdav_isolation_and_permissions() {
     let workspace = common::unique_temp_vault("plugin-secrets-isolation");
     let vault_dir = workspace.join("vault");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     fs::create_dir_all(&vault_dir).expect("create vault dir");
 
     write_external_secret_plugin(
@@ -194,13 +195,14 @@ fn plugin_secrets_enforce_cross_plugin_and_webdav_isolation_and_permissions() {
 
     let keyring = Arc::new(SimulatedHostSecretStore::new(false));
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path)
-        .expect("configure config path");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings path");
     core.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
-    core.set_config_option(
-        ConfigScope::module("logging").expect("logging scope"),
+    core.settings_set(
+        &SettingsScope::global("logging").expect("logging scope"),
         "enabled",
-        ConfigValue::Bool(true),
+        SettingsValue::Bool(true),
+        SettingsWriteOptions::new(SettingsBucket::Device),
     )
     .expect("enable diagnostic logging");
     let vault_path_str = vault_dir.to_str().expect("utf8 vault path");
@@ -321,7 +323,7 @@ fn plugin_secrets_enforce_cross_plugin_and_webdav_isolation_and_permissions() {
         .all(|entry| entry.starts_with("v1:plugin:")));
     assert!(
         !directory_contains_text(&workspace, "alpha-vault-secret-111"),
-        "plugin secrets must never be written into the vault or config.nom"
+        "plugin secrets must never be written into the vault or settings.json"
     );
 
     // Adversarial cross-plugin or WebDAV key syntax must be rejected cleanly.
@@ -425,8 +427,8 @@ fn plugin_secrets_enforce_cross_plugin_and_webdav_isolation_and_permissions() {
     // Re-approving after hash change restores access to persisted keyring entries across restart.
     let mut restarted = CoreApi::new(RuntimeMode::LocalVault);
     restarted
-        .configure_config_path(&config_path)
-        .expect("configure restarted config path");
+        .configure_settings_path(&settings_path)
+        .expect("configure restarted settings path");
     restarted.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
     restarted
         .open_vault(vault_path_str, true)
@@ -456,7 +458,7 @@ fn plugin_secrets_enforce_cross_plugin_and_webdav_isolation_and_permissions() {
 fn plugin_secrets_degrade_to_bounded_zero_disk_fallback_redact_logs_and_handle_pending_delete() {
     let workspace = common::unique_temp_vault("plugin-secrets-fallback");
     let vault_dir = workspace.join("vault");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     fs::create_dir_all(&vault_dir).expect("create vault dir");
 
     write_external_secret_plugin(
@@ -469,13 +471,14 @@ fn plugin_secrets_degrade_to_bounded_zero_disk_fallback_redact_logs_and_handle_p
 
     let keyring = Arc::new(SimulatedHostSecretStore::new(true));
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path)
-        .expect("configure config path");
+    core.configure_settings_path(&settings_path)
+        .expect("configure settings path");
     core.set_host_secret_store(Arc::clone(&keyring) as Arc<dyn HostSecretStore>);
-    core.set_config_option(
-        ConfigScope::module("logging").expect("logging scope"),
+    core.settings_set(
+        &SettingsScope::global("logging").expect("logging scope"),
         "enabled",
-        ConfigValue::Bool(true),
+        SettingsValue::Bool(true),
+        SettingsWriteOptions::new(SettingsBucket::Device),
     )
     .expect("enable diagnostic logging");
     let vault_path_str = vault_dir.to_str().expect("utf8 vault path");

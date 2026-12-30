@@ -811,7 +811,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   version 0.1.0\n\
          \x20   description \"Multi-window Tile Shell plugin for {name}.\"\n\
          \x20   origin external\n\
-         \x20   permissions config:read config:write file:read\n\
+         \x20   permissions settings:read settings:write file:read\n\
          \n\
          \x20   ui_slot {slot_win} {ts} {{\n\
          \x20       id main\n\
@@ -841,7 +841,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          \x20   config_section {blk_cfg} {ts} {{\n\
          \x20       section config\n\
-         \x20       tier_policy portable\n\
+         \x20       storage_bucket vault_shared\n\
          \x20       description \"Persisted display preferences for {name}.\"\n\
          \x20   }}\n\
          }}\n",
@@ -888,7 +888,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   const layoutListeners = new Set();\n\
          \x20   trackDisposer(() => layoutListeners.clear());\n\
          \n\
-         \x20   const stopConfigWatch = context.config?.watch?.(\n\
+         \x20   const stopSettingsWatch = context.settings?.watch?.(\n\
          \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
          \x20       (sectionValues) => {{\n\
          \x20           activeLayout = normalizeLayout(sectionValues?.layout);\n\
@@ -898,7 +898,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20       }},\n\
          \x20       {{ immediate: true }}\n\
          \x20   );\n\
-         \x20   trackDisposer(stopConfigWatch);\n\
+         \x20   trackDisposer(stopSettingsWatch);\n\
          \n\
          \x20   if (typeof shell?.mountWindowSlot === \"function\") {{\n\
          \x20       trackDisposer(\n\
@@ -1058,7 +1058,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
           * @returns {{Promise<{{ dispose: () => void }}>}}\n\
           */\n\
          export async function activate(context) {{\n\
-         \x20   const {{ config, documentObject, shell, signal, ui }} = context;\n\
+         \x20   const {{ documentObject, settings, shell, signal, ui }} = context;\n\
          \x20   const doc = documentObject ?? globalThis.document;\n\
          \x20   if (signal?.aborted) {{\n\
          \x20       return {{ dispose() {{}} }};\n\
@@ -1098,7 +1098,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                   }};\n\
          \n\
          \x20                   if (typeof ui?.components?.createConfigForm !== \"function\") {{\n\
-         \x20                       renderNote(\"Preferences persist in {id}::config inside config.nom.\");\n\
+         \x20                       renderNote(\"Preferences persist in {id}::config inside plugin settings.\");\n\
          \x20                       return () => {{\n\
          \x20                           unmounted = true;\n\
          \x20                           mountScope?.dispose();\n\
@@ -1122,14 +1122,14 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                       }}\n\
          \x20                       const form = ui.components.createConfigForm(doc, {{\n\
          \x20                           activeSchema,\n\
-         \x20                           bindConfig: config\n\
+         \x20                           bindConfig: settings\n\
          \x20                               ? {{\n\
-         \x20                                     config,\n\
+         \x20                                     config: settings,\n\
          \x20                                     scope: {{ kind: \"plugin\", name: \"{id}\" }},\n\
          \x20                                 }}\n\
          \x20                               : undefined,\n\
          \x20                           directive: \"{id}::config\",\n\
-         \x20                           emptyState: \"Preferences persist in {id}::config inside config.nom.\",\n\
+         \x20                           emptyState: \"Preferences persist in {id}::config inside plugin settings.\",\n\
          \x20                           showResetButton: true,\n\
          \x20                           signal: mountScope?.signal ?? signal,\n\
          \x20                       }});\n\
@@ -1138,7 +1138,7 @@ fn build_window_multi_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20                           return;\n\
          \x20                       }}\n\
          \x20                       if (!form?.root) {{\n\
-         \x20                           renderNote(\"Preferences persist in {id}::config inside config.nom.\");\n\
+         \x20                           renderNote(\"Preferences persist in {id}::config inside plugin settings.\");\n\
          \x20                           return;\n\
          \x20                       }}\n\
          \x20                       activeForm = form;\n\
@@ -1205,7 +1205,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   version 0.1.0\n\
          \x20   description \"Single-window Tile Shell plugin for {name}.\"\n\
          \x20   origin external\n\
-         \x20   permissions config:read config:write file:read\n\
+         \x20   permissions settings:read settings:write file:read\n\
          \n\
          \x20   ui {blk_ui} {ts} {{\n\
          \x20       entry \"ui/plugin.js\"\n\
@@ -1229,7 +1229,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \n\
          \x20   config_section {blk_cfg} {ts} {{\n\
          \x20       section config\n\
-         \x20       tier_policy device_only\n\
+         \x20       storage_bucket device\n\
          \x20       auto_form true\n\
          \x20       settings_title \"{name}\"\n\
          \x20       settings_order 50\n\
@@ -1279,7 +1279,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20   const layoutListeners = new Set();\n\
          \x20   trackDisposer(() => layoutListeners.clear());\n\
          \n\
-         \x20   const stopConfigWatch = context.config?.watch?.(\n\
+         \x20   const stopSettingsWatch = context.settings?.watch?.(\n\
          \x20       {{ kind: \"plugin\", name: \"{id}\" }},\n\
          \x20       (sectionValues) => {{\n\
          \x20           activeLayout = normalizeLayout(sectionValues?.layout);\n\
@@ -1289,7 +1289,7 @@ fn build_window_single_files(ctx: &ScaffoldContext) -> Vec<(String, String)> {
          \x20       }},\n\
          \x20       {{ immediate: true }}\n\
          \x20   );\n\
-         \x20   trackDisposer(stopConfigWatch);\n\
+         \x20   trackDisposer(stopSettingsWatch);\n\
          \n\
          \x20   if (typeof shell?.mountWindowSlot === \"function\") {{\n\
          \x20       trackDisposer(\n\
@@ -1650,7 +1650,7 @@ fn starter_window_test_js(
          \x20   let disposedCount = 0;\n\
          \x20   let unwatchedCount = 0;\n\
          \x20   const handle = await activate({{\n\
-         \x20       config: {{\n\
+         \x20       settings: {{\n\
          \x20           watch(_scope, _callback) {{\n\
          \x20               return () => {{\n\
          \x20                   unwatchedCount += 1;\n\

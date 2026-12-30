@@ -17,6 +17,7 @@ use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CreateEntityRequest, EntityFilter, EventReplay, ExternalFileReconcileOutcome, FieldNode,
     MutationSource, RawNomSaveResult, Revision, RuntimeMode, VaultFileChangeKind,
+    LOCAL_SETTINGS_FILE_NAME,
 };
 
 const STRICT_BOARD_MANIFEST: &str = r#"NOM 1.0.0
@@ -111,13 +112,14 @@ fn replay_events(core: &CoreApi, since_seq: u64) -> Result<Vec<CoreEventEnvelope
 #[test]
 fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events() {
     let workspace = unique_temp_dir("all-paths");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
     install_pipe_board_plugin(&vault_dir);
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path).expect("config");
+    core.configure_settings_path(&settings_path)
+        .expect("settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8"), false)
         .expect("open vault");
@@ -395,13 +397,14 @@ fn core_api_routes_all_vault_mutations_consistently_across_disk_index_and_events
 #[test]
 fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
     let workspace = unique_temp_dir("validation-isolation");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
     install_pipe_board_plugin(&vault_dir);
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path).expect("config");
+    core.configure_settings_path(&settings_path)
+        .expect("settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8"), false)
         .expect("open vault");
@@ -510,13 +513,14 @@ fn validation_failures_before_persistence_never_mutate_disk_index_or_events() {
 #[test]
 fn structured_raw_and_external_mutations_preserve_separate_semantic_rules() {
     let workspace = unique_temp_dir("mode-rules");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
     install_pipe_board_plugin(&vault_dir);
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_path).expect("config");
+    core.configure_settings_path(&settings_path)
+        .expect("settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8"), false)
         .expect("open vault");

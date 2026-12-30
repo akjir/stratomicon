@@ -309,13 +309,28 @@ export async function activate(context) {
     subscribeEvent("core:sync:conflicts_changed", () => {
         void refreshAll();
     });
-    subscribeEvent("core:config:changed", (envelope) => {
-        if (!isRelevantSyncConfigChangeEvent(envelope)) {
-            return;
-        }
-        void refreshStatus();
-        void settingsController.refresh({ background: true });
-    });
+    if (typeof context.settings?.watch === "function") {
+        disposers.push(
+            context.settings.watch(
+                () => {
+                    if (disposed) {
+                        return;
+                    }
+                    void refreshStatus();
+                    void settingsController.refresh({ background: true });
+                },
+                { global: "sync" }
+            )
+        );
+    } else {
+        subscribeEvent("core:settings:changed", (envelope) => {
+            if (!isRelevantSyncSettingsChangeEvent(envelope)) {
+                return;
+            }
+            void refreshStatus();
+            void settingsController.refresh({ background: true });
+        });
+    }
     subscribeEvent("vault:opened", () => {
         conflictController.resetForVaultChange();
         void refreshAll();
@@ -385,11 +400,11 @@ export async function activate(context) {
 }
 
 /**
- * Returns true when a `core:config:changed` event may affect WebDAV sync configuration.
- * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped config-changed payload.
+ * Returns true when a `core:settings:changed` event may affect WebDAV sync configuration.
+ * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped settings-changed payload.
  * @returns {boolean}
  */
-function isRelevantSyncConfigChangeEvent(envelope) {
+function isRelevantSyncSettingsChangeEvent(envelope) {
     const payload =
         envelope && typeof envelope === "object" && envelope.event ? envelope.event : envelope;
     if (!payload || typeof payload !== "object") {
@@ -399,7 +414,7 @@ function isRelevantSyncConfigChangeEvent(envelope) {
     if (!scope || typeof scope !== "object") {
         return true;
     }
-    if (scope.kind === "module" && scope.name === "sync") {
+    if (scope.kind === "global" && scope.name === "sync") {
         return true;
     }
     return Array.isArray(payload.keys) && payload.keys.length === 0;

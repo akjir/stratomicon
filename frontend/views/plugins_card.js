@@ -397,6 +397,46 @@ function buildPluginDetailGrid(
     if (permissions.length > 0) {
         appendDetailRow(documentObject, detailGrid, "Permissions", permissions.join(", "), true);
     }
+    const globalReadDomains = Array.isArray(plugin.globalReadDomains)
+        ? plugin.globalReadDomains.filter((domain) => typeof domain === "string" && domain.length > 0)
+        : [];
+    if (globalReadDomains.length > 0) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "Global read domains",
+            globalReadDomains.join(", "),
+            true
+        );
+    }
+    const globalWriteDomains = Array.isArray(plugin.globalWriteDomains)
+        ? plugin.globalWriteDomains.filter(
+              (domain) => typeof domain === "string" && domain.length > 0
+          )
+        : [];
+    if (globalWriteDomains.length > 0) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "Global write domains",
+            globalWriteDomains.join(", "),
+            true
+        );
+    }
+    const settingsSections = Array.isArray(plugin.configSections)
+        ? plugin.configSections
+              .filter((entry) => typeof entry?.section === "string" && entry.section.length > 0)
+              .map((entry) => `${entry.section} (${entry.storageBucket || "device"})`)
+        : [];
+    if (settingsSections.length > 0) {
+        appendDetailRow(
+            documentObject,
+            detailGrid,
+            "Settings sections",
+            settingsSections.join(", "),
+            true
+        );
+    }
     if (declaredHostPermissions.length > 0) {
         const hostSummary =
             plugin.origin === "core"

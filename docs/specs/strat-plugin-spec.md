@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.25.0
+**Version:** 0.26.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -1170,19 +1170,29 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
             cardinality 0 1
             arg rest {
                 type enum
-                values clipboard:read clipboard:write config:read config:write file:read file:write log:manage log:read os:launch sync:manage sync:rules system_devices:manage system_devices:read system_fs:read system_fs:trash system_fs:write wasm:execute
+                values clipboard:read clipboard:write file:read file:write log:manage log:read network:external os:launch secrets:read secrets:write settings:read settings:write sync:manage sync:rules system_devices:manage system_devices:read system_fs:read system_fs:trash system_fs:write wasm:execute
                 min_args 1
                 max_args 32
             }
         }
-        field config-modules {
-            name config_modules
+        field global-read-domains {
+            name global_read_domains
             cardinality 0 1
             arg rest {
                 type ident
                 length 1 32
                 min_args 1
-                max_args 16
+                max_args 8
+            }
+        }
+        field global-write-domains {
+            name global_write_domains
+            cardinality 0 1
+            arg rest {
+                type ident
+                length 1 32
+                min_args 1
+                max_args 8
             }
         }
     }
@@ -1553,13 +1563,38 @@ ruleset 5pLgNmRs04 2026-12-24T00:00:00Z {
                 length 1 30
             }
         }
-        field tier_policy {
-            name tier_policy
+        field storage_bucket {
+            name storage_bucket
             cardinality 0 1
             arg 1 {
                 type enum
-                values device_only local_only portable
-                default portable
+                values device vault_local vault_shared
+                default device
+            }
+        }
+        field auto_form {
+            name auto_form
+            cardinality 0 1
+            arg 1 {
+                type bool
+                default false
+            }
+        }
+        field settings_title {
+            name settings_title
+            cardinality 0 1
+            arg 1 {
+                type string
+                length 1 128
+            }
+        }
+        field settings_order {
+            name settings_order
+            cardinality 0 1
+            arg 1 {
+                type int
+                range 0 4294967295
+                default 100
             }
         }
         field description {

@@ -462,24 +462,25 @@ test("createConfigForm enforces prototype-key safety, rulesets[].blockRules look
         ],
     };
     const boundForm = createConfigForm(doc, {
-        bindConfig: {
-            config: {
-                async get(receivedScope) {
-                    assert.deepEqual(receivedScope, scope);
+        bindSettings: {
+            bucket: "device",
+            settings: {
+                async getAll(readOptions) {
+                    assert.deepEqual(readOptions, { view: "device" });
                     return { auto_refresh: true, max_items: 100 };
                 },
-                async setOption(key, value, receivedScope) {
-                    setOptionCalls.push({ key, scope: receivedScope, value });
+                async set(key, value, writeOptions) {
+                    setOptionCalls.push({ bucket: writeOptions?.bucket, key, value });
                 },
-                watch(receivedScope, listener) {
-                    assert.deepEqual(receivedScope, scope);
+                watch(listener, watchOptions) {
+                    assert.equal(watchOptions?.bucket, "device");
+                    assert.equal(watchOptions?.view, "device");
                     watchListener = listener;
                     return () => {
                         watchUnsubscribed += 1;
                     };
                 },
             },
-            scope,
         },
         blockRule: boundRule,
         signal: abortController.signal,
@@ -488,16 +489,16 @@ test("createConfigForm enforces prototype-key safety, rulesets[].blockRules look
 
     assert.equal(boundForm.getValues().max_items, 100);
     assert.equal(boundForm.getValues().auto_refresh, true);
-    assert.equal(setOptionCalls.length, 0, "hydration must not echo back to setOption");
+    assert.equal(setOptionCalls.length, 0, "hydration must not echo back to set");
 
-    // External config.watch update updates controls without echoing setOption.
+    // External settings.watch update updates controls without echoing set.
     assert.ok(typeof watchListener === "function");
     watchListener({ auto_refresh: false, max_items: 200 });
     assert.equal(boundForm.getValues().max_items, 200);
     assert.equal(boundForm.getValues().auto_refresh, false);
-    assert.equal(setOptionCalls.length, 0, "watch updates must not echo back to setOption");
+    assert.equal(setOptionCalls.length, 0, "watch updates must not echo back to set");
 
-    // Invalid user input does not call setOption; valid input does.
+    // Invalid user input does not call set; valid input does.
     const maxInput = boundForm.root.querySelector('[data-config-control="max_items"]');
     maxInput.value = "9999";
     maxInput.dispatchEvent({ type: "input" });
@@ -505,7 +506,7 @@ test("createConfigForm enforces prototype-key safety, rulesets[].blockRules look
 
     maxInput.value = "42";
     maxInput.dispatchEvent({ type: "input" });
-    assert.deepEqual(setOptionCalls, [{ key: "max_items", scope, value: 42 }]);
+    assert.deepEqual(setOptionCalls, [{ bucket: "device", key: "max_items", value: 42 }]);
 
     // Aborting signal unsubscribes watch cleanly.
     abortController.abort();
@@ -960,24 +961,24 @@ test("createConfigForm handles debounceMs coalescing/cancellation, async hydrati
     assert.equal(urlForm.isValid(), true);
     urlForm.dispose();
 
-    // 3. Async bindConfig: preserves dirty user edits over late get() hydration and disposes late async watch.
+    // 3. Async bindSettings: preserves dirty user edits over late getAll() hydration and disposes late async watch.
     let resolveGet = null;
     let resolveWatch = null;
     let lateWatchDisposed = 0;
     const raceForm = createConfigForm(doc, {
-        bindConfig: {
-            config: {
-                get: () =>
+        bindSettings: {
+            bucket: "device",
+            settings: {
+                getAll: () =>
                     new Promise((resolve) => {
                         resolveGet = resolve;
                     }),
-                setOption: async () => {},
+                set: async () => {},
                 watch: () =>
                     new Promise((resolve) => {
                         resolveWatch = resolve;
                     }),
             },
-            scope: { kind: "plugin", name: "edge-plugin" },
         },
         blockRule: rule,
     });

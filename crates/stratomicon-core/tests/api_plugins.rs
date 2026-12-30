@@ -6,19 +6,20 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use stratomicon_core::{
-    ConfigScope, ConfigTierPolicy, ConfigValue, CoreApi, CoreError, CoreEvent, CorePluginWhitelist,
-    EntityValidationStatus, EventReplay, LogLevel, OpenedVaultFile, PluginCodeAuditability,
-    PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin, PluginPermission,
-    PluginStatus, PluginTrustRequirement, RiskLevel, RulesetOrigin, RuntimeMode, UiRegion,
-    WasmMode, MAX_DEV_PLUGIN_DIRS,
+    CoreApi, CoreError, CoreEvent, CorePluginWhitelist, EntityValidationStatus, EventReplay,
+    LogLevel, OpenedVaultFile, PluginCodeAuditability, PluginError, PluginExecutionModel,
+    PluginIsolationLevel, PluginOrigin, PluginPermission, PluginStatus, PluginTrustRequirement,
+    RiskLevel, RulesetOrigin, RuntimeMode, SettingsBucket, SettingsReadView, SettingsScope,
+    SettingsSectionBucket, SettingsValue, SettingsWriteOptions, UiRegion, WasmMode,
+    LOCAL_SETTINGS_FILE_NAME, MAX_DEV_PLUGIN_DIRS,
 };
+
+use crate::common;
 
 fn copy_directory_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
     fs::create_dir_all(destination)?;
@@ -82,20 +83,25 @@ fn verify_mock_external_config_rollback_and_whitelist(
     vault_plugins_dir: &Path,
     mock_source: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let own_scope = ConfigScope::plugin("mock-external")?;
-    let saved_own = core.plugin_set_config_option(
+    let own_scope = SettingsScope::plugin("mock-external")?;
+    let saved_own = core.plugin_settings_set(
         "mock-external",
         &own_scope,
         "ping_count",
-        ConfigValue::Integer(1),
+        SettingsValue::Int(1),
+        SettingsWriteOptions::new(SettingsBucket::Device),
     )?;
-    assert_eq!(saved_own.get("ping_count"), Some(&ConfigValue::Integer(1)));
+    assert_eq!(
+        saved_own.effective_entries.get("ping_count"),
+        Some(&SettingsValue::Int(1))
+    );
     assert!(matches!(
-        core.plugin_set_config_option(
+        core.plugin_settings_set(
             "mock-external",
-            &ConfigScope::module("plugins")?,
+            &SettingsScope::global("plugins")?,
             "allow_external",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         ),
         Err(CoreError::ConfigScopeForbidden)
     ));
@@ -146,10 +152,9 @@ fn verify_reloaded_plugin_persistence(
     config_file: &Path,
     core_plugins_dir: &Path,
     vault_dir: &Path,
-    plugins_scope: ConfigScope,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
-    let _ = reloaded.configure_config_path(config_file)?;
+    let _ = reloaded.configure_settings_path(config_file)?;
     reloaded.configure_core_plugins_dir(core_plugins_dir)?;
     let vault_path_str = vault_dir.to_str().ok_or("utf8 vault path")?;
     let _ = reloaded.open_vault(vault_path_str, false)?;
@@ -170,7 +175,17 @@ fn verify_reloaded_plugin_persistence(
     assert_eq!(reloaded_ext.status, PluginStatus::DisabledByWasm);
     assert!(!reloaded_ext.active);
 
-    let _ = reloaded.set_config_option(plugins_scope, "wasm_enabled", ConfigValue::Bool(true))?;
+    let plugins_scope = SettingsScope::global("plugins")?;
+    assert!(matches!(
+        reloaded.settings_set(
+            &plugins_scope,
+            "wasm_enabled",
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    let _ = reloaded.set_global_wasm_enabled(true)?;
     let restored_ext = reloaded
         .list_plugins()
         .into_iter()
@@ -401,36 +416,34 @@ fn core_api_excludes_app_base_while_keeping_other_core_and_external_plugins() {
 }
 
 #[test]
-fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_nom() {
+fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_settings_json() {
     let workspace = common::unique_temp_vault("plugin-persistence");
-    let config_file = workspace.join("app").join("config.nom");
+    let config_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     seed_plugin_persistence_fixture(&vault_dir).expect("seed plugin persistence fixture");
 
     let core_plugins_dir = common::repo_core_plugins_dir();
-    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+    let plugins_scope = SettingsScope::global("plugins").expect("plugins scope");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let initial_config = core
-        .configure_config_path(&config_file)
-        .expect("config.nom must initialize");
+        .configure_settings_path(&config_file)
+        .expect("settings.json must initialize");
     assert_eq!(
         initial_config
-            .document
-            .get_bool(&plugins_scope, "allow_external"),
+            .effective
+            .get_global_bool("plugins", "allow_external"),
         Some(false)
     );
     assert_eq!(
         initial_config
-            .document
-            .get_bool(&plugins_scope, "wasm_enabled"),
+            .effective
+            .get_global_bool("plugins", "wasm_enabled"),
         Some(true)
     );
     assert_eq!(
-        initial_config
-            .document
-            .get_string_list(&plugins_scope, "disabled"),
-        Some(&[][..])
+        initial_config.effective.get(&plugins_scope, "policies"),
+        None
     );
 
     core.configure_core_plugins_dir(&core_plugins_dir)
@@ -464,7 +477,12 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
     assert!(matches!(
-        core.plugin_get_config_option("app-pdf", &plugins_scope, "wasm_enabled"),
+        core.plugin_settings_get(
+            "app-pdf",
+            &plugins_scope,
+            Some("wasm_enabled"),
+            SettingsReadView::Effective
+        ),
         Err(CoreError::Plugin(PluginError::PluginDisabled))
     ));
     assert!(matches!(
@@ -504,7 +522,7 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
     assert_eq!(ext_disabled_by_wasm.status, PluginStatus::DisabledByWasm);
     assert!(!ext_disabled_by_wasm.active && ext_disabled_by_wasm.enabled);
 
-    verify_reloaded_plugin_persistence(&config_file, &core_plugins_dir, &vault_dir, plugins_scope)
+    verify_reloaded_plugin_persistence(&config_file, &core_plugins_dir, &vault_dir)
         .expect("verify reloaded plugin persistence");
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -512,7 +530,7 @@ fn core_api_persists_plugin_enablement_external_policy_and_wasm_mode_in_config_n
 #[test]
 fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_isolation() {
     let workspace = common::unique_temp_vault("mock-external-lifecycle");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -526,8 +544,8 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
         .expect("copy mock-external");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)
-        .expect("config.nom must initialize");
+    core.configure_settings_path(&config_file)
+        .expect("settings.json must initialize");
     core.configure_core_plugins_dir(&core_plugins_dir)
         .expect("core plugins must load");
 
@@ -603,7 +621,7 @@ fn core_api_discovers_mock_external_plugin_exposes_path_rescans_and_enforces_iso
 #[test]
 fn active_plugin_rulesets_compile_strictly_while_active_and_remove_on_disable_or_close() {
     let workspace = common::unique_temp_vault("active-plugin-rulesets");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -617,17 +635,25 @@ fn active_plugin_rulesets_compile_strictly_while_active_and_remove_on_disable_or
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("config init");
+        .configure_settings_path(&config_file)
+        .expect("settings init");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
 
     // External plugin starts inactive while allow_external is false -> ruleset must not compile.
     assert_eq!(core.ruleset_registry().rulesets(), []);
+    let mock_descriptor = core
+        .list_plugins()
+        .into_iter()
+        .find(|entry| entry.id == "mock-external")
+        .expect("mock-external must be listed");
     assert_eq!(
-        core.plugin_config_tier_policy("mock-external", "config"),
-        ConfigTierPolicy::Portable
+        mock_descriptor
+            .config_sections
+            .first()
+            .map(|section| section.storage_bucket),
+        Some(SettingsSectionBucket::VaultShared)
     );
 
     // Enabling external plugins activates mock-external and compiles its rulesets/config.nom.
@@ -698,6 +724,7 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
     let manifest_paths = [
         repo_root.join("plugins/core/app-docs/plugin.nom"),
         repo_root.join("plugins/core/app-gallery/plugin.nom"),
+        repo_root.join("plugins/core/app-graph/plugin.nom"),
         repo_root.join("plugins/core/app-images/plugin.nom"),
         repo_root.join("plugins/core/app-log/plugin.nom"),
         repo_root.join("plugins/core/app-pdf/plugin.nom"),
@@ -727,7 +754,7 @@ fn core_plugin_manifest_ruleset_from_spec_validates_all_repository_plugin_manife
 #[test]
 fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change() {
     let workspace = common::unique_temp_vault("host-perm-pinning");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let plugin_dir = vault_dir
         .join(".stratomicon")
@@ -747,8 +774,8 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config.nom");
+        .configure_settings_path(&config_file)
+        .expect("configure settings.json");
     let vault_str = vault_dir.to_str().expect("utf8 vault path");
     let _ = core.open_vault(vault_str, false).expect("open vault");
     let _ = core
@@ -796,15 +823,15 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
         .require_plugin_host_permission("files-host", PluginPermission::OsLaunch)
         .is_ok());
 
-    let raw_config = fs::read_to_string(&config_file).expect("read config.nom");
+    let raw_config = fs::read_to_string(&config_file).expect("read settings.json");
     assert!(raw_config.contains("approved_permissions"));
     assert!(raw_config.contains("permissions_sha256"));
 
     // Reloading with identical package hash preserves approval.
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
     let _ = reloaded
-        .configure_config_path(&config_file)
-        .expect("reload config");
+        .configure_settings_path(&config_file)
+        .expect("reload settings");
     let _ = reloaded.open_vault(vault_str, false).expect("reopen vault");
     assert!(reloaded
         .require_plugin_host_permission("files-host", PluginPermission::SystemFsWrite)
@@ -818,8 +845,8 @@ fn desktop_host_permissions_persist_hash_pinned_and_invalidate_on_package_change
     .expect("tamper plugin ui entry");
     let mut tampered = CoreApi::new(RuntimeMode::LocalVault);
     let _ = tampered
-        .configure_config_path(&config_file)
-        .expect("reload config after tamper");
+        .configure_settings_path(&config_file)
+        .expect("reload settings after tamper");
     let _ = tampered
         .open_vault(vault_str, false)
         .expect("reopen vault after tamper");
@@ -1030,7 +1057,7 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
     let workspace = common::unique_temp_vault("core-optional-block-plugin");
     let vault_dir = workspace.join("vault");
     let core_dir = workspace.join("core-plugins");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     fs::create_dir_all(&vault_dir).expect("create vault dir");
     copy_directory_tree(
         &common::repo_core_plugins_dir().join("app-docs"),
@@ -1040,8 +1067,8 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
     write_synthetic_optional_block_plugin(&core_dir).expect("write diagram-opt plugin");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)
-        .expect("configure config path");
+    core.configure_settings_path(&config_file)
+        .expect("configure settings path");
     core.configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
     let _ = core
@@ -1151,7 +1178,7 @@ fn optional_core_block_handler_plugin_loads_compiles_schema_validates_blocks_and
 #[test]
 fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pins() {
     let workspace = common::unique_temp_vault("startup-pin-verify");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let core_dir = workspace.join("core-plugins");
     let host_plugin_dir = core_dir.join("host-core");
     fs::create_dir_all(host_plugin_dir.join("ui")).expect("create core plugin dir");
@@ -1213,32 +1240,37 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
     let initial_ext_hash =
         stratomicon_plugin::compute_directory_package_sha256(&ext_plugin_dir).expect("ext hash");
 
-    // 1. Hand-edited config with approved_permissions but NO permissions_sha256 must be rejected for External plugins,
+    // 1. Hand-edited settings with approved_permissions but NO permissions_sha256 must be rejected for External plugins,
     //    while verified Core plugins permanently hold their declared host permissions and reject revocation.
     fs::write(
         &config_file,
         concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
-            "        allow_external true\n",
-            "        plugin host-ext {\n",
-            "            approved_permissions system_fs:read\n",
+            "{\n",
+            "  \"schemaVersion\": 1,\n",
+            "  \"tier\": \"device\",\n",
+            "  \"updatedUtc\": \"2026-12-06T12:00:00Z\",\n",
+            "  \"global\": {\n",
+            "    \"plugins\": {\n",
+            "      \"allow_external\": true,\n",
+            "      \"policies\": {\n",
+            "        \"host-ext\": {\n",
+            "          \"approved_permissions\": [\"system_fs:read\"]\n",
             "        }\n",
+            "      }\n",
             "    }\n",
+            "  },\n",
+            "  \"plugins\": {}\n",
             "}\n",
         ),
     )
-    .expect("write unpinned config");
+    .expect("write unpinned settings");
 
     let whitelist =
         CorePluginWhitelist::from_static_pairs(&[("host-core", &core_hash)]).expect("whitelist");
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("load config");
+        .configure_settings_path(&config_file)
+        .expect("load settings");
     let _ = core
         .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
         .expect("load verified core plugin");
@@ -1279,8 +1311,8 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
 
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
     let _ = reloaded
-        .configure_config_path(&config_file)
-        .expect("load config");
+        .configure_settings_path(&config_file)
+        .expect("load settings");
     let _ = reloaded
         .configure_core_plugins_dir_verified(&core_dir, &whitelist, &[])
         .expect("load verified core plugin");
@@ -1313,7 +1345,7 @@ fn startup_core_load_verifies_host_pins_and_unrelated_toggles_preserve_stale_pin
 #[test]
 fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_disabled_plugins() {
     let workspace = common::unique_temp_vault("vault-local-plugins-open");
-    let config_file = workspace.join("app").join("config.nom");
+    let config_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1330,11 +1362,11 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
     )
     .expect("copy mock-external");
 
-    // Step 1: Register vault and disable `app-pdf` in device config while leaving allow_external = false.
+    // Step 1: Register vault and disable `app-pdf` in device settings while leaving allow_external = false.
     let mut setup_core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup_core
-        .configure_config_path(&config_file)
-        .expect("init config");
+        .configure_settings_path(&config_file)
+        .expect("init settings");
     let _ = setup_core
         .configure_core_plugins_dir(&common::repo_core_plugins_dir())
         .expect("load core plugins");
@@ -1349,34 +1381,37 @@ fn vault_local_plugins_override_activates_on_open_vault_without_wiping_device_di
         .expect("registered vault id");
     assert!(setup_core.close_vault());
 
-    // Step 2: Write vault_local config enabling allow_external = true for this vault only.
+    // Step 2: Write vault_local settings enabling allow_external = true for this vault only.
     let vault_local_dir = workspace.join("app").join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("vault_local dir");
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
-                "        allow_external true\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-06T12:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"allow_external\": true\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id
         ),
     )
-    .expect("write vault_local config.nom");
+    .expect("write vault_local settings.json");
 
     // Step 3: Reopen in a fresh CoreApi: mock-external must activate AND compile its ruleset on open_vault,
     // while device-disabled `app-pdf` must remain disabled!
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("reload config");
+        .configure_settings_path(&config_file)
+        .expect("reload settings");
     let _ = core
         .configure_core_plugins_dir(&common::repo_core_plugins_dir())
         .expect("load core plugins");
@@ -1580,7 +1615,7 @@ fn core_api_classifies_trust_execution_isolation_and_auditability_across_all_plu
 #[test]
 fn disabling_external_plugins_succeeds_even_with_malformed_external_package_on_disk() {
     let workspace = common::unique_temp_vault("disable-external-malformed");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let plugins_dir = vault_dir.join(".stratomicon").join("plugins");
     let valid_ext = plugins_dir.join("valid-ext");
@@ -1593,8 +1628,8 @@ fn disabling_external_plugins_succeeds_even_with_malformed_external_package_on_d
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("init config");
+        .configure_settings_path(&config_file)
+        .expect("init settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
@@ -1623,8 +1658,8 @@ fn disabling_external_plugins_succeeds_even_with_malformed_external_package_on_d
     assert!(!valid_after.active);
     assert_eq!(valid_after.status, PluginStatus::DisabledByExternalPolicy);
 
-    let saved_config = fs::read_to_string(&config_file).expect("read persisted config.nom");
-    assert!(saved_config.contains("allow_external false"));
+    let saved_config = fs::read_to_string(&config_file).expect("read persisted settings.json");
+    assert!(saved_config.contains("\"allow_external\": false"));
 
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -1632,7 +1667,7 @@ fn disabling_external_plugins_succeeds_even_with_malformed_external_package_on_d
 #[test]
 fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails() {
     let workspace = common::unique_temp_vault("preserve-core-rulesets");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_dir = vault_dir
         .join(".stratomicon")
@@ -1673,13 +1708,14 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("init config");
+        .configure_settings_path(&config_file)
+        .expect("init settings");
     let _ = core
-        .set_config_option(
-            ConfigScope::module("logging").expect("logging scope"),
+        .settings_set(
+            &SettingsScope::global("logging").expect("logging scope"),
             "enabled",
-            ConfigValue::Bool(true),
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("enable logging");
     let _ = core
@@ -1731,7 +1767,7 @@ fn sync_active_rulesets_preserves_core_rulesets_when_external_ruleset_read_fails
 #[test]
 fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_disables() {
     let workspace = common::unique_temp_vault("vault-local-no-leak");
-    let config_file = workspace.join("app").join("config.nom");
+    let config_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let other_vault_dir = workspace.join("vault-other");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
@@ -1762,11 +1798,11 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     )
     .expect("write opt-toggle manifest");
 
-    // Step 1: In device config, disable `opt-toggle`, keep `app-pdf` enabled, keep `allow_external = false`.
+    // Step 1: In device settings, disable `opt-toggle`, keep `app-pdf` enabled, keep `allow_external = false`.
     let mut setup = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup
-        .configure_config_path(&config_file)
-        .expect("init config");
+        .configure_settings_path(&config_file)
+        .expect("init settings");
     let _ = setup
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
@@ -1774,46 +1810,47 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
     let _ = setup.open_vault(vault_str, false).expect("open vault");
     let _ = setup
         .set_plugin_enabled("opt-toggle", false)
-        .expect("disable opt-toggle in device config");
+        .expect("disable opt-toggle in device settings");
     let vault_id = setup
         .list_vaults()
         .active_vault_id
         .expect("registered vault id");
     assert!(setup.close_vault());
 
-    // Step 2: Write vault_local config overriding allow_external=true, app-pdf=disabled, opt-toggle=enabled.
+    // Step 2: Write vault_local settings overriding allow_external=true, app-pdf=disabled, opt-toggle=enabled.
     let vault_local_dir = workspace.join("app").join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3xN9rT 2026-12-06T12:00:00Z {{\n",
-                "        allow_external true\n",
-                "        plugin app-pdf {{\n",
-                "            enabled false\n",
-                "        }}\n",
-                "        plugin opt-toggle {{\n",
-                "            enabled true\n",
-                "        }}\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-06T12:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"allow_external\": true,\n",
+                "      \"policies\": {{\n",
+                "        \"app-pdf\": {{ \"enabled\": false }},\n",
+                "        \"opt-toggle\": {{ \"enabled\": true }}\n",
+                "      }}\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id
         ),
     )
-    .expect("write vault_local config");
+    .expect("write vault_local settings");
 
     // Step 3: Reopen vault, verify effective overrides apply, then perform unrelated toggles.
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("reload config");
+        .configure_settings_path(&config_file)
+        .expect("reload settings");
     let _ = core
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
@@ -1826,15 +1863,15 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .set_plugin_enabled("ext-toggle", false)
         .expect("disable ext-toggle");
 
-    // Step 4: Inspect fresh CoreApi opening a different vault (pure device config):
+    // Step 4: Inspect fresh CoreApi opening a different vault (pure device settings):
     // - allow_external must still be false (not leaked from vault_local)
-    // - opt-toggle must still be disabled in device config (not erased by vault_local)
-    // - app-pdf must still be enabled in device config (not leaked as disabled from vault_local)
-    // - ext-toggle is disabled in device config
+    // - opt-toggle must still be disabled in device settings (not erased by vault_local)
+    // - app-pdf must still be enabled in device settings (not leaked as disabled from vault_local)
+    // - ext-toggle is disabled in device settings
     let mut clean = CoreApi::new(RuntimeMode::LocalVault);
     let _ = clean
-        .configure_config_path(&config_file)
-        .expect("load device config");
+        .configure_settings_path(&config_file)
+        .expect("load device settings");
     let _ = clean
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
@@ -1842,15 +1879,18 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .open_vault(other_vault_dir.to_str().expect("utf8 path"), false)
         .expect("open second vault");
 
-    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
-    let snapshot = clean.get_config();
+    let snapshot = clean.settings_snapshot();
     assert_eq!(
-        snapshot.document.get_bool(&plugins_scope, "allow_external"),
+        snapshot
+            .effective
+            .get_global_bool("plugins", "allow_external"),
         Some(false),
-        "vault_local allow_external must never leak into device config.nom"
+        "vault_local allow_external must never leak into device settings.json"
     );
     assert_eq!(
-        snapshot.document.get_bool(&plugins_scope, "wasm_enabled"),
+        snapshot
+            .effective
+            .get_global_bool("plugins", "wasm_enabled"),
         Some(false),
         "explicit device wasm_enabled update must persist"
     );
@@ -1861,7 +1901,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .expect("app-pdf listed");
     assert!(
         pdf_clean.enabled && pdf_clean.active,
-        "vault_local app-pdf disable must never leak into device config.nom"
+        "vault_local app-pdf disable must never leak into device settings.json"
     );
     let opt_toggle_clean = clean_plugins
         .iter()
@@ -1869,7 +1909,7 @@ fn vault_local_plugin_overrides_never_leak_into_device_config_or_erase_device_di
         .expect("opt-toggle listed");
     assert!(
         !opt_toggle_clean.enabled && !opt_toggle_clean.active,
-        "vault_local opt-toggle enable must never erase device disable in device config.nom"
+        "vault_local opt-toggle enable must never erase device disable in device settings.json"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -1896,7 +1936,7 @@ fn wasm_commit_enforces_mutation_cap_and_rejects_in_place_plugin_reload() {
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
 
-    // 1. >64 configMutations in a single WASM commit must be rejected before applying.
+    // 1. >64 settingsMutations in a single WASM commit must be rejected before applying.
     let prepared = core
         .prepare_plugin_command(
             "app-pdf",
@@ -1905,9 +1945,15 @@ fn wasm_commit_enforces_mutation_cap_and_rejects_in_place_plugin_reload() {
         )
         .expect("prepare app-pdf command");
     let excessive_mutations: Vec<serde_json::Value> = (0..65)
-        .map(|index| serde_json::json!({ "key": format!("opt_{index}"), "value": index }))
+        .map(|index| {
+            serde_json::json!({
+                "bucket": "device",
+                "key": format!("opt_{index}"),
+                "value": index,
+            })
+        })
         .collect();
-    let response_too_many = serde_json::json!({ "configMutations": excessive_mutations });
+    let response_too_many = serde_json::json!({ "settingsMutations": excessive_mutations });
     assert!(matches!(
         core.commit_plugin_command(&prepared, &response_too_many),
         Err(CoreError::ConfigMaxOptionsExceeded { max_options: 64 })
@@ -2007,13 +2053,14 @@ fn open_vault_isolates_malformed_external_plugin_and_corrupt_nomp_while_loading_
         .expect("copy valid mock-external sibling");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&workspace.join("config.nom"))
-        .expect("configure config path");
+    core.configure_settings_path(&workspace.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings path");
     let _ = core
-        .set_config_option(
-            ConfigScope::module("logging").expect("logging scope"),
+        .settings_set(
+            &SettingsScope::global("logging").expect("logging scope"),
             "enabled",
-            ConfigValue::Bool(true),
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("enable logging");
 
@@ -2050,7 +2097,7 @@ fn open_vault_isolates_malformed_external_plugin_and_corrupt_nomp_while_loading_
 fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_resurrect() {
     let workspace = common::unique_temp_vault("vault-local-policy-sync");
     let config_dir = workspace.join("app-state");
-    let config_file = config_dir.join("config.nom");
+    let config_file = config_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let core_dir = workspace.join("core-plugins");
     copy_directory_tree(
@@ -2096,8 +2143,8 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     // Open vault once to register vault_id and inspect ext-host package_sha256.
     let mut setup = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&config_file)
+        .expect("configure settings");
     let _ = setup
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
@@ -2120,40 +2167,41 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     let vault_local_dir = config_dir.join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC2 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0009 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
-                "        plugin ext-host {{\n",
-                "            approved_permissions os:launch system_fs:read system_fs:write\n",
-                "            permissions_sha256 \"{digest}\"\n",
-                "            wasm_approved false\n",
-                "        }}\n",
-                "        plugin opt-toggle {{\n",
-                "            enabled true\n",
-                "        }}\n",
-                "        plugin app-pdf {{\n",
-                "            enabled false\n",
-                "        }}\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-23T00:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"allow_external\": true,\n",
+                "      \"policies\": {{\n",
+                "        \"ext-host\": {{\n",
+                "          \"approved_permissions\": [\"os:launch\", \"system_fs:read\", \"system_fs:write\"],\n",
+                "          \"permissions_sha256\": \"{digest}\",\n",
+                "          \"wasm_approved\": false\n",
+                "        }},\n",
+                "        \"opt-toggle\": {{ \"enabled\": true }},\n",
+                "        \"app-pdf\": {{ \"enabled\": false }}\n",
+                "      }}\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id,
             digest = digest
         ),
     )
-    .expect("write vault_local config");
+    .expect("write vault_local settings");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("load device config");
+        .configure_settings_path(&config_file)
+        .expect("load device settings");
     let _ = core
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugins");
@@ -2212,55 +2260,61 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
         .iter()
         .all(|entry| entry.id != "ext-host" || !entry.active));
 
-    // Trigger apply_post_config_mutation_effects with an unrelated config write.
+    // Trigger apply_post_settings_effects with an unrelated settings write.
     let _ = core
-        .set_config_option(
-            ConfigScope::module("global").expect("global scope"),
+        .settings_set(
+            &SettingsScope::global("global").expect("global scope"),
             "theme",
-            ConfigValue::String("light".to_owned()),
+            SettingsValue::String("light".to_owned()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("unrelated theme write");
 
     assert!(
         core.require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
             .is_err(),
-        "revoked system_fs:write must NOT resurrect after unrelated config write"
+        "revoked system_fs:write must NOT resurrect after unrelated settings write"
     );
     assert!(
         core.list_plugins()
             .iter()
             .all(|entry| entry.id != "ext-host" || !entry.active),
-        "revoked allow_external must NOT resurrect after unrelated config write"
+        "revoked allow_external must NOT resurrect after unrelated settings write"
     );
     assert!(
         core.list_plugins()
             .into_iter()
             .find(|entry| entry.id == "opt-toggle")
             .is_some_and(|entry| !entry.enabled && !entry.active),
-        "revoked opt-toggle must NOT resurrect after unrelated config write"
+        "revoked opt-toggle must NOT resurrect after unrelated settings write"
     );
 
     // 3. Verify vault_local wasm_approved=true and partial host-permission shrink revocations
-    //    do not resurrect across unrelated config writes.
+    //    do not resurrect across unrelated settings writes.
     assert!(core.close_vault());
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC3 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0010 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
-                "        plugin ext-host {{\n",
-                "            approved_permissions os:launch system_fs:read system_fs:write\n",
-                "            permissions_sha256 \"{digest}\"\n",
-                "            wasm_approved true\n",
-                "            wasm_sha256 \"{digest}\"\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-23T00:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"allow_external\": true,\n",
+                "      \"policies\": {{\n",
+                "        \"ext-host\": {{\n",
+                "          \"approved_permissions\": [\"os:launch\", \"system_fs:read\", \"system_fs:write\"],\n",
+                "          \"permissions_sha256\": \"{digest}\",\n",
+                "          \"wasm_approved\": true,\n",
+                "          \"wasm_sha256\": \"{digest}\"\n",
                 "        }}\n",
+                "      }}\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id,
@@ -2290,10 +2344,11 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     );
 
     let _ = core
-        .set_config_option(
-            ConfigScope::module("global").expect("global scope"),
+        .settings_set(
+            &SettingsScope::global("global").expect("global scope"),
             "theme",
-            ConfigValue::String("dark".to_owned()),
+            SettingsValue::String("dark".to_owned()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("second unrelated theme write");
     assert!(
@@ -2301,7 +2356,7 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
             .into_iter()
             .find(|entry| entry.id == "ext-host")
             .is_some_and(|entry| !entry.wasm_approved),
-        "revoked vault_local wasm_approved must NOT resurrect on unrelated config write"
+        "revoked vault_local wasm_approved must NOT resurrect on unrelated settings write"
     );
     assert!(core
         .require_plugin_host_permission("ext-host", PluginPermission::SystemFsRead)
@@ -2309,12 +2364,12 @@ fn vault_local_plugin_policy_denies_cannot_be_bypassed_and_revocations_do_not_re
     assert!(
         core.require_plugin_host_permission("ext-host", PluginPermission::SystemFsWrite)
             .is_err(),
-        "narrowed-away system_fs:write must NOT resurrect on unrelated config write"
+        "narrowed-away system_fs:write must NOT resurrect on unrelated settings write"
     );
     assert!(
         core.require_plugin_host_permission("ext-host", PluginPermission::OsLaunch)
             .is_err(),
-        "narrowed-away os:launch must NOT resurrect on unrelated config write"
+        "narrowed-away os:launch must NOT resurrect on unrelated settings write"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -2411,7 +2466,7 @@ fn failed_configure_core_plugins_dir_preserves_existing_core_plugins_and_ruleset
 fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansion() {
     let workspace = common::unique_temp_vault("vault-local-reapprove");
     let config_dir = workspace.join("config");
-    let config_file = config_dir.join("config.nom");
+    let config_file = config_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let external_dir = vault_dir
         .join(".stratomicon")
@@ -2442,8 +2497,8 @@ fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansi
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&config_file)
+        .expect("configure settings");
     let vault_str = vault_dir.to_str().expect("utf8 vault");
     let _ = core.open_vault(vault_str, false).expect("open vault");
     let vault_id = core.list_vaults().active_vault_id.expect("vault id");
@@ -2458,29 +2513,35 @@ fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansi
     // Seed vault_local with v1 hash-pinned grants.
     let vault_local_dir = config_dir.join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
-    fs::write(
-        vault_local_dir.join("config.nom"),
-        format!(
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC9 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0099 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
-                "        plugin ext-host {{\n",
-                "            approved_permissions system_fs:read\n",
-                "            permissions_sha256 \"{old_digest}\"\n",
-                "            wasm_approved true\n",
-                "            wasm_sha256 \"{old_digest}\"\n",
-                "        }}\n",
-                "    }}\n",
-                "}}\n",
-            ),
-            vault_id = vault_id,
-            old_digest = old_digest
+    let vault_local_v1 = format!(
+        concat!(
+            "{{\n",
+            "  \"schemaVersion\": 1,\n",
+            "  \"tier\": \"vault_local\",\n",
+            "  \"vaultId\": \"{vault_id}\",\n",
+            "  \"updatedUtc\": \"2026-12-23T00:00:00Z\",\n",
+            "  \"global\": {{\n",
+            "    \"plugins\": {{\n",
+            "      \"allow_external\": true,\n",
+            "      \"policies\": {{\n",
+            "        \"ext-host\": {{\n",
+            "          \"approved_permissions\": [\"system_fs:read\"],\n",
+            "          \"permissions_sha256\": \"{old_digest}\",\n",
+            "          \"wasm_approved\": true,\n",
+            "          \"wasm_sha256\": \"{old_digest}\"\n",
+            "        }}\n",
+            "      }}\n",
+            "    }}\n",
+            "  }},\n",
+            "  \"plugins\": {{}}\n",
+            "}}\n",
         ),
+        vault_id = vault_id,
+        old_digest = old_digest
+    );
+    fs::write(
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
+        &vault_local_v1,
     )
     .expect("write vault_local");
 
@@ -2501,28 +2562,8 @@ fn vault_local_stale_pins_and_narrow_grants_must_not_block_reapproval_or_expansi
 
     // Re-seed stale v1 pin in vault_local, then upgrade plugin bytes so package_sha256 changes.
     fs::write(
-        vault_local_dir.join("config.nom"),
-        format!(
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC8 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0098 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
-                "        plugin ext-host {{\n",
-                "            approved_permissions system_fs:read\n",
-                "            permissions_sha256 \"{old_digest}\"\n",
-                "            wasm_approved true\n",
-                "            wasm_sha256 \"{old_digest}\"\n",
-                "        }}\n",
-                "    }}\n",
-                "}}\n",
-            ),
-            vault_id = vault_id,
-            old_digest = old_digest
-        ),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
+        &vault_local_v1,
     )
     .expect("write stale v1 vault_local");
     fs::write(external_dir.join("tool.wasm"), b"\0asm\x01\0\0\0\x00").expect("write v2 wasm");
@@ -2618,7 +2659,7 @@ fn every_extension_listed_by_list_file_handlers_must_be_configurable_via_set_fil
         );
     }
 
-    // Plugin file dispatch for .c++ must remain functional even though .c++ is excluded from config.nom overrides.
+    // Plugin file dispatch for .c++ must remain functional even though .c++ is excluded from settings.json overrides.
     let opened = core
         .open_vault_file("main.c++", None)
         .expect("open main.c++");
@@ -2632,7 +2673,7 @@ fn every_extension_listed_by_list_file_handlers_must_be_configurable_via_set_fil
 #[test]
 fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_and_emit_events() {
     let workspace = common::unique_temp_vault("partial-policy-revoke-rulesets");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_dir = vault_dir
         .join(".stratomicon")
@@ -2664,8 +2705,8 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("init device config");
+        .configure_settings_path(&config_file)
+        .expect("init device settings");
     let vault_str = vault_dir.to_str().expect("utf8");
     let _ = core.open_vault(vault_str, false).expect("register vault");
     let vault_id = core.list_vaults().active_vault_id.expect("vault id");
@@ -2674,23 +2715,26 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
     let vault_local_dir = workspace.join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC9 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0099 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-23T00:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"allow_external\": true\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id
         ),
     )
-    .expect("write vault_local config");
+    .expect("write vault_local settings");
 
     let _ = core
         .open_vault(vault_str, false)
@@ -2705,14 +2749,14 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
         .iter()
         .any(|meta| meta.namespace == "ext-rules"));
 
-    // Cause device config.nom write to fail while vault_local revocation still succeeds.
-    fs::remove_file(&config_file).expect("remove device config.nom");
-    fs::create_dir(&config_file).expect("replace device config.nom with directory");
+    // Cause device settings.json write to fail while vault_local revocation still succeeds.
+    fs::remove_file(&config_file).expect("remove device settings.json");
+    fs::create_dir(&config_file).expect("replace device settings.json with directory");
     let cursor = core.current_event_seq();
 
     assert!(
         core.set_allow_external_plugins(false).is_err(),
-        "device config write must fail when config.nom is a directory"
+        "device settings write must fail when settings.json is a directory"
     );
 
     assert!(
@@ -2753,12 +2797,13 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
     assert!(
         events.iter().any(|envelope| matches!(
             envelope.event,
-            CoreEvent::ConfigChanged {
-                scope: ConfigScope::Module(ref module),
+            CoreEvent::SettingsChanged {
+                bucket: SettingsBucket::VaultLocal,
+                scope: SettingsScope::Global(ref domain),
                 ..
-            } if module == "plugins"
+            } if domain == "plugins"
         )),
-        "must emit CoreEvent::ConfigChanged for module plugins when vault_local revocation mutated effective config"
+        "must emit CoreEvent::SettingsChanged for global:plugins when vault_local revocation mutated effective settings"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -2767,7 +2812,7 @@ fn partial_vault_local_revocation_on_device_write_failure_must_resync_rulesets_a
 #[test]
 fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_and_emit_events() {
     let workspace = common::unique_temp_vault("partial-policy-revoke-per-plugin");
-    let config_file = workspace.join("config.nom");
+    let config_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_dir = vault_dir
         .join(".stratomicon")
@@ -2806,8 +2851,8 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("init device config");
+        .configure_settings_path(&config_file)
+        .expect("init device settings");
     let vault_str = vault_dir.to_str().expect("utf8");
     let _ = core.open_vault(vault_str, false).expect("open vault");
     let _ = core
@@ -2819,40 +2864,45 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         .find(|plugin| plugin.id == "ext-full")
         .and_then(|plugin| plugin.package_sha256)
         .expect("package sha256");
-    // Disable ext-full in device config so vault_local enabled=true overrides it.
+    // Disable ext-full in device settings so vault_local enabled=true overrides it.
     let _ = core
         .set_plugin_enabled("ext-full", false)
-        .expect("disable ext-full in device config");
+        .expect("disable ext-full in device settings");
     let vault_id = core.list_vaults().active_vault_id.expect("vault id");
     assert!(core.close_vault());
 
     let vault_local_dir = workspace.join("vaults").join(&vault_id);
     fs::create_dir_all(&vault_local_dir).expect("create vault_local dir");
     fs::write(
-        vault_local_dir.join("config.nom"),
+        vault_local_dir.join(LOCAL_SETTINGS_FILE_NAME),
         format!(
             concat!(
-                "NOM 1.0.0\n\n",
-                "config 4vAuLtLoC8 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0098 2026-12-23T00:00:00Z {{\n",
-                "        plugin ext-full {{\n",
-                "            enabled true\n",
-                "            wasm_approved true\n",
-                "            wasm_sha256 \"{package_sha}\"\n",
-                "            approved_permissions system_fs:read\n",
-                "            permissions_sha256 \"{package_sha}\"\n",
+                "{{\n",
+                "  \"schemaVersion\": 1,\n",
+                "  \"tier\": \"vault_local\",\n",
+                "  \"vaultId\": \"{vault_id}\",\n",
+                "  \"updatedUtc\": \"2026-12-23T00:00:00Z\",\n",
+                "  \"global\": {{\n",
+                "    \"plugins\": {{\n",
+                "      \"policies\": {{\n",
+                "        \"ext-full\": {{\n",
+                "          \"enabled\": true,\n",
+                "          \"wasm_approved\": true,\n",
+                "          \"wasm_sha256\": \"{package_sha}\",\n",
+                "          \"approved_permissions\": [\"system_fs:read\"],\n",
+                "          \"permissions_sha256\": \"{package_sha}\"\n",
                 "        }}\n",
+                "      }}\n",
                 "    }}\n",
+                "  }},\n",
+                "  \"plugins\": {{}}\n",
                 "}}\n",
             ),
             vault_id = vault_id,
             package_sha = package_sha,
         ),
     )
-    .expect("write vault_local config");
+    .expect("write vault_local settings");
 
     let _ = core
         .open_vault(vault_str, false)
@@ -2874,11 +2924,11 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         .iter()
         .any(|meta| meta.namespace == "ext-full"));
 
-    // Cause device config.nom writes to fail while vault_local revocations succeed.
-    fs::remove_file(&config_file).expect("remove device config.nom");
-    fs::create_dir(&config_file).expect("replace device config.nom with directory");
+    // Cause device settings.json writes to fail while vault_local revocations succeed.
+    fs::remove_file(&config_file).expect("remove device settings.json");
+    fs::create_dir(&config_file).expect("replace device settings.json with directory");
 
-    // 1. Revoke host permissions -> must emit PluginsChanged and ConfigChanged.
+    // 1. Revoke host permissions -> must emit PluginsChanged and SettingsChanged.
     let cursor_host = core.current_event_seq();
     assert!(core.set_plugin_host_permissions("ext-full", &[]).is_err());
     let after_host = core
@@ -2900,15 +2950,16 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
     assert!(host_events.iter().any(|envelope| matches!(
         envelope.event,
-        CoreEvent::ConfigChanged {
-            scope: ConfigScope::Module(ref module),
+        CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::VaultLocal,
+            scope: SettingsScope::Global(ref domain),
             ..
-        } if module == "plugins"
+        } if domain == "plugins"
     )));
 
     // 2. Disable plugin via set_plugin_enabled(false) while still active -> vault_local
     // enabled=true is revoked, falling back to device enabled=false, unloading ruleset and
-    // emitting both PluginsChanged and ConfigChanged.
+    // emitting both PluginsChanged and SettingsChanged.
     let cursor_enabled = core.current_event_seq();
     assert!(core.set_plugin_enabled("ext-full", false).is_err());
     let after_disable = core
@@ -2942,14 +2993,15 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
     assert!(enabled_events.iter().any(|envelope| matches!(
         envelope.event,
-        CoreEvent::ConfigChanged {
-            scope: ConfigScope::Module(ref module),
+        CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::VaultLocal,
+            scope: SettingsScope::Global(ref domain),
             ..
-        } if module == "plugins"
+        } if domain == "plugins"
     )));
 
-    // 3. Revoke WASM approval -> vault_local wasm_approved=true is revoked, emitting PluginsChanged
-    // and ConfigChanged.
+    // 3. Revoke WASM approval -> vault_local wasm_approved=true is revoked, emitting
+    // PluginsChanged and SettingsChanged.
     let cursor_wasm = core.current_event_seq();
     assert!(core.set_plugin_wasm_approval("ext-full", false).is_err());
     let after_wasm = core
@@ -2968,10 +3020,11 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
         .any(|envelope| matches!(envelope.event, CoreEvent::PluginsChanged)));
     assert!(wasm_events.iter().any(|envelope| matches!(
         envelope.event,
-        CoreEvent::ConfigChanged {
-            scope: ConfigScope::Module(ref module),
+        CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::VaultLocal,
+            scope: SettingsScope::Global(ref domain),
             ..
-        } if module == "plugins"
+        } if domain == "plugins"
     )));
 
     let _ = fs::remove_dir_all(&workspace);
@@ -2980,7 +3033,7 @@ fn partial_vault_local_revocation_in_plugin_enabled_and_approvals_must_resync_an
 #[test]
 fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_atomically() {
     let workspace = common::unique_temp_vault("ribbon-order-prune");
-    let config_path = workspace.join("config.nom");
+    let config_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_one = workspace.join("vault-one");
     let vault_two = workspace.join("vault-two");
     let core_plugins_dir = common::repo_core_plugins_dir();
@@ -3003,8 +3056,8 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_path)
-        .expect("attach device config.nom");
+        .configure_settings_path(&config_path)
+        .expect("attach device settings.json");
     core.configure_core_plugins_dir(&core_plugins_dir)
         .expect("load bundled core plugins");
     let _ = core
@@ -3014,7 +3067,7 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .set_allow_external_plugins(true)
         .expect("enable external plugins");
 
-    let app_scope = ConfigScope::module("app").expect("app scope");
+    let app_scope = SettingsScope::global("app").expect("app scope");
     let initial_order = vec![
         "window:app-graph:app-graph:graph".to_owned(),
         "window:app-gallery:app-gallery:gallery".to_owned(),
@@ -3023,16 +3076,22 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         "window:app-docs:app-docs:documents".to_owned(),
     ];
     let _ = core
-        .set_config_option(
-            app_scope.clone(),
+        .settings_set(
+            &app_scope,
             "ribbon_order",
-            ConfigValue::StringList(initial_order.clone()),
+            SettingsValue::StringList(initial_order.clone()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("persist app.ribbon_order");
     assert_eq!(
-        core.get_config_option(&app_scope, "ribbon_order")
-            .expect("read saved ribbon_order"),
-        Some(ConfigValue::StringList(initial_order.clone()))
+        core.settings_get(
+            &app_scope,
+            Some("ribbon_order"),
+            SettingsReadView::Effective
+        )
+        .expect("read saved ribbon_order")
+        .value,
+        Some(SettingsValue::StringList(initial_order.clone()))
     );
 
     // 1. Switching to vault_two (without mock-external) must preserve mock-external's saved order.
@@ -3040,16 +3099,21 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .open_vault(vault_two_str, false)
         .expect("switch to vault_two");
     assert_eq!(
-        core.get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after vault switch"),
-        Some(ConfigValue::StringList(initial_order)),
+        core.settings_get(
+            &app_scope,
+            Some("ribbon_order"),
+            SettingsReadView::Effective
+        )
+        .expect("read ribbon_order after vault switch")
+        .value,
+        Some(SettingsValue::StringList(initial_order)),
         "switching vaults must not delete saved ribbon positions of unloaded external plugins"
     );
     let _ = core
         .open_vault(vault_one_str, false)
         .expect("switch back to vault_one");
 
-    // 2. Disabling app-graph directly deletes its ribbon entry and emits app ConfigChanged.
+    // 2. Disabling app-graph directly deletes its ribbon entry and emits app SettingsChanged.
     let cursor_graph = core.current_event_seq();
     let disabled_graph = core
         .set_plugin_enabled("app-graph", false)
@@ -3062,9 +3126,14 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         "window:app-docs:app-docs:documents".to_owned(),
     ];
     assert_eq!(
-        core.get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after disabling app-graph"),
-        Some(ConfigValue::StringList(expected_after_graph))
+        core.settings_get(
+            &app_scope,
+            Some("ribbon_order"),
+            SettingsReadView::Effective
+        )
+        .expect("read ribbon_order after disabling app-graph")
+        .value,
+        Some(SettingsValue::StringList(expected_after_graph))
     );
     let graph_events = match core.events_since(cursor_graph) {
         EventReplay::Events(list) => Some(list),
@@ -3074,12 +3143,13 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
     assert!(
         graph_events.iter().any(|envelope| matches!(
             envelope.event,
-            CoreEvent::ConfigChanged {
+            CoreEvent::SettingsChanged {
+                bucket: SettingsBucket::Device,
                 ref keys,
-                scope: ConfigScope::Module(ref module),
-            } if module == "app" && keys.iter().any(|key| key == "ribbon_order")
+                scope: SettingsScope::Global(ref domain),
+            } if domain == "app" && keys.iter().any(|key| key == "ribbon_order")
         )),
-        "pruning ribbon_order on plugin disable must emit app ConfigChanged"
+        "pruning ribbon_order on plugin disable must emit app SettingsChanged"
     );
 
     // 3. Disabling app-images cascades to app-gallery (DisabledByDependency) and prunes app-gallery.
@@ -3092,9 +3162,14 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         "window:app-docs:app-docs:documents".to_owned(),
     ];
     assert_eq!(
-        core.get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after disabling app-images"),
-        Some(ConfigValue::StringList(expected_after_images)),
+        core.settings_get(
+            &app_scope,
+            Some("ribbon_order"),
+            SettingsReadView::Effective
+        )
+        .expect("read ribbon_order after disabling app-images")
+        .value,
+        Some(SettingsValue::StringList(expected_after_images)),
         "disabling app-images must also prune DisabledByDependency dependent app-gallery"
     );
 
@@ -3105,27 +3180,37 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .expect("disable allow_external");
     let expected_after_external = vec!["window:app-docs:app-docs:documents".to_owned()];
     assert_eq!(
-        core.get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after disabling allow_external"),
-        Some(ConfigValue::StringList(expected_after_external.clone()))
+        core.settings_get(
+            &app_scope,
+            Some("ribbon_order"),
+            SettingsReadView::Effective
+        )
+        .expect("read ribbon_order after disabling allow_external")
+        .value,
+        Some(SettingsValue::StringList(expected_after_external.clone()))
     );
 
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
     let _ = reloaded
-        .configure_config_path(&config_path)
-        .expect("reload device config.nom from disk");
+        .configure_settings_path(&config_path)
+        .expect("reload device settings.json from disk");
     reloaded
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("load core plugins in reloaded instance");
     assert_eq!(
         reloaded
-            .get_config_option(&app_scope, "ribbon_order")
-            .expect("read reloaded 1-element ribbon_order"),
-        Some(ConfigValue::StringList(expected_after_external.clone())),
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read reloaded 1-element ribbon_order")
+            .value,
+        Some(SettingsValue::StringList(expected_after_external.clone())),
         "reloading 1-element app.ribbon_order from disk must preserve it as StringList"
     );
 
-    // 5. Failed device config.nom persistence rolls back both plugin policy and ribbon_order atomically.
+    // 5. Failed device settings.json persistence rolls back both plugin policy and ribbon_order atomically.
     let _ = reloaded
         .set_plugin_enabled("app-graph", true)
         .expect("re-enable app-graph");
@@ -3134,29 +3219,35 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         "window:app-docs:app-docs:documents".to_owned(),
     ];
     let _ = reloaded
-        .set_config_option(
-            app_scope.clone(),
+        .settings_set(
+            &app_scope,
             "ribbon_order",
-            ConfigValue::StringList(rollback_order.clone()),
+            SettingsValue::StringList(rollback_order.clone()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("save rollback_order");
-    fs::remove_file(&config_path).expect("remove config.nom to inject write failure");
-    fs::create_dir(&config_path).expect("replace config.nom with directory");
+    fs::remove_file(&config_path).expect("remove settings.json to inject write failure");
+    fs::create_dir(&config_path).expect("replace settings.json with directory");
     assert!(
         reloaded.set_plugin_enabled("app-graph", false).is_err(),
-        "disabling app-graph must fail when device config.nom cannot be written"
+        "disabling app-graph must fail when device settings.json cannot be written"
     );
     assert_eq!(
         reloaded
-            .get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after rollback"),
-        Some(ConfigValue::StringList(rollback_order)),
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read ribbon_order after rollback")
+            .value,
+        Some(SettingsValue::StringList(rollback_order)),
         "failed plugin disable must roll back ribbon_order pruning atomically"
     );
     fs::remove_dir(&config_path).expect("remove injected failure directory");
 
-    // 6. Disabling external plugins through generic set_config_option also prunes ribbon_order.
-    let plugins_scope = ConfigScope::module("plugins").expect("plugins scope");
+    // 6. Generic settings_set on global:plugins is forbidden; disabling via set_allow_external_plugins prunes ribbon_order.
+    let plugins_scope = SettingsScope::global("plugins").expect("plugins scope");
     let _ = reloaded
         .open_vault(vault_one_str, false)
         .expect("open vault_one in reloaded instance");
@@ -3164,45 +3255,65 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .set_allow_external_plugins(true)
         .expect("re-enable allow_external");
     let _ = reloaded
-        .set_config_option(
-            app_scope.clone(),
+        .settings_set(
+            &app_scope,
             "ribbon_order",
-            ConfigValue::StringList(vec![
+            SettingsValue::StringList(vec![
                 "window:mock-external:mock-external:mock-panel".to_owned(),
                 "window:app-docs:app-docs:documents".to_owned(),
             ]),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("save external ribbon_order");
-    let after_generic_disable = reloaded
-        .set_config_option(plugins_scope, "allow_external", ConfigValue::Bool(false))
-        .expect("disable allow_external via set_config_option");
+    assert!(matches!(
+        reloaded.settings_set(
+            &plugins_scope,
+            "allow_external",
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        ),
+        Err(CoreError::ConfigScopeForbidden)
+    ));
+    let _ = reloaded
+        .set_allow_external_plugins(false)
+        .expect("disable allow_external via dedicated policy API");
     assert_eq!(
-        after_generic_disable.document.get(&app_scope, "ribbon_order"),
-        Some(&ConfigValue::StringList(vec![
+        reloaded
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read ribbon_order after disabling allow_external")
+            .value,
+        Some(SettingsValue::StringList(vec![
             "window:app-docs:app-docs:documents".to_owned()
         ])),
-        "generic set_config_option(plugins.allow_external = false) must prune disabled external plugin ribbon entries"
+        "disabling allow_external must prune disabled external plugin ribbon entries"
     );
 
     // 7. Hand-edited malformed app.ribbon_order falls back to default [] and never blocks disabling a plugin.
     fs::write(
         &config_path,
         concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-27T10:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    app a00001 2026-12-27T10:00:00Z {\n",
-            "        ribbon_order \"window:app-graph:app-graph:graph\" \"bad-entry\"\n",
+            "{\n",
+            "  \"schemaVersion\": 1,\n",
+            "  \"tier\": \"device\",\n",
+            "  \"updatedUtc\": \"2026-12-27T10:00:00Z\",\n",
+            "  \"global\": {\n",
+            "    \"app\": {\n",
+            "      \"ribbon_order\": [\"window:app-graph:app-graph:graph\", \"bad-entry\"]\n",
             "    }\n",
+            "  },\n",
+            "  \"plugins\": {}\n",
             "}\n",
         ),
     )
-    .expect("write hand-edited device config.nom with malformed sibling ribbon entry");
+    .expect("write hand-edited device settings.json with malformed sibling ribbon entry");
     let mut sanitized_core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = sanitized_core
-        .configure_config_path(&config_path)
-        .expect("load hand-edited config.nom");
+        .configure_settings_path(&config_path)
+        .expect("load hand-edited settings.json");
     sanitized_core
         .configure_core_plugins_dir(&core_plugins_dir)
         .expect("load bundled core plugins");
@@ -3211,9 +3322,14 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .expect("disabling app-graph must succeed even with a malformed hand-edited ribbon_order");
     assert_eq!(
         sanitized_core
-            .get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order fallback"),
-        Some(ConfigValue::StringList(Vec::new()))
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read ribbon_order fallback")
+            .value,
+        Some(SettingsValue::StringList(Vec::new()))
     );
 
     // 8. Disabling allow_external also prunes an inactive PendingWasmApproval external plugin's saved entry.
@@ -3234,13 +3350,14 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
     assert_eq!(pending_ext.status, PluginStatus::PendingWasmApproval);
     assert!(!pending_ext.active);
     let _ = sanitized_core
-        .set_config_option(
-            app_scope.clone(),
+        .settings_set(
+            &app_scope,
             "ribbon_order",
-            ConfigValue::StringList(vec![
+            SettingsValue::StringList(vec![
                 "window:req-wasm-ext:req-wasm-ext:panel".to_owned(),
                 "window:app-docs:app-docs:documents".to_owned(),
             ]),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("save ribbon_order containing pending external plugin");
     let _ = sanitized_core
@@ -3248,23 +3365,40 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
         .expect("disable external plugins");
     assert_eq!(
         sanitized_core
-            .get_config_option(&app_scope, "ribbon_order")
-            .expect("read ribbon_order after disabling allow_external"),
-        Some(ConfigValue::StringList(vec![
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read ribbon_order after disabling allow_external")
+            .value,
+        Some(SettingsValue::StringList(vec![
             "window:app-docs:app-docs:documents".to_owned()
         ])),
         "disabling allow_external must prune loaded external plugins even if currently inactive"
     );
 
-    // 9. Setting ribbon_order to empty removes the field from config.nom.
-    let empty_snapshot = sanitized_core
-        .set_config_option(
-            app_scope,
+    // 9. Removing ribbon_order deletes the field from settings.json while effective remains [].
+    let _ = sanitized_core
+        .settings_remove(
+            &app_scope,
             "ribbon_order",
-            ConfigValue::StringList(Vec::new()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
-        .expect("clear ribbon_order");
-    assert!(!empty_snapshot.raw_nom.contains("ribbon_order"));
+        .expect("remove ribbon_order");
+    let saved_after_remove = fs::read_to_string(&config_path).expect("read settings.json");
+    assert!(!saved_after_remove.contains("ribbon_order"));
+    assert_eq!(
+        sanitized_core
+            .settings_get(
+                &app_scope,
+                Some("ribbon_order"),
+                SettingsReadView::Effective
+            )
+            .expect("read default ribbon_order")
+            .value,
+        Some(SettingsValue::StringList(Vec::new()))
+    );
 
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -3272,7 +3406,7 @@ fn app_ribbon_order_persists_and_prunes_disabled_and_cascade_disabled_plugins_at
 #[test]
 fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_session_trust() {
     let workspace = common::unique_temp_vault("dev-mode-reload-trust");
-    let config_path = workspace.join("app").join("config.nom");
+    let config_path = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let dev_root = workspace.join("dev-sample-checkout");
 
@@ -3399,8 +3533,8 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_path)
-        .expect("attach config.nom");
+        .configure_settings_path(&config_path)
+        .expect("attach settings.json");
 
     // 1. Validation caps: > MAX_DEV_PLUGIN_DIRS, non-directory file, and Unix symlink root fail closed.
     let too_many = vec![dev_root.clone(); MAX_DEV_PLUGIN_DIRS + 1];
@@ -3455,7 +3589,7 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
         .iter()
         .any(|meta| meta.namespace == "dev-sample" && meta.version == "0.1.0"));
 
-    // 3. Grant host permissions + WASM approval -> strictly in-memory, zero config.nom persistence.
+    // 3. Grant host permissions + WASM approval -> strictly in-memory, zero settings.json persistence.
     let after_host = core
         .set_plugin_host_permissions(
             "dev-sample",
@@ -3482,7 +3616,7 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
     assert!(after_wasm.wasm_enabled);
 
     let config_raw_after_dev_trust = if config_path.exists() {
-        fs::read_to_string(&config_path).expect("read config.nom")
+        fs::read_to_string(&config_path).expect("read settings.json")
     } else {
         String::new()
     };
@@ -3490,7 +3624,7 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
         !config_raw_after_dev_trust.contains("dev-sample")
             && !config_raw_after_dev_trust.contains("approved_permissions")
             && !config_raw_after_dev_trust.contains("wasm_approved"),
-        "dev session trust must NEVER persist to config.nom: {config_raw_after_dev_trust}"
+        "dev session trust must NEVER persist to settings.json: {config_raw_after_dev_trust}"
     );
 
     // 4. Edit JS + ruleset -> reload_external_plugins() updates digest/assets/rulesets,
@@ -3619,10 +3753,10 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
         .set_plugin_enabled("regular-ext", false)
         .expect("disable unrelated regular-ext");
     let config_after_unrelated_persist =
-        fs::read_to_string(&config_path).expect("read config.nom after unrelated policy change");
+        fs::read_to_string(&config_path).expect("read settings.json after unrelated policy change");
     assert!(
         !config_after_unrelated_persist.contains("dev-sample"),
-        "persisting unrelated plugin policy must not leak dev-mode trust into config.nom: {config_after_unrelated_persist}"
+        "persisting unrelated plugin policy must not leak dev-mode trust into settings.json: {config_after_unrelated_persist}"
     );
 
     // Closing vault clears regular-ext while keeping dev-sample active.
@@ -3664,7 +3798,7 @@ fn dev_plugin_mode_reloads_atomically_overrides_vault_and_isolates_in_memory_ses
 #[test]
 fn dev_plugin_auto_trust_host_permissions_survives_reload_and_respects_revocation() {
     let workspace = common::unique_temp_vault("dev-mode-auto-trust");
-    let config_path = workspace.join("app").join("config.nom");
+    let config_path = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let dev_root = workspace.join("dev-auto");
     fs::create_dir_all(dev_root.join("ui")).expect("create ui dir");
     fs::write(
@@ -3693,8 +3827,8 @@ fn dev_plugin_auto_trust_host_permissions_survives_reload_and_respects_revocatio
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_path)
-        .expect("attach config.nom");
+        .configure_settings_path(&config_path)
+        .expect("attach settings.json");
 
     let configured = core
         .configure_dev_plugin_dirs(std::slice::from_ref(&dev_root), true)
@@ -3715,9 +3849,9 @@ fn dev_plugin_auto_trust_host_permissions_survives_reload_and_respects_revocatio
     assert!(
         !config_path.exists()
             || !fs::read_to_string(&config_path)
-                .expect("read config.nom")
+                .expect("read settings.json")
                 .contains("dev-auto"),
-        "auto-trust must stay strictly in-memory and never write to config.nom"
+        "auto-trust must stay strictly in-memory and never write to settings.json"
     );
 
     // Reload after editing entry.js keeps auto-trust active.

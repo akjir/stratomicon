@@ -15,8 +15,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use stratomicon_core::{
-    CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist, CONFIG_FILE_NAME,
-    EXCLUDE_REQUIRED_CORE_PLUGINS,
+    CoreError, CoreEventEnvelope, CorePluginLoadReport, CorePluginWhitelist,
+    EXCLUDE_REQUIRED_CORE_PLUGINS, LOCAL_SETTINGS_FILE_NAME,
 };
 #[cfg(not(target_os = "android"))]
 use stratomicon_core::{LogLevel, LogSubsystem};
@@ -47,7 +47,7 @@ use crate::CORE_EVENT_IPC_CHANNEL;
 #[cfg(not(target_os = "android"))]
 use crate::SYSTEM_FS_JOB_PROGRESS_IPC_CHANNEL;
 
-/// Environment variable overriding the active `config.nom` file path.
+/// Environment variable overriding the active device `settings.json` file path.
 const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
 
 /// Bounded queue depth decoupling `CoreApi` event callbacks from `WebView` IPC emission.
@@ -281,13 +281,13 @@ pub(crate) fn initialize_credentials(app_handle: &AppHandle) {
     }
 }
 
-/// Loads `config.nom` during startup, ensures the device-local storage root is configured even if
-/// `config.nom` cannot be attached, and applies the configured desktop window frame.
-pub(crate) fn initialize_config(app_handle: &AppHandle) {
+/// Loads device `settings.json` during startup, ensures the device-local storage root is
+/// configured even if `settings.json` cannot be attached, and applies the desktop window frame.
+pub(crate) fn initialize_settings(app_handle: &AppHandle) {
     let storage_root = resolve_app_storage_root(app_handle);
-    let config_path = resolve_config_path(app_handle);
+    let settings_path = resolve_settings_path(app_handle);
     let state = app_handle.state::<AppState>();
-    if !initialize_config_with_storage_root(state.inner(), &storage_root, &config_path) {
+    if !initialize_settings_with_storage_root(state.inner(), &storage_root, &settings_path) {
         return;
     }
 
@@ -397,7 +397,7 @@ fn collect_available_monitors(window: &tauri::WebviewWindow) -> Vec<MonitorRect>
 
 /// Subscribes to `CoreApi`'s event bus and forwards committed domain events asynchronously to the
 /// webview, emitting synthetic `resync_required` (`"stream_lagged"`) on channel overflow and
-/// syncing desktop `app.window_frame` native decorations on `config_changed` events.
+/// syncing desktop `app.window_frame` native decorations on `settings_changed` events.
 pub(crate) fn initialize_core_event_bridge(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     let emitter = app_handle.clone();
@@ -523,7 +523,7 @@ pub(crate) fn initialize_dev_plugins(app_handle: &AppHandle, cli_options: &AppCl
     }
 }
 
-/// Starts the embedded desktop HTTP and MCP server if `server.auto_start` is true in `config.nom`.
+/// Starts the embedded desktop HTTP and MCP server if `server.auto_start` is true in settings.
 pub(crate) fn initialize_embedded_server(app_handle: &AppHandle) {
     let state = app_handle.state::<AppState>();
     match state.maybe_auto_start_server() {
@@ -581,14 +581,14 @@ fn enqueue_bridge_event(sender: &EventBridgeSender, envelope: &CoreEventEnvelope
 }
 
 /// Configures `storage_root` as the fallback device-local vault runtime storage root before
-/// attaching `config_path` so vaults never write `SQLite`, history, or sync state into
-/// `<vault_root>/.stratomicon/` even if `config.nom` fails to attach.
-fn initialize_config_with_storage_root(
+/// attaching `settings_path` so vaults never write `SQLite`, history, or sync state into
+/// `<vault_root>/.stratomicon/` even if `settings.json` fails to attach.
+fn initialize_settings_with_storage_root(
     state: &AppState,
     storage_root: &Path,
-    config_path: &Path,
+    settings_path: &Path,
 ) -> bool {
-    let effective_local_root = config_path
+    let effective_local_root = settings_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(storage_root);
@@ -596,34 +596,34 @@ fn initialize_config_with_storage_root(
         let sanitized_error = sanitize_stderr_text(&error.to_string());
         eprintln!("[warn][core] Failed to configure local data directory: {sanitized_error}");
     }
-    initialize_config_at_path(state, config_path)
+    initialize_settings_at_path(state, settings_path)
 }
 
-/// Attaches `config_path` to `state`, replacing a corrupt regular `config.nom` with a fresh
+/// Attaches `settings_path` to `state`, replacing a corrupt regular `settings.json` with a fresh
 /// empty canonical file on disk so global settings and vault registry persistence stay active.
-fn initialize_config_at_path(state: &AppState, config_path: &Path) -> bool {
-    match state.core().configure_config_path(config_path) {
+fn initialize_settings_at_path(state: &AppState, settings_path: &Path) -> bool {
+    match state.core().configure_settings_path(settings_path) {
         Ok(_) => true,
-        Err(error) if is_corrupt_config_content_error(&error) => {
+        Err(error) if is_corrupt_settings_content_error(&error) => {
             let sanitized_error = sanitize_stderr_text(&error.to_string());
-            if let Err(remove_error) = remove_corrupt_regular_config_file(config_path) {
+            if let Err(remove_error) = remove_corrupt_regular_settings_file(settings_path) {
                 let sanitized_remove = sanitize_stderr_text(&remove_error.to_string());
                 eprintln!(
-                    "[warn][core] Failed to replace corrupt config.nom ({sanitized_error}): {sanitized_remove}"
+                    "[warn][core] Failed to replace corrupt settings.json ({sanitized_error}): {sanitized_remove}"
                 );
                 return false;
             }
-            match state.core().configure_config_path(config_path) {
+            match state.core().configure_settings_path(settings_path) {
                 Ok(_) => {
                     eprintln!(
-                        "[warn][core] Replaced corrupt config.nom with an empty file: {sanitized_error}"
+                        "[warn][core] Replaced corrupt settings.json with an empty file: {sanitized_error}"
                     );
                     true
                 }
                 Err(retry_error) => {
                     let sanitized_retry = sanitize_stderr_text(&retry_error.to_string());
                     eprintln!(
-                        "[warn][core] Failed to initialize fresh config.nom after reset: {sanitized_retry}"
+                        "[warn][core] Failed to initialize fresh settings.json after reset: {sanitized_retry}"
                     );
                     false
                 }
@@ -631,15 +631,15 @@ fn initialize_config_at_path(state: &AppState, config_path: &Path) -> bool {
         }
         Err(error) => {
             let sanitized_error = sanitize_stderr_text(&error.to_string());
-            eprintln!("[warn][core] Failed to initialize config.nom: {sanitized_error}");
+            eprintln!("[warn][core] Failed to initialize settings.json: {sanitized_error}");
             false
         }
     }
 }
 
-/// Returns true when `configure_config_path` failed because the file contents were corrupt or
+/// Returns true when `configure_settings_path` failed because the file contents were corrupt or
 /// incompatible (never for path/symlink security errors, I/O failures, or lock poisoning).
-const fn is_corrupt_config_content_error(error: &CoreBridgeError) -> bool {
+const fn is_corrupt_settings_content_error(error: &CoreBridgeError) -> bool {
     matches!(
         error,
         CoreBridgeError::Core(
@@ -714,8 +714,8 @@ fn load_verified_core_plugins(
     )?)
 }
 
-/// Removes a verified non-symlink regular `config.nom` file so a fresh empty file can be written.
-fn remove_corrupt_regular_config_file(path: &Path) -> Result<(), IoError> {
+/// Removes a verified non-symlink regular `settings.json` file so a fresh empty file can be written.
+fn remove_corrupt_regular_settings_file(path: &Path) -> Result<(), IoError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -724,7 +724,7 @@ fn remove_corrupt_regular_config_file(path: &Path) -> Result<(), IoError> {
     if is_symlink_or_reparse_point(&metadata) || !metadata.file_type().is_file() {
         return Err(IoError::new(
             ErrorKind::InvalidInput,
-            "Refusing to remove non-regular or symlinked config.nom.",
+            "Refusing to remove non-regular or symlinked settings.json.",
         ));
     }
     fs::remove_file(path)
@@ -738,15 +738,15 @@ fn resolve_app_storage_root(app_handle: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| env::temp_dir().join("stratomicon"))
 }
 
-/// Resolves the active `config.nom` path from env override or platform local app data directory.
-fn resolve_config_path(app_handle: &AppHandle) -> PathBuf {
+/// Resolves the active device `settings.json` path from env override or platform local app data directory.
+fn resolve_settings_path(app_handle: &AppHandle) -> PathBuf {
     if let Ok(override_path) = env::var(CONFIG_PATH_ENV_VAR) {
         let trimmed = override_path.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    resolve_app_storage_root(app_handle).join(CONFIG_FILE_NAME)
+    resolve_app_storage_root(app_handle).join(LOCAL_SETTINGS_FILE_NAME)
 }
 
 /// Resolves the Core plugins source from env override, resources, desktop dev tree, or embedded bundle.
@@ -897,11 +897,11 @@ fn sanitize_stderr_text(raw: &str) -> String {
 #[cfg(any(test, not(target_os = "android")))]
 fn should_sync_window_frame_for_event(event: &CoreEventDto) -> bool {
     match event {
-        CoreEventDto::ConfigChanged { keys, scope } => {
+        CoreEventDto::SettingsChanged { keys, scope, .. } => {
             if keys.is_empty() {
                 return true;
             }
-            (scope.kind == "module" || scope.kind == "section")
+            scope.kind == "global"
                 && scope.name == "app"
                 && keys.iter().any(|key| key == "window_frame")
         }
@@ -922,8 +922,11 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::Value;
-    use stratomicon_core::{CoreEvent, MutationSource, RuntimeMode};
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_core::{
+        CoreEvent, MutationSource, RuntimeMode, MAX_LOCAL_SETTINGS_FILE_BYTES,
+        SETTINGS_JSON_SCHEMA_VERSION,
+    };
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
 
     use super::*;
 
@@ -1096,34 +1099,24 @@ mod tests {
     }
 
     #[test]
-    fn window_frame_sync_triggers_for_app_window_frame_and_raw_config_save_only() {
+    fn window_frame_sync_triggers_for_app_window_frame_and_resync_only() {
         assert!(should_sync_window_frame_for_event(
-            &CoreEventDto::ConfigChanged {
+            &CoreEventDto::SettingsChanged {
+                bucket: "device",
                 keys: vec!["window_frame".to_owned()],
-                scope: ConfigScopeDto {
-                    kind: "module".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "app".to_owned(),
-                    tier: None,
                 },
             }
         ));
         assert!(should_sync_window_frame_for_event(
-            &CoreEventDto::ConfigChanged {
-                keys: vec!["window_frame".to_owned()],
-                scope: ConfigScopeDto {
-                    kind: "section".to_owned(),
-                    name: "app".to_owned(),
-                    tier: None,
-                },
-            }
-        ));
-        assert!(should_sync_window_frame_for_event(
-            &CoreEventDto::ConfigChanged {
+            &CoreEventDto::SettingsChanged {
+                bucket: "device",
                 keys: Vec::new(),
-                scope: ConfigScopeDto {
-                    kind: "module".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "global".to_owned(),
-                    tier: None,
                 },
             }
         ));
@@ -1133,22 +1126,22 @@ mod tests {
             }
         ));
         assert!(!should_sync_window_frame_for_event(
-            &CoreEventDto::ConfigChanged {
+            &CoreEventDto::SettingsChanged {
+                bucket: "device",
                 keys: vec!["auto_start".to_owned()],
-                scope: ConfigScopeDto {
-                    kind: "module".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
             }
         ));
         assert!(!should_sync_window_frame_for_event(
-            &CoreEventDto::ConfigChanged {
+            &CoreEventDto::SettingsChanged {
+                bucket: "device",
                 keys: vec!["window_frame".to_owned()],
-                scope: ConfigScopeDto {
+                scope: SettingsScopeDto {
                     kind: "plugin".to_owned(),
                     name: "app".to_owned(),
-                    tier: None,
                 },
             }
         ));
@@ -1338,25 +1331,25 @@ mod tests {
 
     #[test]
     fn window_frame_mode_defaults_to_custom_and_supports_native_override() {
-        let mut modules = std::collections::BTreeMap::new();
+        let mut global_domains = std::collections::BTreeMap::new();
         assert_eq!(
-            commands::platform_window::resolve_window_frame_mode_from_modules(&modules),
+            commands::platform_window::resolve_window_frame_mode_from_global(&global_domains),
             "custom"
         );
 
-        let mut app_section = std::collections::BTreeMap::new();
-        app_section.insert("window_frame".into(), Value::String("native".into()));
-        modules.insert("app".into(), app_section);
+        let mut app_domain = std::collections::BTreeMap::new();
+        app_domain.insert("window_frame".into(), Value::String("native".into()));
+        global_domains.insert("app".into(), app_domain);
         assert_eq!(
-            commands::platform_window::resolve_window_frame_mode_from_modules(&modules),
+            commands::platform_window::resolve_window_frame_mode_from_global(&global_domains),
             "native"
         );
 
-        let mut custom_section = std::collections::BTreeMap::new();
-        custom_section.insert("window_frame".into(), Value::String("unknown".into()));
-        modules.insert("app".into(), custom_section);
+        let mut custom_domain = std::collections::BTreeMap::new();
+        custom_domain.insert("window_frame".into(), Value::String("unknown".into()));
+        global_domains.insert("app".into(), custom_domain);
         assert_eq!(
-            commands::platform_window::resolve_window_frame_mode_from_modules(&modules),
+            commands::platform_window::resolve_window_frame_mode_from_global(&global_domains),
             "custom"
         );
     }
@@ -1576,93 +1569,76 @@ mod tests {
     }
 
     #[test]
-    fn initialize_config_at_path_replaces_corrupt_or_legacy_config_and_persists_subsequent_writes()
+    fn initialize_settings_at_path_replaces_corrupt_or_legacy_file_and_persists_subsequent_writes()
     {
-        let root = unique_temp_dir("corrupt-config-reset");
+        let root = unique_temp_dir("corrupt-settings-reset");
         let vault_dir = root.join("vault");
         std::fs::create_dir_all(&vault_dir).expect("create temp vault dir");
 
-        let oversized = vec![b'x'; stratomicon_core::MAX_CONFIG_FILE_BYTES + 1];
-        let legacy_underscore_scope = concat!(
+        let oversized = vec![b'x'; MAX_LOCAL_SETTINGS_FILE_BYTES + 1];
+        let legacy_nom = concat!(
             "NOM 1.0.0\n\n",
             "config acYf4gwl1i 2026-12-25T17:26:56Z {\n",
             "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    vaults Nt6mss 2026-12-06T09:22:52Z {\n",
-            "        active_id GwvfMQ2mdJ\n",
-            "        vault GwvfMQ2mdJ {\n",
-            "            path \"/tmp/old-vault\"\n",
-            "        }\n",
-            "    }\n\n",
-            "    stratomicon-files_config vdtkGT 2026-12-21T23:02:02Z {\n",
-            "        show_hidden false\n",
-            "    }\n",
+            "    tier device\n",
             "}\n",
         );
-        let wrong_tier = concat!(
-            "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier vault_shared\n",
-            "}\n",
-        );
+        let wrong_bucket = r#"{"schemaVersion":1,"bucket":"vault_local","global":{},"plugins":{}}"#;
         let corrupt_cases: [(&str, &[u8]); 6] = [
-            (
-                "legacy_underscore_scope",
-                legacy_underscore_scope.as_bytes(),
-            ),
+            ("legacy_nom_in_json", legacy_nom.as_bytes()),
             ("empty_file", b""),
-            ("invalid_syntax", b"NOM 1.0.0\nconfig broken {"),
+            ("invalid_json", b"{ broken"),
             ("invalid_utf8", &[0xff, 0xfe, 0x00]),
-            ("wrong_tier", wrong_tier.as_bytes()),
+            ("wrong_bucket", wrong_bucket.as_bytes()),
             ("oversized", &oversized),
         ];
 
         for (label, bytes) in corrupt_cases {
             let case_dir = root.join(label);
             std::fs::create_dir_all(&case_dir).expect("create case dir");
-            let config_path = case_dir.join(CONFIG_FILE_NAME);
-            std::fs::write(&config_path, bytes).expect("seed corrupt config.nom");
+            let settings_path = case_dir.join(LOCAL_SETTINGS_FILE_NAME);
+            std::fs::write(&settings_path, bytes).expect("seed corrupt settings.json");
 
             let state = AppState::new(RuntimeMode::LocalVault);
             assert!(
-                initialize_config_at_path(&state, &config_path),
-                "corrupt case `{label}` must be replaced with a fresh empty config.nom"
+                initialize_settings_at_path(&state, &settings_path),
+                "corrupt case `{label}` must be replaced with a fresh empty settings.json"
             );
 
-            let disk_after_reset =
-                std::fs::read_to_string(&config_path).expect("read reset config.nom from disk");
-            assert!(
-                disk_after_reset.starts_with("NOM 1.0.0\n\nconfig "),
-                "reset config.nom for `{label}` must be canonical NOM 1.0.0"
-            );
-            assert!(
-                disk_after_reset.contains("    config_spec 0.8.0\n    tier device\n"),
-                "reset config.nom for `{label}` must declare tier device"
-            );
-            assert!(
-                !disk_after_reset.contains("stratomicon-files_config"),
-                "reset config.nom for `{label}` must not retain legacy blocks"
-            );
-            let snapshot = state.core().get_config().expect("get reset config");
+            let disk_after_reset = std::fs::read_to_string(&settings_path)
+                .expect("read reset settings.json from disk");
+            let parsed_disk: Value = serde_json::from_str(&disk_after_reset)
+                .expect("reset settings.json must be valid JSON");
             assert_eq!(
-                snapshot.config_path.as_deref(),
-                Some(config_path.to_string_lossy().as_ref()),
-                "config_path must stay attached after reset for `{label}`"
+                parsed_disk["schemaVersion"],
+                Value::from(SETTINGS_JSON_SCHEMA_VERSION),
+                "reset settings.json for `{label}` must declare schemaVersion {SETTINGS_JSON_SCHEMA_VERSION}"
+            );
+            assert_eq!(
+                parsed_disk["tier"],
+                Value::String("device".to_owned()),
+                "reset settings.json for `{label}` must declare tier device"
+            );
+            let snapshot = state.core().get_settings().expect("get reset settings");
+            assert_eq!(
+                snapshot.device_path.as_deref(),
+                Some(settings_path.to_string_lossy().as_ref()),
+                "device_path must stay attached after reset for `{label}`"
             );
 
             // Global settings and vault selection must now persist to disk across reloads.
             let _ = state
                 .core()
-                .set_config_option(
-                    ConfigScopeDto {
-                        kind: "module".to_owned(),
+                .settings_set(SettingsSetRequestDto {
+                    bucket: "device".to_owned(),
+                    expected_vault_epoch: None,
+                    key: "theme".to_owned(),
+                    scope: SettingsScopeDto {
+                        kind: "global".to_owned(),
                         name: "global".to_owned(),
-                        tier: None,
                     },
-                    "theme",
-                    &Value::String("light".to_owned()),
-                )
+                    value: Value::String("light".to_owned()),
+                })
                 .expect("persist global.theme after reset");
             let vault_str = vault_dir.to_string_lossy().into_owned();
             let _ = state
@@ -1672,12 +1648,15 @@ mod tests {
 
             let reloaded = AppState::new(RuntimeMode::LocalVault);
             assert!(
-                initialize_config_at_path(&reloaded, &config_path),
-                "reloading persisted config.nom after reset must succeed for `{label}`"
+                initialize_settings_at_path(&reloaded, &settings_path),
+                "reloading persisted settings.json after reset must succeed for `{label}`"
             );
-            let reloaded_config = reloaded.core().get_config().expect("get reloaded config");
+            let reloaded_settings = reloaded
+                .core()
+                .get_settings()
+                .expect("get reloaded settings");
             assert_eq!(
-                reloaded_config.modules["global"]["theme"],
+                reloaded_settings.effective.global["global"]["theme"],
                 Value::String("light".to_owned()),
                 "global.theme must survive restart after reset for `{label}`"
             );
@@ -1700,15 +1679,15 @@ mod tests {
     }
 
     #[test]
-    fn initialize_config_at_path_refuses_to_remove_directory_or_symlink() {
-        let root = unique_temp_dir("corrupt-config-symlink-guard");
-        let blocking_dir = root.join("dir-as-config");
+    fn initialize_settings_at_path_refuses_to_remove_directory_or_symlink() {
+        let root = unique_temp_dir("corrupt-settings-symlink-guard");
+        let blocking_dir = root.join("dir-as-settings");
         std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
 
         let state = AppState::new(RuntimeMode::LocalVault);
         assert!(
-            !initialize_config_at_path(&state, &blocking_dir),
-            "directory at config_path must fail without deleting directory"
+            !initialize_settings_at_path(&state, &blocking_dir),
+            "directory at settings_path must fail without deleting directory"
         );
         assert!(blocking_dir.is_dir(), "directory must remain untouched");
 
@@ -1716,15 +1695,15 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let target_file = root.join("target.nom");
+            let target_file = root.join("target.json");
             std::fs::write(&target_file, "corrupt target content").expect("write target");
-            let live_link = root.join("live-link.nom");
+            let live_link = root.join("live-link.json");
             symlink(&target_file, &live_link).expect("create live symlink");
 
             let link_state = AppState::new(RuntimeMode::LocalVault);
             assert!(
-                !initialize_config_at_path(&link_state, &live_link),
-                "live symlink at config_path must fail without replacing symlink or target"
+                !initialize_settings_at_path(&link_state, &live_link),
+                "live symlink at settings_path must fail without replacing symlink or target"
             );
             assert!(
                 std::fs::symlink_metadata(&live_link)
@@ -1738,12 +1717,12 @@ mod tests {
                 "corrupt target content"
             );
 
-            let dangling_link = root.join("dangling-link.nom");
-            symlink(root.join("missing.nom"), &dangling_link).expect("create dangling symlink");
+            let dangling_link = root.join("dangling-link.json");
+            symlink(root.join("missing.json"), &dangling_link).expect("create dangling symlink");
             let dangling_state = AppState::new(RuntimeMode::LocalVault);
             assert!(
-                !initialize_config_at_path(&dangling_state, &dangling_link),
-                "dangling symlink at config_path must fail without deleting symlink"
+                !initialize_settings_at_path(&dangling_state, &dangling_link),
+                "dangling symlink at settings_path must fail without deleting symlink"
             );
             assert!(
                 std::fs::symlink_metadata(&dangling_link)
@@ -1758,23 +1737,23 @@ mod tests {
     }
 
     #[test]
-    fn initialize_config_with_storage_root_isolates_vault_runtime_state_even_if_config_fails() {
+    fn initialize_settings_with_storage_root_isolates_vault_runtime_state_even_if_settings_fails() {
         let root = unique_temp_dir("fallback-local-data-dir");
         let storage_root = root.join("app-data");
-        let blocking_config_dir = storage_root.join("config.nom");
+        let blocking_settings_dir = storage_root.join(LOCAL_SETTINGS_FILE_NAME);
         let vault_dir = root.join("onedrive-vault");
-        std::fs::create_dir_all(&blocking_config_dir).expect("create blocking config dir");
+        std::fs::create_dir_all(&blocking_settings_dir).expect("create blocking settings dir");
         std::fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let state = AppState::new(RuntimeMode::LocalVault);
         assert!(
-            !initialize_config_with_storage_root(&state, &storage_root, &blocking_config_dir),
-            "directory at config.nom must fail config attachment"
+            !initialize_settings_with_storage_root(&state, &storage_root, &blocking_settings_dir),
+            "directory at settings.json must fail settings attachment"
         );
         let _ = state
             .core()
             .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
-            .expect("open vault after config failure");
+            .expect("open vault after settings failure");
 
         assert!(
             !vault_dir

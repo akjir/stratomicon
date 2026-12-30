@@ -307,20 +307,6 @@ function applyViewerPreferencesSection(runtime, rawSection) {
     }
 }
 
-function applyWatchedLoggingSection(runtime, loggingSection) {
-    if (isRuntimeDisposed(runtime)) {
-        return;
-    }
-    applyLoggingConfigSection(runtime, loggingSection, { refreshViewer: false });
-    if (!runtime.state.loggingEnabled) {
-        runtime.settingsController?.sync();
-        return;
-    }
-    void loadRetainedFiles(runtime);
-    scheduleLogRefresh(runtime);
-    runtime.settingsController?.sync();
-}
-
 function handleAlertsMounted(runtime) {
     if (isRuntimeDisposed(runtime)) {
         return;
@@ -643,14 +629,14 @@ async function handleSelectLogFile(runtime, fileName) {
 }
 
 async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
-    if (isRuntimeDisposed(runtime) || typeof runtime.context.config?.setOption !== "function") {
+    if (isRuntimeDisposed(runtime) || typeof runtime.context.settings?.set !== "function") {
         return;
     }
     const requestGeneration = ++runtime.state.configRequestGeneration;
     try {
-        const updatedSection = await runtime.context.config.setOption(key, value, {
-            kind: "module",
-            name: "logging",
+        const snapshot = await runtime.context.settings.set(key, value, {
+            bucket: "device",
+            global: "logging",
         });
         if (
             isRuntimeDisposed(runtime) ||
@@ -658,9 +644,28 @@ async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
         ) {
             return;
         }
+        const updatedEntries =
+            snapshot && typeof snapshot === "object"
+                ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                : null;
         applyLoggingConfigSection(
             runtime,
-            /** @type {Record<string, unknown> | null | undefined} */ (updatedSection),
+            updatedEntries && typeof updatedEntries === "object"
+                ? /** @type {Record<string, unknown>} */ (updatedEntries)
+                : {
+                      enabled:
+                          key === "enabled"
+                              ? Boolean(value)
+                              : runtime.state.loggingConfiguration.enabled,
+                      include_plugins:
+                          key === "include_plugins"
+                              ? Boolean(value)
+                              : runtime.state.loggingConfiguration.includePlugins,
+                      level:
+                          key === "level"
+                              ? String(value)
+                              : runtime.state.loggingConfiguration.level,
+                  },
             { emitChanged: false, refreshViewer: false }
         );
         if (runtime.state.loggingEnabled) {
@@ -683,14 +688,13 @@ async function handleUpdateLoggingOption(runtime, key, value, successMessage) {
 }
 
 async function handleUpdateViewerPreference(runtime, key, value, successMessage) {
-    if (isRuntimeDisposed(runtime) || typeof runtime.context.config?.setOption !== "function") {
+    if (isRuntimeDisposed(runtime) || typeof runtime.context.settings?.set !== "function") {
         return;
     }
     const requestGeneration = ++runtime.state.preferencesRequestGeneration;
     try {
-        const updatedSection = await runtime.context.config.setOption(key, value, {
-            kind: "plugin",
-            name: runtime.pluginId,
+        const snapshot = await runtime.context.settings.set(key, value, {
+            bucket: "device",
         });
         if (
             isRuntimeDisposed(runtime) ||
@@ -698,9 +702,13 @@ async function handleUpdateViewerPreference(runtime, key, value, successMessage)
         ) {
             return;
         }
-        if (updatedSection && typeof updatedSection === "object") {
+        const updatedEntries =
+            snapshot && typeof snapshot === "object"
+                ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                : null;
+        if (updatedEntries && typeof updatedEntries === "object") {
             runtime.state.viewerPreferences = normalizeViewerPreferences(
-                /** @type {Record<string, unknown>} */ (updatedSection)
+                /** @type {Record<string, unknown>} */ (updatedEntries)
             );
         } else {
             runtime.state.viewerPreferences = normalizeViewerPreferences({
@@ -877,15 +885,12 @@ async function loadRetainedFiles(runtime) {
 }
 
 async function readLoggingConfigSection(runtime) {
-    if (isRuntimeDisposed(runtime) || typeof runtime.context.config?.get !== "function") {
+    if (isRuntimeDisposed(runtime) || typeof runtime.context.settings?.get !== "function") {
         return null;
     }
     const requestGeneration = ++runtime.state.configRequestGeneration;
     try {
-        const loggingSection = await runtime.context.config.get({
-            kind: "module",
-            name: "logging",
-        });
+        const loggingSection = await runtime.context.settings.get(null, { global: "logging" });
         if (
             isRuntimeDisposed(runtime) ||
             requestGeneration !== runtime.state.configRequestGeneration
@@ -899,15 +904,12 @@ async function readLoggingConfigSection(runtime) {
 }
 
 async function readViewerPreferencesSection(runtime) {
-    if (isRuntimeDisposed(runtime) || typeof runtime.context.config?.get !== "function") {
+    if (isRuntimeDisposed(runtime) || typeof runtime.context.settings?.get !== "function") {
         return;
     }
     const requestGeneration = ++runtime.state.preferencesRequestGeneration;
     try {
-        const rawSection = await runtime.context.config.get({
-            kind: "plugin",
-            name: runtime.pluginId,
-        });
+        const rawSection = await runtime.context.settings.get(null);
         if (
             isRuntimeDisposed(runtime) ||
             requestGeneration !== runtime.state.preferencesRequestGeneration
@@ -916,7 +918,7 @@ async function readViewerPreferencesSection(runtime) {
         }
         applyViewerPreferencesSection(runtime, rawSection);
     } catch {
-        // Keep safe defaults when plugin preferences section does not exist yet.
+        // Keep safe defaults when plugin preferences scope does not exist yet.
     }
 }
 
@@ -1044,17 +1046,32 @@ function registerCoreEventListeners(runtime) {
         }
     };
 
-    const hasConfigWatch = typeof runtime.context.config?.watch === "function";
-    if (hasConfigWatch) {
+    const hasSettingsWatch = typeof runtime.context.settings?.watch === "function";
+    if (hasSettingsWatch) {
         runtime.disposers.push(
-            runtime.context.config.watch(
-                { kind: "module", name: "logging" },
-                (loggingSection) => applyWatchedLoggingSection(runtime, loggingSection)
+            runtime.context.settings.watch(
+                (section) => {
+                    if (isRuntimeDisposed(runtime)) {
+                        return;
+                    }
+                    if (section && typeof section === "object") {
+                        applyLoggingConfigSection(runtime, section, { refreshViewer: false });
+                        if (runtime.state.loggingEnabled) {
+                            void loadRetainedFiles(runtime);
+                            scheduleLogRefresh(runtime);
+                        }
+                        runtime.settingsController?.sync();
+                        return;
+                    }
+                    void refreshSettingsStatus(runtime, { coalesceRefresh: true });
+                },
+                { global: "logging" }
             ),
-            runtime.context.config.watch(
-                { kind: "plugin", name: runtime.pluginId },
-                (rawSection) => applyViewerPreferencesSection(runtime, rawSection)
-            )
+            runtime.context.settings.watch(() => {
+                if (!isRuntimeDisposed(runtime)) {
+                    void readViewerPreferencesSection(runtime);
+                }
+            })
         );
     }
 
@@ -1113,27 +1130,37 @@ function registerCoreEventListeners(runtime) {
         runtime.shell.on("core:vault:closed", () => resetSnapshotAndSelection(false)),
         runtime.shell.on("core:resync", () => {
             if (!isRuntimeDisposed(runtime)) {
-                void syncKnownPlugins(runtime).then(() =>
-                    isRuntimeDisposed(runtime) || hasConfigWatch
-                        ? undefined
-                        : refreshSettingsStatus(runtime, { coalesceRefresh: true })
-                );
+                void syncKnownPlugins(runtime).then(() => {
+                    if (!isRuntimeDisposed(runtime)) {
+                        void refreshSettingsStatus(runtime, { coalesceRefresh: true });
+                        void readViewerPreferencesSection(runtime);
+                    }
+                });
             }
         })
     );
-    if (!hasConfigWatch) {
+    if (!hasSettingsWatch) {
         runtime.disposers.push(
-            runtime.shell.on("core:config:changed", (envelope) => {
+            runtime.shell.on("core:settings:changed", (envelope) => {
                 if (isRuntimeDisposed(runtime)) {
                     return;
                 }
-                const scopeName = envelope?.event?.scope?.name ?? null;
-                const keys = Array.isArray(envelope?.event?.keys) ? envelope.event.keys : [];
-                if (scopeName === runtime.pluginId) {
+                const payload =
+                    envelope && typeof envelope === "object" && envelope.event
+                        ? envelope.event
+                        : envelope;
+                const scopeKind = payload?.scope?.kind ?? null;
+                const scopeName = payload?.scope?.name ?? null;
+                const keys = Array.isArray(payload?.keys) ? payload.keys : [];
+                if (scopeKind === "plugin" && scopeName === runtime.pluginId) {
                     void readViewerPreferencesSection(runtime);
                     return;
                 }
-                if (scopeName === null || scopeName === "logging" || keys.length === 0) {
+                if (
+                    scopeName === null ||
+                    (scopeKind === "global" && scopeName === "logging") ||
+                    keys.length === 0
+                ) {
                     void refreshSettingsStatus(runtime, { coalesceRefresh: true });
                     if (scopeName === null || keys.length === 0) {
                         void readViewerPreferencesSection(runtime);
@@ -1146,15 +1173,6 @@ function registerCoreEventListeners(runtime) {
 
 function registerShellEventListeners(runtime) {
     runtime.disposers.push(
-        runtime.shell.on("config:changed", (payload) => {
-            const loggingSection = payload?.modules?.logging;
-            if (loggingSection && typeof loggingSection === "object") {
-                applyLoggingConfigSection(runtime, loggingSection, { refreshViewer: false });
-            }
-            if (runtime.state.loggingEnabled) {
-                scheduleLogRefresh(runtime);
-            }
-        }),
         runtime.shell.on("logging:changed", (payload) => {
             if (runtime.emittingLoggingChanged) {
                 return;

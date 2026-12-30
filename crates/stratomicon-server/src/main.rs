@@ -11,12 +11,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
+use serde_json::Value as JsonValue;
+use stratomicon_core::{RuntimeMode, LOCAL_SETTINGS_FILE_NAME};
 use stratomicon_server::config::{
     parse_loopback_bind_address, usage_text, CliParseOutcome, ServerConfig, TransportMode,
 };
 use stratomicon_server::error::ServerError;
-use stratomicon_server::security::read_vault_shared_seed_starter_vault;
 use stratomicon_server::{run_http_server, run_stdio_server, ServerState};
 
 /// Runs the standalone Stratomicon HTTP/MCP server process, exiting non-zero on startup failure.
@@ -65,7 +65,7 @@ fn resolve_core_plugins_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Resolves effective HTTP bind address (CLI/env override > `config.nom` > built-in default).
+/// Resolves effective HTTP bind address (CLI/env override > `settings.json` > built-in default).
 fn resolve_effective_bind_address(
     config: &ServerConfig,
     state: &ServerState,
@@ -73,36 +73,36 @@ fn resolve_effective_bind_address(
     if config.explicit_bind_address {
         return Ok(config.bind_address);
     }
-    let scope = ConfigScope::module("server")?;
-    if let Some(ConfigValue::String(raw_address)) =
-        state.core().get_config_option(&scope, "bind_address")?
+    let snapshot = state.core().get_settings()?;
+    if let Some(raw_address) = snapshot
+        .effective
+        .global
+        .get("server")
+        .and_then(|server| server.get("bind_address"))
+        .and_then(JsonValue::as_str)
     {
-        if let Ok(parsed) = parse_loopback_bind_address(&raw_address) {
+        if let Ok(parsed) = parse_loopback_bind_address(raw_address) {
             return Ok(parsed);
         }
     }
     Ok(config.bind_address)
 }
 
-/// Resolves effective vault seeding preference (CLI/env override > `config.nom` > default `true`).
+/// Resolves effective vault seeding preference (CLI/env override > `settings.json` > default `true`).
 fn resolve_effective_seed_flag(config: &ServerConfig, state: &ServerState) -> bool {
     if config.explicit_seed_flag {
         return config.seed_vault_if_empty;
     }
-    if config.config_path.is_none() {
-        if let Some(vault_path) = config.vault_path.as_deref() {
-            if let Some(vault_shared_seed) = read_vault_shared_seed_starter_vault(vault_path) {
-                return vault_shared_seed;
-            }
-        }
-    }
-    let Ok(scope) = ConfigScope::module("core") else {
+    let Ok(snapshot) = state.core().get_settings() else {
         return config.seed_vault_if_empty;
     };
-    match state.core().get_config_option(&scope, "seed_starter_vault") {
-        Ok(Some(ConfigValue::Bool(enabled))) => enabled,
-        _ => config.seed_vault_if_empty,
-    }
+    snapshot
+        .effective
+        .global
+        .get("core")
+        .and_then(|core| core.get("seed_starter_vault"))
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(config.seed_vault_if_empty)
 }
 
 /// Resolves the default device-local application storage root for standalone server runs when
@@ -141,7 +141,7 @@ where
     None
 }
 
-/// Initializes [`ServerState`] from CLI/environment/`config.nom` and runs the selected transport.
+/// Initializes [`ServerState`] from CLI/environment/`settings.json` and runs the selected transport.
 async fn try_run() -> Result<(), ServerError> {
     let config = match ServerConfig::parse_process()? {
         CliParseOutcome::Help => {
@@ -155,13 +155,22 @@ async fn try_run() -> Result<(), ServerError> {
         .with_default_vault_path(config.vault_path.clone())
         .with_frontend_dir(config.frontend_dir.clone());
 
-    if let Some(config_path) = config.config_path.as_deref() {
-        let _ = state.configure_config_path(config_path)?;
-        eprintln!("[info][core] Loaded configuration from config.nom.");
+    if let Some(local_data_dir) = config.data_dir.as_deref() {
+        state.configure_local_data_dir(local_data_dir)?;
+    }
+
+    if let Some(settings_path) = config.config_path.as_deref() {
+        let _ = state.configure_settings_path(settings_path)?;
+        eprintln!("[info][core] Loaded device settings.");
     } else if let Some(local_data_dir) =
         resolve_standalone_local_data_dir(config.data_dir.as_deref(), |key| env::var_os(key))
     {
-        state.configure_local_data_dir(&local_data_dir)?;
+        if config.data_dir.is_none() {
+            state.configure_local_data_dir(&local_data_dir)?;
+        }
+        let default_settings_path = local_data_dir.join(LOCAL_SETTINGS_FILE_NAME);
+        let _ = state.configure_settings_path(&default_settings_path)?;
+        eprintln!("[info][core] Loaded device settings from {LOCAL_SETTINGS_FILE_NAME}.");
     }
 
     if let Some(core_plugins_dir) = resolve_core_plugins_dir(config.core_plugins_dir.as_deref()) {
@@ -205,27 +214,28 @@ async fn try_run() -> Result<(), ServerError> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
 
     use super::*;
 
     #[test]
-    fn resolve_effective_bind_address_resolves_localhost_from_config_nom() {
+    fn resolve_effective_bind_address_resolves_localhost_from_settings() {
         let config = ServerConfig::parse_args_and_env(["stratomicon-server"], |_| None)
             .expect("default config");
         let state = ServerState::new(RuntimeMode::LocalVault);
         let _ = state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "bind_address".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
-                "bind_address",
-                &json!("localhost:4567"),
-            )
-            .expect("set localhost bind_address in config.nom");
+                value: json!("localhost:4567"),
+            })
+            .expect("set localhost bind_address in device settings");
 
         let resolved =
             resolve_effective_bind_address(&config, &state).expect("resolve bind address");
@@ -233,106 +243,41 @@ mod tests {
     }
 
     #[test]
-    fn resolve_effective_seed_flag_honors_vault_shared_config_and_ignores_vault_device_tier() {
-        use std::fs;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        static SEED_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
-        let sequence = SEED_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let vault_shared_dir = env::temp_dir().join(format!(
-            "stratomicon-main-seed-shared-{}-{nanos}-{sequence}",
-            process::id()
-        ));
-        let meta_dir = vault_shared_dir.join(".stratomicon");
-        fs::create_dir_all(&meta_dir).expect("create .stratomicon");
-        fs::write(
-            meta_dir.join("config.nom"),
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_shared\n\n",
-                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-                "        seed_starter_vault false\n",
-                "    }\n",
-                "}\n",
-            ),
-        )
-        .expect("write vault_shared config.nom");
-
-        let config = ServerConfig::parse_args_and_env(
-            [
-                "stratomicon-server",
-                "--vault",
-                vault_shared_dir.to_str().expect("utf8 path"),
-            ],
-            |_| None,
-        )
-        .expect("parse args");
+    fn resolve_effective_seed_flag_honors_device_settings_and_cli_env_override() {
+        let config = ServerConfig::parse_args_and_env(["stratomicon-server"], |_| None)
+            .expect("default config");
         let state = ServerState::new(RuntimeMode::LocalVault);
         assert!(
-            !resolve_effective_seed_flag(&config, &state),
-            "tier vault_shared core.seed_starter_vault false must suppress seeding before open_vault"
+            resolve_effective_seed_flag(&config, &state),
+            "built-in default core.seed_starter_vault must be true"
         );
 
-        // Explicit CLI/env override still wins over vault_shared config.nom.
-        let explicit_true = ServerConfig::parse_args_and_env(
-            [
-                "stratomicon-server",
-                "--vault",
-                vault_shared_dir.to_str().expect("utf8 path"),
-            ],
-            |name| (name == "STRATOMICON_SEED_VAULT").then(|| "true".to_owned()),
-        )
+        let _ = state
+            .core()
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "seed_starter_vault".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
+                    name: "core".to_owned(),
+                },
+                value: json!(false),
+            })
+            .expect("disable seed_starter_vault in device settings");
+        assert!(
+            !resolve_effective_seed_flag(&config, &state),
+            "device global:core.seed_starter_vault false must suppress seeding before open_vault"
+        );
+
+        let explicit_true = ServerConfig::parse_args_and_env(["stratomicon-server"], |name| {
+            (name == "STRATOMICON_SEED_VAULT").then(|| "true".to_owned())
+        })
         .expect("parse args with env");
         assert!(
             resolve_effective_seed_flag(&explicit_true, &state),
-            "explicit STRATOMICON_SEED_VAULT=true must override vault_shared config.nom"
+            "explicit STRATOMICON_SEED_VAULT=true must override device settings"
         );
-
-        // A tier device config planted inside <vault>/.stratomicon/config.nom without --config
-        // must be ignored per STRAT-CONFIG-003.
-        let vault_device_dir = env::temp_dir().join(format!(
-            "stratomicon-main-seed-device-{}-{nanos}-{sequence}",
-            process::id()
-        ));
-        let device_meta = vault_device_dir.join(".stratomicon");
-        fs::create_dir_all(&device_meta).expect("create device .stratomicon");
-        fs::write(
-            device_meta.join("config.nom"),
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-                "    config_spec 0.8.0\n",
-                "    tier device\n\n",
-                "    core 3xN9rT 2026-12-06T12:00:00Z {\n",
-                "        seed_starter_vault false\n",
-                "    }\n",
-                "}\n",
-            ),
-        )
-        .expect("write untrusted tier device config.nom");
-
-        let untrusted_config = ServerConfig::parse_args_and_env(
-            [
-                "stratomicon-server",
-                "--vault",
-                vault_device_dir.to_str().expect("utf8 path"),
-            ],
-            |_| None,
-        )
-        .expect("parse untrusted vault args");
-        assert!(
-            resolve_effective_seed_flag(&untrusted_config, &state),
-            "untrusted tier device config inside vault must be ignored when --config is omitted"
-        );
-
-        let _ = fs::remove_dir_all(&vault_shared_dir);
-        let _ = fs::remove_dir_all(&vault_device_dir);
     }
 
     #[cfg(unix)]

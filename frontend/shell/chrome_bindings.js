@@ -261,15 +261,16 @@ export function createWindowChromeController(context) {
             return;
         }
         const normalized = frameMode === "native" ? "native" : "custom";
-        if (typeof state.transport?.setConfigOption !== "function") {
+        if (typeof state.transport?.settingsSet !== "function") {
             return;
         }
         try {
-            await state.transport.setConfigOption(
-                { kind: "module", name: "app" },
-                "window_frame",
-                normalized
-            );
+            await state.transport.settingsSet({
+                bucket: "device",
+                key: "window_frame",
+                scope: { kind: "global", name: "app" },
+                value: normalized,
+            });
             if (state.disposed) {
                 return;
             }
@@ -279,8 +280,8 @@ export function createWindowChromeController(context) {
             }
             notify(
                 normalized === "native"
-                    ? "Switched to native OS window frame in config.nom."
-                    : "Switched to custom titlebar frame in config.nom.",
+                    ? "Switched to native OS window frame."
+                    : "Switched to custom titlebar frame.",
                 "success"
             );
         } catch (error) {

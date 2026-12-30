@@ -3,7 +3,7 @@
 
 /**
  * Minimal external mock plugin demonstrating sandboxed iframe Tile Windows (`window_mode multi`),
- * in-iframe opt-in Window Shell drawers coordinated with the host window header, scoped config
+ * in-iframe opt-in Window Shell drawers coordinated with the host window header, scoped settings
  * persistence, plugin-attributed logging, and clean teardown.
  */
 
@@ -13,6 +13,7 @@ const PLUGIN_ID = "mock-external";
 const SETTINGS_SECTION_ID = "mock-external-settings";
 const SETTINGS_SECTION_ORDER = 50;
 const SETTINGS_SECTION_TITLE = "Mock external";
+const STORAGE_BUCKET = "vault_shared";
 const WINDOW_SLOT_ID = "mock-panel";
 
 /**
@@ -57,21 +58,18 @@ export async function activate(context) {
     };
 
     const loadPersistedPingCount = async () => {
-        if (typeof context.config?.get !== "function") {
+        if (typeof context.settings?.get !== "function") {
             return;
         }
         try {
-            const storedValue = await context.config.get(
-                { kind: "plugin", name: pluginId },
-                OPTION_PING_COUNT
-            );
+            const storedValue = await context.settings.get(OPTION_PING_COUNT);
             if (!scope.isAlive()) {
                 return;
             }
             state.pingCount = normalizePingCount(storedValue);
             renderAllCounters();
         } catch {
-            // Keep default counter when plugin configuration cannot be read yet.
+            // Keep default counter when plugin settings cannot be read yet.
         }
     };
 
@@ -83,15 +81,16 @@ export async function activate(context) {
         setPingButtonsDisabled(true);
         const nextCount = Math.min(MAX_PING_COUNT, state.pingCount + 1);
         try {
-            if (typeof context.config?.setOption === "function") {
-                const updatedSection = await context.config.setOption(
-                    OPTION_PING_COUNT,
-                    nextCount
-                );
+            if (typeof context.settings?.set === "function") {
+                const snapshot = await context.settings.set(OPTION_PING_COUNT, nextCount, {
+                    bucket: STORAGE_BUCKET,
+                });
                 if (!scope.isAlive()) {
                     return;
                 }
-                const savedCount = updatedSection?.[OPTION_PING_COUNT];
+                const savedCount =
+                    snapshot?.effectiveEntries?.[OPTION_PING_COUNT] ??
+                    snapshot?.bucketEntries?.[OPTION_PING_COUNT];
                 state.pingCount =
                     savedCount !== undefined ? normalizePingCount(savedCount) : nextCount;
             } else {
@@ -128,7 +127,7 @@ export async function activate(context) {
         const sectionScope = createScope(context.ui, scope.signal);
         const refs = buildCardDom(documentObject, {
             description:
-                'Stores its test counter strictly in plugin "mock-external" config scope and emits PLUGIN:mock-external diagnostic events.',
+                'Stores its test counter strictly in plugin "mock-external" settings scope and emits PLUGIN:mock-external diagnostic events.',
             heading: "Mock external plugin is active.",
         });
         refs.pingButton.disabled = state.isRecordingPing;
@@ -244,19 +243,20 @@ export async function activate(context) {
         return () => winScope.dispose();
     };
 
-    if (typeof context.config?.watch === "function") {
+    if (typeof context.settings?.watch === "function") {
         scope.add(
-            context.config.watch((sectionValues) => {
-                if (!scope.isAlive()) {
-                    return;
-                }
-                state.pingCount = normalizePingCount(sectionValues?.[OPTION_PING_COUNT]);
-                renderAllCounters();
-            })
+            context.settings.watch(
+                () => {
+                    if (scope.isAlive()) {
+                        void loadPersistedPingCount();
+                    }
+                },
+                { keys: [OPTION_PING_COUNT] }
+            )
         );
     } else if (typeof shell?.on === "function") {
         scope.add(
-            shell.on("core:config:changed", (envelope) => {
+            shell.on("core:settings:changed", (envelope) => {
                 const changedScope = envelope?.event?.scope ?? envelope?.scope ?? null;
                 if (changedScope?.kind === "plugin" && changedScope?.name === pluginId) {
                     void loadPersistedPingCount();

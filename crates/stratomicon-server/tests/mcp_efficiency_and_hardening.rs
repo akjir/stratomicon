@@ -20,7 +20,7 @@ mod tests {
     use http_body_util::BodyExt;
     use serde_json::{json, Map as JsonMap, Value};
     use stratomicon_core::{CoreApi, RuntimeMode};
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
     use stratomicon_server::{
         build_router, handle_mcp_value, McpOutcome, ServerHostMode, ServerState,
         MCP_PROTOCOL_VERSION,
@@ -191,8 +191,10 @@ mod tests {
         );
         let open_vault_bytes = serde_json::to_string(&open_vault).expect("serialize").len();
 
-        let get_config = call_tool_sync(&state, 6, "get_config", json!({}));
-        let get_config_bytes = serde_json::to_string(&get_config).expect("serialize").len();
+        let get_settings = call_tool_sync(&state, 6, "get_settings", json!({}));
+        let get_settings_bytes = serde_json::to_string(&get_settings)
+            .expect("serialize")
+            .len();
 
         // B2: append_block, insert_block_after, update_block examples must instruct field `body`, not `content`.
         let tools = tools_list["result"]["tools"]
@@ -254,13 +256,13 @@ mod tests {
             "MCP open_vault must omit folders array"
         );
 
-        // T2: get_config omits duplicate rawNom in MCP output.
-        let config_sc = &get_config["result"]["structuredContent"];
-        assert!(config_sc.get("modules").is_some());
-        assert!(config_sc.get("plugins").is_some());
-        assert!(
-            config_sc.get("rawNom").is_none(),
-            "MCP get_config must omit rawNom"
+        // T2: get_settings returns structured multi-tier settings snapshot.
+        let settings_sc = &get_settings["result"]["structuredContent"];
+        assert!(settings_sc["effective"]["global"].get("server").is_some());
+        assert!(settings_sc["effective"].get("plugins").is_some());
+        assert_eq!(
+            settings_sc["effective"]["global"]["editor"]["tab_width"],
+            json!(4)
         );
 
         // T2: list_entities defaults to limit 50 (matching query_vault).
@@ -441,8 +443,8 @@ mod tests {
             "expected compact open_vault (< 1500 bytes), got {open_vault_bytes}"
         );
         assert!(
-            get_config_bytes < 2_000,
-            "expected compact get_config (< 2000 bytes), got {get_config_bytes}"
+            get_settings_bytes < 4_000,
+            "expected compact get_settings (< 4000 bytes), got {get_settings_bytes}"
         );
 
         let _ = fs::remove_dir_all(&vault_dir);
@@ -869,15 +871,16 @@ mod tests {
         // Disable mcp_enabled, re-hold mutex, and verify lock-free 404 on POST and GET /mcp.
         state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
-                "mcp_enabled",
-                &json!(false),
-            )
+                value: json!(false),
+            })
             .expect("disable mcp_enabled");
 
         let held_again = ExternalMutexHold::acquire(&shared_core);

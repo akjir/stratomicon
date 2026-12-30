@@ -443,7 +443,7 @@ mod tests {
     use stratomicon_core::{MutationSource, RuntimeMode};
 
     use crate::bridge::CoreBridge;
-    use crate::config::ConfigScopeDto;
+    use crate::settings::{SettingsScopeDto, SettingsSetRequestDto};
 
     use super::*;
 
@@ -477,16 +477,27 @@ mod tests {
     #[test]
     fn normalize_json_log_fields_does_not_bypass_core_secret_redaction() {
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
-        let scope = ConfigScopeDto {
-            kind: "module".to_owned(),
+        let scope = SettingsScopeDto {
+            kind: "global".to_owned(),
             name: "logging".to_owned(),
-            tier: None,
         };
         bridge
-            .set_config_option(scope.clone(), "enabled", &json!(true))
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "enabled".to_owned(),
+                scope: scope.clone(),
+                value: json!(true),
+            })
             .expect("enable logging");
         bridge
-            .set_config_option(scope, "level", &json!("debug"))
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "level".to_owned(),
+                scope,
+                value: json!("debug"),
+            })
             .expect("set debug log level");
         {
             let mut core = bridge.lock_core().expect("lock core");

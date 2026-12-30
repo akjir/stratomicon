@@ -370,10 +370,11 @@ test("iframe RPC enforces focus on all mutating systemFs ops, focus+activation o
         isAlive: () => true,
         isAuthorizedInteractive: () => interactive,
         plugin: livePlugin,
-        scopedConfig: {
+        scopedSettings: {
             get: async () => null,
-            removeOption: async () => null,
-            setOption: async () => null,
+            remove: async () => null,
+            set: async () => null,
+            setBatch: async () => null,
         },
         scopedLog: {
             batch: async () => ({ droppedCount: 0, recordedCount: 0 }),

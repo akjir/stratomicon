@@ -21,7 +21,7 @@ Whenever a code, manifest, or specification change alters behavior, boundaries, 
 | [`docs/assets/workspace-crate-dag-and-transport.svg`](assets/workspace-crate-dag-and-transport.svg) | 8-crate unidirectional DAG (including `stratomicon-plugin-cli`), `CoreBridge` single-writer + parallel WAL readers, Tauri IPC vs HTTP/SSE vs MCP `2026-07-28`. | `docs/architecture.md` | `Cargo.toml`, `crates/stratomicon-protocol/src/bridge/`, `crates/stratomicon-server/src/`, `crates/stratomicon-app/src/commands/`, `frontend/transport/index.js`, `docs/contracts/api-contract.json` |
 | [`docs/assets/nom-data-model-and-layers.svg`](assets/nom-data-model-and-layers.svg) | Annotated `.nom` file, Layer 1 `NOM Base` vs Layer 2 `STRAT-RULESET`, disposable `SQLite` v7 `FTS5` cache, path-independent Base62 links. | `docs/architecture.md` | `crates/stratomicon-library/src/nom_base/`, `crates/stratomicon-ruleset/src/`, `crates/stratomicon-core/src/storage/index/`, `crates/stratomicon-core/src/query_engine/`, `plugins/core/app-docs/rulesets/document.nom`, `plugins/core/app-images/rulesets/image.nom`, `plugins/core/app-table/rulesets/table.nom` |
 | [`docs/assets/mutation-pipeline-and-events.svg`](assets/mutation-pipeline-and-events.svg) | Five-stage `MutationCoordinator`, OCC `sha256`, `index-recovery.json`, fault-isolated `HistoryStore`, `EventBus` fan-out, `vault_epoch`. | `docs/architecture.md`, `docs/specs/strat-core-state-events-spec.md` | `crates/stratomicon-core/src/mutation/`, `crates/stratomicon-core/src/events.rs`, `crates/stratomicon-core/src/history/`, `crates/stratomicon-core/src/storage/index/ledger.rs`, `crates/stratomicon-server/src/events.rs`, `crates/stratomicon-app/src/bootstrap.rs`, `crates/stratomicon-app/src/vault_watcher/` |
-| [`docs/assets/storage-config-and-sync.svg`](assets/storage-config-and-sync.svg) | Synced vs strictly local boundaries, 3-tier `config.nom` & 6-level precedence, hardened RFC 4918 WebDAV & `NOM Sync 1.0.0` cycle. | `docs/architecture.md` | `crates/stratomicon-core/src/config/`, `crates/stratomicon-core/src/sync/`, `crates/stratomicon-core/src/workspace_state/`, `crates/stratomicon-core/src/logging/`, `plugins/core/app-sync/plugin.nom`, `platforms/android/AndroidManifest.xml` |
+| [`docs/assets/storage-config-and-sync.svg`](assets/storage-config-and-sync.svg) | Synced vs strictly local boundaries, unified Settings Store (`settings.json` / `config.nom`), hardened RFC 4918 WebDAV & `NOM Sync 1.0.0` cycle. | `docs/architecture.md` | `crates/stratomicon-core/src/settings/`, `crates/stratomicon-core/src/sync/`, `crates/stratomicon-core/src/workspace_state/`, `crates/stratomicon-core/src/logging/`, `plugins/core/app-sync/plugin.nom`, `platforms/android/AndroidManifest.xml` |
 | [`docs/assets/app-shell-layout.svg`](assets/app-shell-layout.svg) | 3-region Tile App Shell (Ribbon, Top Bar, Tiling Stage), bottom-right Undo toasts, container drawers, `< 640px` mobile bar. | `docs/guides/tile-shell-architecture.md`, `docs/guides/plugins.md` | `frontend/index.html`, `frontend/tiling/top_bar.js`, `frontend/tiling/ribbon_bar.js`, `frontend/tiling/ribbon_drag.js`, `frontend/tiling/responsive_policy.js`, `frontend/tiling/toasts.js`, `frontend/styles/tile_shell.css` |
 | [`docs/assets/tile-interactions-and-window-modes.svg`](assets/tile-interactions-and-window-modes.svg) | 6-zone drag-and-drop, `16px` outer root dock, cross-window typed data transfer (`startDrag`/`registerDropTarget` + `450 ms` workspace hover-switch), `window_mode multi` vs `single`, entity-blind `shell.openEntity`, `shell.openVaultFile`, `shell.openSystemFile`, and `shell.openExternalLink` `window_slot` routing. | `docs/guides/tile-shell-architecture.md`, `docs/guides/plugins.md` | `frontend/tiling/drag_controller.js`, `frontend/tiling/layout_solver.js`, `frontend/tiling/workspace_store.js`, `frontend/shell/data_transfer.js`, `frontend/shell/plugin_registrars.js`, `frontend/shell/file_routing.js`, `frontend/shell/link_routing.js`, `plugins/core/app-docs/plugin.nom`, `plugins/core/app-gallery/plugin.nom`, `plugins/core/app-graph/plugin.nom`, `plugins/core/app-images/plugin.nom`, `plugins/core/app-log/plugin.nom`, `plugins/core/app-pdf/plugin.nom` |
 | [`docs/assets/bsp-flat-dom-projection.svg`](assets/bsp-flat-dom-projection.svg) | Logical BSP tree to flat `.tile-stage-windows` DOM projection preventing `<iframe>` reloads and preserving editor state. | `docs/guides/tile-shell-architecture.md` | `frontend/tiling/bsp_tree.js`, `frontend/tiling/layout_solver.js`, `frontend/tiling/stage.js`, `frontend/shell/session_state.js`, `frontend/tiling/workspace_store.js` |
@@ -37,26 +37,26 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | Crate | Version | Scope | Manifest |
 | :--- | :--- | :--- | :--- |
 | `stratomicon-library` | `0.18.0` | `workspace` | [`crates/stratomicon-library/Cargo.toml`](../crates/stratomicon-library/Cargo.toml) |
-| `stratomicon-plugin` | `0.28.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
+| `stratomicon-plugin` | `0.29.0` | `workspace` | [`crates/stratomicon-plugin/Cargo.toml`](../crates/stratomicon-plugin/Cargo.toml) |
 | `stratomicon-ruleset` | `0.13.0` | `workspace` | [`crates/stratomicon-ruleset/Cargo.toml`](../crates/stratomicon-ruleset/Cargo.toml) |
-| `stratomicon-plugin-cli` | `0.4.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
-| `stratomicon-core` | `0.51.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
-| `stratomicon-protocol` | `0.31.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
-| `stratomicon-server` | `0.27.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
-| `stratomicon-app` | `0.66.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
+| `stratomicon-plugin-cli` | `0.5.0` | `workspace` | [`crates/stratomicon-plugin-cli/Cargo.toml`](../crates/stratomicon-plugin-cli/Cargo.toml) |
+| `stratomicon-core` | `0.52.0` | `workspace` | [`crates/stratomicon-core/Cargo.toml`](../crates/stratomicon-core/Cargo.toml) |
+| `stratomicon-protocol` | `0.32.0` | `workspace` | [`crates/stratomicon-protocol/Cargo.toml`](../crates/stratomicon-protocol/Cargo.toml) |
+| `stratomicon-server` | `0.28.0` | `workspace` | [`crates/stratomicon-server/Cargo.toml`](../crates/stratomicon-server/Cargo.toml) |
+| `stratomicon-app` | `0.67.0` | `workspace` | [`crates/stratomicon-app/Cargo.toml`](../crates/stratomicon-app/Cargo.toml) |
 | `stratomicon-pdf-toolkit` | `0.12.0` | `standalone` | [`plugins/core/app-pdf/wasm/Cargo.toml`](../plugins/core/app-pdf/wasm/Cargo.toml) |
 
 | Plugin ID | Name | Version | Origin | Required | Manifest |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `app-docs` | Documents | `0.45.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
-| `app-gallery` | Gallery | `0.12.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
-| `app-graph` | Graph | `0.13.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
-| `app-images` | Images | `0.25.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
-| `app-log` | Diagnostic logs | `0.18.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
-| `app-pdf` | PDF viewer | `0.19.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
-| `app-sync` | Sync | `0.6.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
+| `app-docs` | Documents | `0.46.0` | `core` | `true` | [`plugins/core/app-docs/plugin.nom`](../plugins/core/app-docs/plugin.nom) |
+| `app-gallery` | Gallery | `0.13.0` | `core` | `false` | [`plugins/core/app-gallery/plugin.nom`](../plugins/core/app-gallery/plugin.nom) |
+| `app-graph` | Graph | `0.14.0` | `core` | `false` | [`plugins/core/app-graph/plugin.nom`](../plugins/core/app-graph/plugin.nom) |
+| `app-images` | Images | `0.26.0` | `core` | `false` | [`plugins/core/app-images/plugin.nom`](../plugins/core/app-images/plugin.nom) |
+| `app-log` | Diagnostic logs | `0.19.0` | `core` | `true` | [`plugins/core/app-log/plugin.nom`](../plugins/core/app-log/plugin.nom) |
+| `app-pdf` | PDF viewer | `0.20.0` | `core` | `false` | [`plugins/core/app-pdf/plugin.nom`](../plugins/core/app-pdf/plugin.nom) |
+| `app-sync` | Sync | `0.7.0` | `core` | `true` | [`plugins/core/app-sync/plugin.nom`](../plugins/core/app-sync/plugin.nom) |
 | `app-table` | Tables | `0.5.0` | `core` | `false` | [`plugins/core/app-table/plugin.nom`](../plugins/core/app-table/plugin.nom) |
-| `mock-external` | Mock external plugin | `0.5.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |
+| `mock-external` | Mock external plugin | `0.6.0` | `external` | `false` | [`plugins/examples/mock-external/plugin.nom`](../plugins/examples/mock-external/plugin.nom) |
 | `task-tracker` | Task tracker (Declarative) | `0.3.0` | `external` | `false` | [`plugins/examples/task-tracker/plugin.nom`](../plugins/examples/task-tracker/plugin.nom) |
 
 | Spec ID | Category | Version | Document |
@@ -67,7 +67,7 @@ Authoritative version inventory for all Rust crates, bundled or example plugins,
 | `strat-core-state-events-spec` | `category-3` | `0.16.0` | [`docs/specs/strat-core-state-events-spec.md`](specs/strat-core-state-events-spec.md) |
 | `strat-document-spec` | `category-2` | `0.13.0` | [`docs/specs/strat-document-spec.md`](specs/strat-document-spec.md) |
 | `strat-logging-spec` | `category-3` | `0.11.0` | [`docs/specs/strat-logging-spec.md`](specs/strat-logging-spec.md) |
-| `strat-plugin-spec` | `category-2` | `0.25.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
+| `strat-plugin-spec` | `category-2` | `0.26.0` | [`docs/specs/strat-plugin-spec.md`](specs/strat-plugin-spec.md) |
 | `strat-ruleset-spec` | `category-2` | `0.11.0` | [`docs/specs/strat-ruleset-spec.md`](specs/strat-ruleset-spec.md) |
 | `strat-server-mcp-spec` | `category-2` | `0.14.0` | [`docs/specs/strat-server-mcp-spec.md`](specs/strat-server-mcp-spec.md) |
 | `strat-ui-design-spec` | `category-3` | `0.13.0` | [`docs/specs/strat-ui-design-spec.md`](specs/strat-ui-design-spec.md) |

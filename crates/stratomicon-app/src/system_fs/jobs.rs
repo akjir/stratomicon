@@ -1389,8 +1389,8 @@ mod tests {
 
         let mut core_api = CoreApi::new(RuntimeMode::LocalVault);
         core_api
-            .configure_config_path(&root.join("config.nom"))
-            .expect("configure config path");
+            .configure_settings_path(&root.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings path");
         core_api
             .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
             .expect("open vault");
@@ -1604,8 +1604,8 @@ mod tests {
 
         let mut core_api = CoreApi::new(RuntimeMode::LocalVault);
         core_api
-            .configure_config_path(&root.join("config.nom"))
-            .expect("configure config path");
+            .configure_settings_path(&root.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME))
+            .expect("configure settings path");
         core_api
             .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
             .expect("open vault");

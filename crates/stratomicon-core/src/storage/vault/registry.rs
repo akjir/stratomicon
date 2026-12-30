@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Known-vault registry persistence (`config.nom` `section "vaults"`) and safe directory mutations.
+//! Known-vault registry persistence (`settings.json` `global:vaults`) and safe directory mutations.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use stratomicon_library::{generate_unique_entity_id, is_valid_folder_name};
+use stratomicon_library::{generate_unique_entity_id, is_valid_folder_name, NomUtcTimestamp};
 
-use crate::config::{ConfigStore, StoredVaultRecord};
 use crate::error::CoreError;
 use crate::fs_util::{
     is_symlink_file_type, open_regular_file_nofollow, rename_with_retry,
     segments_eq_case_insensitive, verify_existing_non_symlink_directory,
 };
 use crate::runtime::VaultPath;
+use crate::settings::{SettingsService, StoredVaultRecord};
 
 use super::open_vault::VaultSnapshot;
 
-/// Maximum number of registered vaults stored inside `config.nom`.
-pub const MAX_KNOWN_VAULTS: usize = crate::config::MAX_KNOWN_VAULTS;
+/// Maximum number of registered vaults stored inside `global:vaults`.
+pub const MAX_KNOWN_VAULTS: usize = crate::settings::MAX_KNOWN_VAULTS;
 
 /// Maximum permitted byte length for a single vault folder name.
 pub const MAX_VAULT_NAME_BYTES: usize = 128;
@@ -85,23 +85,24 @@ pub struct VaultRegistrySnapshot {
     pub vaults: Vec<VaultEntry>,
 }
 
-/// Persists a pre-planned [`VaultEntry`] into `store` and marks it active without changing its ID.
+/// Persists a pre-planned [`VaultEntry`] into `settings` and marks it active without changing its ID.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when the maximum vault limit is reached or persisting `config.nom` fails.
+/// Returns [`CoreError`] when the maximum vault limit is reached or persisting `settings.json` fails.
 pub(crate) fn commit_planned_vault_registration(
-    store: &mut ConfigStore,
+    settings: &mut SettingsService,
     planned: &VaultEntry,
+    now: NomUtcTimestamp,
 ) -> Result<VaultEntry, CoreError> {
-    let mut snapshot = read_registry_from_config(store, Some(&planned.path));
+    let mut snapshot = read_registry_from_settings(settings, Some(&planned.path));
     if let Some(existing) = snapshot
         .vaults
         .iter()
         .find(|entry| is_same_vault_path(&entry.path, &planned.path))
         .cloned()
     {
-        write_registry_to_config(store, &snapshot.vaults, Some(&existing.id))?;
+        write_registry_to_settings(settings, &snapshot.vaults, Some(&existing.id), now)?;
         return Ok(existing);
     }
 
@@ -118,7 +119,7 @@ pub(crate) fn commit_planned_vault_registration(
     };
     let created = VaultEntry::from_id_and_path(id.clone(), planned.path.clone());
     snapshot.vaults.push(created.clone());
-    write_registry_to_config(store, &snapshot.vaults, Some(&id))?;
+    write_registry_to_settings(settings, &snapshot.vaults, Some(&id), now)?;
     Ok(created)
 }
 
@@ -181,7 +182,7 @@ pub(crate) fn move_directory_with_fallback(source: &Path, target: &Path) -> Resu
     }
 }
 
-/// Plans registration of `normalized_path` read-only without mutating `config.nom`, verifying
+/// Plans registration of `normalized_path` read-only without mutating `settings.json`, verifying
 /// [`MAX_KNOWN_VAULTS`] capacity and reusing any existing stable vault ID or allocating a fresh one.
 ///
 /// # Errors
@@ -189,10 +190,10 @@ pub(crate) fn move_directory_with_fallback(source: &Path, target: &Path) -> Resu
 /// Returns [`CoreError::VaultLimitExceeded`] when `normalized_path` is unregistered and
 /// [`MAX_KNOWN_VAULTS`] vaults are already registered.
 pub(crate) fn plan_vault_registration(
-    store: &ConfigStore,
+    settings: &SettingsService,
     normalized_path: &str,
 ) -> Result<VaultEntry, CoreError> {
-    let snapshot = read_registry_from_config(store, None);
+    let snapshot = read_registry_from_settings(settings, None);
     if let Some(existing) = snapshot
         .vaults
         .iter()
@@ -215,13 +216,13 @@ pub(crate) fn plan_vault_registration(
     ))
 }
 
-/// Reads the registered vault list and active vault ID directly from `store` (`STRAT-CONFIG 0.8.0`).
+/// Reads the registered vault list and active vault ID directly from `settings` (`global:vaults`).
 #[must_use]
-pub(crate) fn read_registry_from_config(
-    store: &ConfigStore,
+pub(crate) fn read_registry_from_settings(
+    settings: &SettingsService,
     open_vault_path: Option<&str>,
 ) -> VaultRegistrySnapshot {
-    let (saved_active_id, stored_records) = store.stored().read_vault_entries();
+    let (saved_active_id, stored_records) = settings.read_vault_entries();
     let mut vaults = Vec::with_capacity(stored_records.len());
     for record in stored_records {
         if let Ok(parsed) = VaultPath::parse(&record.path) {
@@ -241,31 +242,32 @@ pub(crate) fn read_registry_from_config(
     }
 }
 
-/// Registers `normalized_path` in `store` (reusing its existing stable ID when known) and marks it active.
+/// Registers `normalized_path` in `settings` (reusing its existing stable ID when known) and marks it active.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when the maximum vault limit is reached or persisting `config.nom` fails.
+/// Returns [`CoreError`] when the maximum vault limit is reached or persisting `settings.json` fails.
 #[cfg(test)]
 pub(crate) fn register_active_vault(
-    store: &mut ConfigStore,
+    settings: &mut SettingsService,
     normalized_path: &str,
 ) -> Result<VaultEntry, CoreError> {
-    let planned = plan_vault_registration(store, normalized_path)?;
-    commit_planned_vault_registration(store, &planned)
+    let planned = plan_vault_registration(settings, normalized_path)?;
+    commit_planned_vault_registration(settings, &planned, NomUtcTimestamp::now())
 }
 
-/// Removes `vault_id` from `store`'s registered vault list without modifying files on disk.
+/// Removes `vault_id` from `settings`'s registered vault list without modifying files on disk.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::VaultNotFound`] when `vault_id` is not registered or persistence fails.
 pub(crate) fn remove_vault_entry(
-    store: &mut ConfigStore,
+    settings: &mut SettingsService,
     vault_id: &str,
     open_vault_path: Option<&str>,
+    now: NomUtcTimestamp,
 ) -> Result<VaultRegistrySnapshot, CoreError> {
-    let mut snapshot = read_registry_from_config(store, open_vault_path);
+    let mut snapshot = read_registry_from_settings(settings, open_vault_path);
     let original_len = snapshot.vaults.len();
     snapshot.vaults.retain(|entry| entry.id != vault_id);
     if snapshot.vaults.len() == original_len {
@@ -287,8 +289,8 @@ pub(crate) fn remove_vault_entry(
                 .filter(|active| *active != vault_id)
         });
 
-    write_registry_to_config(store, &snapshot.vaults, next_active_id)?;
-    Ok(read_registry_from_config(store, open_vault_path))
+    write_registry_to_settings(settings, &snapshot.vaults, next_active_id, now)?;
+    Ok(read_registry_from_settings(settings, open_vault_path))
 }
 
 /// Splits a normalized vault path into `(display_name, parent_directory_path)`.
@@ -318,12 +320,13 @@ pub(crate) fn split_vault_name_and_parent(normalized_path: &str) -> (String, Str
 ///
 /// Returns [`CoreError::VaultNotFound`] if `vault_id` is missing or persistence fails.
 pub(crate) fn update_vault_entry_path(
-    store: &mut ConfigStore,
+    settings: &mut SettingsService,
     vault_id: &str,
     new_normalized_path: &str,
     open_vault_path: Option<&str>,
+    now: NomUtcTimestamp,
 ) -> Result<(VaultEntry, VaultRegistrySnapshot), CoreError> {
-    let mut snapshot = read_registry_from_config(store, open_vault_path);
+    let mut snapshot = read_registry_from_settings(settings, open_vault_path);
     let Some(target) = snapshot
         .vaults
         .iter_mut()
@@ -354,7 +357,12 @@ pub(crate) fn update_vault_entry_path(
         })
         .map(str::to_owned);
 
-    write_registry_to_config(store, &snapshot.vaults, preserved_active_id.as_deref())?;
+    write_registry_to_settings(
+        settings,
+        &snapshot.vaults,
+        preserved_active_id.as_deref(),
+        now,
+    )?;
     let refreshed = VaultRegistrySnapshot {
         active_vault_id: preserved_active_id,
         active_vault_path: open_vault_path.map(ToOwned::to_owned),
@@ -382,15 +390,16 @@ pub(crate) fn validate_vault_name(raw_name: &str) -> Result<String, CoreError> {
     Ok(trimmed.to_owned())
 }
 
-/// Writes `vaults` and optional `active_id` atomically into `vaults` (`STRAT-CONFIG 0.8.0`).
+/// Writes `vaults` and optional `active_id` atomically into `global:vaults` (`Device` `settings.json`).
 ///
 /// # Errors
 ///
 /// Returns [`CoreError`] when validation or atomic persistence fails.
-pub(crate) fn write_registry_to_config(
-    store: &mut ConfigStore,
+pub(crate) fn write_registry_to_settings(
+    settings: &mut SettingsService,
     vaults: &[VaultEntry],
     active_id: Option<&str>,
+    now: NomUtcTimestamp,
 ) -> Result<(), CoreError> {
     if vaults.len() > MAX_KNOWN_VAULTS {
         return Err(CoreError::VaultLimitExceeded {
@@ -402,11 +411,11 @@ pub(crate) fn write_registry_to_config(
         .iter()
         .map(|entry| StoredVaultRecord {
             id: entry.id.clone(),
+            name: entry.name.clone(),
             path: entry.path.clone(),
         })
         .collect();
-    let _ = store.set_vault_registry(&records, active_id)?;
-    Ok(())
+    settings.replace_vault_entries(&records, active_id, now)
 }
 
 /// Copies all direct entries of `source` into an already-created `target` directory.
@@ -762,34 +771,34 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn register_active_vault_reuses_stable_vault_id_across_windows_path_casing() {
-        let mut store = ConfigStore::new();
-        let first = register_active_vault(&mut store, "C:/Users/Stefan/Notes")
+        let mut settings = SettingsService::new(NomUtcTimestamp::now());
+        let first = register_active_vault(&mut settings, "C:/Users/Stefan/Notes")
             .expect("first Windows vault registration must succeed");
-        let second = register_active_vault(&mut store, "c:/users/stefan/notes")
+        let second = register_active_vault(&mut settings, "c:/users/stefan/notes")
             .expect("re-opening with different drive/folder case must reuse existing ID");
         assert_eq!(first.id, second.id);
-        let snapshot = read_registry_from_config(&store, Some("c:/users/stefan/notes"));
+        let snapshot = read_registry_from_settings(&settings, Some("c:/users/stefan/notes"));
         assert_eq!(snapshot.vaults.len(), 1);
         assert_eq!(snapshot.active_vault_id.as_deref(), Some(first.id.as_str()));
     }
 
     #[test]
     fn register_active_vault_enforces_exact_max_known_vaults_bound() {
-        let mut store = ConfigStore::new();
+        let mut settings = SettingsService::new(NomUtcTimestamp::now());
         for index in 0..MAX_KNOWN_VAULTS {
             let path = format!("/tmp/vault-{index}");
-            let entry = register_active_vault(&mut store, &path)
+            let entry = register_active_vault(&mut settings, &path)
                 .expect("vaults up to MAX_KNOWN_VAULTS must register");
             assert_eq!(entry.path, path);
         }
 
         // Re-opening an already registered vault at capacity must succeed without exceeding bounds.
-        let existing = register_active_vault(&mut store, "/tmp/vault-0")
+        let existing = register_active_vault(&mut settings, "/tmp/vault-0")
             .expect("re-opening existing vault at capacity must succeed");
         assert_eq!(existing.name, "vault-0");
 
         // Registering the (N+1)-th distinct vault must fail cleanly before insertion.
-        let overflow = register_active_vault(&mut store, "/tmp/vault-overflow");
+        let overflow = register_active_vault(&mut settings, "/tmp/vault-overflow");
         assert!(matches!(
             overflow,
             Err(CoreError::VaultLimitExceeded {
@@ -832,18 +841,20 @@ mod tests {
 
     #[test]
     fn update_vault_entry_path_deduplicates_colliding_stale_path_and_preserves_active_id() {
-        let mut store = ConfigStore::new();
-        let beta = register_active_vault(&mut store, "/tmp/parent/Beta")
+        let now = NomUtcTimestamp::now();
+        let mut settings = SettingsService::new(now);
+        let beta = register_active_vault(&mut settings, "/tmp/parent/Beta")
             .expect("register beta vault first");
-        let alpha = register_active_vault(&mut store, "/tmp/parent/Alpha")
+        let alpha = register_active_vault(&mut settings, "/tmp/parent/Alpha")
             .expect("register alpha vault second");
         assert_ne!(beta.id, alpha.id);
 
         let (updated, refreshed) = update_vault_entry_path(
-            &mut store,
+            &mut settings,
             &alpha.id,
             "/tmp/parent/Beta",
             Some("/tmp/parent/Beta"),
+            now,
         )
         .expect("updating alpha path to stale beta path must succeed");
 
@@ -857,16 +868,17 @@ mod tests {
 
         // When no vault is open and the colliding stale entry was previously saved as active_id,
         // deduplicating it must also clear the dangling active_vault_id.
-        let mut closed_store = ConfigStore::new();
-        let closed_alpha = register_active_vault(&mut closed_store, "/tmp/closed/Alpha")
+        let mut closed_settings = SettingsService::new(now);
+        let closed_alpha = register_active_vault(&mut closed_settings, "/tmp/closed/Alpha")
             .expect("register closed alpha");
-        let closed_beta = register_active_vault(&mut closed_store, "/tmp/closed/Beta")
+        let closed_beta = register_active_vault(&mut closed_settings, "/tmp/closed/Beta")
             .expect("register closed beta as active");
         let (_, closed_refreshed) = update_vault_entry_path(
-            &mut closed_store,
+            &mut closed_settings,
             &closed_alpha.id,
             "/tmp/closed/Beta",
             None,
+            now,
         )
         .expect("update closed alpha onto closed beta path");
         assert_eq!(closed_refreshed.vaults.len(), 1);

@@ -6,17 +6,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, ConflictResolutionPolicy, CoreApi, CoreError, CoreEvent,
-    ExternalFileReconcileOutcome, FileDispatchResult, FileHandlerPreferenceEntry, MutationSource,
-    OpenedVaultFile, PluginError, Revision, RuntimeMode, SyncStrategy, MAX_VAULT_BINARY_BYTES,
+    ConflictResolutionPolicy, CoreApi, CoreError, CoreEvent, ExternalFileReconcileOutcome,
+    FileDispatchResult, FileHandlerPreferenceEntry, MutationSource, OpenedVaultFile, PluginError,
+    Revision, RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    SyncStrategy, LOCAL_SETTINGS_FILE_NAME, MAX_VAULT_BINARY_BYTES,
 };
+
+use crate::common;
 
 fn assert_invalid_move_targets_rejected(core: &mut CoreApi) {
     assert!(matches!(
@@ -123,7 +124,7 @@ fn seed_move_permission_workspace(
     label: &str,
 ) -> Result<(PathBuf, PathBuf, CoreApi), Box<dyn std::error::Error>> {
     let workspace = common::unique_temp_vault(label);
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
     fs::create_dir_all(vault_dir.join("notes"))?;
@@ -151,7 +152,7 @@ fn seed_move_permission_workspace(
     let core_plugins_dir = common::repo_core_plugins_dir();
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)?;
+    core.configure_settings_path(&settings_file)?;
     core.configure_core_plugins_dir(&core_plugins_dir)?;
     let vault_str = vault_dir.to_str().ok_or("vault path must be valid utf8")?;
     let _ = core.open_vault(vault_str, true)?;
@@ -178,7 +179,9 @@ fn seed_sample_non_nom_files(vault_root: &Path) -> std::io::Result<()> {
 
 fn setup_plugin_permissions_vault(label: &str) -> Result<(PathBuf, CoreApi), String> {
     let vault_dir = common::unique_temp_vault(label);
-    let config_file = vault_dir.join("config.nom");
+    let settings_file = vault_dir
+        .join(".stratomicon")
+        .join(LOCAL_SETTINGS_FILE_NAME);
     let core_plugins = common::repo_core_plugins_dir();
     let mock_external_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -188,8 +191,8 @@ fn setup_plugin_permissions_vault(label: &str) -> Result<(PathBuf, CoreApi), Str
         .join("mock-external");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)
-        .map_err(|error| format!("config path: {error}"))?;
+    core.configure_settings_path(&settings_file)
+        .map_err(|error| format!("settings path: {error}"))?;
     core.configure_core_plugins_dir(&core_plugins)
         .map_err(|error| format!("core plugins: {error}"))?;
     let vault_path_str = vault_dir
@@ -255,12 +258,12 @@ fn verify_binary_folder_and_extension_metadata(
 }
 
 fn verify_file_handling_reload_and_plugin_disable(
-    config_file: &Path,
+    settings_file: &Path,
     core_plugins_dir: &Path,
     vault_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
-    let _ = reloaded.configure_config_path(config_file)?;
+    let _ = reloaded.configure_settings_path(settings_file)?;
     let _ = reloaded.configure_core_plugins_dir(core_plugins_dir)?;
     let vault_str = vault_dir
         .to_str()
@@ -443,7 +446,7 @@ fn core_api_dispatches_all_file_types_saves_raw_text_and_executes_core_pdf_wasm(
 #[test]
 fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across_reload() {
     let workspace = common::unique_temp_vault("file-handling");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let nested_dir = vault_dir.join("notes").join("daily").join("friday");
     fs::create_dir_all(&nested_dir).expect("nested vault directory must create");
@@ -455,8 +458,8 @@ fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across
 
     let core_plugins_dir = common::repo_core_plugins_dir();
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)
-        .expect("config.nom must initialize");
+    core.configure_settings_path(&settings_file)
+        .expect("settings.json must initialize");
     core.configure_core_plugins_dir(&core_plugins_dir)
         .expect("core plugins must load");
     let _ = core
@@ -496,16 +499,19 @@ fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across
         .iter()
         .any(|event| matches!(
             event,
-            CoreEvent::ConfigChanged { scope, keys }
-                if scope == &ConfigScope::Module("file-handling".to_owned())
-                    && keys.iter().any(|key| key == "pdf")
+            CoreEvent::SettingsChanged {
+                bucket: SettingsBucket::Device,
+                scope,
+                keys,
+            } if scope == &SettingsScope::Global("file-handling".to_owned())
+                && keys.iter().any(|key| key == "pdf")
         )));
 
-    // Persist .zip -> external and verify reload from config.nom.
+    // Persist .zip -> external and verify reload from settings.json.
     let _ = core
         .set_file_handler(".zip", "external")
         .expect("setting .zip to external must succeed");
-    verify_file_handling_reload_and_plugin_disable(&config_file, &core_plugins_dir, &vault_dir)
+    verify_file_handling_reload_and_plugin_disable(&settings_file, &core_plugins_dir, &vault_dir)
         .expect("verify file handling reload");
 
     let _ = fs::remove_dir_all(&workspace);
@@ -514,14 +520,14 @@ fn file_handling_preferences_route_plugins_external_none_auto_and_persist_across
 #[test]
 fn file_handling_rejects_nom_unknown_extensions_and_invalid_handlers_and_preserves_nom_routing() {
     let workspace = common::unique_temp_vault("file-handling-guards");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("vault dir");
     fs::write(vault_dir.join("mystery.unknownext"), b"\0MYSTERY").expect("write unknown");
 
     let mut core = common::core_with_app_plugins();
-    core.configure_config_path(&config_file)
-        .expect("config.nom init");
+    core.configure_settings_path(&settings_file)
+        .expect("settings.json init");
     let snapshot = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), true)
         .expect("vault open");
@@ -546,14 +552,24 @@ fn file_handling_rejects_nom_unknown_extensions_and_invalid_handlers_and_preserv
         );
     }
 
-    // Even if config.nom is hand-edited with section "file_handling" overrides for nom or unknownext,
+    // Even if settings.json is hand-edited with file-handling overrides for nom or unknownext,
     // open_vault_file must still open .nom natively and ignore unknown extensions.
-    let scope = ConfigScope::module("file_handling").expect("file_handling scope");
+    let scope = SettingsScope::global("file-handling").expect("file-handling scope");
     let _ = core
-        .set_config_option(scope.clone(), "nom", ConfigValue::String("external".into()))
+        .settings_set(
+            &scope,
+            "nom",
+            SettingsValue::String("external".into()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
         .expect("hand-edited nom option");
     let _ = core
-        .set_config_option(scope, "unknownext", ConfigValue::String("external".into()))
+        .settings_set(
+            &scope,
+            "unknownext",
+            SettingsValue::String("external".into()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
         .expect("hand-edited unknownext option");
 
     let first_nom_path = &snapshot.entities[0].relative_path;

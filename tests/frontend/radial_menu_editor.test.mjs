@@ -13,7 +13,10 @@ import { createShellActionRegistry } from "../../frontend/shell/action_registry.
 import { createShellContextMenuHost } from "../../frontend/shell/context_menu_host.js";
 import { createShellApiForPlugin } from "../../frontend/shell/plugin_api.js";
 import { queryShellElements } from "../../frontend/shell/dom.js";
-import { normalizeContextMenusSnapshot } from "../../frontend/transport/norm_config_plugins.js";
+import {
+    normalizeSettingsReadResult,
+    normalizeSettingsScopeSnapshot,
+} from "../../frontend/transport/norm_config_plugins.js";
 import { createRadialMenuEditorController } from "../../frontend/views/radial_menu_editor.js";
 import { createShellSettingsController } from "../../frontend/views/settings.js";
 import {
@@ -65,17 +68,18 @@ function makeSampleActions() {
     ];
 }
 
-test("normalizeContextMenusSnapshot validates nested profiles, strips prototype keys, and rejects invalid versions", () => {
-    const emptySnapshot = normalizeContextMenusSnapshot(
-        { config: null, updatedUtc: null },
+test("normalizeSettingsReadResult and normalizeSettingsScopeSnapshot sanitize global:context-menus profiles and strip prototype keys", () => {
+    const emptyRead = normalizeSettingsReadResult(
+        { entries: {}, value: null, view: "device" },
         "http"
     );
-    assert.equal(emptySnapshot.config, null);
-    assert.equal(emptySnapshot.updatedUtc, null);
+    assert.deepEqual({ ...emptyRead.entries }, {});
+    assert.equal(emptyRead.value, null);
+    assert.equal(emptyRead.view, "device");
 
     const payloadWithProto = JSON.parse(
         JSON.stringify({
-            config: {
+            entries: {
                 profiles: {
                     __proto__: { items: [{ id: "bad", kind: "context_slot" }] },
                     custom: {
@@ -106,38 +110,35 @@ test("normalizeContextMenusSnapshot validates nested profiles, strips prototype 
                 },
                 version: 1,
             },
-            updatedUtc: "2026-12-29T20:00:00Z",
+            value: null,
+            view: "device",
         })
     );
 
-    const normalized = normalizeContextMenusSnapshot(payloadWithProto, "tauri");
-    assert.equal(normalized.config !== null, true);
-    assert.equal(normalized.config?.version, 1);
-    assert.equal(Object.hasOwn(normalized.config?.profiles ?? {}, "__proto__"), false);
-    assert.equal(Object.hasOwn(normalized.config?.profiles ?? {}, "custom"), true);
-    assert.equal(normalized.config?.profiles.custom.items.length, 2);
-    assert.equal(normalized.config?.profiles.custom.items[0].angle, 270);
-    assert.equal(normalized.config?.profiles.custom.items[1].children?.length, 1);
-    assert.equal(normalized.updatedUtc, "2026-12-29T20:00:00Z");
+    const normalized = normalizeSettingsReadResult(payloadWithProto, "tauri");
+    assert.equal(normalized.entries.version, 1);
+    assert.equal(Object.hasOwn(normalized.entries.profiles ?? {}, "__proto__"), false);
+    assert.equal(Object.hasOwn(normalized.entries.profiles ?? {}, "custom"), true);
+    assert.equal(normalized.entries.profiles.custom.items.length, 2);
+    assert.equal(normalized.entries.profiles.custom.items[0].angle, 270);
+    assert.equal(normalized.entries.profiles.custom.items[1].children?.length, 1);
+
+    const scopeSnap = normalizeSettingsScopeSnapshot(
+        {
+            bucket: "device",
+            bucketEntries: { profiles: normalized.entries.profiles, version: 1 },
+            effectiveEntries: { profiles: normalized.entries.profiles, version: 1 },
+            scope: { kind: "global", name: "context-menus" },
+        },
+        "http"
+    );
+    assert.equal(scopeSnap.bucket, "device");
+    assert.deepEqual(scopeSnap.scope, { kind: "global", name: "context-menus" });
+    assert.equal(scopeSnap.effectiveEntries.version, 1);
 
     assert.throws(
-        () => normalizeContextMenusSnapshot({ config: { profiles: {}, version: 2 } }, "http"),
-        /invalid context menus snapshot/i
-    );
-    assert.throws(
-        () =>
-            normalizeContextMenusSnapshot(
-                {
-                    config: {
-                        profiles: {
-                            custom: { items: [{ id: "x", kind: "bogus" }] },
-                        },
-                        version: 1,
-                    },
-                },
-                "http"
-            ),
-        /invalid context menus snapshot/i
+        () => normalizeSettingsReadResult({ entries: {}, value: null, view: "invalid_view" }, "http"),
+        /invalid settings read result/i
     );
 });
 
@@ -635,7 +636,6 @@ test("sandboxed external iframe shell.openContextMenu translates and clamps coor
         globalObject: harness.globalObject,
         onIframeMounted: harness.onSandboxIframeMounted,
         plugin: pluginDescriptor,
-        scopedConfig: { get: async () => ({}), removeOption: async () => {}, setOption: async () => {} },
         scopedLog: {
             batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
             debug: async () => ({ recorded: true }),
@@ -644,6 +644,7 @@ test("sandboxed external iframe shell.openContextMenu translates and clamps coor
             info: async () => ({ recorded: true }),
             warn: async () => ({ recorded: true }),
         },
+        scopedSettings: { get: async () => ({}), remove: async () => ({}), set: async () => ({}), setBatch: async () => ({}) },
         scopedTransport: { call: async () => null },
         shellApi,
         slotId: "main",

@@ -1017,79 +1017,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "get_config"
-      },
-      "errorCodes": [
-        "state_unavailable"
-      ],
-      "frontend": {
-        "method": "getConfig",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "get_config",
-      "mutating": false,
-      "occPolicy": "none",
-      "requestType": "none",
-      "responseType": "ConfigSnapshotDto",
-      "securityBoundary": "core_read",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "GET",
-          "path": "/api/config"
-        },
-        "mcp": {
-          "enabled": true,
-          "toolName": "get_config",
-          "zeroParams": true
-        },
-        "tauri": {
-          "command": "get_config",
-          "enabled": true
-        }
-      }
-    },
-    {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "get_context_menus"
-      },
-      "errorCodes": [
-        "state_unavailable"
-      ],
-      "frontend": {
-        "method": "getContextMenus",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "get_context_menus",
-      "mutating": false,
-      "occPolicy": "none",
-      "requestType": "none",
-      "responseType": "ContextMenusSnapshotDto",
-      "securityBoundary": "config_local_only",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "GET",
-          "path": "/api/context-menus"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "get_context_menus",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -1437,6 +1364,43 @@
         },
         "tauri": {
           "command": "get_server_status",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "get_settings"
+      },
+      "errorCodes": [
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "getSettings",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "get_settings",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "none",
+      "responseType": "SettingsSnapshotDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "GET",
+          "path": "/api/settings"
+        },
+        "mcp": {
+          "enabled": true,
+          "toolName": "get_settings",
+          "zeroParams": true
+        },
+        "tauri": {
+          "command": "get_settings",
           "enabled": true
         }
       }
@@ -3366,47 +3330,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "plugin_get_config"
-      },
-      "errorCodes": [
-        "config_invalid_key",
-        "config_invalid_scope",
-        "plugin_disabled",
-        "plugin_not_found",
-        "plugin_permission_denied",
-        "state_unavailable"
-      ],
-      "frontend": {
-        "method": "pluginGetConfig",
-        "sharedRpc": true,
-        "transportCall": true
-      },
-      "id": "plugin_get_config",
-      "mutating": false,
-      "occPolicy": "none",
-      "requestType": "{ pluginId: string, scope: ConfigScopeDto, key?: string | null }",
-      "responseType": "JsonValue",
-      "securityBoundary": "plugin_capability_gated",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/plugins/config/get"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "plugin_get_config",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "diagnostics",
       "coreBridge": {
         "exposed": true,
@@ -4234,51 +4157,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "plugin_remove_config_option"
-      },
-      "errorCodes": [
-        "config_invalid_key",
-        "config_invalid_scope",
-        "config_scope_forbidden",
-        "io_error",
-        "plugin_disabled",
-        "plugin_not_found",
-        "plugin_permission_denied",
-        "state_unavailable",
-        "vault_exclusions_locked_by_app",
-        "vault_switch_locked_by_app"
-      ],
-      "frontend": {
-        "method": "pluginRemoveConfigOption",
-        "sharedRpc": true,
-        "transportCall": true
-      },
-      "id": "plugin_remove_config_option",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ pluginId: string, key: string, scope?: ConfigScopeDto | null }",
-      "responseType": "JsonValue",
-      "securityBoundary": "plugin_capability_gated",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/plugins/config/remove"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "plugin_remove_config_option",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "folders",
       "coreBridge": {
         "exposed": true,
@@ -4639,55 +4517,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "plugin_set_config_option"
-      },
-      "errorCodes": [
-        "config_invalid_key",
-        "config_invalid_scope",
-        "config_invalid_value",
-        "config_max_options_exceeded",
-        "config_max_scopes_exceeded",
-        "config_scope_forbidden",
-        "config_value_too_large",
-        "io_error",
-        "plugin_disabled",
-        "plugin_not_found",
-        "plugin_permission_denied",
-        "state_unavailable",
-        "vault_exclusions_locked_by_app",
-        "vault_switch_locked_by_app"
-      ],
-      "frontend": {
-        "method": "pluginSetConfigOption",
-        "sharedRpc": true,
-        "transportCall": true
-      },
-      "id": "plugin_set_config_option",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ pluginId: string, key: string, value: JsonValue, scope?: ConfigScopeDto | null }",
-      "responseType": "JsonValue",
-      "securityBoundary": "plugin_capability_gated",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/plugins/config/set"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "plugin_set_config_option",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "plugins",
       "coreBridge": {
         "exposed": true,
@@ -4726,6 +4555,201 @@
         },
         "tauri": {
           "command": "plugin_set_secret",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_settings_get"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_scope_forbidden",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "pluginSettingsGet",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_settings_get",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "PluginSettingsGetRequestDto",
+      "responseType": "SettingsReadResultDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/settings/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_settings_get",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_settings_remove"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_scope_forbidden",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "pluginSettingsRemove",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_settings_remove",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginSettingsRemoveRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/settings/remove"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_settings_remove",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_settings_set"
+      },
+      "errorCodes": [
+        "config_control_character",
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_scope_forbidden",
+        "config_value_too_large",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "pluginSettingsSet",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_settings_set",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginSettingsSetRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/settings/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_settings_set",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "plugin_settings_set_batch"
+      },
+      "errorCodes": [
+        "config_control_character",
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_scope_forbidden",
+        "config_value_too_large",
+        "io_error",
+        "plugin_disabled",
+        "plugin_not_found",
+        "plugin_permission_denied",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "pluginSettingsSetBatch",
+        "sharedRpc": true,
+        "transportCall": true
+      },
+      "id": "plugin_settings_set_batch",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "PluginSettingsSetBatchRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "plugin_capability_gated",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/plugins/settings/set-batch"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "plugin_settings_set_batch",
           "enabled": true
         }
       }
@@ -6694,47 +6718,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "remove_config_option"
-      },
-      "errorCodes": [
-        "config_invalid_key",
-        "config_invalid_scope",
-        "io_error",
-        "state_unavailable",
-        "vault_exclusions_locked_by_app",
-        "vault_switch_locked_by_app"
-      ],
-      "frontend": {
-        "method": "removeConfigOption",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "remove_config_option",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ scope: ConfigScopeDto, key: string }",
-      "responseType": "ConfigSnapshotDto",
-      "securityBoundary": "privileged_config_mutation",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/config/remove"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "remove_config_option",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -6957,44 +6940,6 @@
         },
         "tauri": {
           "command": "repair_index",
-          "enabled": true
-        }
-      }
-    },
-    {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "reset_context_menus"
-      },
-      "errorCodes": [
-        "invalid_vault_path_segment",
-        "io_error",
-        "state_unavailable"
-      ],
-      "frontend": {
-        "method": "resetContextMenus",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "reset_context_menus",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "none",
-      "responseType": "ContextMenusSnapshotDto",
-      "securityBoundary": "config_local_only",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/context-menus/reset"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "reset_context_menus",
           "enabled": true
         }
       }
@@ -7273,46 +7218,6 @@
       }
     },
     {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "save_context_menus"
-      },
-      "errorCodes": [
-        "context_menus_invalid_payload",
-        "context_menus_too_large",
-        "invalid_vault_path_segment",
-        "io_error",
-        "state_unavailable"
-      ],
-      "frontend": {
-        "method": "saveContextMenus",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "save_context_menus",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ config: ContextMenusConfigDto }",
-      "responseType": "ContextMenusSnapshotDto",
-      "securityBoundary": "config_local_only",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/context-menus/save"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "save_context_menus",
-          "enabled": true
-        }
-      }
-    },
-    {
       "category": "entities",
       "coreBridge": {
         "exposed": true,
@@ -7400,56 +7305,6 @@
         },
         "tauri": {
           "command": "save_file",
-          "enabled": true
-        }
-      }
-    },
-    {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "save_raw_config_nom"
-      },
-      "errorCodes": [
-        "config_control_character",
-        "config_file_too_large",
-        "config_invalid_escape",
-        "config_invalid_key",
-        "config_invalid_scope",
-        "config_invalid_value",
-        "config_max_options_exceeded",
-        "config_max_scopes_exceeded",
-        "config_unexpected_token",
-        "config_unterminated_string",
-        "config_value_too_large",
-        "io_error",
-        "state_unavailable",
-        "vault_exclusions_locked_by_app",
-        "vault_switch_locked_by_app"
-      ],
-      "frontend": {
-        "method": "saveRawConfigNom",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "save_raw_config_nom",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ rawSource: string }",
-      "responseType": "ConfigSnapshotDto",
-      "securityBoundary": "privileged_config_mutation",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/config/save-raw"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "save_raw_config_nom",
           "enabled": true
         }
       }
@@ -7733,51 +7588,6 @@
         },
         "tauri": {
           "command": "set_allow_external_plugins",
-          "enabled": true
-        }
-      }
-    },
-    {
-      "category": "config",
-      "coreBridge": {
-        "exposed": true,
-        "method": "set_config_option"
-      },
-      "errorCodes": [
-        "config_invalid_key",
-        "config_invalid_scope",
-        "config_invalid_value",
-        "config_max_options_exceeded",
-        "config_max_scopes_exceeded",
-        "config_value_too_large",
-        "io_error",
-        "state_unavailable",
-        "vault_exclusions_locked_by_app",
-        "vault_switch_locked_by_app"
-      ],
-      "frontend": {
-        "method": "setConfigOption",
-        "sharedRpc": true,
-        "transportCall": false
-      },
-      "id": "set_config_option",
-      "mutating": true,
-      "occPolicy": "none",
-      "requestType": "{ scope: ConfigScopeDto, key: string, value: JsonValue }",
-      "responseType": "ConfigSnapshotDto",
-      "securityBoundary": "privileged_config_mutation",
-      "transports": {
-        "http": {
-          "enabled": true,
-          "method": "POST",
-          "path": "/api/config/set"
-        },
-        "mcp": {
-          "enabled": false,
-          "toolName": null
-        },
-        "tauri": {
-          "command": "set_config_option",
           "enabled": true
         }
       }
@@ -8111,6 +7921,236 @@
         },
         "tauri": {
           "command": "set_vault_path",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "settings_get"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "state_unavailable"
+      ],
+      "frontend": {
+        "method": "settingsGet",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "settings_get",
+      "mutating": false,
+      "occPolicy": "none",
+      "requestType": "SettingsGetRequestDto",
+      "responseType": "SettingsReadResultDto",
+      "securityBoundary": "core_read",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/settings/get"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "settings_get",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "settings_remove"
+      },
+      "errorCodes": [
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_scope_forbidden",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "settingsRemove",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "settings_remove",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "SettingsRemoveRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/settings/remove"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "settings_remove",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "settings_reset_scope"
+      },
+      "errorCodes": [
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_scope_forbidden",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "settingsResetScope",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "settings_reset_scope",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "SettingsResetScopeRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/settings/reset-scope"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "settings_reset_scope",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "settings_set"
+      },
+      "errorCodes": [
+        "config_control_character",
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_scope_forbidden",
+        "config_value_too_large",
+        "context_menus_invalid_payload",
+        "context_menus_too_large",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "settingsSet",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "settings_set",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "SettingsSetRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/settings/set"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "settings_set",
+          "enabled": true
+        }
+      }
+    },
+    {
+      "category": "settings",
+      "coreBridge": {
+        "exposed": true,
+        "method": "settings_set_batch"
+      },
+      "errorCodes": [
+        "config_control_character",
+        "config_invalid_key",
+        "config_invalid_scope",
+        "config_invalid_value",
+        "config_max_options_exceeded",
+        "config_max_scopes_exceeded",
+        "config_scope_forbidden",
+        "config_value_too_large",
+        "context_menus_invalid_payload",
+        "context_menus_too_large",
+        "io_error",
+        "stale_vault_epoch",
+        "state_unavailable",
+        "vault_exclusions_locked_by_app",
+        "vault_not_open",
+        "vault_switch_locked_by_app"
+      ],
+      "frontend": {
+        "method": "settingsSetBatch",
+        "sharedRpc": true,
+        "transportCall": false
+      },
+      "id": "settings_set_batch",
+      "mutating": true,
+      "occPolicy": "none",
+      "requestType": "SettingsSetBatchRequestDto",
+      "responseType": "SettingsScopeSnapshotDto",
+      "securityBoundary": "privileged_config_mutation",
+      "transports": {
+        "http": {
+          "enabled": true,
+          "method": "POST",
+          "path": "/api/settings/set-batch"
+        },
+        "mcp": {
+          "enabled": false,
+          "toolName": null
+        },
+        "tauri": {
+          "command": "settings_set_batch",
           "enabled": true
         }
       }

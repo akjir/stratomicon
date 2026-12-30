@@ -54,10 +54,10 @@ test("plugin-api-contract.json matches live STRATOMICON_UI version and exported 
             reportHeight: () => {},
         },
         plugin: { id: "contract-probe", origin: "external", permissions: [] },
-        scopedConfig: {},
         scopedFiles: {},
         scopedLog: {},
         scopedPreviews: {},
+        scopedSettings: {},
         scopedState: {},
         scopedSystemFs: {},
         scopedThumbnailRpc: {},
@@ -103,8 +103,8 @@ test("loadPluginDescriptorFromDir parses real mock-external and task-tracker man
     assert.equal(mockBundle.descriptor.uiSlots[0].id, "mock-panel");
     assert.equal(mockBundle.descriptor.uiSlots[0].region, "window");
     assert.equal(mockBundle.descriptor.uiSlots[1].region, "settings");
-    assert.equal(mockBundle.descriptor.permissions.includes("config:read"), true);
-    assert.equal(mockBundle.descriptor.permissions.includes("config:write"), true);
+    assert.equal(mockBundle.descriptor.permissions.includes("settings:read"), true);
+    assert.equal(mockBundle.descriptor.permissions.includes("settings:write"), true);
     assert.equal(mockBundle.descriptor.packageSha256.length, 64);
     assert.equal(mockBundle.schema.blockRules.length, 1);
     assert.equal(mockBundle.schema.blockRules[0].directive, "mock-external::config");
@@ -173,9 +173,9 @@ test("loadPluginDescriptorFromDir detects manifest drift (wrong plugin_spec or m
     }
 });
 
-test("createPluginTestHost boots mock-external from disk, mounts Tile Window & Settings, and persists config cleanly", async (t) => {
+test("createPluginTestHost boots mock-external from disk, mounts Tile Window & Settings, and persists settings cleanly", async (t) => {
     const host = await createPluginTestHost({
-        initialConfig: {
+        initialSettings: {
             "mock-external": { ping_count: 2 },
         },
         pluginDir: MOCK_EXTERNAL_DIR,
@@ -183,7 +183,7 @@ test("createPluginTestHost boots mock-external from disk, mounts Tile Window & S
     });
 
     assert.equal(host.descriptor.id, "mock-external");
-    assert.equal(host.getPluginConfig().ping_count, 2);
+    assert.equal(host.getPluginSettings().ping_count, 2);
 
     const mountedWin = await host.mountWindow("mock-panel");
     assert.equal(typeof mountedWin.windowId, "string");
@@ -195,7 +195,7 @@ test("createPluginTestHost boots mock-external from disk, mounts Tile Window & S
     assert.equal(
         counterBefore.textContent,
         "Recorded test pings: 2",
-        "mounted window must read initial plugin config over plugin-bridge/1"
+        "mounted window must read initial plugin settings over plugin-bridge/1"
     );
 
     const pingButton = mountedWin.container.querySelector('[data-action="mock-external-ping"]');
@@ -203,7 +203,7 @@ test("createPluginTestHost boots mock-external from disk, mounts Tile Window & S
     pingButton.dispatchEvent({ bubbles: true, type: "click" });
     await host.settle();
 
-    assert.equal(host.getPluginConfig().ping_count, 3, "clicking ping must persist updated ping_count");
+    assert.equal(host.getPluginSettings().ping_count, 3, "clicking ping must persist updated ping_count");
     assert.equal(counterBefore.textContent, "Recorded test pings: 3");
 
     const settingsTab = await host.openSettings();
@@ -707,7 +707,7 @@ test("createPluginTestHost.openSettings renders native Host Settings auto_form w
             '    name "Auto prefs"',
             "    version 0.1.0",
             "    origin external",
-            "    permissions config:read config:write",
+            "    permissions settings:read settings:write",
             "",
             "    ruleset_file rs-config 2026-12-30T00:00:00Z {",
             '        path "rulesets/config.nom"',
@@ -715,7 +715,7 @@ test("createPluginTestHost.openSettings renders native Host Settings auto_form w
             "",
             "    config_section cfg-default 2026-12-30T00:00:00Z {",
             "        section config",
-            "        tier_policy portable",
+            "        storage_bucket vault_shared",
             "        auto_form true",
             '        settings_title "Auto prefs"',
             '        description "Schema-driven plugin preferences without custom JS."',
@@ -768,7 +768,7 @@ test("createPluginTestHost.openSettings renders native Host Settings auto_form w
     );
 
     const host = await createPluginTestHost({
-        initialConfig: {
+        initialSettings: {
             "auto-prefs": { enabled_flag: false, max_items: 25 },
         },
         pluginDir: tempDir,
@@ -796,7 +796,7 @@ test("createPluginTestHost.openSettings renders native Host Settings auto_form w
     intControl.dispatchEvent({ bubbles: true, type: "change" });
     await host.settle();
 
-    const updated = host.getPluginConfig();
+    const updated = host.getPluginSettings();
     assert.equal(updated.enabled_flag, true, "toggling auto_form bool control must persist");
     assert.equal(updated.max_items, 80, "editing auto_form int control must persist");
 

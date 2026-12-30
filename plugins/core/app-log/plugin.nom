@@ -4,12 +4,13 @@ plugin 5lOgV2nK8q 2026-12-26T00:00:00Z {
     plugin_spec 0.5.0
     id app-log
     name "Diagnostic logs"
-    version 0.18.0
+    version 0.19.0
     description "Mandatory core single-window diagnostic log viewer, Top Bar error alert pill, retained log browser, and lock/index diagnostics inspector."
     origin core
     required true
-    permissions clipboard:write config:read config:write log:read log:manage
-    config_modules logging
+    permissions clipboard:write log:manage log:read settings:read settings:write
+    global_read_domains global logging
+    global_write_domains logging
 
     ui ui-main 2026-12-26T00:00:00Z {
         entry "ui/app-log.js"
@@ -45,7 +46,7 @@ plugin 5lOgV2nK8q 2026-12-26T00:00:00Z {
 
     config_section cfg-config 2026-12-26T00:00:00Z {
         section config
-        tier_policy device_only
+        storage_bucket device
         description "Device-local diagnostic log viewer timestamp, line-wrap, and clear confirmation preferences."
     }
 }

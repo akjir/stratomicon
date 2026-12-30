@@ -7,8 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,8 +16,10 @@ use stratomicon_core::{
     ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CoreEvent, CoreEventEnvelope,
     CreateEntityRequest, EntityDetail, EntityFilter, EventReplay, FieldNode, FileNode,
     IndexHealthStatus, IndexRepairAction, OpenedVaultFile, RawNomSaveResult, Revision, RuntimeMode,
-    VaultQuery, INDEX_RECOVERY_LEDGER_FILE_NAME,
+    VaultQuery, INDEX_RECOVERY_LEDGER_FILE_NAME, LOCAL_SETTINGS_FILE_NAME,
 };
+
+use crate::common;
 
 type CapturedEvents = Arc<Mutex<Vec<CoreEventEnvelope>>>;
 
@@ -1094,7 +1094,7 @@ fn delete_folder_heals_dirty_descendant_entries_to_current(
 #[test]
 fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_crash_marker() {
     let workspace = common::unique_temp_vault("ruleset-during-rebuild");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_dir = vault_dir
         .join(".stratomicon")
@@ -1131,8 +1131,8 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("init config");
+        .configure_settings_path(&settings_file)
+        .expect("init settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8"), false)
         .expect("open vault");
@@ -1260,7 +1260,7 @@ fn ruleset_change_during_in_flight_rebuild_must_not_clobber_rebuilding_state_or_
 fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = common::unique_temp_vault("ruleset-dirty-transition");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_dir = vault_dir
         .join(".stratomicon")
@@ -1289,7 +1289,7 @@ fn ruleset_change_when_dirty_emits_index_health_changed_to_current(
     )?;
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let _ = core.configure_config_path(&config_file)?;
+    let _ = core.configure_settings_path(&settings_file)?;
     let _ = core.open_vault(vault_dir.to_str().ok_or("utf8 vault")?, false)?;
     let vault_id = core
         .list_vaults()

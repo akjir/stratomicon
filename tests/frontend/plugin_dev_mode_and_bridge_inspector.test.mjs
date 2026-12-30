@@ -29,7 +29,6 @@ function makeExternalDevPlugin(overrides = {}) {
         active: true,
         approvedHostPermissions: [],
         blockHandlers: [],
-        configModules: [],
         declarativeViewDiagnostics: [],
         declarativeViews: [],
         description: "Live development sandbox plugin",
@@ -38,6 +37,8 @@ function makeExternalDevPlugin(overrides = {}) {
         enabled: true,
         entityHandlers: [],
         fileHandlers: [],
+        globalReadDomains: [],
+        globalWriteDomains: [],
         hostPermissionsDeclared: [],
         id: "ext-dev-tool",
         linkHandlers: [],
@@ -90,7 +91,6 @@ function makeCorePlugin(id, overrides = {}) {
         active: true,
         approvedHostPermissions: [],
         blockHandlers: [],
-        configModules: [],
         declarativeViewDiagnostics: [],
         declarativeViews: [],
         description: `${id} core plugin`,
@@ -99,6 +99,8 @@ function makeCorePlugin(id, overrides = {}) {
         enabled: true,
         entityHandlers: [],
         fileHandlers: [],
+        globalReadDomains: [],
+        globalWriteDomains: [],
         hostPermissionsDeclared: [],
         id,
         linkHandlers: [],
@@ -352,10 +354,10 @@ test("renderPluginsOverview renders DEV badge and in-memory trust notice strictl
     const devNotice = devCard.querySelector('[data-role="plugin-dev-notice"]');
     assert.equal(Boolean(devNotice), true, "dev plugin must render dev session trust notice");
     assert.equal(
-        devNotice.textContent.includes("config.nom") &&
+        devNotice.textContent.toLowerCase().includes("saved settings") &&
             devNotice.textContent.toLowerCase().includes("in memory"),
         true,
-        "dev notice must clarify in-memory session trust without writing to config.nom"
+        "dev notice must clarify in-memory session trust without modifying saved settings"
     );
 
     assert.equal(
@@ -589,8 +591,8 @@ test("bridge diagnostics collector enforces circular bounds, tracks rate limits,
         now: () => fakeNowMs,
         onBridgeDiagnostic: collector,
         plugin: makeExternalDevPlugin({ id: "ext-rate" }),
-        scopedConfig: /** @type {any} */ ({ get: async () => ({}) }),
         scopedLog: /** @type {any} */ ({ event: async () => ({ recorded: true }) }),
+        scopedSettings: /** @type {any} */ ({ get: async () => ({}) }),
         scopedTransport: /** @type {any} */ ({}),
         shellApi: /** @type {any} */ ({ getTheme: () => "dark" }),
         surface: "window",
@@ -634,7 +636,9 @@ test("shell.getBridgeDiagnosticsSnapshot aggregates RPCs, silent denials, state 
     let externalContext = null;
 
     const appLogPlugin = makeCorePlugin("app-log", {
-        permissions: ["config:read", "config:write", "log:read", "log:manage"],
+        globalReadDomains: ["global", "logging"],
+        globalWriteDomains: ["logging"],
+        permissions: ["settings:read", "settings:write", "log:read", "log:manage"],
     });
     const unprivCorePlugin = makeCorePlugin("app-unpriv", {
         permissions: ["file:read"],

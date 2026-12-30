@@ -431,9 +431,9 @@ test("sandboxed external iframe plugin-bridge/1 exposes identical context.thumbn
     const rpcTable = buildRpcMethodTable(
         {
             plugin,
-            scopedConfig: { get: async () => ({}), removeOption: async () => ({}), setOption: async () => ({}) },
             scopedLog: { batch: async () => ({ droppedCount: 0, recordedCount: 0 }), event: async () => ({}) },
             scopedPreviews,
+            scopedSettings: { get: async () => ({}), remove: async () => ({}), set: async () => ({}), setBatch: async () => ({}) },
             scopedThumbnailRpc,
             scopedTransport: { call: async () => null },
         },
@@ -732,10 +732,11 @@ test("sandboxed context.thumbnails forwards cacheBustToken, trims active binding
     const rpcTable = buildRpcMethodTable(
         {
             plugin,
-            scopedConfig: {
+            scopedSettings: {
                 get: async () => ({}),
-                removeOption: async () => ({}),
-                setOption: async () => ({}),
+                remove: async () => ({}),
+                set: async () => ({}),
+                setBatch: async () => ({}),
             },
             scopedLog: {
                 batch: async () => ({ droppedCount: 0, recordedCount: 0 }),

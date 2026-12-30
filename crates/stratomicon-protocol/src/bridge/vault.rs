@@ -18,8 +18,8 @@ use crate::vault::{
 };
 
 impl CoreBridge {
-    /// Builds a normalized [`ServerStatusDto`] directly from the active `config.nom` document
-    /// without serializing `config.nom` or cloning the full configuration map.
+    /// Builds a normalized [`ServerStatusDto`] directly from the active effective settings
+    /// document without cloning the full settings map.
     ///
     /// # Errors
     ///
@@ -32,7 +32,7 @@ impl CoreBridge {
     ) -> Result<ServerStatusDto, CoreBridgeError> {
         self.read_core("build_server_status", |core| {
             Ok(build_server_status(
-                core.config_document(),
+                core.settings_document(),
                 listen_address,
                 mode,
                 supported,
@@ -300,8 +300,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use stratomicon_core::{
-        ConfigScope, ConfigValue, ConfigureWebDavSyncRequest, CoreError, ExternalVaultChangeBatch,
-        MutationSource, RuntimeMode, WebDavSyncMode,
+        ConfigureWebDavSyncRequest, CoreError, ExternalVaultChangeBatch, MutationSource,
+        RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+        WebDavSyncMode,
     };
 
     use super::*;
@@ -324,14 +325,14 @@ mod tests {
     #[test]
     fn external_reconcile_bridge_guards_epoch_toggle_and_active_sync() {
         let workspace = unique_temp_dir("guards");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join("settings.json");
         let vault_dir = workspace.join("vault");
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
         let _ = bridge
-            .configure_config_path(&config_path)
-            .expect("configure config");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings");
         assert!(bridge
             .vault_watch_target()
             .expect("closed target")
@@ -428,10 +429,11 @@ mod tests {
         {
             let mut core = bridge.lock_core().expect("lock core");
             let _ = core
-                .set_config_option(
-                    ConfigScope::module("app").expect("app scope"),
+                .settings_set(
+                    &SettingsScope::global("app").expect("app scope"),
                     "vault_watch_enabled",
-                    ConfigValue::Bool(false),
+                    SettingsValue::Bool(false),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
                 )
                 .expect("disable watch");
         }

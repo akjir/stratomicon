@@ -614,7 +614,6 @@ mod tests {
     use stratomicon_plugin::{PluginRegistry, PluginTrustPolicy};
     use stratomicon_ruleset::{compile, CompiledRegistry, RulesetInput, RulesetOrigin};
 
-    use crate::config::NomFormatOptions;
     use crate::error::CoreError;
     use crate::events::{
         CoreEvent, CoreEventEnvelope, EventBus, EventReplay, ExternalFileReconcileOutcome,
@@ -629,6 +628,7 @@ mod tests {
     use crate::logging::LogStore;
     use crate::nom::{CreateEntityRequest, RawNomSaveResult};
     use crate::revision::Revision;
+    use crate::settings::NomFormatOptions;
     use crate::storage::files::FileStore;
     use crate::storage::index::{IndexHealthTracker, PendingCommitToken};
     use crate::storage::vault::OpenVault;

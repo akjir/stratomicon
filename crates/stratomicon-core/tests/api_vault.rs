@@ -6,25 +6,26 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use stratomicon_core::VaultFileFilter;
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreApi, CoreError, CoreEvent, CoreVaultPhase, CreateEntityRequest,
-    EntityFilter, EntityNode, EventReplay, FileNode, HistoryListRequest, IndexHealthStatus,
-    NomUtcTimestamp, PluginError, Revision, RuntimeHealth, RuntimeMode, RuntimeStatus,
-    SimulatedClock, SimulatedRemote, SyncEngine, VaultMutationResult,
+    CoreApi, CoreError, CoreEvent, CoreVaultPhase, CreateEntityRequest, EntityFilter, EntityNode,
+    EventReplay, FileNode, HistoryListRequest, IndexHealthStatus, NomUtcTimestamp, PluginError,
+    Revision, RuntimeHealth, RuntimeMode, RuntimeStatus, SettingsBucket, SettingsScope,
+    SettingsValue, SettingsWriteOptions, SimulatedClock, SimulatedRemote, SyncEngine,
+    VaultMutationResult, LOCAL_SETTINGS_FILE_NAME, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
+
+use crate::common;
 
 fn seed_vault_v1_workspace(
     label: &str,
 ) -> Result<(PathBuf, PathBuf, CoreApi), Box<dyn std::error::Error>> {
     let workspace = common::unique_temp_vault(label);
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let vault_plugins_dir = vault_dir.join(".stratomicon").join("plugins");
     fs::create_dir_all(vault_dir.join("notes"))?;
@@ -52,7 +53,7 @@ fn seed_vault_v1_workspace(
     let core_plugins_dir = common::repo_core_plugins_dir();
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)?;
+    core.configure_settings_path(&settings_file)?;
     core.configure_core_plugins_dir(&core_plugins_dir)?;
     let vault_str = vault_dir.to_str().ok_or("vault path must be valid utf8")?;
     let _ = core.open_vault(vault_str, true)?;
@@ -291,7 +292,7 @@ fn core_api_keeps_session_and_open_vault_synchronized_on_path_changes_and_errors
 #[test]
 fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence() {
     let workspace = common::unique_temp_vault("vault-registry");
-    let config_file = workspace.join("app-data").join("config.nom");
+    let settings_file = workspace.join("app-data").join(LOCAL_SETTINGS_FILE_NAME);
     let collections_dir = workspace.join("collections");
     let archive_dir = workspace.join("archive");
     let existing_dir = collections_dir.join("ExistingFolder");
@@ -300,13 +301,13 @@ fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence(
     fs::write(existing_dir.join("notes.txt"), "Existing content").expect("seed raw text");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let initial_config = core
-        .configure_config_path(&config_file)
-        .expect("config.nom must initialize");
+    let initial_settings = core
+        .configure_settings_path(&settings_file)
+        .expect("settings.json must initialize");
     assert_eq!(
-        initial_config
-            .document
-            .get_str(&ConfigScope::module("global").expect("scope"), "language"),
+        initial_settings
+            .effective
+            .get_global_str("global", "language"),
         Some("en")
     );
     assert!(core.preferred_startup_vault_path().is_none());
@@ -375,8 +376,8 @@ fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence(
     // 5. Persistence across fresh CoreApi instance restores known vaults and startup path.
     let mut reloaded = CoreApi::new(RuntimeMode::LocalVault);
     let _ = reloaded
-        .configure_config_path(&config_file)
-        .expect("reloading config.nom must succeed");
+        .configure_settings_path(&settings_file)
+        .expect("reloading settings.json must succeed");
     let reloaded_registry = reloaded.list_vaults();
     assert_eq!(reloaded_registry.vaults.len(), 2);
     assert_eq!(
@@ -408,14 +409,14 @@ fn core_api_manages_known_vaults_create_open_rename_move_remove_and_persistence(
 #[test]
 fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_empty_vault_config() {
     let workspace = common::unique_temp_vault("vault-scaffold-dirs");
-    let config_file = workspace.join("device-config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let parent_dir = workspace.join("vaults");
     fs::create_dir_all(&parent_dir).expect("create vaults parent directory");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure device config.nom");
+        .configure_settings_path(&settings_file)
+        .expect("configure device settings.json");
 
     let created = core
         .create_vault(
@@ -858,14 +859,16 @@ fn core_api_trim_memory_clears_wasm_cache_and_trims_open_index() {
 #[test]
 fn open_vault_never_promotes_vault_shared_config_to_device_tier() {
     let vault_dir = common::unique_temp_vault("vault-shared-no-device-promo");
-    let shared_config_path = vault_dir.join(".stratomicon").join("config.nom");
+    let shared_config_path = vault_dir
+        .join(".stratomicon")
+        .join(VAULT_SHARED_SETTINGS_FILE_NAME);
     fs::create_dir_all(shared_config_path.parent().expect("parent")).expect("create .stratomicon");
     let shared_raw = concat!(
         "NOM 1.0.0\n\n",
-        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-        "    config_spec 0.8.0\n",
+        "config VaultCfg01 2026-12-06T12:00:00Z {\n",
+        "    config_spec 1.0.0\n",
         "    tier vault_shared\n\n",
-        "    plugins 3xN9rT 2026-12-06T12:00:00Z {\n",
+        "    plugins g-plugins 2026-12-06T12:00:00Z {\n",
         "        allow_external true\n",
         "    }\n",
         "}\n",
@@ -877,8 +880,8 @@ fn open_vault_never_promotes_vault_shared_config_to_device_tier() {
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("opening vault containing tier vault_shared config.nom must succeed");
     assert_eq!(
-        core.config_document()
-            .get_module_bool("plugins", "allow_external"),
+        core.settings_document()
+            .get_global_bool("plugins", "allow_external"),
         Some(false),
         "tier vault_shared must never acquire device-tier privileges"
     );
@@ -1126,10 +1129,10 @@ fn rename_vault_to_deleted_registered_vault_path_preserves_unique_paths_and_acti
     fs::create_dir_all(&alpha_dir).expect("create alpha dir");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    let config_path = parent.join("device-config.nom");
+    let settings_path = parent.join(LOCAL_SETTINGS_FILE_NAME);
     let _ = core
-        .configure_config_path(&config_path)
-        .expect("configure config path");
+        .configure_settings_path(&settings_path)
+        .expect("configure settings path");
 
     let _ = core
         .open_vault(beta_dir.to_str().expect("utf8 beta"), false)
@@ -1157,25 +1160,34 @@ fn rename_and_move_vault_reject_bare_windows_drive_root_entries() {
     let workspace = common::unique_temp_vault("bare-drive-root-vault");
     let destination_dir = workspace.join("dest");
     fs::create_dir_all(&destination_dir).expect("create destination dir");
-    let config_path = workspace.join("device-config.nom");
-    let raw_config = concat!(
-        "NOM 1.0.0\n\n",
-        "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-        "    config_spec 0.8.0\n",
-        "    tier device\n\n",
-        "    vaults 6hJ3kM 2026-12-06T12:00:00Z {\n",
-        "        vault 8dRvRoOt01 {\n",
-        "            path \"C:/\"\n",
-        "        }\n",
-        "    }\n",
-        "}\n",
-    );
-    fs::write(&config_path, raw_config).expect("write device config");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
+    let device_json = serde_json::json!({
+        "schemaVersion": 1,
+        "tier": "device",
+        "updatedUtc": "2026-12-06T12:00:00Z",
+        "global": {
+            "vaults": {
+                "entries": [
+                    {
+                        "id": "8dRvRoOt01",
+                        "name": "C:/",
+                        "path": "C:/"
+                    }
+                ]
+            }
+        },
+        "plugins": {}
+    });
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&device_json).expect("encode device settings"),
+    )
+    .expect("write device settings");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_path)
-        .expect("load device config");
+        .configure_settings_path(&settings_path)
+        .expect("load device settings");
     let registry = core.list_vaults();
     assert_eq!(registry.vaults.len(), 1);
     assert_eq!(registry.vaults[0].name, "C:/");
@@ -1250,7 +1262,7 @@ fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_
 
     let workspace = common::unique_temp_vault("rollback-snapshot-leak");
     let config_dir = workspace.join("app-state");
-    let config_file = config_dir.join("config.nom");
+    let settings_file = config_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let ext_plugin_dir = vault_dir
         .join(".stratomicon")
@@ -1262,16 +1274,17 @@ fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_
     // First open once cleanly to obtain the registered vault_id and plant a vault_local override.
     let mut setup = CoreApi::new(RuntimeMode::LocalVault);
     let _ = setup
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = setup
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("initial open");
     let _ = setup
-        .set_config_option(
-            ConfigScope::module("history").expect("history scope"),
+        .settings_set(
+            &SettingsScope::global("history").expect("history scope"),
             "enabled",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
         .expect("write vault_local history override");
     assert!(setup.close_vault());
@@ -1283,8 +1296,8 @@ fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .set_allow_external_plugins(true)
         .expect("enable external plugins");
@@ -1307,9 +1320,10 @@ fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_
         "failed vault open must not leave external rulesets published on CoreReadHandle"
     );
     assert_eq!(
-        core.config_document().get_module_bool("history", "enabled"),
+        core.settings_document()
+            .get_global_bool("history", "enabled"),
         Some(true),
-        "failed vault open must detach vault_local config overrides"
+        "failed vault open must detach vault_local settings overrides"
     );
 
     let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
@@ -1320,7 +1334,7 @@ fn failed_open_vault_on_snapshot_error_rolls_back_external_plugins_rulesets_and_
 fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and_vault_local() {
     let workspace = common::unique_temp_vault("rollback-seed-leak");
     let config_dir = workspace.join("app-state");
-    let config_file = config_dir.join("config.nom");
+    let settings_file = config_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let core_dir = workspace.join("core-plugins");
     let seed_plugin_dir = core_dir.join("seed-core");
     fs::create_dir_all(seed_plugin_dir.join("seeds")).expect("create seeds dir");
@@ -1359,8 +1373,8 @@ fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .configure_core_plugins_dir(&core_dir)
         .expect("load core plugin with seed");
@@ -1368,10 +1382,11 @@ fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("register vault");
     let _ = core
-        .set_config_option(
-            ConfigScope::module("history").expect("history scope"),
+        .settings_set(
+            &SettingsScope::global("history").expect("history scope"),
             "enabled",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
         .expect("write vault_local history override");
     assert!(core.close_vault());
@@ -1402,9 +1417,10 @@ fn failed_open_vault_on_seed_read_error_rolls_back_external_plugins_rulesets_and
         "seed-read open failure must clear leaked external rulesets from CoreReadHandle"
     );
     assert_eq!(
-        core.config_document().get_module_bool("history", "enabled"),
+        core.settings_document()
+            .get_global_bool("history", "enabled"),
         Some(true),
-        "seed-read open failure must detach vault_local config overrides"
+        "seed-read open failure must detach vault_local settings overrides"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -1415,7 +1431,7 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
 ) {
     let workspace = common::unique_temp_vault("remove-active-vault-policy");
     let config_dir = workspace.join("app-state");
-    let config_file = config_dir.join("config.nom");
+    let settings_file = config_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault-a");
     let ext_plugin_dir = vault_dir
         .join(".stratomicon")
@@ -1426,8 +1442,8 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("initial open");
@@ -1439,24 +1455,23 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
 
     let local_dir = config_dir.join("vaults").join(&vault_id);
     fs::create_dir_all(&local_dir).expect("create vault_local dir");
+    let local_json = serde_json::json!({
+        "schemaVersion": 1,
+        "tier": "vault_local",
+        "vaultId": vault_id,
+        "updatedUtc": "2026-12-23T00:00:00Z",
+        "global": {
+            "plugins": {
+                "allow_external": true
+            }
+        },
+        "plugins": {}
+    });
     fs::write(
-        local_dir.join("config.nom"),
-        format!(
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4cFgLoCaL1 2026-12-23T00:00:00Z {{\n",
-                "    config_spec 0.8.0\n",
-                "    tier vault_local\n",
-                "    vault_id {vault_id}\n\n",
-                "    plugins 3pLgIn0001 2026-12-23T00:00:00Z {{\n",
-                "        allow_external true\n",
-                "    }}\n",
-                "}}\n",
-            ),
-            vault_id = vault_id
-        ),
+        local_dir.join(LOCAL_SETTINGS_FILE_NAME),
+        serde_json::to_string_pretty(&local_json).expect("encode vault_local settings"),
     )
-    .expect("write vault_local config");
+    .expect("write vault_local settings");
 
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
@@ -1480,8 +1495,8 @@ fn remove_active_vault_from_list_resyncs_plugin_trust_policy_and_rulesets_after_
         .remove_vault_from_list(&vault_id)
         .expect("remove active vault from list");
     assert_eq!(
-        core.config_document()
-            .get_module_bool("plugins", "allow_external"),
+        core.settings_document()
+            .get_global_bool("plugins", "allow_external"),
         Some(false)
     );
     assert!(
@@ -1518,7 +1533,7 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
 
     let workspace = common::unique_temp_vault("symlink-vault-local-cleanup");
     let state_dir = workspace.join("app-state");
-    let config_file = state_dir.join("config.nom");
+    let settings_file = state_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let victim_dir = workspace.join("victim");
     let vault_dir = workspace.join("vault-a");
     fs::create_dir_all(&victim_dir).expect("create victim dir");
@@ -1527,8 +1542,8 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
     // Register vault_a to obtain its stable vault_id.
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config path");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings path");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
@@ -1538,24 +1553,23 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         .expect("registered vault id");
     assert!(core.close_vault());
 
-    // Write valid vault_local config.nom and workspace_state.json inside external victim_dir.
-    let victim_config = victim_dir.join("config.nom");
+    // Write valid vault_local settings.json and workspace_state.json inside external victim_dir.
+    let victim_settings = victim_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let victim_workspace = victim_dir.join("workspace_state.json");
-    let victim_config_contents = format!(
-        concat!(
-            "NOM 1.0.0\n\n",
-            "config 4vIcTiMcFg 2026-12-23T00:00:00Z {{\n",
-            "    config_spec 0.8.0\n",
-            "    tier vault_local\n",
-            "    vault_id {vault_id}\n\n",
-            "    plugins 3pLgIn0002 2026-12-23T00:00:00Z {{\n",
-            "        allow_external true\n",
-            "    }}\n",
-            "}}\n",
-        ),
-        vault_id = vault_id
-    );
-    fs::write(&victim_config, &victim_config_contents).expect("write victim config");
+    let victim_settings_contents = serde_json::to_string_pretty(&serde_json::json!({
+        "schemaVersion": 1,
+        "tier": "vault_local",
+        "vaultId": vault_id,
+        "updatedUtc": "2026-12-23T00:00:00Z",
+        "global": {
+            "plugins": {
+                "allow_external": true
+            }
+        },
+        "plugins": {}
+    }))
+    .expect("encode victim settings");
+    fs::write(&victim_settings, &victim_settings_contents).expect("write victim settings");
     fs::write(&victim_workspace, "{\"victim\":true}").expect("write victim workspace");
 
     // Case 1: Symlinked `<state_dir>/vaults/<vault_id>` -> `victim_dir`.
@@ -1596,30 +1610,33 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         "sync store must never write into symlinked victim_dir"
     );
     assert_eq!(
-        core.config_document()
-            .get_module_bool("plugins", "allow_external"),
+        core.settings_document()
+            .get_global_bool("plugins", "allow_external"),
         Some(false),
-        "must not read vault_local config through symlinked <vault_id> directory"
+        "must not read vault_local settings through symlinked <vault_id> directory"
     );
-    let _ = core
-        .set_config_option(
-            ConfigScope::module("history").expect("history scope"),
+    assert!(
+        core.settings_set(
+            &SettingsScope::global("history").expect("history scope"),
             "enabled",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::VaultLocal),
         )
-        .expect("in-memory vault_local update without path");
+        .is_err(),
+        "must refuse writing vault_local settings through symlinked <vault_id> directory"
+    );
     assert_eq!(
-        fs::read_to_string(&victim_config).expect("read victim config"),
-        victim_config_contents,
-        "must not overwrite external config.nom through symlinked <vault_id> directory"
+        fs::read_to_string(&victim_settings).expect("read victim settings"),
+        victim_settings_contents,
+        "must not overwrite external settings.json through symlinked <vault_id> directory"
     );
 
     let _ = core
         .remove_vault_from_list(&vault_id)
         .expect("remove vault from list");
     assert!(
-        victim_config.exists(),
-        "must not delete external config.nom through symlinked <vault_id> directory"
+        victim_settings.exists(),
+        "must not delete external settings.json through symlinked <vault_id> directory"
     );
     assert!(
         victim_workspace.exists(),
@@ -1641,9 +1658,9 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
 
     let external_local_dir = external_vaults_root.join(&vault_id_2);
     fs::create_dir_all(&external_local_dir).expect("create external local dir");
-    let external_config = external_local_dir.join("config.nom");
+    let external_settings = external_local_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let external_ws = external_local_dir.join("workspace_state.json");
-    fs::write(&external_config, "external config").expect("write external config");
+    fs::write(&external_settings, "external settings").expect("write external settings");
     fs::write(&external_ws, "external workspace").expect("write external workspace");
     if local_vaults_root.exists() {
         fs::remove_dir_all(&local_vaults_root)
@@ -1655,8 +1672,8 @@ fn vault_local_resolution_and_cleanup_reject_symlinked_vaults_and_vault_id_dirs(
         .remove_vault_from_list(&vault_id_2)
         .expect("remove vault with symlinked vaults dir");
     assert!(
-        external_config.exists(),
-        "must not delete external config.nom through symlinked vaults/ directory"
+        external_settings.exists(),
+        "must not delete external settings.json through symlinked vaults/ directory"
     );
     assert!(
         external_ws.exists(),
@@ -1673,14 +1690,14 @@ fn move_create_and_rename_vault_reject_symlinks_and_dangling_symlinks_without_cl
     use std::os::unix::fs::symlink;
 
     let workspace = common::unique_temp_vault("vault-symlink-guards");
-    let config_file = workspace.join("app").join("config.nom");
+    let settings_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault-a");
     fs::create_dir_all(vault_dir.join("sub")).expect("create vault dir");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
         .expect("open vault");
@@ -1758,12 +1775,12 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
 
     let valid_vault = parent_directory.join("real-vault");
     fs::create_dir_all(&valid_vault).expect("create real vault");
-    let config_file = parent_directory.join("app-config.nom");
+    let settings_file = parent_directory.join(LOCAL_SETTINGS_FILE_NAME);
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .open_vault(valid_vault.to_str().expect("utf8 vault path"), false)
         .expect("open valid vault");
@@ -1833,9 +1850,9 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
     assert_eq!(
         parent_entries,
         vec![
-            "app-config.nom".to_owned(),
             "parent-secret.txt".to_owned(),
             "real-vault".to_owned(),
+            LOCAL_SETTINGS_FILE_NAME.to_owned(),
             "vaults".to_owned(),
         ],
         "only the configured device vaults state dir should exist alongside the original parent entries"
@@ -1848,13 +1865,13 @@ fn open_vault_and_set_vault_path_reject_whitespace_trailing_slash_escape() {
 #[test]
 fn delete_and_move_vault_file_must_not_act_on_different_hard_linked_entity() {
     let workspace = common::unique_temp_vault("hard-link-delete-move");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir).expect("create vault dir");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file)
-        .expect("configure config path");
+    core.configure_settings_path(&settings_file)
+        .expect("configure settings path");
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 vault path"), false)
         .expect("open vault");
@@ -1935,15 +1952,15 @@ fn delete_and_move_vault_file_must_not_act_on_different_hard_linked_entity() {
 #[test]
 fn rename_vault_must_not_move_directory_out_from_under_open_nested_vault() {
     let workspace = common::unique_temp_vault("relocate-open-ancestor");
-    let config_file = workspace.join("app").join("config.nom");
+    let settings_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let outer_dir = workspace.join("outer");
     let nested_dir = outer_dir.join("nested");
     fs::create_dir_all(&nested_dir).expect("create outer/nested");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .open_vault(outer_dir.to_str().expect("utf8 outer"), false)
         .expect("open outer");
@@ -2002,7 +2019,7 @@ fn rename_vault_must_not_move_directory_out_from_under_symlink_aliased_vault() {
     use std::os::unix::fs::symlink;
 
     let workspace = common::unique_temp_vault("relocate-symlink-aliased");
-    let config_file = workspace.join("app").join("config.nom");
+    let settings_file = workspace.join("app").join(LOCAL_SETTINGS_FILE_NAME);
     let real_dir = workspace.join("vault-real");
     let alias_dir = workspace.join("vault-alias");
     fs::create_dir_all(&real_dir).expect("create vault-real");
@@ -2010,8 +2027,8 @@ fn rename_vault_must_not_move_directory_out_from_under_symlink_aliased_vault() {
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .open_vault(real_dir.to_str().expect("utf8 real"), false)
         .expect("open real");
@@ -2040,7 +2057,7 @@ fn rename_vault_must_not_move_directory_out_from_under_symlink_aliased_vault() {
 #[test]
 fn failed_open_vault_does_not_register_or_activate_broken_vault_in_config() {
     let workspace = common::unique_temp_vault("failed-open-registry-poison");
-    let config_file = workspace.join("app-state").join("config.nom");
+    let settings_file = workspace.join("app-state").join(LOCAL_SETTINGS_FILE_NAME);
     let core_dir = workspace.join("core-plugins");
     let seed_plugin = core_dir.join("seed-core");
     fs::create_dir_all(seed_plugin.join("seeds")).expect("create seeds dir");
@@ -2076,8 +2093,8 @@ fn failed_open_vault_does_not_register_or_activate_broken_vault_in_config() {
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     let _ = core
         .configure_core_plugins_dir(&core_dir)
         .expect("configure core plugins");
@@ -2117,14 +2134,14 @@ fn failed_open_vault_does_not_register_or_activate_broken_vault_in_config() {
 #[test]
 fn create_vault_at_max_known_vaults_keeps_active_vault_open_and_leaves_no_orphan_dir() {
     let workspace = common::unique_temp_vault("create-vault-limit-orphan");
-    let config_file = workspace.join("app-state").join("config.nom");
+    let settings_file = workspace.join("app-state").join(LOCAL_SETTINGS_FILE_NAME);
     let active_vault = workspace.join("vault-00");
     fs::create_dir_all(&active_vault).expect("create vault-00");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure config");
+        .configure_settings_path(&settings_file)
+        .expect("configure settings");
     for index in 0..64usize {
         let vault_path = workspace.join(format!("vault-{index:02}"));
         fs::create_dir_all(&vault_path).expect("create numbered vault");
@@ -2354,7 +2371,9 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
     let workspace = common::unique_temp_vault("rename-preserves-vault-shared");
     let vault_dir = workspace.join("vault-a");
     let archive_dir = workspace.join("archive");
-    let shared_config = vault_dir.join(".stratomicon").join("config.nom");
+    let shared_config = vault_dir
+        .join(".stratomicon")
+        .join(VAULT_SHARED_SETTINGS_FILE_NAME);
     fs::create_dir_all(shared_config.parent().expect("shared config parent"))
         .expect("create shared config dir");
     fs::create_dir_all(&archive_dir).expect("create archive dir");
@@ -2362,10 +2381,10 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
         &shared_config,
         concat!(
             "NOM 1.0.0\n\n",
-            "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
+            "config VaultCfg01 2026-12-06T12:00:00Z {\n",
+            "    config_spec 1.0.0\n",
             "    tier vault_shared\n\n",
-            "    editor 3eDiToR001 2026-12-06T12:00:00Z {\n",
+            "    editor g-editor 2026-12-06T12:00:00Z {\n",
             "        tab_width 2\n",
             "    }\n",
             "}\n",
@@ -2378,7 +2397,8 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
         .expect("open vault-a");
     assert_eq!(
-        core.config_document().get_module_i64("editor", "tab_width"),
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
         Some(2)
     );
 
@@ -2387,7 +2407,8 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
         .rename_vault(&vault_id, "vault-b")
         .expect("rename active vault");
     assert_eq!(
-        core.config_document().get_module_i64("editor", "tab_width"),
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
         Some(2),
         "vault_shared editor.tab_width must remain loaded after renaming the active vault"
     );
@@ -2396,7 +2417,8 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
         .move_vault(&vault_id, archive_dir.to_str().expect("utf8 archive"))
         .expect("move active vault");
     assert_eq!(
-        core.config_document().get_module_i64("editor", "tab_width"),
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
         Some(2),
         "vault_shared editor.tab_width must remain loaded after moving the active vault"
     );
@@ -2414,7 +2436,7 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
     // Part A: Removing the active vault clears its credentials and stale sync_last_error.
     {
         let workspace = common::unique_temp_vault("remove-vault-clears-active-creds");
-        let config_file = workspace.join("app-state").join("config.nom");
+        let settings_file = workspace.join("app-state").join(LOCAL_SETTINGS_FILE_NAME);
         let vault_dir = workspace.join("vault-a");
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
@@ -2424,8 +2446,8 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
             Arc::clone(&credentials) as Arc<dyn SyncCredentialProvider>
         );
         let _ = core
-            .configure_config_path(&config_file)
-            .expect("configure config");
+            .configure_settings_path(&settings_file)
+            .expect("configure settings");
         let _ = core
             .open_vault(vault_dir.to_str().expect("utf8 path"), false)
             .expect("open vault");
@@ -2500,7 +2522,7 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
     // Part B: Removing an INACTIVE vault clears its stored credentials without disturbing the open vault.
     {
         let workspace = common::unique_temp_vault("remove-inactive-vault-clears-creds");
-        let config_file = workspace.join("app-state").join("config.nom");
+        let settings_file = workspace.join("app-state").join(LOCAL_SETTINGS_FILE_NAME);
         let inactive_vault_dir = workspace.join("vault-a");
         let active_vault_dir = workspace.join("vault-b");
         fs::create_dir_all(&inactive_vault_dir).expect("create vault-a");
@@ -2512,8 +2534,8 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
             Arc::clone(&credentials) as Arc<dyn SyncCredentialProvider>
         );
         let _ = core
-            .configure_config_path(&config_file)
-            .expect("configure config");
+            .configure_settings_path(&settings_file)
+            .expect("configure settings");
 
         let _ = core
             .open_vault(inactive_vault_dir.to_str().expect("utf8 vault-a"), false)
@@ -2618,29 +2640,31 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
         }
 
         let workspace = common::unique_temp_vault("remove-vault-clear-fail-and-device-tier");
-        let config_file = workspace.join("app-state").join("config.nom");
+        let settings_file = workspace.join("app-state").join(LOCAL_SETTINGS_FILE_NAME);
         let first_vault_dir = workspace.join("vault-a");
         let second_vault_dir = workspace.join("vault-b");
         fs::create_dir_all(&first_vault_dir).expect("create vault-a");
         fs::create_dir_all(&second_vault_dir).expect("create vault-b");
-        fs::create_dir_all(config_file.parent().expect("state dir")).expect("create state dir");
+        fs::create_dir_all(settings_file.parent().expect("state dir")).expect("create state dir");
+        let device_json = serde_json::json!({
+            "schemaVersion": 1,
+            "tier": "device",
+            "updatedUtc": "2026-12-06T12:00:00Z",
+            "global": {
+                "logging": {
+                    "enabled": true
+                },
+                "sync": {
+                    "webdav_url": "https://trusted.example/dav"
+                }
+            },
+            "plugins": {}
+        });
         fs::write(
-            &config_file,
-            concat!(
-                "NOM 1.0.0\n\n",
-                "config 4kM9pQr2Tx 2026-12-06T12:00:00Z {\n",
-                "    config_spec 0.8.0\n",
-                "    tier device\n\n",
-                "    logging 3lOgGiNg01 2026-12-06T12:00:00Z {\n",
-                "        enabled true\n",
-                "    }\n\n",
-                "    sync 3sYnC00001 2026-12-06T12:00:00Z {\n",
-                "        webdav_url \"https://trusted.example/dav\"\n",
-                "    }\n",
-                "}\n",
-            ),
+            &settings_file,
+            serde_json::to_string_pretty(&device_json).expect("encode device settings"),
         )
-        .expect("write device config");
+        .expect("write device settings");
 
         let memory_store = Arc::new(InMemoryCredentialStore::new());
         let mut core = CoreApi::new(RuntimeMode::LocalVault);
@@ -2648,8 +2672,8 @@ fn remove_vault_from_list_clears_sync_credentials_and_stale_active_sync_error() 
             Arc::clone(&memory_store) as Arc<dyn SyncCredentialProvider>
         );
         let _ = core
-            .configure_config_path(&config_file)
-            .expect("configure config");
+            .configure_settings_path(&settings_file)
+            .expect("configure settings");
         let _ = core
             .open_vault(first_vault_dir.to_str().expect("utf8 vault-a"), false)
             .expect("open vault-a");
@@ -2821,7 +2845,7 @@ fn list_entities_supports_case_insensitive_hierarchical_entity_field_prefix_matc
 fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_survives_relocation() {
     let workspace = common::unique_temp_vault("onedrive-state-isolation");
     let app_data_dir = workspace.join("app-local-data");
-    let config_file = app_data_dir.join("config.nom");
+    let settings_file = app_data_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let vaults_parent = workspace.join("OneDrive");
     let moved_parent = workspace.join("OneDriveMoved");
     fs::create_dir_all(&vaults_parent).expect("create OneDrive parent");
@@ -2829,8 +2853,8 @@ fn configured_app_data_dir_isolates_index_history_and_sync_out_of_vault_and_surv
 
     let mut core = common::core_with_app_plugins();
     let _ = core
-        .configure_config_path(&config_file)
-        .expect("configure app local data config.nom");
+        .configure_settings_path(&settings_file)
+        .expect("configure app local data settings.json");
 
     let created = core
         .create_vault(

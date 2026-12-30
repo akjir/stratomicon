@@ -57,8 +57,6 @@
 | `finish_change_group` | `change_groups` | `write` | `none` | `finish_change_group` | `POST /api/change-groups/finish` | `finish_change_group` | `finishChangeGroup` | `ChangeGroupSummaryDto` | `core_write` |
 | `get_active_schema` | `entities` | `read` | `none` | `get_active_schema` | `GET /api/schema` | `get_active_schema` | `getActiveSchema` | `ActiveSchemaDto` | `core_read` |
 | `get_change_group` | `change_groups` | `read` | `none` | `get_change_group` | `POST /api/change-groups/get` | `get_change_group` | `getChangeGroup` | `ChangeGroupSummaryDto` | `core_read` |
-| `get_config` | `config` | `read` | `none` | `get_config` | `GET /api/config` | `get_config` | `getConfig` | `ConfigSnapshotDto` | `core_read` |
-| `get_context_menus` | `config` | `read` | `none` | `get_context_menus` | `GET /api/context-menus` | off | `getContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `get_entity` | `entities` | `read` | `none` | `get_entity` | `GET /api/entities/{entity_id}` | `get_entity` | `getEntity` | `EntityDetailDto` | `core_read` |
 | `get_history_snapshot` | `history` | `read` | `none` | `get_history_snapshot` | `POST /api/history/snapshot` | `get_history_snapshot` | `getHistorySnapshot` | `HistorySnapshotDto` | `core_read` |
 | `get_index_health` | `index` | `read` | `none` | `get_index_health` | `GET /api/index/health` | `get_index_health` | `getIndexHealth` | `IndexHealthSnapshotDto` | `core_read` |
@@ -68,6 +66,7 @@
 | `get_platform_capabilities` | `platform` | `read` | `none` | `get_platform_capabilities` | off | off | `getPlatformCapabilities` | `PlatformCapabilitiesDto` | `native_platform_ui` |
 | `get_runtime_status` | `vault` | `read` | `none` | `get_runtime_status` | `GET /api/runtime/status` | `get_runtime_status` | `getRuntimeStatus` | `RuntimeStatusDto` | `core_read` |
 | `get_server_status` | `vault` | `read` | `none` | `get_server_status` | `GET /api/server/status` | off | `getServerStatus` | `ServerStatusDto` | `core_read` |
+| `get_settings` | `settings` | `read` | `none` | `get_settings` | `GET /api/settings` | `get_settings` | `getSettings` | `SettingsSnapshotDto` | `core_read` |
 | `get_sync_conflict` | `sync` | `read` | `none` | `get_sync_conflict` | `POST /api/sync/conflicts/get` | `get_sync_conflict` | `getSyncConflict` | `SyncConflictDetailDto` | `core_read` |
 | `get_sync_rules_for` | `files` | `read` | `none` | `get_sync_rules_for` | `POST /api/plugins/sync-rules` | `get_sync_rules_for` | `getSyncRulesFor` | `ResolvedSyncRules` | `core_read` |
 | `get_sync_status` | `sync` | `read` | `none` | `get_sync_status` | `GET /api/sync/status` | `get_sync_status` | `getSyncStatus` | `SyncStatusDto` | `core_read` |
@@ -113,7 +112,6 @@
 | `plugin_delete_folder` | `folders` | `write` | `none` | `plugin_delete_folder` | `POST /api/plugins/folders/delete` | off | `pluginDeleteFolder` | `DeletedFolderDto` | `plugin_capability_gated` |
 | `plugin_delete_secret` | `plugins` | `write` | `none` | `plugin_delete_secret` | off | off | `pluginDeleteSecret` | `bool` | `plugin_capability_gated` |
 | `plugin_delete_vault_file` | `files` | `write` | `optional` | `plugin_delete_vault_file` | `POST /api/plugins/files/delete` | off | `pluginDeleteVaultFile` | `IndexStatsDto` | `plugin_capability_gated` |
-| `plugin_get_config` | `config` | `read` | `none` | `plugin_get_config` | `POST /api/plugins/config/get` | off | `pluginGetConfig` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_get_lock_telemetry` | `diagnostics` | `read` | `none` | `plugin_get_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry` | off | `pluginGetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs` | `logging` | `read` | `none` | `plugin_get_logs` | `POST /api/plugins/logs/get` | off | `pluginGetLogs` | `LogSnapshotDto` | `plugin_capability_gated` |
 | `plugin_get_logs_since` | `logging` | `read` | `none` | `plugin_get_logs_since` | `POST /api/plugins/logs/since` | off | `pluginGetLogsSince` | `LogDeltaSnapshotDto` | `plugin_capability_gated` |
@@ -133,7 +131,6 @@
 | `plugin_move_vault_file` | `files` | `write` | `optional` | `plugin_move_vault_file` | `POST /api/plugins/files/move` | off | `pluginMoveVaultFile` | `MovedVaultFileDto` | `plugin_capability_gated` |
 | `plugin_read_log_file` | `logging` | `read` | `none` | `plugin_read_log_file` | `POST /api/plugins/logs/read-file` | off | `pluginReadLogFile` | `LogFileContentDto` | `plugin_capability_gated` |
 | `plugin_read_vault_file_base64` | `files` | `read` | `none` | `plugin_read_vault_file_base64` | `POST /api/plugins/files/read-base64` | off | `pluginReadVaultFileBase64` | `VaultBinaryFileDto` | `plugin_capability_gated` |
-| `plugin_remove_config_option` | `config` | `write` | `none` | `plugin_remove_config_option` | `POST /api/plugins/config/remove` | off | `pluginRemoveConfigOption` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_rename_folder` | `folders` | `write` | `none` | `plugin_rename_folder` | `POST /api/plugins/folders/rename` | off | `pluginRenameFolder` | `RenamedFolderDto` | `plugin_capability_gated` |
 | `plugin_reset_lock_telemetry` | `diagnostics` | `write` | `none` | `plugin_reset_lock_telemetry` | `POST /api/plugins/diagnostics/lock-telemetry/reset` | off | `pluginResetLockTelemetry` | `LockTelemetrySnapshotDto` | `plugin_capability_gated` |
 | `plugin_resolve_system_file_open` | `system_fs` | `read` | `none` | `plugin_resolve_system_file_open` | off | off | `pluginResolveSystemFileOpen` | `ResolvedSystemFileOpenDto` | `desktop_host_only` |
@@ -142,8 +139,11 @@
 | `plugin_save_raw_text_file` | `files` | `write` | `required` | `plugin_save_raw_text_file` | `POST /api/plugins/files/save-raw-text` | off | `pluginSaveRawTextFile` | `RawTextFileDetailDto` | `plugin_capability_gated` |
 | `plugin_save_workspace_state` | `workspace` | `write` | `none` | `plugin_save_workspace_state` | `POST /api/plugins/workspace-state/save` | off | `pluginSaveWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `plugin_secret_storage_status` | `plugins` | `read` | `none` | `plugin_secret_storage_status` | off | off | `pluginSecretStorageStatus` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
-| `plugin_set_config_option` | `config` | `write` | `none` | `plugin_set_config_option` | `POST /api/plugins/config/set` | off | `pluginSetConfigOption` | `JsonValue` | `plugin_capability_gated` |
 | `plugin_set_secret` | `plugins` | `write` | `none` | `plugin_set_secret` | off | off | `pluginSetSecret` | `CredentialStorageStatusDto` | `plugin_capability_gated` |
+| `plugin_settings_get` | `settings` | `read` | `none` | `plugin_settings_get` | `POST /api/plugins/settings/get` | off | `pluginSettingsGet` | `SettingsReadResultDto` | `plugin_capability_gated` |
+| `plugin_settings_remove` | `settings` | `write` | `none` | `plugin_settings_remove` | `POST /api/plugins/settings/remove` | off | `pluginSettingsRemove` | `SettingsScopeSnapshotDto` | `plugin_capability_gated` |
+| `plugin_settings_set` | `settings` | `write` | `none` | `plugin_settings_set` | `POST /api/plugins/settings/set` | off | `pluginSettingsSet` | `SettingsScopeSnapshotDto` | `plugin_capability_gated` |
+| `plugin_settings_set_batch` | `settings` | `write` | `none` | `plugin_settings_set_batch` | `POST /api/plugins/settings/set-batch` | off | `pluginSettingsSetBatch` | `SettingsScopeSnapshotDto` | `plugin_capability_gated` |
 | `plugin_system_fs_cancel_job` | `system_fs` | `write` | `none` | `plugin_system_fs_cancel_job` | off | off | `pluginSystemFsCancelJob` | `boolean` | `desktop_host_only` |
 | `plugin_system_fs_compress_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_compress_entries` | off | off | `pluginSystemFsCompressEntries` | `SystemFsEntryDto` | `desktop_host_only` |
 | `plugin_system_fs_copy_entries` | `system_fs` | `write` | `none` | `plugin_system_fs_copy_entries` | off | off | `pluginSystemFsCopyEntries` | `Vec<SystemFsBatchOutcomeDto>` | `desktop_host_only` |
@@ -189,30 +189,25 @@
 | `read_vault_file_base64` | `files` | `read` | `none` | `read_vault_file_base64` | `POST /api/files/read-base64` | off | `readVaultFileBase64` | `VaultBinaryFileDto` | `core_read` |
 | `rebuild_index` | `index` | `write` | `none` | `rebuild_index` | `POST /api/index/rebuild` | `rebuild_index` | `rebuildIndex` | `IndexStatsDto` | `core_write` |
 | `reload_external_plugins` | `plugins` | `write` | `none` | `reload_external_plugins` | `POST /api/plugins/reload` | off | `reloadExternalPlugins` | `PluginDescriptorDto[]` | `privileged_trust_mutation` |
-| `remove_config_option` | `config` | `write` | `none` | `remove_config_option` | `POST /api/config/remove` | off | `removeConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
 | `remove_entity_field` | `entities` | `write` | `required` | `remove_entity_field` | `POST /api/entities/fields/remove` | `remove_entity_field` | `removeEntityField` | `EntityMutationResultDto` | `core_write` |
 | `remove_vault_from_list` | `vault` | `write` | `none` | `remove_vault_from_list` | `POST /api/vaults/remove` | off | `removeVaultFromList` | `VaultRegistrySnapshotDto` | `vault_lifecycle` |
 | `rename_folder` | `folders` | `write` | `none` | `rename_folder` | `POST /api/folders/rename` | `rename_folder` | `renameFolder` | `RenamedFolderDto` | `core_write` |
 | `rename_vault` | `vault` | `write` | `none` | `rename_vault` | `POST /api/vaults/rename` | off | `renameVault` | `VaultMutationResultDto` | `vault_lifecycle` |
 | `repair_index` | `index` | `write` | `none` | `repair_index` | `POST /api/index/repair` | `repair_index` | `repairIndex` | `IndexRepairReportDto` | `core_write` |
-| `reset_context_menus` | `config` | `write` | `none` | `reset_context_menus` | `POST /api/context-menus/reset` | off | `resetContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `reset_lock_telemetry` | `diagnostics` | `write` | `none` | `reset_lock_telemetry` | `POST /api/diagnostics/lock-telemetry/reset` | off | `resetLockTelemetry` | `LockTelemetrySnapshotDto` | `diagnostics_only` |
 | `resolve_sync_conflict` | `sync` | `write` | `optional` | `resolve_sync_conflict` | `POST /api/sync/conflicts/resolve` | off | `resolveSyncConflict` | `ResolveSyncConflictResultDto` | `core_write` |
 | `restore_document_version` | `history` | `write` | `optional` | `restore_document_version` | `POST /api/history/restore` | `restore_document_version` | `restoreDocumentVersion` | `RestoreDocumentVersionResultDto` | `core_write` |
 | `reveal_file_in_explorer` | `platform` | `read` | `none` | `reveal_file_in_explorer` | `POST /api/files/reveal` | off | `revealFileInExplorer` | `null` | `native_platform_ui` |
 | `reveal_vault_in_explorer` | `platform` | `read` | `none` | `reveal_vault_in_explorer` | `POST /api/vaults/reveal` | off | `revealVaultInExplorer` | `null` | `native_platform_ui` |
 | `revoke_system_file_grant` | `system_fs` | `write` | `none` | `revoke_system_file_grant` | off | off | `revokeSystemFileGrant` | `boolean` | `desktop_host_only` |
-| `save_context_menus` | `config` | `write` | `none` | `save_context_menus` | `POST /api/context-menus/save` | off | `saveContextMenus` | `ContextMenusSnapshotDto` | `config_local_only` |
 | `save_entity` | `entities` | `write` | `required` | `save_entity` | `POST /api/entities/save` | `save_entity` | `saveEntity` | `EntityDetailDto` | `core_write` |
 | `save_file` | `platform` | `read` | `none` | `save_file` | off | off | `saveFile` | `Option<String>` | `native_platform_ui` |
-| `save_raw_config_nom` | `config` | `write` | `none` | `save_raw_config_nom` | `POST /api/config/save-raw` | off | `saveRawConfigNom` | `ConfigSnapshotDto` | `privileged_config_mutation` |
 | `save_raw_nom` | `entities` | `write` | `required` | `save_raw_nom` | `POST /api/entities/save-raw` | `save_raw_nom` | `saveRawNom` | `EntityDetailDto` | `core_write` |
 | `save_raw_nom_file` | `entities` | `write` | `required` | `save_raw_nom_file` | `POST /api/entities/save-raw-file` | off | `saveRawNomFile` | `RawNomSaveResultDto` | `core_write` |
 | `save_raw_text_file` | `files` | `write` | `required` | `save_raw_text_file` | `POST /api/files/save-raw-text` | `save_raw_text_file` | `saveRawTextFile` | `RawTextFileDetailDto` | `core_write` |
 | `save_shell_workspace_state` | `workspace` | `write` | `none` | `save_shell_workspace_state` | `POST /api/workspace-state/shell` | off | `saveShellWorkspaceState` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `save_workspace_state_batch` | `workspace` | `write` | `none` | `save_workspace_state_batch` | `POST /api/workspace-state/batch` | off | `saveWorkspaceStateBatch` | `WorkspaceStateMutationDto` | `workspace_session_only` |
 | `set_allow_external_plugins` | `plugins` | `write` | `none` | `set_allow_external_plugins` | `POST /api/plugins/external-allowed` | off | `setAllowExternalPlugins` | `Vec<PluginDescriptorDto>` | `privileged_trust_mutation` |
-| `set_config_option` | `config` | `write` | `none` | `set_config_option` | `POST /api/config/set` | off | `setConfigOption` | `ConfigSnapshotDto` | `privileged_config_mutation` |
 | `set_entity_field` | `entities` | `write` | `required` | `set_entity_field` | `POST /api/entities/fields/set` | `set_entity_field` | `setEntityField` | `EntityMutationResultDto` | `core_write` |
 | `set_file_handler` | `files` | `write` | `none` | `set_file_handler` | `POST /api/file-handlers/set` | off | `setFileHandler` | `Vec<FileHandlerPreferenceDto>` | `privileged_config_mutation` |
 | `set_global_wasm_enabled` | `plugins` | `write` | `none` | `set_global_wasm_enabled` | `POST /api/plugins/wasm-enabled` | off | `setGlobalWasmEnabled` | `Vec<PluginDescriptorDto>` | `privileged_trust_mutation` |
@@ -221,6 +216,11 @@
 | `set_plugin_host_permissions` | `plugins` | `write` | `none` | `set_plugin_host_permissions` | `POST /api/plugins/host-permissions` | off | `setPluginHostPermissions` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_plugin_wasm_approval` | `plugins` | `write` | `none` | `set_plugin_wasm_approval` | `POST /api/plugins/wasm-approval` | off | `setPluginWasmApproval` | `PluginDescriptorDto` | `privileged_trust_mutation` |
 | `set_vault_path` | `vault` | `write` | `none` | `set_vault_path` | `POST /api/runtime/vault-path` | off | `setVaultPath` | `RuntimeStatusDto` | `vault_lifecycle` |
+| `settings_get` | `settings` | `read` | `none` | `settings_get` | `POST /api/settings/get` | off | `settingsGet` | `SettingsReadResultDto` | `core_read` |
+| `settings_remove` | `settings` | `write` | `none` | `settings_remove` | `POST /api/settings/remove` | off | `settingsRemove` | `SettingsScopeSnapshotDto` | `privileged_config_mutation` |
+| `settings_reset_scope` | `settings` | `write` | `none` | `settings_reset_scope` | `POST /api/settings/reset-scope` | off | `settingsResetScope` | `SettingsScopeSnapshotDto` | `privileged_config_mutation` |
+| `settings_set` | `settings` | `write` | `none` | `settings_set` | `POST /api/settings/set` | off | `settingsSet` | `SettingsScopeSnapshotDto` | `privileged_config_mutation` |
+| `settings_set_batch` | `settings` | `write` | `none` | `settings_set_batch` | `POST /api/settings/set-batch` | off | `settingsSetBatch` | `SettingsScopeSnapshotDto` | `privileged_config_mutation` |
 | `start_server` | `vault` | `write` | `none` | `start_server` | `POST /api/server/start` | off | `startServer` | `ServerStatusDto` | `desktop_server_control` |
 | `step_system_file_grant_sibling` | `system_fs` | `read` | `none` | `step_system_file_grant_sibling` | off | off | `stepSystemFileGrantSibling` | `ResolvedSystemFileOpenDto` | `desktop_host_only` |
 | `stop_server` | `vault` | `write` | `none` | `stop_server` | `POST /api/server/stop` | off | `stopServer` | `ServerStatusDto` | `desktop_server_control` |

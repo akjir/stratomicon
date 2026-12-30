@@ -13,8 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stratomicon_core::{
-    ConfigScope, ConfigValue, ConfigureWebDavSyncRequest, CoreError, CoreEvent, CoreEventEnvelope,
-    MutationSource, RuntimeMode, WebDavSyncMode, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
+    ConfigureWebDavSyncRequest, CoreError, CoreEvent, CoreEventEnvelope, MutationSource,
+    RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
+    VAULT_SHARED_SETTINGS_FILE_NAME,
 };
 use stratomicon_protocol::{CoreBridge, CreateEntityRequestDto};
 
@@ -62,12 +64,12 @@ fn open_test_vault_with_watcher(
     tag: &str,
 ) -> Result<WatcherTestHarness, Box<dyn std::error::Error>> {
     let workspace = unique_temp_dir(tag)?;
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(&vault_dir)?;
 
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
-    let _ = bridge.configure_config_path(&config_path)?;
+    let _ = bridge.configure_settings_path(&settings_path)?;
     let watcher = VaultWatcherRuntime::new_with_debounce(&bridge, TEST_DEBOUNCE);
     let recorded = Arc::new(Mutex::new(Vec::<CoreEventEnvelope>::new()));
     let recorded_clone = Arc::clone(&recorded);
@@ -217,7 +219,7 @@ fn live_watcher_reconciles_external_create_modify_move_delete_and_folders() {
 #[test]
 fn live_watcher_suppresses_self_writes_hidden_dirs_and_excluded_paths() {
     let workspace = unique_temp_dir("self-echo-exclusions").expect("create temp dir");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(vault_dir.join(".git").join("objects")).expect("create .git");
     fs::create_dir_all(vault_dir.join("IgnoredDir").join("Deep")).expect("create excluded dir");
@@ -225,15 +227,16 @@ fn live_watcher_suppresses_self_writes_hidden_dirs_and_excluded_paths() {
 
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
     let _ = bridge
-        .configure_config_path(&config_path)
-        .expect("configure config");
+        .configure_settings_path(&settings_path)
+        .expect("configure settings");
     {
         let mut core = bridge.lock_core().expect("lock core");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("core").expect("core scope"),
+            .settings_set(
+                &SettingsScope::global("core").expect("core scope"),
                 "excluded_paths",
-                ConfigValue::StringList(vec!["IgnoredDir/".to_owned()]),
+                SettingsValue::StringList(vec!["IgnoredDir/".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::Device),
             )
             .expect("configure exclusions");
     }
@@ -398,10 +401,11 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
     {
         let mut core = bridge.lock_core().expect("lock core");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("app").expect("app scope"),
+            .settings_set(
+                &SettingsScope::global("app").expect("app scope"),
                 "vault_watch_enabled",
-                ConfigValue::Bool(false),
+                SettingsValue::Bool(false),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("disable vault watcher");
     }
@@ -424,10 +428,11 @@ fn live_watcher_escalates_bulk_burst_defers_during_sync_and_catches_up_on_reenab
     {
         let mut core = bridge.lock_core().expect("lock core");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("app").expect("app scope"),
+            .settings_set(
+                &SettingsScope::global("app").expect("app scope"),
                 "vault_watch_enabled",
-                ConfigValue::Bool(true),
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultLocal),
             )
             .expect("re-enable vault watcher");
     }
@@ -489,10 +494,11 @@ fn live_watcher_tracks_non_nom_files_dynamic_exclusions_and_focus_catchup() {
     {
         let mut core = bridge.lock_core().expect("lock core");
         let _ = core
-            .set_config_option(
-                ConfigScope::module("core").expect("core scope"),
+            .settings_set(
+                &SettingsScope::global("core").expect("core scope"),
                 "excluded_paths",
-                ConfigValue::StringList(vec!["Private/".to_owned()]),
+                SettingsValue::StringList(vec!["Private/".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
             )
             .expect("exclude Private/");
     }
@@ -727,7 +733,7 @@ fn linux_unreadable_subdir_continues_watching_siblings_and_rebinds_degraded_watc
     }
 
     let workspace = unique_temp_dir("unreadable-subdir-focus").expect("create temp dir");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let locked_dir = vault_dir.join("A_Locked");
     let readable_dir = vault_dir.join("Z_Readable");
@@ -739,8 +745,8 @@ fn linux_unreadable_subdir_continues_watching_siblings_and_rebinds_degraded_watc
 
     let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
     let _ = bridge
-        .configure_config_path(&config_path)
-        .expect("configure config");
+        .configure_settings_path(&settings_path)
+        .expect("configure settings");
     let _ = bridge
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
         .expect("open vault");
@@ -919,4 +925,136 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
         !hung,
         "hash_regular_file_if_bounded hung indefinitely on concurrent FIFO swap"
     );
+}
+
+#[test]
+fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_writes() {
+    let WatcherTestHarness {
+        bridge,
+        recorded,
+        vault_dir,
+        watcher,
+        workspace,
+    } = open_test_vault_with_watcher("vault-shared-reload").expect("open watcher harness");
+
+    // 1. External creation of <vault>/.stratomicon/config.nom reloads vault_shared settings live.
+    let dot_dir = vault_dir.join(".stratomicon");
+    fs::create_dir_all(&dot_dir).expect("create .stratomicon");
+    let shared_path = dot_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME);
+    let initial_shared = concat!(
+        "NOM 1.0.0\n\n",
+        "config VaultCfg01 2026-12-30T10:00:00Z {\n",
+        "    config_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-30T10:00:00Z {\n",
+        "        tab_width 2\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&shared_path, initial_shared).expect("write external vault_shared config.nom");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) == Some(2)
+        }),
+        "watcher must reload externally created .stratomicon/config.nom"
+    );
+    assert!(
+        recorded.lock().expect("lock").iter().any(|env| {
+            env.source == MutationSource::FileWatcher
+                && matches!(
+                    &env.event,
+                    CoreEvent::SettingsChanged {
+                        bucket: SettingsBucket::VaultShared,
+                        scope: SettingsScope::Global(domain),
+                        keys,
+                    } if domain == "editor" && keys.iter().any(|key| key == "tab_width")
+                )
+        }),
+        "external .stratomicon/config.nom creation must emit FileWatcher SettingsChanged"
+    );
+
+    // 2. Unrelated files under .stratomicon/ must remain completely silent.
+    let count_before_noise = recorded.lock().expect("lock").len();
+    fs::write(dot_dir.join("other.nom"), "NOM 1.0.0\n").expect("write unrelated .stratomicon file");
+    fs::write(dot_dir.join("index.sqlite3-wal"), b"wal-bytes").expect("write wal noise");
+    thread::sleep(TEST_DEBOUNCE * 3);
+    let noise_events: Vec<CoreEventEnvelope> = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(count_before_noise)
+        .filter(|env| env.source == MutationSource::FileWatcher)
+        .cloned()
+        .collect();
+    assert!(
+        noise_events.is_empty(),
+        "unrelated .stratomicon/* files must emit zero FileWatcher events: {noise_events:?}"
+    );
+
+    // 3. Self-write into vault_shared via CoreApi must not trigger a FileWatcher echo reload.
+    let count_before_self_write = recorded.lock().expect("lock").len();
+    {
+        let mut core = bridge.lock_core().expect("lock core");
+        let _ = core
+            .settings_set(
+                &SettingsScope::global("editor").expect("editor scope"),
+                "tab_width",
+                SettingsValue::Int(6),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("self-write vault_shared tab_width");
+    }
+    thread::sleep(TEST_DEBOUNCE * 4);
+    let self_echo_events: Vec<CoreEventEnvelope> = recorded
+        .lock()
+        .expect("lock")
+        .iter()
+        .skip(count_before_self_write)
+        .filter(|env| env.source == MutationSource::FileWatcher)
+        .cloned()
+        .collect();
+    assert!(
+        self_echo_events.is_empty(),
+        "self-write to .stratomicon/config.nom must emit zero FileWatcher echo events: {self_echo_events:?}"
+    );
+
+    // 4. External modification of .stratomicon/config.nom updates effective settings and exclusions.
+    let updated_shared = concat!(
+        "NOM 1.0.0\n\n",
+        "config VaultCfg01 2026-12-30T10:05:00Z {\n",
+        "    config_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-30T10:05:00Z {\n",
+        "        tab_width 8\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&shared_path, updated_shared).expect("modify external vault_shared config.nom");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) == Some(8)
+        }),
+        "watcher must reload externally modified .stratomicon/config.nom"
+    );
+
+    // 5. External deletion of .stratomicon/config.nom reverts vault_shared values to default (4).
+    fs::remove_file(&shared_path).expect("delete external vault_shared config.nom");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get_global_i64("editor", "tab_width")
+            }) == Some(4)
+        }),
+        "watcher must reload after external deletion of .stratomicon/config.nom"
+    );
+
+    watcher.shutdown();
+    let _ = fs::remove_dir_all(&workspace);
 }

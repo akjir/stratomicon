@@ -31,8 +31,6 @@
 mod api;
 mod change_group;
 mod clock;
-mod config;
-mod context_menus;
 mod error;
 mod events;
 mod fs_util;
@@ -60,34 +58,34 @@ pub use stratomicon_library::{
 pub use stratomicon_plugin::{
     is_builtin_view_field, parse_declarative_view, verify_dev_plugin_root, ActiveCoreVaultSeed,
     ActivePluginRuleset, BlockHandlerSpec, ConditionalPluginAssetRead, ConfigSectionSpec,
-    ConfigTierPolicy, ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist,
-    CorePluginWhitelistEntry, DeclarativeActionKind, DeclarativeFieldRenderer,
-    DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue, DeclarativeFloat,
-    DeclarativeSortBy, DeclarativeSortDirection, DeclarativeTokenKind, DeclarativeViewActionSpec,
-    DeclarativeViewColumnSpec, DeclarativeViewDiagnostic, DeclarativeViewFilterSpec,
-    DeclarativeViewSortSpec, DeclarativeViewSourceSpec, DeclarativeViewSpec, DeclarativeViewTarget,
-    DeclarativeViewType, EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult,
-    FileHandlerMode, FileHandlerSpec, LinkHandlerCandidate, LinkHandlerSpec, LinkTargetKind,
-    MemoryAuthority, PluginCodeAuditability, PluginDescriptor, PluginError, PluginExecutionModel,
-    PluginIsolationLevel, PluginOrigin, PluginPackageFormat, PluginPermission, PluginStatus,
-    PluginSyncReconcileRequest, PluginTrustProfile, PluginTrustRequirement, PreparedWasmInvocation,
-    RejectedCorePlugin, ResolvedBlockHandler, ResolvedEntityHandler, ResolvedLinkHandler,
-    ResolvedPluginAsset, ResolvedSyncRules, ResolvedThumbnailProvider, RiskLevel, RulesetDeclSpec,
-    SlotPlacement, SyncDecision, SyncFileState, SyncHookContext, SyncRuleSpec, SyncStrategy,
-    ThumbnailProviderSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec, ViewDeclSpec,
-    WasmDependencyMode, WasmEngine, WasmMode, WindowCapability, WindowMode, DEFAULT_VIEW_ORDER,
-    DEFAULT_VIEW_PAGE_SIZE, DEFAULT_WINDOW_MIN_HEIGHT, DEFAULT_WINDOW_MIN_WIDTH,
-    EXCLUDE_REQUIRED_CORE_PLUGINS, KNOWN_LINK_TARGETS, MAX_MANIFEST_BLOCK_HANDLERS,
-    MAX_MANIFEST_CONFIG_MODULES, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS,
-    MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_RULESETS, MAX_MANIFEST_SLOT_CAPABILITIES,
-    MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS, MAX_MANIFEST_VAULT_SEEDS,
-    MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES, MAX_VIEW_ACTIONS,
-    MAX_VIEW_COLUMNS, MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS, MAX_VIEW_FILE_BYTES,
-    MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER, MAX_VIEW_LABEL_SCALARS,
-    MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS, MAX_VIEW_TITLE_SCALARS,
-    MAX_VIEW_VALUE_BYTES, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH, MIN_WINDOW_MIN_HEIGHT,
-    MIN_WINDOW_MIN_WIDTH, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION, VIEW_SPEC_VERSION,
-    WASM_ABI_VERSION,
+    ConflictResolutionPolicy, CorePluginLoadReport, CorePluginWhitelist, CorePluginWhitelistEntry,
+    DeclarativeActionKind, DeclarativeFieldRenderer, DeclarativeFieldToken, DeclarativeFilterOp,
+    DeclarativeFilterValue, DeclarativeFloat, DeclarativeSortBy, DeclarativeSortDirection,
+    DeclarativeTokenKind, DeclarativeViewActionSpec, DeclarativeViewColumnSpec,
+    DeclarativeViewDiagnostic, DeclarativeViewFilterSpec, DeclarativeViewSortSpec,
+    DeclarativeViewSourceSpec, DeclarativeViewSpec, DeclarativeViewTarget, DeclarativeViewType,
+    EntityHandlerSpec, ExternalChangePolicy, FileDispatchResult, FileHandlerMode, FileHandlerSpec,
+    LinkHandlerCandidate, LinkHandlerSpec, LinkTargetKind, MemoryAuthority, PluginCodeAuditability,
+    PluginDescriptor, PluginError, PluginExecutionModel, PluginIsolationLevel, PluginOrigin,
+    PluginPackageFormat, PluginPermission, PluginStatus, PluginSyncReconcileRequest,
+    PluginTrustProfile, PluginTrustRequirement, PreparedWasmInvocation, RejectedCorePlugin,
+    ResolvedBlockHandler, ResolvedEntityHandler, ResolvedLinkHandler, ResolvedPluginAsset,
+    ResolvedSyncRules, ResolvedThumbnailProvider, RiskLevel, RulesetDeclSpec,
+    SettingsSectionBucket, SlotPlacement, SyncDecision, SyncFileState, SyncHookContext,
+    SyncRuleSpec, SyncStrategy, ThumbnailProviderSpec, UiRegion, UiSlotSpec, UiSpec, VaultSeedSpec,
+    ViewDeclSpec, WasmDependencyMode, WasmEngine, WasmMode, WindowCapability, WindowMode,
+    DEFAULT_VIEW_ORDER, DEFAULT_VIEW_PAGE_SIZE, DEFAULT_WINDOW_MIN_HEIGHT,
+    DEFAULT_WINDOW_MIN_WIDTH, EXCLUDE_REQUIRED_CORE_PLUGINS, KNOWN_LINK_TARGETS,
+    MAX_MANIFEST_BLOCK_HANDLERS, MAX_MANIFEST_CONFIG_SECTIONS, MAX_MANIFEST_ENTITY_HANDLERS,
+    MAX_MANIFEST_GLOBAL_DOMAINS, MAX_MANIFEST_LINK_HANDLERS, MAX_MANIFEST_RULESETS,
+    MAX_MANIFEST_SLOT_CAPABILITIES, MAX_MANIFEST_THUMBNAIL_PROVIDERS, MAX_MANIFEST_UI_SLOTS,
+    MAX_MANIFEST_VAULT_SEEDS, MAX_MANIFEST_VIEWS, MAX_RULESET_FILE_BYTES, MAX_SEED_FILE_BYTES,
+    MAX_VIEW_ACTIONS, MAX_VIEW_COLUMNS, MAX_VIEW_DEPTH, MAX_VIEW_DESCRIPTION_SCALARS,
+    MAX_VIEW_FILE_BYTES, MAX_VIEW_FILTERS, MAX_VIEW_FILTER_IN_VALUES, MAX_VIEW_GROUP_ORDER,
+    MAX_VIEW_LABEL_SCALARS, MAX_VIEW_PAGE_SIZE, MAX_VIEW_PATH_BYTES, MAX_VIEW_SORTS,
+    MAX_VIEW_TITLE_SCALARS, MAX_VIEW_VALUE_BYTES, MAX_WINDOW_MIN_HEIGHT, MAX_WINDOW_MIN_WIDTH,
+    MIN_WINDOW_MIN_HEIGHT, MIN_WINDOW_MIN_WIDTH, PLUGIN_PACKAGE_EXTENSION, PLUGIN_SPEC_VERSION,
+    VIEW_SPEC_VERSION, WASM_ABI_VERSION,
 };
 pub use stratomicon_ruleset::{
     ArgSlotKind, ArgSlotRule, BlockRefBound, BlockRule, BlocksMode, CompileError, CompileErrorCode,
@@ -109,21 +107,6 @@ pub use crate::change_group::{
     MAX_RETAINED_CHANGE_GROUPS,
 };
 pub use crate::clock::{SimulatedClock, SyncClock, SystemClock};
-pub use crate::config::{
-    config_value_to_json, json_to_config_value, ConfigDocument, ConfigScope, ConfigSnapshot,
-    ConfigTier, ConfigValue, McpEnabledGate, CONFIG_FILE_NAME, DEFAULT_EDITOR_TAB_WIDTH,
-    DEFAULT_SERVER_BIND_ADDRESS, MAX_CONFIG_FILE_BYTES, MAX_CONFIG_LIST_ITEMS,
-    MAX_CONFIG_OPTIONS_PER_SCOPE, MAX_CONFIG_SCOPES, MAX_CONFIG_STRING_BYTES, MAX_EDITOR_TAB_WIDTH,
-    MIN_EDITOR_TAB_WIDTH,
-};
-pub use crate::context_menus::{
-    validate_context_menus_config, ContextMenuNode, ContextMenuNodeKind, ContextMenuProfile,
-    ContextMenusConfig, ContextMenusSnapshot, CONTEXT_MENUS_FILE_NAME,
-    CONTEXT_MENUS_SCHEMA_VERSION, MAX_CONTEXT_MENUS_FILE_BYTES, MAX_CONTEXT_MENU_DEPTH,
-    MAX_CONTEXT_MENU_ICON_BYTES, MAX_CONTEXT_MENU_ID_BYTES, MAX_CONTEXT_MENU_LABEL_BYTES,
-    MAX_CONTEXT_MENU_NODES_PER_PROFILE, MAX_CONTEXT_MENU_PROFILES, MAX_CONTEXT_MENU_RING_ITEMS,
-    MAX_CONTEXT_MENU_SHORT_LABEL_BYTES,
-};
 pub use crate::error::CoreError;
 pub use crate::events::{
     CoreEvent, CoreEventEnvelope, EventCallback, EventReplay, EventSubscriptionId,
@@ -179,16 +162,17 @@ pub use crate::services::{
     MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS, PLUGIN_SECRET_NAMESPACE,
 };
 pub use crate::settings::{
-    FiniteFloat, SettingsBlockMerger, SettingsBucket, SettingsCaller, SettingsDocument,
-    SettingsReadResult, SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsSnapshot,
-    SettingsValue, SettingsWriteOptions, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
-    LOCAL_SETTINGS_FILE_NAME, MAX_CORE_SYNCED_SCOPE_BYTES, MAX_EXTERNAL_LOCAL_PLUGIN_BYTES,
-    MAX_EXTERNAL_SYNCED_PLUGIN_BYTES, MAX_LOCAL_JSON_DEPTH, MAX_LOCAL_SETTINGS_FILE_BYTES,
-    MAX_SETTINGS_ARRAY_ITEMS, MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SETTINGS_LIST_ITEMS,
-    MAX_SETTINGS_SCOPES, MAX_SETTINGS_STRING_BYTES, MAX_SYNCED_DELETED_RECORDS,
-    MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_RECORD_DEPTH, MAX_SYNCED_SETTINGS_FILE_BYTES,
-    MAX_SYNCED_TOTAL_BLOCKS, SETTINGS_JSON_SCHEMA_VERSION, SETTINGS_NOM_SPEC_VERSION,
-    VAULT_SHARED_ROOT_ENTITY_ID, VAULT_SHARED_SETTINGS_FILE_NAME,
+    json_to_settings_value, settings_value_to_json, FiniteFloat, McpEnabledGate,
+    SettingsBlockMerger, SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult,
+    SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsSnapshot, SettingsValue,
+    SettingsWriteOptions, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS, LOCAL_SETTINGS_FILE_NAME,
+    MAX_CORE_SYNCED_SCOPE_BYTES, MAX_EXTERNAL_LOCAL_PLUGIN_BYTES, MAX_EXTERNAL_SYNCED_PLUGIN_BYTES,
+    MAX_LOCAL_JSON_DEPTH, MAX_LOCAL_SETTINGS_FILE_BYTES, MAX_SETTINGS_ARRAY_ITEMS,
+    MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SETTINGS_LIST_ITEMS, MAX_SETTINGS_SCOPES,
+    MAX_SETTINGS_STRING_BYTES, MAX_SYNCED_DELETED_RECORDS, MAX_SYNCED_NOM_DEPTH,
+    MAX_SYNCED_RECORD_DEPTH, MAX_SYNCED_SETTINGS_FILE_BYTES, MAX_SYNCED_TOTAL_BLOCKS,
+    SETTINGS_JSON_SCHEMA_VERSION, SETTINGS_NOM_SPEC_VERSION, VAULT_SHARED_ROOT_ENTITY_ID,
+    VAULT_SHARED_SETTINGS_FILE_NAME,
 };
 pub use crate::storage::files::{
     CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,

@@ -589,24 +589,21 @@ export function normalizeImportFolder(
 }
 
 /**
- * Reads persisted `app-gallery` preferences from `config.get` with safe default fallback.
- * @param {Readonly<PluginConfigApi> | null | undefined} configApi Scoped plugin config API.
+ * Reads persisted `app-gallery` preferences from `settings.get` with safe default fallback.
+ * @param {ShellPluginContext["settings"] | null | undefined} settingsApi Scoped plugin settings API.
  * @returns {Promise<GalleryPreferences | null>}
  */
-export async function readGalleryPreferences(configApi) {
-    if (typeof configApi?.get !== "function") {
+export async function readGalleryPreferences(settingsApi) {
+    if (typeof settingsApi?.get !== "function") {
         return null;
     }
     try {
-        const section = await configApi.get({
-            kind: "plugin",
-            name: APP_GALLERY_PLUGIN_ID,
-        });
+        const section = await settingsApi.get(null);
         if (section && typeof section === "object") {
             return normalizeGalleryPreferences(/** @type {Record<string, unknown>} */ (section));
         }
     } catch {
-        // Keep defaults when the plugin config section has not been written yet.
+        // Keep defaults when the plugin settings scope has not been written yet.
     }
     return null;
 }

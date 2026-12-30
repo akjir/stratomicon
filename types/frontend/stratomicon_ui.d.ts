@@ -469,33 +469,49 @@ interface UiToolbarOptions {
     right?: UiChildInput;
 }
 
-/** Optional live config store adapter accepted by `UiConfigFormOptions.bindConfig`. */
+/** Optional live settings store adapter accepted by `UiConfigFormOptions.bindSettings`. */
 interface UiConfigFormBinding {
-    config: {
-        get?: (scope?: ConfigScope | null, key?: string | null) => Promise<unknown> | unknown;
-        setOption?: (
+    bucket?: SettingsBucket;
+    debounceMs?: number;
+    global?: string | null;
+    settings: {
+        get?: (
+            key?: string | null,
+            options?: PluginSettingsReadOptions | null
+        ) =>
+            | Promise<Record<string, SettingsValue> | SettingsValue | undefined>
+            | Record<string, SettingsValue>
+            | SettingsValue
+            | undefined;
+        getAll?: (
+            options?: PluginSettingsReadOptions | null
+        ) => Promise<Record<string, SettingsValue>> | Record<string, SettingsValue>;
+        set?: (
             key: string,
-            value: ConfigValue,
-            scope?: ConfigScope | null
+            value: SettingsValue,
+            options?: PluginSettingsWriteOptions
+        ) => Promise<unknown> | unknown;
+        setBatch?: (
+            entries: SettingsBatchEntry[] | Record<string, SettingsValue | null>,
+            options?: PluginSettingsWriteOptions
         ) => Promise<unknown> | unknown;
         watch?: (
-            scope: ConfigScope | null | undefined,
-            listener: (nextValues: Record<string, unknown>) => void
+            callback: PluginSettingsWatchCallback,
+            options?: PluginSettingsWatchOptions
         ) =>
             | (() => void)
             | { dispose: () => void }
             | Promise<(() => void) | { dispose: () => void }>
             | void;
     };
-    debounceMs?: number;
-    scope?: ConfigScope | null;
+    view?: SettingsReadView;
 }
 
 /** Schema-driven configuration form options accepted by `context.ui.components.createConfigForm`. */
 interface UiConfigFormOptions {
     activeSchema?: ActiveSchema | null;
     attrs?: Readonly<Record<string, string | null | undefined>>;
-    bindConfig?: UiConfigFormBinding | null;
+    bindSettings?: UiConfigFormBinding | null;
     blockRule?: BlockRule | EntityRule | SubBlockRule | null;
     className?: string | ReadonlyArray<string | false | null | undefined>;
     debounceMs?: number;

@@ -109,7 +109,7 @@ test("sandboxed external plugin windows share unified clipboard across realms wh
                     id: "app-docs",
                     name: "Documents",
                     origin: "core",
-                    permissions: ["clipboard:read", "clipboard:write", "config:read", "file:read"],
+                    permissions: ["clipboard:read", "clipboard:write", "settings:read", "file:read"],
                     required: true,
                     riskLevel: "high",
                     status: "active",

@@ -20,8 +20,8 @@ import {
     serializePluginHostPermissionsKey,
 } from "./lazy_runtime.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSettingsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
 import { acquirePluginStylesheet } from "./style_registry.js";
@@ -286,7 +286,7 @@ export async function mountPluginHostView(container, openedFile, options) {
 
         const scopedTransport = createScopedPluginTransport(options.transport, targetPlugin);
         const pluginContext = Object.freeze({
-            config: createScopedPluginConfigApi(scopedTransport, targetPlugin, {
+            settings: createScopedPluginSettingsApi(scopedTransport, targetPlugin, {
                 getVaultEpoch:
                     typeof options.getVaultEpoch === "function"
                         ? options.getVaultEpoch

@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPluginConfigWatcher } from "../../frontend/shared/plugin_config_watch.js";
+import { createPluginSettingsWatcher } from "../../frontend/shared/plugin_config_watch.js";
 import { createManagedThumbnailPool } from "../../frontend/shared/plugin_thumbnail_pool.js";
 import { createPluginVaultWatcher } from "../../frontend/shared/plugin_vault_watch.js";
 import { STRATOMICON_UI } from "../../frontend/stratomicon-ui/index.js";
@@ -271,13 +271,48 @@ function createFakeGalleryShellHarness(initialFiles) {
         },
     };
 
-    const config = {
-        async get() {
+    const settings = {
+        async get(key = null) {
+            if (typeof key === "string" && key.length > 0) {
+                return configStore[key] ?? null;
+            }
             return { ...configStore };
         },
-        async setOption(key, value) {
-            configStore[key] = value;
+        async getAll() {
             return { ...configStore };
+        },
+        async remove(key, options = {}) {
+            delete configStore[key];
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-gallery" },
+            };
+        },
+        async set(key, value, options = {}) {
+            configStore[key] = value;
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-gallery" },
+            };
+        },
+        async setBatch(entries, options = {}) {
+            for (const entry of entries ?? []) {
+                if (entry.remove === true || entry.value === undefined || entry.value === null) {
+                    delete configStore[entry.key];
+                } else {
+                    configStore[entry.key] = entry.value;
+                }
+            }
+            return {
+                bucket: options?.bucket ?? "device",
+                bucketEntries: { ...configStore },
+                effectiveEntries: { ...configStore },
+                scope: { kind: "plugin", name: "app-gallery" },
+            };
         },
     };
 
@@ -320,12 +355,12 @@ function createFakeGalleryShellHarness(initialFiles) {
 
     const abortController = new AbortController();
     const context = {
-        config,
         documentObject: doc,
         files,
         globalObject,
         log: { debug() {}, error() {}, info() {}, warn() {} },
         pluginId: "app-gallery",
+        settings,
         shell,
         signal: abortController.signal,
         state,
@@ -1382,18 +1417,17 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
             },
         }),
     });
-    harness.context.config.watch = (scopeOrCallback, callbackOrOptions, maybeOptions) => {
+    harness.context.settings.watch = (callback, watchOptions = null) => {
         configWatchCalls += 1;
-        return createPluginConfigWatcher({
-            callbackOrOptions,
-            getConfig: () => harness.context.config.get(),
+        return createPluginSettingsWatcher({
+            callback,
+            getEntries: () => harness.context.settings.getAll(),
             getVaultEpoch: () => harness.context.shell.getVaultEpoch(),
             lifecycleSignal: harness.context.signal,
             makeError: (_code, message) => new Error(message),
-            maybeOptions,
             onShellEvent: (topic, handler) => harness.context.shell.on(topic, handler),
-            plugin: { id: "app-gallery", origin: "core", permissions: ["config:read"] },
-            scopeOrCallback,
+            options: watchOptions,
+            plugin: { id: "app-gallery", origin: "core", permissions: ["settings:read"] },
         });
     };
     harness.context.shell.watchVault = (optionsOrCallback, maybeCallback) => {
@@ -1451,7 +1485,7 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
         disposePluginRuntime();
     });
 
-    assert.equal(configWatchCalls, 1, "activate must subscribe via context.config.watch");
+    assert.equal(configWatchCalls, 1, "activate must subscribe via context.settings.watch");
     assert.equal(vaultWatchCalls, 1, "activate must subscribe via context.shell.watchVault");
     assert.ok(scopeCreateCalls >= 1, "activate must create a disposable scope via context.ui.dom");
 
@@ -1484,13 +1518,14 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
     assert.equal(poolCreateCalls, 1, "gallery pane must allocate one shared thumbnails pool");
     assert.equal(requestedPaths.length, 2, "pooled cards must fetch each thumbnail once");
 
-    // External config change propagates via context.config.watch to Settings -> Gallery.
+    // External settings change propagates via context.settings.watch to Settings -> Gallery.
     harness.configStore.gallery_grid_size = "large";
-    harness.emitShellEvent("core:config:changed", {
+    harness.emitShellEvent("core:settings:changed", {
         event: {
+            bucket: "device",
             keys: ["gallery_grid_size"],
             scope: { kind: "plugin", name: "app-gallery" },
-            type: "config_changed",
+            type: "settings_changed",
         },
         seq: 1,
         vaultEpoch: 1,
@@ -1499,7 +1534,7 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
     assert.equal(
         settingsContainer.querySelector("#settings-gallery-grid-size")?.value,
         "large",
-        "config.watch must sync open Settings -> Gallery control"
+        "settings.watch must sync open Settings -> Gallery control"
     );
 
     // watchVault filters out unrelated .nom edits and reacts to image changes.

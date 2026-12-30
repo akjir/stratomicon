@@ -56,7 +56,7 @@ export function buildEditorSettingsDom(documentObject) {
         checkboxLabel: "Enabled",
         checked: true,
         description:
-            "Automatically format and indent valid .nom source with the configured tab width when saving in Raw Edit mode (saved in config.nom).",
+            "Automatically format and indent valid .nom source with the configured tab width when saving in Raw edit mode.",
         title: "Auto-format .nom on save",
     });
     const autoIndentRow = buildCheckboxSettingsRow(documentObject, {
@@ -64,7 +64,7 @@ export function buildEditorSettingsDom(documentObject) {
         checkboxLabel: "Enabled",
         checked: true,
         description:
-            "Match line indentation on Enter, indent after opening braces, and outdent closing braces in Raw Edit mode (saved in config.nom).",
+            "Match line indentation on Enter, indent after opening braces, and outdent closing braces in Raw edit mode.",
         title: "Smart auto-indent",
     });
     const wordWrapRow = buildCheckboxSettingsRow(documentObject, {
@@ -72,7 +72,7 @@ export function buildEditorSettingsDom(documentObject) {
         checkboxLabel: "Enabled",
         checked: false,
         description:
-            "Wrap long lines inside the Raw .nom editor with gutter continuation markers (saved in config.nom).",
+            "Wrap long lines inside the Raw .nom editor with gutter continuation markers.",
         title: "Word wrap in Raw editor",
     });
 
@@ -85,7 +85,7 @@ export function buildEditorSettingsDom(documentObject) {
         checkboxLabel: "Enabled",
         checked: true,
         description:
-            "Capture pre-write snapshots in .stratomicon/history/ for restore and diff inspection (saved in config.nom).",
+            "Capture pre-write snapshots in .stratomicon/history/ for restore and diff inspection.",
         title: "Document version history",
     });
     const historyMaxEntriesRow = buildNumberSettingsRow(documentObject, {
@@ -217,7 +217,7 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
         void callbacks.onUpdateOption(
             "tab_width",
             tabWidth,
-            `Set raw editor tab width to ${tabWidth} ${unitLabel} in config.nom.`
+            `Set raw editor tab width to ${tabWidth} ${unitLabel}.`
         );
     });
     registerDomListener(disposers, elements.autoFormatCheckbox, "change", () => {
@@ -226,8 +226,8 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
             "auto_format",
             autoFormat,
             autoFormat
-                ? "Enabled automatic .nom formatting on save in config.nom."
-                : "Disabled automatic .nom formatting on save in config.nom."
+                ? "Enabled automatic .nom formatting on save."
+                : "Disabled automatic .nom formatting on save."
         );
     });
     registerDomListener(disposers, elements.autoIndentCheckbox, "change", () => {
@@ -236,8 +236,8 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
             "auto_indent",
             autoIndent,
             autoIndent
-                ? "Enabled smart auto-indent in config.nom."
-                : "Disabled smart auto-indent in config.nom."
+                ? "Enabled smart auto-indent."
+                : "Disabled smart auto-indent."
         );
     });
     registerDomListener(disposers, elements.wordWrapCheckbox, "change", () => {
@@ -246,8 +246,8 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
             "word_wrap",
             wordWrap,
             wordWrap
-                ? "Enabled word wrap in Raw editor in config.nom."
-                : "Disabled word wrap in Raw editor in config.nom."
+                ? "Enabled word wrap in Raw editor."
+                : "Disabled word wrap in Raw editor."
         );
     });
     registerDomListener(disposers, elements.historyEnabledCheckbox, "change", () => {
@@ -256,8 +256,8 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
             "enabled",
             enabled,
             enabled
-                ? "Enabled document version history in config.nom."
-                : "Disabled document version history in config.nom."
+                ? "Enabled document version history."
+                : "Disabled document version history."
         );
     });
     registerDomListener(disposers, elements.historyMaxEntriesInput, "change", () => {
@@ -266,7 +266,7 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
         void callbacks.onUpdateHistoryOption?.(
             "max_entries_per_document",
             value,
-            `Set version history retention to ${value} snapshots per document in config.nom.`
+            `Set version history retention to ${value} snapshots per document.`
         );
     });
     registerDomListener(disposers, elements.historyAgeDaysInput, "change", () => {
@@ -275,7 +275,7 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
         void callbacks.onUpdateHistoryOption?.(
             "max_age_days",
             value,
-            `Set version history retention period to ${value} days in config.nom.`
+            `Set version history retention period to ${value} days.`
         );
     });
     registerDomListener(disposers, elements.historyMaxTotalMbInput, "change", () => {
@@ -284,7 +284,7 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
         void callbacks.onUpdateHistoryOption?.(
             "max_total_bytes",
             mib * BYTES_PER_MIB,
-            `Set version history storage budget to ${mib} MiB in config.nom.`
+            `Set version history storage budget to ${mib} MiB.`
         );
     });
 }
@@ -428,7 +428,7 @@ function buildTabWidthSettingsRow(documentObject) {
         documentObject,
         "settings-editor-tab-width",
         "Tab width",
-        "Number of spaces inserted by Tab and used when formatting .nom files (saved in config.nom)."
+        "Number of spaces inserted by Tab and used when formatting .nom files."
     );
 
     const tabWidthSelect = documentObject.createElement("select");

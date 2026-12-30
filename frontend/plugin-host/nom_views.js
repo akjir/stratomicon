@@ -21,7 +21,7 @@ import {
     serializePluginHostPermissionsKey,
 } from "./lazy_runtime.js";
 import {
-    createScopedPluginConfigApi,
+    createScopedPluginSettingsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
 import {
@@ -356,12 +356,6 @@ function buildBasePluginContext(
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
         clipboard,
-        config: createScopedPluginConfigApi(scopedTransport, match.plugin, {
-            getVaultEpoch: epochOptions?.getVaultEpoch ?? null,
-            isCurrentEpoch: epochOptions?.isCurrentEpoch ?? null,
-            onShellEvent: typeof onShellEvent === "function" ? onShellEvent : null,
-            signal,
-        }),
         handler: freezeHandlerSpec(match.handler),
         log: createPluginLogApi(scopedTransport, match.plugin.id),
         onEvent(topic, handler) {
@@ -402,6 +396,12 @@ function buildBasePluginContext(
                 match.plugin.packageSha256
             );
         },
+        settings: createScopedPluginSettingsApi(scopedTransport, match.plugin, {
+            getVaultEpoch: epochOptions?.getVaultEpoch ?? null,
+            isCurrentEpoch: epochOptions?.isCurrentEpoch ?? null,
+            onShellEvent: typeof onShellEvent === "function" ? onShellEvent : null,
+            signal,
+        }),
         signal,
         thumbnails: createScopedPluginThumbnailsApi(transport, match.plugin, {
             globalObject,

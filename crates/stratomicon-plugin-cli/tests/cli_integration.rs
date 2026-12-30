@@ -226,7 +226,7 @@ fn init_all_four_templates_immediately_pass_check_and_pack() {
 fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     let root = unique_temp_dir("init-modernized-contracts").expect("create temp dir");
 
-    // 1. window-multi: disposable scope, tile visibility, config.watch, createConfigForm, SDK & CI hints
+    // 1. window-multi: disposable scope, tile visibility, settings.watch, createConfigForm, SDK & CI hints
     let multi_dir = root.join("demo-multi");
     let multi_init = run_cli([
         "strat-plugin",
@@ -242,11 +242,20 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
         "init window-multi failed: {}",
         multi_init.stderr
     );
+    let multi_manifest =
+        fs::read_to_string(multi_dir.join("plugin.nom")).expect("read window-multi plugin.nom");
+    assert!(multi_manifest.contains("permissions settings:read settings:write file:read"));
+    assert!(multi_manifest.contains("storage_bucket vault_shared"));
+    assert!(!multi_manifest.contains("config:read"));
+    assert!(!multi_manifest.contains("config:write"));
+    assert!(!multi_manifest.contains("tier_policy"));
+    assert!(!multi_manifest.contains("config_modules"));
     let multi_window_js =
         fs::read_to_string(multi_dir.join("ui").join("window.js")).expect("read window.js");
     assert!(multi_window_js.contains("createDisposableScope"));
     assert!(multi_window_js.contains("observeTileVisibility"));
-    assert!(multi_window_js.contains("context.config?.watch?.("));
+    assert!(multi_window_js.contains("context.settings?.watch?.("));
+    assert!(!multi_window_js.contains("context.config"));
     assert!(multi_window_js.contains("data-layout"));
     let multi_css =
         fs::read_to_string(multi_dir.join("ui").join("window.css")).expect("read window.css");
@@ -310,6 +319,11 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     );
     let single_manifest =
         fs::read_to_string(single_dir.join("plugin.nom")).expect("read window-single plugin.nom");
+    assert!(single_manifest.contains("permissions settings:read settings:write file:read"));
+    assert!(single_manifest.contains("storage_bucket device"));
+    assert!(!single_manifest.contains("config:read"));
+    assert!(!single_manifest.contains("config:write"));
+    assert!(!single_manifest.contains("tier_policy"));
     assert!(single_manifest.contains("auto_form true"));
     assert!(single_manifest.contains("settings_title \"Demo single\""));
     assert!(single_manifest.contains("settings_order 50"));
@@ -327,6 +341,7 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
     );
     let single_json = parse_json_stdout(&single_inspect.stdout).expect("valid single inspect json");
     let single_section = &single_json["manifest"]["configSections"][0];
+    assert_eq!(single_section["storageBucket"], "device");
     assert!(single_section["autoForm"].as_bool().unwrap_or(false));
     assert_eq!(single_section["settingsTitle"], "Demo single");
     assert_eq!(single_section["settingsOrder"], 50);
@@ -335,7 +350,8 @@ fn init_templates_emit_modernized_ui_kit_and_auto_form_contracts() {
         fs::read_to_string(single_dir.join("ui").join("plugin.js")).expect("read plugin.js");
     assert!(single_plugin_js.contains("createDisposableScope"));
     assert!(single_plugin_js.contains("observeTileVisibility"));
-    assert!(single_plugin_js.contains("context.config?.watch?.("));
+    assert!(single_plugin_js.contains("context.settings?.watch?.("));
+    assert!(!single_plugin_js.contains("context.config"));
     assert!(single_plugin_js.contains("data-layout"));
     let single_css =
         fs::read_to_string(single_dir.join("ui").join("plugin.css")).expect("read plugin.css");
@@ -1249,8 +1265,8 @@ fn inspect_json_matches_sdk_manifest_loader_across_bundled_plugins() {
                 "configSection.section for {label}"
             );
             assert_eq!(
-                js_sec["tierPolicy"], rust_sec["tierPolicy"],
-                "configSection.tierPolicy for {label}"
+                js_sec["storageBucket"], rust_sec["storageBucket"],
+                "configSection.storageBucket for {label}"
             );
             assert_eq!(
                 js_sec["autoForm"], rust_sec["autoForm"],

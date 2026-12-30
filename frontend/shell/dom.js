@@ -126,7 +126,7 @@ export function createInitialShellState(documentObject) {
 
 /**
  * Creates the Shell appearance, reduced-motion, i18n language, window-header-mode,
- * ribbon icon order, and tracked `config.nom` persistence controller.
+ * ribbon icon order, and tracked device settings persistence controller.
  * @param {{ documentObject: Document, emit: (eventName: string, payload?: unknown) => void, ensureColorSchemeObserver?: (() => MediaQueryList | null) | null, getSettingsController: () => ShellSettingsController | null, getVaultController?: (() => ShellVaultController | null) | null, globalObject?: StratomiconGlobalObject, notify: (message: string, tone?: string, undoHandler?: (() => void) | null) => void, reconcileShellView?: (() => void) | null, renderRibbon?: (() => void) | null, renderTopBar: (renderOptions?: { includeTopBarItems?: boolean }) => void, state: ShellHostState, workspaceStore: TileWorkspaceStore }} context Appearance controller dependencies.
  */
 export function createShellAppearanceController(context) {
@@ -171,9 +171,9 @@ export function createShellAppearanceController(context) {
     const configWriteQueues = new Map();
 
     /**
-     * @param {ConfigScope} scope
+     * @param {SettingsScope} scope
      * @param {string} key
-     * @param {ConfigValue} value
+     * @param {SettingsValue} value
      * @param {string} logEventName
      * @param {Record<string, unknown>} logFields
      * @param {Set<Promise<unknown>> | null} [keyBucket]
@@ -207,24 +207,24 @@ export function createShellAppearanceController(context) {
 
     const captureConfigWriteState = () => ({
         contextMenuMode: readSettingWriteState(
-            "module:app:context_menu_mode",
+            "global:app:context_menu_mode",
             pendingContextMenuModeWrites
         ),
-        headerMode: readSettingWriteState("module:app:window_header_mode", pendingHeaderModeWrites),
-        language: readSettingWriteState("module:global:language", pendingLanguageWrites),
+        headerMode: readSettingWriteState("global:app:window_header_mode", pendingHeaderModeWrites),
+        language: readSettingWriteState("global:global:language", pendingLanguageWrites),
         radialMarkingMode: readSettingWriteState(
-            "module:app:radial_marking_mode",
+            "global:app:radial_marking_mode",
             pendingRadialMarkingModeWrites
         ),
         radialMenuTrigger: readSettingWriteState(
-            "module:app:radial_menu_trigger",
+            "global:app:radial_menu_trigger",
             pendingRadialMenuTriggerWrites
         ),
-        reducedMotion: readSettingWriteState("module:app:reduced_motion", pendingReducedMotionWrites),
-        ribbonOrder: readSettingWriteState("module:app:ribbon_order", pendingRibbonOrderWrites),
-        theme: readSettingWriteState("module:global:theme", pendingThemeWrites),
+        reducedMotion: readSettingWriteState("global:app:reduced_motion", pendingReducedMotionWrites),
+        ribbonOrder: readSettingWriteState("global:app:ribbon_order", pendingRibbonOrderWrites),
+        theme: readSettingWriteState("global:global:theme", pendingThemeWrites),
         windowHoverFocus: readSettingWriteState(
-            "module:app:window_hover_focus",
+            "global:app:window_hover_focus",
             pendingWindowHoverFocusWrites
         ),
     });
@@ -281,7 +281,7 @@ export function createShellAppearanceController(context) {
         const preference = nextTheme === "light" || nextTheme === "system" ? nextTheme : "dark";
         setTheme(preference);
         persistConfig(
-            { kind: "module", name: "global" },
+            { kind: "global", name: "global" },
             "theme",
             preference,
             "shell.theme_config_write_failed",
@@ -303,7 +303,7 @@ export function createShellAppearanceController(context) {
         getSettingsController()?.setReducedMotion?.(normalized);
         if (motionOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "reduced_motion",
                 normalized,
                 "shell.reduced_motion_config_write_failed",
@@ -325,7 +325,7 @@ export function createShellAppearanceController(context) {
         }
         if (languageOptions.persist === true) {
             persistConfig(
-                { kind: "module", name: "global" },
+                { kind: "global", name: "global" },
                 "language",
                 normalized,
                 "shell.language_config_write_failed",
@@ -348,7 +348,7 @@ export function createShellAppearanceController(context) {
         getSettingsController()?.setWindowHeaderMode?.(normalized);
         if (headerOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "window_header_mode",
                 normalized,
                 "shell.header_mode_config_write_failed",
@@ -364,7 +364,7 @@ export function createShellAppearanceController(context) {
         getSettingsController()?.setContextMenuMode?.(normalized);
         if (modeOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "context_menu_mode",
                 normalized,
                 "shell.context_menu_mode_config_write_failed",
@@ -380,7 +380,7 @@ export function createShellAppearanceController(context) {
         getSettingsController()?.setRadialMenuTrigger?.(normalized);
         if (triggerOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "radial_menu_trigger",
                 normalized,
                 "shell.radial_menu_trigger_config_write_failed",
@@ -396,7 +396,7 @@ export function createShellAppearanceController(context) {
         getSettingsController()?.setRadialMarkingMode?.(normalized);
         if (markingOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "radial_marking_mode",
                 normalized,
                 "shell.radial_marking_mode_config_write_failed",
@@ -413,7 +413,7 @@ export function createShellAppearanceController(context) {
         reconcileShellView?.();
         if (hoverOptions.persist !== false) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "window_hover_focus",
                 normalized,
                 "shell.window_hover_focus_config_write_failed",
@@ -432,7 +432,7 @@ export function createShellAppearanceController(context) {
         }
         if (orderOptions.persist === true) {
             persistConfig(
-                { kind: "module", name: "app" },
+                { kind: "global", name: "app" },
                 "ribbon_order",
                 normalized,
                 "shell.ribbon_order_config_write_failed",
@@ -1070,14 +1070,14 @@ export function syncWindowChromeAttributes(documentObject, windowState) {
 }
 
 /**
- * Persists one `config.nom` option via the active transport, serializing writes per setting key,
+ * Persists one device-tier setting via the active transport, serializing writes per setting key,
  * advancing monotonic per-setting write generations, tracking pending promises, and recording
  * failures to the diagnostic log stream without rejecting callers.
  * @param {ShellHostState} state Shared shell host state.
- * @param {Set<Promise<unknown>>} pendingConfigWrites Aggregate set of in-flight config writes.
- * @param {ConfigScope} scope Config scope (`module` or `plugin`).
+ * @param {Set<Promise<unknown>>} pendingConfigWrites Aggregate set of in-flight setting writes.
+ * @param {SettingsScope} scope Settings scope (`global` or `plugin`).
  * @param {string} key Option key name.
- * @param {ConfigValue} value Option value.
+ * @param {SettingsValue} value Option value.
  * @param {string} logEventName Diagnostic log event name on write failure.
  * @param {Record<string, unknown>} logFields Structured log fields merged with the error message.
  * @param {Set<Promise<unknown>> | null} [keyBucket] Optional per-setting in-flight write bucket.
@@ -1094,12 +1094,12 @@ function persistShellConfigOption(
     keyBucket = null,
     coordination = null
 ) {
-    const settingKey = `${scope?.kind ?? "module"}:${scope?.name ?? ""}:${key}`;
+    const settingKey = `${scope?.kind ?? "global"}:${scope?.name ?? ""}:${key}`;
     const writeGenerations = coordination?.writeGenerations ?? null;
     if (writeGenerations instanceof Map) {
         writeGenerations.set(settingKey, (writeGenerations.get(settingKey) ?? 0) + 1);
     }
-    if (typeof state.transport?.setConfigOption !== "function") {
+    if (typeof state.transport?.settingsSet !== "function") {
         return;
     }
     const activeTransport = state.transport;
@@ -1109,23 +1109,25 @@ function persistShellConfigOption(
         if (
             state.disposed ||
             state.transport !== activeTransport ||
-            typeof activeTransport.setConfigOption !== "function"
+            typeof activeTransport.settingsSet !== "function"
         ) {
             return Promise.resolve();
         }
-        return activeTransport.setConfigOption(scope, key, value).catch((error) => {
-            if (typeof state.transport?.logEvent === "function") {
-                void state.transport
-                    .logEvent(
-                        "warn",
-                        "ui",
-                        logEventName,
-                        { ...logFields, error: formatShellError(error) },
-                        null
-                    )
-                    .catch(() => {});
-            }
-        });
+        return activeTransport
+            .settingsSet({ bucket: "device", key, scope, value })
+            .catch((error) => {
+                if (typeof state.transport?.logEvent === "function") {
+                    void state.transport
+                        .logEvent(
+                            "warn",
+                            "ui",
+                            logEventName,
+                            { ...logFields, error: formatShellError(error) },
+                            null
+                        )
+                        .catch(() => {});
+                }
+            });
     };
     const chainedWrite =
         priorWrite === null ? invokeWrite() : priorWrite.then(invokeWrite, invokeWrite);

@@ -39,13 +39,14 @@ import {
 
 const APP_SYNC_DESCRIPTOR = Object.freeze({
     capabilities: [],
-    configModules: ["sync"],
     description: "Mandatory core WebDAV synchronization settings and conflict center.",
     enabled: true,
+    globalReadDomains: ["global", "sync"],
+    globalWriteDomains: ["sync"],
     id: "app-sync",
     name: "Sync",
     origin: "core",
-    permissions: ["config:read", "config:write", "sync:manage"],
+    permissions: ["settings:read", "settings:write", "sync:manage"],
     required: true,
     riskLevel: "low",
     rulesets: [],
@@ -54,7 +55,7 @@ const APP_SYNC_DESCRIPTOR = Object.freeze({
         approvalRequired: false,
         approved: true,
         hostCapabilities: [],
-        permissions: ["config:read", "config:write", "sync:manage"],
+        permissions: ["settings:read", "settings:write", "sync:manage"],
         riskLevel: "low",
         wasmMode: "none",
     },
@@ -572,13 +573,14 @@ test("app-docs History drawer lists snapshots, previews diff modal via shell.sho
         maxEntriesInput.dispatchEvent({ type: "change" });
         await flushMicrotasks();
         assert.ok(
-            transport.calls.pluginSetConfigOption.some(
+            transport.calls.pluginSettingsSet.some(
                 (call) =>
+                    call.scope?.kind === "global" &&
                     call.scope?.name === "history" &&
                     call.key === "max_entries_per_document" &&
                     call.value === 75
             ),
-            "Updating history retention must persist via pluginSetConfigOption on history module"
+            "Updating history retention must persist via pluginSettingsSet on global:history scope"
         );
     } finally {
         app.dispose();
@@ -930,24 +932,39 @@ test("legacy app-base session state transparently migrates into app-docs on vaul
         },
     };
     transport.getWorkspaceState = async () => JSON.parse(JSON.stringify(persistedSnapshot));
-    transport.getConfig = async () => ({
-        modules: {
-            app: {
-                restore_workspace_state: true,
+    transport.getSettings = async () => ({
+        device: {
+            global: {
+                app: { restore_workspace_state: true },
+                editor: { auto_format: true, auto_indent: true, tab_width: 4 },
+                history: {
+                    enabled: true,
+                    max_age_days: 30,
+                    max_entries_per_document: 50,
+                    max_total_bytes: 100 * 1024 * 1024,
+                },
             },
-            editor: {
-                auto_format: true,
-                auto_indent: true,
-                tab_width: 4,
-            },
-            history: {
-                enabled: true,
-                max_age_days: 30,
-                max_entries_per_document: 50,
-                max_total_bytes: 100 * 1024 * 1024,
-            },
+            plugins: {},
         },
-        plugins: {},
+        devicePath: "/tmp/settings.json",
+        effective: {
+            global: {
+                app: { restore_workspace_state: true },
+                editor: { auto_format: true, auto_indent: true, tab_width: 4 },
+                history: {
+                    enabled: true,
+                    max_age_days: 30,
+                    max_entries_per_document: 50,
+                    max_total_bytes: 100 * 1024 * 1024,
+                },
+            },
+            plugins: {},
+        },
+        vaultLocal: { global: {}, plugins: {} },
+        vaultLocalPath: "/tmp/vault-local/settings.json",
+        vaultShared: { global: {}, plugins: {} },
+        vaultSharedPath: "/tmp/demo-vault/.stratomicon/config.nom",
+        vaultSharedWarning: null,
     });
     const app = mountApp({ documentObject: doc, globalObject, transport });
     try {

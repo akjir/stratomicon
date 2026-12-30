@@ -14,11 +14,12 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use stratomicon_core::{CoreError, CORE_VERSION};
+use stratomicon_core::{CoreError, CORE_VERSION, LOCAL_SETTINGS_FILE_NAME};
 use stratomicon_protocol::{
-    ConfigScopeDto, CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto,
-    EntityFilterDto, NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomFieldDto,
-    OpenedVaultFileDto,
+    CoreBridgeError, CoreEventDto, CoreEventEnvelopeDto, CreateEntityRequestDto, EntityFilterDto,
+    NomArgTokenDto, NomBlockDto, NomBlockMemberDto, NomFieldDto, OpenedVaultFileDto,
+    PluginSettingsGetRequestDto, PluginSettingsSetRequestDto, SettingsScopeDto,
+    SettingsSetRequestDto,
 };
 
 use crate::core_plugins::build_core_plugin_whitelist;
@@ -421,11 +422,12 @@ fn send_embedded_mcp_create_entity(listen: &str) {
 
 #[cfg(not(target_os = "android"))]
 #[test]
-fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config_nom() {
+fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_settings() {
     use std::net::TcpListener;
 
-    let temp_vault = unique_temp_vault("embedded-server");
-    let config_path = temp_vault.join(".stratomicon").join("config.nom");
+    let temp_root = unique_temp_vault("embedded-server");
+    let temp_vault = temp_root.join("vault");
+    let settings_path = temp_root.join(LOCAL_SETTINGS_FILE_NAME);
     let state = AppState::new(RuntimeMode::LocalVault);
     state
         .core()
@@ -433,8 +435,8 @@ fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config
         .expect("core plugins must load");
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config.nom must initialize");
+        .configure_settings_path(&settings_path)
+        .expect("settings.json must initialize");
     let _ = state
         .core()
         .open_vault(temp_vault.to_str().expect("utf8 path"), true)
@@ -447,19 +449,20 @@ fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config
         .port();
     let bind_address = format!("127.0.0.1:{ephemeral_port}");
 
-    let server_scope = ConfigScopeDto {
-        kind: "module".into(),
+    let server_scope = SettingsScopeDto {
+        kind: "global".into(),
         name: "server".into(),
-        tier: None,
     };
     let _ = state
         .core()
-        .set_config_option(
-            server_scope.clone(),
-            "bind_address",
-            &serde_json::json!(bind_address),
-        )
-        .expect("bind_address must persist to config.nom");
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".into(),
+            expected_vault_epoch: None,
+            key: "bind_address".into(),
+            scope: server_scope.clone(),
+            value: serde_json::json!(bind_address),
+        })
+        .expect("bind_address must persist to settings.json");
     assert!(state
         .maybe_auto_start_server()
         .expect("auto_start check")
@@ -468,7 +471,13 @@ fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config
 
     let _ = state
         .core()
-        .set_config_option(server_scope, "auto_start", &serde_json::json!(true))
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".into(),
+            expected_vault_epoch: None,
+            key: "auto_start".into(),
+            scope: server_scope,
+            value: serde_json::json!(true),
+        })
         .expect("auto_start must persist");
     let auto_status = state
         .maybe_auto_start_server()
@@ -497,51 +506,82 @@ fn desktop_app_starts_stops_embedded_server_shares_live_core_and_enforces_config
         "entity created via embedded MCP must immediately appear in AppState"
     );
 
-    verify_app_state_plugin_config_isolation(&state);
+    verify_app_state_plugin_settings_isolation(&state);
 
     let stopped = state.stop_server().expect("stop_server must succeed");
     assert_eq!(stopped.state, "stopped");
     assert!(stopped.listen_address.is_none());
 
-    let _ = fs::remove_dir_all(&temp_vault);
+    let _ = fs::remove_dir_all(&temp_root);
 }
 
 #[cfg(not(target_os = "android"))]
-fn verify_app_state_plugin_config_isolation(state: &AppState) {
-    let read_auto = state
+fn verify_app_state_plugin_settings_isolation(state: &AppState) {
+    let read_editor = state
         .core()
-        .plugin_get_config(
-            "app-pdf",
-            ConfigScopeDto {
-                kind: "module".into(),
-                name: "server".into(),
-                tier: None,
+        .plugin_settings_get(PluginSettingsGetRequestDto {
+            key: Some("tab_width".into()),
+            plugin_id: "app-pdf".into(),
+            scope: SettingsScopeDto {
+                kind: "global".into(),
+                name: "editor".into(),
             },
-            Some("auto_start"),
-        )
-        .expect("app-pdf plugin must read server.auto_start");
-    assert_eq!(read_auto, Value::Bool(true));
-
-    let pdf_cfg = state
-        .core()
-        .plugin_set_config_option("app-pdf", None, "default_zoom", &serde_json::json!(110))
-        .expect("app-pdf plugin must set own config option");
-    assert_eq!(pdf_cfg["default_zoom"], serde_json::json!(110));
+            view: None,
+        })
+        .expect("app-pdf plugin must read public editor.tab_width");
+    assert_eq!(read_editor.value, Some(serde_json::json!(4)));
 
     assert_eq!(
         state
             .core()
-            .plugin_set_config_option(
-                "app-pdf",
-                Some(ConfigScopeDto {
-                    kind: "module".into(),
+            .plugin_settings_get(PluginSettingsGetRequestDto {
+                key: Some("auto_start".into()),
+                plugin_id: "app-pdf".into(),
+                scope: SettingsScopeDto {
+                    kind: "global".into(),
                     name: "server".into(),
-                    tier: None,
-                }),
-                "auto_start",
-                &serde_json::json!(false),
-            )
-            .expect_err("plugin must not modify server module scope")
+                },
+                view: None,
+            })
+            .expect_err("app-pdf must not read non-public global:server domain")
+            .code(),
+        "config_scope_forbidden"
+    );
+
+    let pdf_settings = state
+        .core()
+        .plugin_settings_set(PluginSettingsSetRequestDto {
+            bucket: "device".into(),
+            expected_vault_epoch: None,
+            key: "default_zoom".into(),
+            plugin_id: "app-pdf".into(),
+            scope: SettingsScopeDto {
+                kind: "plugin".into(),
+                name: "app-pdf".into(),
+            },
+            value: serde_json::json!(110),
+        })
+        .expect("app-pdf plugin must set own settings option");
+    assert_eq!(
+        pdf_settings.effective_entries["default_zoom"],
+        serde_json::json!(110)
+    );
+
+    assert_eq!(
+        state
+            .core()
+            .plugin_settings_set(PluginSettingsSetRequestDto {
+                bucket: "device".into(),
+                expected_vault_epoch: None,
+                key: "auto_start".into(),
+                plugin_id: "app-pdf".into(),
+                scope: SettingsScopeDto {
+                    kind: "global".into(),
+                    name: "server".into(),
+                },
+                value: serde_json::json!(false),
+            })
+            .expect_err("plugin must not modify global:server scope")
             .code(),
         "config_scope_forbidden"
     );
@@ -558,15 +598,16 @@ fn app_state_verifies_core_plugin_whitelist_and_enforces_logging_isolation() {
 
     let _ = state
         .core()
-        .set_config_option(
-            ConfigScopeDto {
-                kind: "module".into(),
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".into(),
+            expected_vault_epoch: None,
+            key: "enabled".into(),
+            scope: SettingsScopeDto {
+                kind: "global".into(),
                 name: "logging".into(),
-                tier: None,
             },
-            "enabled",
-            &serde_json::json!(true),
-        )
+            value: serde_json::json!(true),
+        })
         .expect("enabling logging must persist");
 
     let mut fields = BTreeMap::new();
@@ -639,7 +680,7 @@ fn app_state_verifies_core_plugin_whitelist_and_enforces_logging_isolation() {
 
 fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
     let temp_vault = temp_root.join("vault");
-    let config_path = temp_root.join("config.nom");
+    let settings_path = temp_root.join(LOCAL_SETTINGS_FILE_NAME);
     let core_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -651,8 +692,8 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config.nom must initialize");
+        .configure_settings_path(&settings_path)
+        .expect("settings.json must initialize");
     let report = state
         .core()
         .configure_core_plugins_dir_verified(&core_plugins, &whitelist, &[])
@@ -686,7 +727,7 @@ fn setup_verified_logging_app_state(temp_root: &Path) -> AppState {
 #[test]
 fn app_state_manages_vault_registry_create_open_rename_move_and_remove() {
     let workspace = unique_temp_vault("vault-mgr");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let parent_dir = workspace.join("vaults");
     let target_dir = workspace.join("moved");
     fs::create_dir_all(&parent_dir).expect("parent dir");
@@ -695,8 +736,8 @@ fn app_state_manages_vault_registry_create_open_rename_move_and_remove() {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config.nom init");
+        .configure_settings_path(&settings_path)
+        .expect("settings.json init");
 
     let created = state
         .core()
@@ -841,7 +882,7 @@ fn platform_ipc_errors_serialize_stable_codes_and_sentence_case_messages() {
 #[test]
 fn app_state_lists_sets_and_routes_file_handlers_with_camel_case_json() {
     let workspace = unique_temp_vault("ipc-file-handlers");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let nested_dir = vault_dir.join("notes").join("daily");
     fs::create_dir_all(&nested_dir).expect("nested dir");
@@ -856,8 +897,8 @@ fn app_state_lists_sets_and_routes_file_handlers_with_camel_case_json() {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config.nom init");
+        .configure_settings_path(&settings_path)
+        .expect("settings.json init");
     let _ = state
         .core()
         .configure_core_plugins_dir(&core_plugins_dir)
@@ -956,7 +997,7 @@ fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> 
 #[test]
 fn app_state_exposes_external_plugins_path_and_rejects_mock_external_from_core_whitelist() {
     let workspace = unique_temp_vault("ipc-mock-external");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     let mock_source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -983,8 +1024,8 @@ fn app_state_exposes_external_plugins_path_and_rejects_mock_external_from_core_w
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config.nom init");
+        .configure_settings_path(&settings_path)
+        .expect("settings.json init");
     let report = state
         .core()
         .configure_core_plugins_dir_verified(&mixed_core_dir, &whitelist, &[])
@@ -1056,7 +1097,7 @@ fn app_state_exposes_external_plugins_path_and_rejects_mock_external_from_core_w
 #[test]
 fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
     let workspace = unique_temp_vault("move-vault-file-ipc");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(vault_dir.join("notes")).expect("notes dir");
     fs::create_dir_all(vault_dir.join("archive")).expect("archive dir");
@@ -1070,8 +1111,8 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config init");
+        .configure_settings_path(&settings_path)
+        .expect("settings init");
     state
         .core()
         .configure_core_plugins_dir(&core_plugins_dir)
@@ -1121,7 +1162,7 @@ fn move_vault_file_and_plugin_move_vault_file_enforce_file_write_permission() {
 fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_report_collisions()
 {
     let workspace = unique_temp_vault("rename-folder-ipc");
-    let config_path = workspace.join("config.nom");
+    let settings_path = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     fs::create_dir_all(vault_dir.join("notes")).expect("notes dir");
     fs::create_dir_all(vault_dir.join("archive")).expect("archive dir");
@@ -1135,8 +1176,8 @@ fn rename_folder_and_plugin_rename_folder_serialize_dto_enforce_permissions_and_
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&config_path)
-        .expect("config init");
+        .configure_settings_path(&settings_path)
+        .expect("settings init");
     state
         .core()
         .configure_core_plugins_dir(&core_plugins_dir)
@@ -1307,8 +1348,8 @@ fn app_state_enforces_host_permission_approval_capabilities_and_watch_cleanup() 
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config.nom");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings.json");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -1440,8 +1481,8 @@ plugin 9dEvIpC001 2026-12-30T00:00:00Z {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -1533,8 +1574,8 @@ fn plugin_system_fs_cancel_job_enforces_ownership_and_any_system_fs_permission()
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -1617,8 +1658,8 @@ fn core_plugin_and_vault_close_events_revoke_system_fs_watchers() {
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config.nom");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings.json");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -1786,8 +1827,8 @@ fn revoking_host_permissions_disabling_plugin_or_closing_vault_cancels_active_sy
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config.nom");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings.json");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -1911,8 +1952,8 @@ fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_ep
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
@@ -2019,8 +2060,8 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .configure_core_plugins_dir_verified(
@@ -2035,15 +2076,16 @@ fn resolve_system_file_open_honors_file_handling_permissions_containment_and_rev
         .expect("open vault");
     let _ = state
         .core()
-        .set_config_option(
-            ConfigScopeDto {
-                kind: "module".into(),
+        .settings_set(SettingsSetRequestDto {
+            bucket: "vault_shared".into(),
+            expected_vault_epoch: None,
+            key: "excluded_paths".into(),
+            scope: SettingsScopeDto {
+                kind: "global".into(),
                 name: "core".into(),
-                tier: None,
             },
-            "excluded_paths",
-            &serde_json::json!(["private/**"]),
-        )
+            value: serde_json::json!(["private/**"]),
+        })
         .expect("set excluded paths");
     let _ = state
         .set_allow_external_plugins(true)
@@ -2379,8 +2421,8 @@ fn system_file_grant_supports_same_folder_and_explicit_sibling_navigation_with_s
     let state = AppState::new(RuntimeMode::LocalVault);
     let _ = state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
     let _ = state
         .core()
         .configure_core_plugins_dir_verified(
@@ -2641,8 +2683,8 @@ fn plugins_changed_reconciles_grants_and_transitive_disable_revokes_dependents()
     let state = AppState::new(RuntimeMode::LocalVault);
     {
         let mut core = state.core().lock_core().expect("lock core");
-        core.configure_config_path(&root.join("config.nom"))
-            .expect("config path");
+        core.configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("settings path");
         core.set_thumbnail_cache_dir(root.join("thumb-cache"));
         core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(minimal_png_1x1())));
         core.configure_core_plugins_dir_verified(
@@ -2840,8 +2882,8 @@ fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher
     let state = AppState::new(RuntimeMode::LocalVault);
     {
         let mut core = state.core().lock_core().expect("lock core");
-        core.configure_config_path(&root.join("config.nom"))
-            .expect("config path");
+        core.configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+            .expect("settings path");
         core.set_thumbnail_cache_dir(root.join("thumb-cache"));
         core.set_os_thumbnail_backend(Arc::new(FakePngOsBackend(minimal_png_1x1())));
         core.configure_core_plugins_dir_verified(
@@ -2861,15 +2903,16 @@ fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher
         .port();
     let _ = state
         .core()
-        .set_config_option(
-            ConfigScopeDto {
-                kind: "module".into(),
+        .settings_set(SettingsSetRequestDto {
+            bucket: "device".into(),
+            expected_vault_epoch: None,
+            key: "bind_address".into(),
+            scope: SettingsScopeDto {
+                kind: "global".into(),
                 name: "server".into(),
-                tier: None,
             },
-            "bind_address",
-            &serde_json::json!(format!("127.0.0.1:{ephemeral_port}")),
-        )
+            value: serde_json::json!(format!("127.0.0.1:{ephemeral_port}")),
+        })
         .expect("set bind_address");
     let started = state.start_server().expect("start embedded server");
     assert_eq!(started.state, "running");
@@ -2972,8 +3015,8 @@ fn app_state_job_progress_emitter_tags_owner_and_stays_silent_on_unauthorized_or
 
     state
         .core()
-        .configure_config_path(&root.join("config.nom"))
-        .expect("configure config path");
+        .configure_settings_path(&root.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings path");
     state
         .core()
         .open_vault(vault_dir.to_str().expect("utf8 vault"), false)

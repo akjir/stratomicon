@@ -5,12 +5,11 @@
 //! into `stratomicon-protocol` wire DTOs for both `stratomicon-app` and `stratomicon-server`.
 
 mod change_groups;
-mod config_logs;
-mod context_menus;
 mod entities;
 mod files;
 mod history;
 mod plugins;
+mod settings_logs;
 mod sync;
 mod thumbnails;
 mod vault;
@@ -138,7 +137,7 @@ impl CoreBridge {
         if self.core.is_poisoned() {
             return false;
         }
-        self.mcp_enabled_gate()
+        self.cached_mcp_enabled_gate()
             .is_some_and(McpEnabledGate::is_enabled)
     }
 
@@ -237,7 +236,7 @@ impl CoreBridge {
     }
 
     /// Returns the lazily cached lock-free [`McpEnabledGate`] via a non-blocking probe.
-    fn mcp_enabled_gate(&self) -> Option<&McpEnabledGate> {
+    pub(super) fn cached_mcp_enabled_gate(&self) -> Option<&McpEnabledGate> {
         if let Some(gate) = self.mcp_enabled_gate.get() {
             return Some(gate);
         }
@@ -580,19 +579,24 @@ mod tests {
     }
 
     #[test]
-    fn core_bridge_is_mcp_enabled_reads_atomic_gate_off_lock_and_tracks_config_changes() {
+    fn core_bridge_is_mcp_enabled_reads_atomic_gate_off_lock_and_tracks_settings_changes() {
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
         let shared_mcp_bridge = bridge.with_source(MutationSource::Mcp);
         assert!(bridge.is_mcp_enabled());
         assert!(shared_mcp_bridge.is_mcp_enabled());
 
-        let scope = crate::ConfigScopeDto {
-            kind: "module".to_owned(),
+        let scope = crate::SettingsScopeDto {
+            kind: "global".to_owned(),
             name: "server".to_owned(),
-            tier: None,
         };
         let _ = bridge
-            .set_config_option(scope.clone(), "mcp_enabled", &serde_json::json!(false))
+            .settings_set(crate::SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope: scope.clone(),
+                value: serde_json::json!(false),
+            })
             .expect("disable mcp_enabled");
 
         // Must read the updated atomic gate without locking CoreApi.
@@ -602,7 +606,12 @@ mod tests {
         drop(held_guard);
 
         let _ = bridge
-            .remove_config_option(scope, "mcp_enabled")
+            .settings_remove(crate::SettingsRemoveRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope,
+            })
             .expect("reset mcp_enabled to default true");
         let held_again = bridge.lock_core().expect("hold CoreApi mutex again");
         assert!(bridge.is_mcp_enabled());
@@ -613,12 +622,16 @@ mod tests {
     #[test]
     fn from_shared_is_mcp_enabled_fails_closed_when_uninitialized_and_contended() {
         let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let server_scope = stratomicon_core::SettingsScope::global("server").expect("server scope");
+        let device_opts =
+            stratomicon_core::SettingsWriteOptions::new(stratomicon_core::SettingsBucket::Device);
         {
             let mut core = shared.lock().expect("lock core");
-            core.set_config_option(
-                stratomicon_core::ConfigScope::module("server").expect("server scope"),
+            core.settings_set(
+                &server_scope,
                 "mcp_enabled",
-                stratomicon_core::ConfigValue::Bool(false),
+                stratomicon_core::SettingsValue::Bool(false),
+                device_opts,
             )
             .expect("disable server.mcp_enabled");
         }
@@ -639,11 +652,8 @@ mod tests {
         // whereas a brand-new uninitialized bridge under contention still fails closed until probed.
         {
             let mut core = shared.lock().expect("lock core to re-enable mcp");
-            core.remove_config_option(
-                &stratomicon_core::ConfigScope::module("server").expect("server scope"),
-                "mcp_enabled",
-            )
-            .expect("reset server.mcp_enabled");
+            core.settings_remove(&server_scope, "mcp_enabled", device_opts)
+                .expect("reset server.mcp_enabled");
         }
         let held_enabled = shared.lock().expect("hold mutex while mcp enabled");
         assert!(bridge.is_mcp_enabled());

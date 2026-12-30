@@ -13,9 +13,9 @@ import { buildThemePayload } from "./iframe_assets.js";
 import { filterCoreEventForPlugin } from "./iframe_rpc.js";
 import { resolvePluginEventPermissions } from "./iframe_rpc_methods.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginSecretsApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
@@ -79,7 +79,11 @@ export function activateSandboxedExternalPluginWithMount(
     const { documentObject, globalObject, on, state } = context;
     const shellApi = createShellApiForPlugin(plugin, registrationDisposers, abortController.signal);
     const scopedTransport = createScopedPluginTransport(state.transport, plugin);
-    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin, {
+        getVaultEpoch: () => state.activeVaultEpoch,
+        onShellEvent: typeof on === "function" ? on : null,
+        signal: abortController.signal,
+    });
     const scopedFiles = createScopedPluginFilesApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
     const scopedState = context.sessionStateController
@@ -352,10 +356,10 @@ export function activateSandboxedExternalPluginWithMount(
             plugin,
             restoredState: extraOptions.restoredState ?? null,
             restoreWorkspaceState: state.restoreWorkspaceState !== false,
-            scopedConfig,
             scopedFiles,
             scopedLog,
             scopedSecrets,
+            scopedSettings,
             scopedState,
             scopedSystemFs,
             scopedTransport,

@@ -67,7 +67,7 @@ impl CoreApi {
             None => DEFAULT_HISTORY_LIST_LIMIT,
         };
 
-        let policy = self.config.history_retention_policy();
+        let policy = self.settings.history_retention_policy();
         let (entries, total_count, total_bytes) =
             open_vault.history().list_entries_with_exclusions(
                 normalized_entity_id.as_deref(),

@@ -35,7 +35,12 @@ import {
 import { loadPluginDescriptorFromDir } from "./manifest_loader.mjs";
 
 const DEFAULT_MOUNT_TIMEOUT_MS = 3000;
-const FORBIDDEN_CONFIG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const FORBIDDEN_SETTINGS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const PRIVILEGED_GLOBAL_DOMAINS = new Set(["plugins", "vaults"]);
+const PUBLIC_READABLE_GLOBAL_DOMAINS = new Set(["editor", "global"]);
+const SETTINGS_BUCKETS = Object.freeze(["device", "vault_local", "vault_shared"]);
+const VALID_SETTINGS_BUCKETS = new Set(SETTINGS_BUCKETS);
+const VALID_SETTINGS_VIEWS = new Set(["effective", "device", "vault_local", "vault_shared"]);
 
 export {
     MockElement,
@@ -59,7 +64,7 @@ export {
  * @param {{
  *   allowExternalPlugins?: boolean,
  *   approvedHostPermissions?: ReadonlyArray<string>,
- *   initialConfig?: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+ *   initialSettings?: Readonly<Record<string, unknown>>,
  *   pluginDir: string,
  *   testContext?: { after?: (callback: () => void | Promise<void>) => void },
  *   transportOverrides?: Readonly<Record<string, unknown>>,
@@ -70,7 +75,7 @@ export {
  *   descriptor: Record<string, any>,
  *   dispose: () => Promise<void>,
  *   documentObject: any,
- *   getPluginConfig: (section?: string) => Record<string, any>,
+ *   getPluginSettings: (readOptions?: { bucket?: "device" | "vault_local" | "vault_shared", global?: string, view?: "effective" | "device" | "vault_local" | "vault_shared" }) => Record<string, any>,
  *   getSavedWorkspaceState: () => Record<string, any> | null,
  *   mountFileHandler: (relativePath: string, mountOptions?: Record<string, any>) => Promise<{
  *     close: () => Promise<void>,
@@ -108,11 +113,13 @@ export {
  *     container: any,
  *     frame: any,
  *   }>,
+ *   removePluginSettings: (key: string, writeOptions?: { bucket?: "device" | "vault_local" | "vault_shared", global?: string }) => void,
  *   runCommand: (commandId: string, context?: Record<string, any>) => Promise<boolean>,
  *   sandboxHarness: ReturnType<typeof createSandboxTestHarness>,
  *   schema: { blockRules: Array<Record<string, any>>, entityRules: Array<Record<string, any>>, rulesets: Array<Record<string, any>>, subBlockRules?: Array<Record<string, any>> },
- *   setPluginConfig: (section: string, key: string, value: any) => void,
+ *   setPluginSettings: (key: string, value: any, writeOptions?: { bucket?: "device" | "vault_local" | "vault_shared", global?: string }) => void,
  *   settle: () => Promise<void>,
+ *   settings: Readonly<PluginSettingsContext>,
  *   shellHost: any,
  *   transport: Record<string, any>,
  * }>}
@@ -136,29 +143,55 @@ export async function createPluginTestHost(options) {
     const vaultFiles = Array.isArray(options.vaultFiles) ? [...options.vaultFiles] : [];
     const allowExternal = options.allowExternalPlugins !== false;
 
-    /** @type {Map<string, Record<string, any>>} */
-    const pluginConfigSections = new Map();
-    if (options.initialConfig && typeof options.initialConfig === "object") {
-        for (const [sectionKey, values] of Object.entries(options.initialConfig)) {
-            if (values && typeof values === "object") {
-                pluginConfigSections.set(sectionKey, { ...values });
-            }
-        }
-    }
+    let liveVaultEpoch = 1;
 
-    const getPluginConfig = (section = "") => {
-        const key = resolveConfigScopeName(pluginId, section);
-        return { ...(pluginConfigSections.get(key) ?? {}) };
+    const settingsStore = createInMemorySettingsStore({
+        allowExternal,
+        descriptor,
+        getVaultEpoch: () => liveVaultEpoch,
+        initialSettings: options.initialSettings ?? null,
+        vaultPath,
+    });
+    const defaultPluginBucket = settingsStore.defaultPluginBucket;
+    const settingsContext = settingsStore.createPluginSettingsContext(pluginId);
+
+    const getPluginSettings = (readOptions = {}) => {
+        const scope =
+            typeof readOptions?.global === "string" && readOptions.global.trim().length > 0
+                ? { kind: "global", name: readOptions.global.trim() }
+                : { kind: "plugin", name: pluginId };
+        const view = readOptions?.view ?? readOptions?.bucket ?? "effective";
+        return settingsStore.readScope(scope, null, view).entries;
     };
 
-    const setPluginConfig = (section, key, value) => {
-        if (typeof key !== "string" || key.length === 0 || FORBIDDEN_CONFIG_KEYS.has(key)) {
+    const setPluginSettings = (key, value, writeOptions = {}) => {
+        if (typeof key !== "string" || key.length === 0 || FORBIDDEN_SETTINGS_KEYS.has(key)) {
             return;
         }
-        const sectionKey = resolveConfigScopeName(pluginId, section);
-        const current = pluginConfigSections.get(sectionKey) ?? Object.create(null);
-        current[key] = value;
-        pluginConfigSections.set(sectionKey, current);
+        const scope =
+            typeof writeOptions?.global === "string" && writeOptions.global.trim().length > 0
+                ? { kind: "global", name: writeOptions.global.trim() }
+                : { kind: "plugin", name: pluginId };
+        const bucket =
+            typeof writeOptions?.bucket === "string" && VALID_SETTINGS_BUCKETS.has(writeOptions.bucket)
+                ? writeOptions.bucket
+                : defaultPluginBucket;
+        settingsStore.writeBatch(scope, bucket, [{ key, value }], null, "host");
+    };
+
+    const removePluginSettings = (key, writeOptions = {}) => {
+        if (typeof key !== "string" || key.length === 0 || FORBIDDEN_SETTINGS_KEYS.has(key)) {
+            return;
+        }
+        const scope =
+            typeof writeOptions?.global === "string" && writeOptions.global.trim().length > 0
+                ? { kind: "global", name: writeOptions.global.trim() }
+                : { kind: "plugin", name: pluginId };
+        const bucket =
+            typeof writeOptions?.bucket === "string" && VALID_SETTINGS_BUCKETS.has(writeOptions.bucket)
+                ? writeOptions.bucket
+                : defaultPluginBucket;
+        settingsStore.writeBatch(scope, bucket, [{ key, remove: true }], null, "host");
     };
 
     const timers = createSafeTestTimers(options.testContext);
@@ -216,22 +249,8 @@ export async function createPluginTestHost(options) {
                 subBlockRules: schema.subBlockRules ?? [],
             };
         },
-        async getConfig() {
-            /** @type {Record<string, Record<string, any>>} */
-            const pluginsObj = {};
-            for (const [sectionKey, values] of pluginConfigSections.entries()) {
-                pluginsObj[sectionKey] = { ...values };
-            }
-            return {
-                configPath: `${vaultPath}/.stratomicon/config.nom`,
-                modules: {
-                    app: { restore_workspace_state: true, window_header_mode: "pinned" },
-                    global: { theme: "dark" },
-                    plugins: { allow_external: allowExternal, wasm_enabled: true },
-                },
-                plugins: pluginsObj,
-                rawNom: "NOM 1.0.0\n",
-            };
+        async getSettings() {
+            return settingsStore.snapshot();
         },
         async getVaultSnapshot() {
             return {
@@ -249,34 +268,94 @@ export async function createPluginTestHost(options) {
         async listVaultFiles() {
             return [...vaultFiles];
         },
-        async pluginGetConfig(targetPluginId, scope, key = null) {
-            const scopeName = resolveConfigScopeName(targetPluginId, scope);
-            const sectionValues = pluginConfigSections.get(scopeName) ?? {};
-            if (typeof key === "string" && key.length > 0) {
-                return Object.hasOwn(sectionValues, key) ? sectionValues[key] : null;
-            }
-            return { ...sectionValues };
+        async pluginSettingsGet(requestOrPluginId, maybeScope, maybeKey = null, maybeView = null) {
+            const request = normalizePluginGetArgs(
+                requestOrPluginId,
+                maybeScope,
+                maybeKey,
+                maybeView
+            );
+            return settingsStore.pluginGet(request);
         },
-        async pluginRemoveConfigOption(targetPluginId, key, scope) {
-            const scopeName = resolveConfigScopeName(targetPluginId, scope);
-            const current = { ...(pluginConfigSections.get(scopeName) ?? {}) };
-            if (typeof key === "string" && !FORBIDDEN_CONFIG_KEYS.has(key)) {
-                delete current[key];
-            }
-            pluginConfigSections.set(scopeName, current);
-            return current;
+        async pluginSettingsRemove(
+            requestOrPluginId,
+            maybeScope,
+            maybeKey,
+            maybeBucket,
+            maybeExpectedVaultEpoch = null
+        ) {
+            const request =
+                requestOrPluginId && typeof requestOrPluginId === "object"
+                    ? requestOrPluginId
+                    : {
+                          bucket: maybeBucket,
+                          expectedVaultEpoch: maybeExpectedVaultEpoch,
+                          key: maybeKey,
+                          pluginId: requestOrPluginId,
+                          scope: maybeScope,
+                      };
+            return settingsStore.pluginRemove(request);
         },
-        async pluginSetConfigOption(targetPluginId, key, value, scope) {
-            const scopeName = resolveConfigScopeName(targetPluginId, scope);
-            const current = { ...(pluginConfigSections.get(scopeName) ?? {}) };
-            if (typeof key === "string" && key.length > 0 && !FORBIDDEN_CONFIG_KEYS.has(key)) {
-                current[key] = value;
-            }
-            pluginConfigSections.set(scopeName, current);
-            return current;
+        async pluginSettingsSet(
+            requestOrPluginId,
+            maybeScope,
+            maybeKey,
+            maybeValue,
+            maybeBucket,
+            maybeExpectedVaultEpoch = null
+        ) {
+            const request =
+                requestOrPluginId && typeof requestOrPluginId === "object"
+                    ? requestOrPluginId
+                    : {
+                          bucket: maybeBucket,
+                          expectedVaultEpoch: maybeExpectedVaultEpoch,
+                          key: maybeKey,
+                          pluginId: requestOrPluginId,
+                          scope: maybeScope,
+                          value: maybeValue,
+                      };
+            return settingsStore.pluginSet(request);
+        },
+        async pluginSettingsSetBatch(
+            requestOrPluginId,
+            maybeScope,
+            maybeEntries,
+            maybeBucket,
+            maybeExpectedVaultEpoch = null
+        ) {
+            const request =
+                requestOrPluginId && typeof requestOrPluginId === "object"
+                    ? requestOrPluginId
+                    : {
+                          bucket: maybeBucket,
+                          expectedVaultEpoch: maybeExpectedVaultEpoch,
+                          entries: maybeEntries,
+                          pluginId: requestOrPluginId,
+                          scope: maybeScope,
+                      };
+            return settingsStore.pluginSetBatch(request);
         },
         resolvePluginAssetUrl(targetPluginId, relativePath) {
             return `stratomicon-plugin://localhost/${encodeURIComponent(targetPluginId)}/${relativePath}`;
+        },
+        async settingsGet(request) {
+            return settingsStore.hostGet(request);
+        },
+        async settingsRemove(request) {
+            return settingsStore.hostRemove(request);
+        },
+        async settingsResetScope(request) {
+            return settingsStore.hostResetScope(request);
+        },
+        async settingsSet(request) {
+            return settingsStore.hostSet(request);
+        },
+        async settingsSetBatch(request) {
+            return settingsStore.hostSetBatch(request);
+        },
+        subscribeEvents(listener) {
+            return settingsStore.subscribeEvents(listener);
         },
         ...(options.transportOverrides ?? {}),
     });
@@ -291,6 +370,10 @@ export async function createPluginTestHost(options) {
     });
 
     await shellHost.bootstrap(baseTransport);
+    const bootstrappedStatus = await baseTransport.getRuntimeStatus?.();
+    if (Number.isFinite(bootstrappedStatus?.vaultEpoch)) {
+        liveVaultEpoch = bootstrappedStatus.vaultEpoch;
+    }
     await settleSandboxMessages();
 
     /** @type {Set<() => Promise<void> | void>} */
@@ -927,18 +1010,20 @@ export async function createPluginTestHost(options) {
         descriptor,
         dispose,
         documentObject,
-        getPluginConfig,
+        getPluginSettings,
         getSavedWorkspaceState,
         mountFileHandler,
         mountNomBlock,
         mountNomEntity,
         mountWindow,
         openSettings,
+        removePluginSettings,
         runCommand,
         sandboxHarness,
         schema,
-        setPluginConfig,
+        setPluginSettings,
         settle: settleSandboxMessages,
+        settings: settingsContext,
         shellHost,
         transport: baseTransport,
     });
@@ -1042,6 +1127,745 @@ function cloneSafeValue(value) {
     return structuredClone(value);
 }
 
+function cloneSafeRecord(record) {
+    /** @type {Record<string, any>} */
+    const copy = {};
+    if (!record || typeof record !== "object") {
+        return copy;
+    }
+    for (const [key, value] of Object.entries(record)) {
+        if (FORBIDDEN_SETTINGS_KEYS.has(key) || value === undefined) {
+            continue;
+        }
+        copy[key] = cloneSafeValue(value);
+    }
+    return copy;
+}
+
+function createCodedError(code, message) {
+    const error = new Error(message);
+    /** @type {any} */ (error).code = code;
+    return error;
+}
+
+function createInMemorySettingsStore({
+    allowExternal,
+    descriptor,
+    getVaultEpoch = () => 1,
+    initialSettings,
+    vaultPath,
+}) {
+    const pluginId = descriptor.id;
+    const declaredSectionBucket =
+        Array.isArray(descriptor.configSections) &&
+        typeof descriptor.configSections[0]?.storageBucket === "string" &&
+        VALID_SETTINGS_BUCKETS.has(descriptor.configSections[0].storageBucket)
+            ? descriptor.configSections[0].storageBucket
+            : "device";
+    const currentVaultEpoch = () => {
+        const candidate = typeof getVaultEpoch === "function" ? getVaultEpoch() : 1;
+        return Number.isFinite(candidate) ? candidate : 1;
+    };
+    let eventSeq = 0;
+    /** @type {Set<(envelope: Record<string, any>) => void>} */
+    const eventListeners = new Set();
+
+    /** @type {Map<string, Record<string, any>>} */
+    const globalDefaults = new Map([
+        [
+            "app",
+            {
+                context_menu_mode: "classic",
+                radial_marking_mode: true,
+                radial_menu_trigger: "ctrl+right-click",
+                reduced_motion: "system",
+                restore_workspace_state: true,
+                ribbon_order: [],
+                vault_watch_enabled: true,
+                window_frame: "custom",
+                window_header_mode: "pinned",
+                window_hover_focus: false,
+            },
+        ],
+        ["core", { excluded_paths: [], seed_starter_vault: true }],
+        ["editor", { auto_format: true, auto_indent: true, tab_width: 4, word_wrap: false }],
+        ["global", { language: "en", theme: "dark" }],
+        [
+            "history",
+            {
+                enabled: true,
+                excluded_paths: [],
+                max_age_days: 30,
+                max_entries_per_document: 50,
+                max_total_bytes: 67_108_864,
+            },
+        ],
+        ["logging", { enabled: false, include_plugins: true, level: "info" }],
+        ["plugins", { allow_external: allowExternal, wasm_enabled: true }],
+        [
+            "server",
+            {
+                allow_remote_vault_switch: false,
+                auto_start: false,
+                bind_address: "127.0.0.1:3847",
+                mcp_enabled: true,
+            },
+        ],
+        [
+            "sync",
+            {
+                tombstone_retention_days: 30,
+                webdav_allow_insecure_local_http: false,
+                webdav_base_path: "",
+                webdav_enabled: false,
+                webdav_sync_interval_seconds: 300,
+                webdav_sync_mode: "manual",
+                webdav_url: "",
+                webdav_username: "",
+            },
+        ],
+        ["thumbnails", { max_cache_mb: 128, max_source_file_mb: 50 }],
+    ]);
+
+    /** @type {Record<string, { global: Map<string, Record<string, any>>, plugins: Map<string, Record<string, any>> }>} */
+    const tiers = {
+        device: { global: new Map(), plugins: new Map() },
+        vault_local: { global: new Map(), plugins: new Map() },
+        vault_shared: { global: new Map(), plugins: new Map() },
+    };
+
+    const seedTierMap = (targetMap, entriesByName) => {
+        if (!entriesByName || typeof entriesByName !== "object") {
+            return;
+        }
+        for (const [scopeName, values] of Object.entries(entriesByName)) {
+            if (
+                FORBIDDEN_SETTINGS_KEYS.has(scopeName) ||
+                !values ||
+                typeof values !== "object" ||
+                Array.isArray(values)
+            ) {
+                continue;
+            }
+            const existing = targetMap.get(scopeName) ?? {};
+            targetMap.set(scopeName, { ...existing, ...cloneSafeRecord(values) });
+        }
+    };
+
+    if (initialSettings && typeof initialSettings === "object" && !Array.isArray(initialSettings)) {
+        const topKeys = Object.keys(initialSettings);
+        const hasBucketKeys = topKeys.some((key) => VALID_SETTINGS_BUCKETS.has(key));
+        if (hasBucketKeys) {
+            for (const bucketName of SETTINGS_BUCKETS) {
+                const bucketSpec = /** @type {any} */ (initialSettings)[bucketName];
+                if (bucketSpec && typeof bucketSpec === "object") {
+                    seedTierMap(tiers[bucketName].global, bucketSpec.global);
+                    seedTierMap(tiers[bucketName].plugins, bucketSpec.plugins);
+                }
+            }
+        } else if (
+            Object.hasOwn(initialSettings, "global") ||
+            Object.hasOwn(initialSettings, "plugins")
+        ) {
+            seedTierMap(tiers.device.global, /** @type {any} */ (initialSettings).global);
+            seedTierMap(
+                tiers[declaredSectionBucket].plugins,
+                /** @type {any} */ (initialSettings).plugins
+            );
+        } else {
+            seedTierMap(tiers[declaredSectionBucket].plugins, initialSettings);
+        }
+    }
+
+    const assertValidBucket = (bucket) => {
+        if (typeof bucket !== "string" || !VALID_SETTINGS_BUCKETS.has(bucket)) {
+            throw createCodedError("config_invalid_value", `Invalid settings bucket '${bucket}'.`);
+        }
+        return bucket;
+    };
+
+    const assertValidView = (view) => {
+        if (view === null || view === undefined || view === "") {
+            return "effective";
+        }
+        if (typeof view !== "string" || !VALID_SETTINGS_VIEWS.has(view)) {
+            throw createCodedError("config_invalid_value", `Invalid settings view '${view}'.`);
+        }
+        return view;
+    };
+
+    const assertValidScope = (rawScope) => {
+        if (!rawScope || typeof rawScope !== "object") {
+            throw createCodedError("config_invalid_scope", "Settings scope must be an object.");
+        }
+        const kind = rawScope.kind;
+        const name = typeof rawScope.name === "string" ? rawScope.name.trim() : "";
+        if (
+            (kind !== "global" && kind !== "plugin") ||
+            name.length === 0 ||
+            FORBIDDEN_SETTINGS_KEYS.has(name)
+        ) {
+            throw createCodedError("config_invalid_scope", "Invalid settings scope.");
+        }
+        return { kind, name };
+    };
+
+    const isBucketAllowedForScope = (scope, key, bucket) => {
+        if (scope.kind === "plugin") {
+            return true;
+        }
+        switch (scope.name) {
+            case "context-menus":
+            case "file-handling":
+            case "link-handling":
+            case "logging":
+            case "server":
+            case "thumbnails":
+            case "vaults":
+                return bucket === "device";
+            case "app":
+                if (
+                    key === null ||
+                    key === "restore_workspace_state" ||
+                    key === "vault_watch_enabled"
+                ) {
+                    return bucket === "device" || bucket === "vault_local";
+                }
+                return bucket === "device";
+            case "core":
+                return key === "seed_starter_vault" ? bucket === "device" : true;
+            case "plugins":
+                return key === "wasm_enabled"
+                    ? bucket === "device"
+                    : bucket === "device" || bucket === "vault_local";
+            case "sync":
+                if (typeof key === "string" && key.startsWith("webdav_")) {
+                    return bucket === "device" || bucket === "vault_local";
+                }
+                return true;
+            case "editor":
+            case "global":
+                return true;
+            default:
+                return bucket === "device" || bucket === "vault_local";
+        }
+    };
+
+    const assertPluginPermission = (callingPluginId, permission) => {
+        if (callingPluginId !== pluginId) {
+            throw createCodedError("plugin_not_found", `Unknown plugin '${callingPluginId}'.`);
+        }
+        if (!Array.isArray(descriptor.permissions) || !descriptor.permissions.includes(permission)) {
+            throw createCodedError(
+                "plugin_permission_denied",
+                `Plugin '${callingPluginId}' does not declare permission '${permission}'.`
+            );
+        }
+    };
+
+    const assertPluginCanRead = (callingPluginId, scope) => {
+        assertPluginPermission(callingPluginId, "settings:read");
+        if (scope.kind === "plugin") {
+            if (scope.name !== callingPluginId) {
+                throw createCodedError(
+                    "config_scope_forbidden",
+                    `Plugin '${callingPluginId}' cannot read plugin scope '${scope.name}'.`
+                );
+            }
+            return;
+        }
+        if (PUBLIC_READABLE_GLOBAL_DOMAINS.has(scope.name)) {
+            return;
+        }
+        const readDomains = Array.isArray(descriptor.globalReadDomains)
+            ? descriptor.globalReadDomains
+            : [];
+        const writeDomains = Array.isArray(descriptor.globalWriteDomains)
+            ? descriptor.globalWriteDomains
+            : [];
+        if (
+            descriptor.origin === "core" &&
+            (readDomains.includes(scope.name) || writeDomains.includes(scope.name))
+        ) {
+            return;
+        }
+        throw createCodedError(
+            "config_scope_forbidden",
+            `Plugin '${callingPluginId}' cannot read global domain '${scope.name}'.`
+        );
+    };
+
+    const assertPluginCanWrite = (callingPluginId, scope, bucket, keys) => {
+        assertPluginPermission(callingPluginId, "settings:write");
+        for (const key of keys) {
+            if (!isBucketAllowedForScope(scope, key, bucket)) {
+                throw createCodedError(
+                    "config_scope_forbidden",
+                    `Bucket '${bucket}' is not permitted for scope '${scope.kind}:${scope.name}'.`
+                );
+            }
+        }
+        if (scope.kind === "plugin") {
+            if (scope.name !== callingPluginId) {
+                throw createCodedError(
+                    "config_scope_forbidden",
+                    `Plugin '${callingPluginId}' cannot write plugin scope '${scope.name}'.`
+                );
+            }
+            return;
+        }
+        const writeDomains = Array.isArray(descriptor.globalWriteDomains)
+            ? descriptor.globalWriteDomains
+            : [];
+        if (
+            descriptor.origin !== "core" ||
+            PRIVILEGED_GLOBAL_DOMAINS.has(scope.name) ||
+            !writeDomains.includes(scope.name)
+        ) {
+            throw createCodedError(
+                "config_scope_forbidden",
+                `Plugin '${callingPluginId}' cannot write global domain '${scope.name}'.`
+            );
+        }
+    };
+
+    const getTierMapForScope = (bucket, scope) =>
+        scope.kind === "global" ? tiers[bucket].global : tiers[bucket].plugins;
+
+    const readTierEntries = (bucket, scope) => {
+        const stored = getTierMapForScope(bucket, scope).get(scope.name);
+        return cloneSafeRecord(stored);
+    };
+
+    const readEffectiveEntries = (scope) => {
+        /** @type {Record<string, any>} */
+        const merged =
+            scope.kind === "global" ? cloneSafeRecord(globalDefaults.get(scope.name)) : {};
+        for (const bucket of ["device", "vault_shared", "vault_local"]) {
+            const layer = getTierMapForScope(bucket, scope).get(scope.name);
+            if (layer && typeof layer === "object") {
+                for (const [key, value] of Object.entries(layer)) {
+                    if (!FORBIDDEN_SETTINGS_KEYS.has(key) && value !== undefined) {
+                        merged[key] = cloneSafeValue(value);
+                    }
+                }
+            }
+        }
+        return merged;
+    };
+
+    const emitSettingsChanged = (bucket, scope, keys, source) => {
+        if (!Array.isArray(keys) || keys.length === 0) {
+            return;
+        }
+        eventSeq += 1;
+        const envelope = {
+            event: {
+                bucket,
+                keys: [...keys],
+                scope: { kind: scope.kind, name: scope.name },
+                type: "settings_changed",
+            },
+            seq: eventSeq,
+            source,
+            vaultEpoch: currentVaultEpoch(),
+        };
+        for (const listener of [...eventListeners]) {
+            try {
+                listener(envelope);
+            } catch {
+                // Isolate individual listener errors inside the mock event bus.
+            }
+        }
+    };
+
+    const readScope = (rawScope, rawKey = null, rawView = null) => {
+        const scope = assertValidScope(rawScope);
+        const view = assertValidView(rawView);
+        const entries =
+            view === "effective" ? readEffectiveEntries(scope) : readTierEntries(view, scope);
+        if (typeof rawKey === "string" && rawKey.length > 0) {
+            if (FORBIDDEN_SETTINGS_KEYS.has(rawKey)) {
+                throw createCodedError("config_invalid_key", `Forbidden key '${rawKey}'.`);
+            }
+            return {
+                entries: {},
+                value: Object.hasOwn(entries, rawKey) ? cloneSafeValue(entries[rawKey]) : null,
+                view,
+            };
+        }
+        return {
+            entries,
+            value: null,
+            view,
+        };
+    };
+
+    const writeBatch = (rawScope, rawBucket, rawEntries, expectedVaultEpoch = null, source = "ui") => {
+        const scope = assertValidScope(rawScope);
+        const bucket = assertValidBucket(rawBucket);
+        if (
+            expectedVaultEpoch !== null &&
+            expectedVaultEpoch !== undefined &&
+            expectedVaultEpoch !== currentVaultEpoch()
+        ) {
+            throw createCodedError("stale_vault_epoch", "Active vault changed before write.");
+        }
+        const normalizedEntries = normalizeSettingsBatchEntries(rawEntries);
+        const targetMap = getTierMapForScope(bucket, scope);
+        const nextRecord = cloneSafeRecord(targetMap.get(scope.name));
+        /** @type {Array<string>} */
+        const changedKeys = [];
+        for (const entry of normalizedEntries) {
+            if (entry.remove) {
+                if (Object.hasOwn(nextRecord, entry.key)) {
+                    delete nextRecord[entry.key];
+                    changedKeys.push(entry.key);
+                }
+            } else {
+                nextRecord[entry.key] = cloneSafeValue(entry.value);
+                changedKeys.push(entry.key);
+            }
+        }
+        if (Object.keys(nextRecord).length === 0) {
+            targetMap.delete(scope.name);
+        } else {
+            targetMap.set(scope.name, nextRecord);
+        }
+        emitSettingsChanged(bucket, scope, changedKeys, source);
+        return {
+            bucket,
+            bucketEntries: readTierEntries(bucket, scope),
+            effectiveEntries: readEffectiveEntries(scope),
+            scope: { kind: scope.kind, name: scope.name },
+        };
+    };
+
+    const resetScope = (rawScope, rawBucket, expectedVaultEpoch = null, source = "ui") => {
+        const scope = assertValidScope(rawScope);
+        const bucket = assertValidBucket(rawBucket);
+        if (
+            expectedVaultEpoch !== null &&
+            expectedVaultEpoch !== undefined &&
+            expectedVaultEpoch !== currentVaultEpoch()
+        ) {
+            throw createCodedError("stale_vault_epoch", "Active vault changed before reset.");
+        }
+        const targetMap = getTierMapForScope(bucket, scope);
+        const existing = targetMap.get(scope.name);
+        const removedKeys = existing ? Object.keys(existing) : [];
+        targetMap.delete(scope.name);
+        emitSettingsChanged(bucket, scope, removedKeys, source);
+        return {
+            bucket,
+            bucketEntries: {},
+            effectiveEntries: readEffectiveEntries(scope),
+            scope: { kind: scope.kind, name: scope.name },
+        };
+    };
+
+    const serializeTierSnapshot = (bucket) => {
+        /** @type {Record<string, Record<string, any>>} */
+        const globalObj = {};
+        for (const [domain, values] of tiers[bucket].global.entries()) {
+            globalObj[domain] = cloneSafeRecord(values);
+        }
+        /** @type {Record<string, Record<string, any>>} */
+        const pluginsObj = {};
+        for (const [name, values] of tiers[bucket].plugins.entries()) {
+            pluginsObj[name] = cloneSafeRecord(values);
+        }
+        return { global: globalObj, plugins: pluginsObj };
+    };
+
+    const snapshot = () => {
+        const globalDomains = new Set(globalDefaults.keys());
+        const pluginNames = new Set();
+        for (const bucket of SETTINGS_BUCKETS) {
+            for (const domain of tiers[bucket].global.keys()) {
+                globalDomains.add(domain);
+            }
+            for (const name of tiers[bucket].plugins.keys()) {
+                pluginNames.add(name);
+            }
+        }
+        /** @type {Record<string, Record<string, any>>} */
+        const effectiveGlobal = {};
+        for (const domain of [...globalDomains].sort()) {
+            effectiveGlobal[domain] = readEffectiveEntries({ kind: "global", name: domain });
+        }
+        /** @type {Record<string, Record<string, any>>} */
+        const effectivePlugins = {};
+        for (const name of [...pluginNames].sort()) {
+            effectivePlugins[name] = readEffectiveEntries({ kind: "plugin", name });
+        }
+        return {
+            device: serializeTierSnapshot("device"),
+            devicePath: `${vaultPath}/.stratomicon-device/settings.json`,
+            effective: { global: effectiveGlobal, plugins: effectivePlugins },
+            vaultLocal: serializeTierSnapshot("vault_local"),
+            vaultLocalPath: `${vaultPath}/.stratomicon-local/settings.json`,
+            vaultShared: serializeTierSnapshot("vault_shared"),
+            vaultSharedPath: `${vaultPath}/.stratomicon/config.nom`,
+            vaultSharedWarning: null,
+        };
+    };
+
+    const pluginGet = (request) => {
+        const scope = assertValidScope(request?.scope);
+        assertPluginCanRead(request?.pluginId, scope);
+        return readScope(scope, request?.key ?? null, request?.view ?? null);
+    };
+
+    const pluginSet = (request) => {
+        const scope = assertValidScope(request?.scope);
+        const bucket = assertValidBucket(request?.bucket);
+        const key = String(request?.key ?? "");
+        assertPluginCanWrite(request?.pluginId, scope, bucket, [key]);
+        return writeBatch(
+            scope,
+            bucket,
+            [{ key, value: request?.value }],
+            request?.expectedVaultEpoch ?? null,
+            "plugin"
+        );
+    };
+
+    const pluginSetBatch = (request) => {
+        const scope = assertValidScope(request?.scope);
+        const bucket = assertValidBucket(request?.bucket);
+        const normalized = normalizeSettingsBatchEntries(request?.entries);
+        assertPluginCanWrite(
+            request?.pluginId,
+            scope,
+            bucket,
+            normalized.map((entry) => entry.key)
+        );
+        return writeBatch(
+            scope,
+            bucket,
+            normalized,
+            request?.expectedVaultEpoch ?? null,
+            "plugin"
+        );
+    };
+
+    const pluginRemove = (request) => {
+        const scope = assertValidScope(request?.scope);
+        const bucket = assertValidBucket(request?.bucket);
+        const key = String(request?.key ?? "");
+        assertPluginCanWrite(request?.pluginId, scope, bucket, [key]);
+        return writeBatch(
+            scope,
+            bucket,
+            [{ key, remove: true }],
+            request?.expectedVaultEpoch ?? null,
+            "plugin"
+        );
+    };
+
+    const hostGet = (request) =>
+        readScope(request?.scope, request?.key ?? null, request?.view ?? null);
+
+    const hostSet = (request) =>
+        writeBatch(
+            request?.scope,
+            request?.bucket,
+            [{ key: String(request?.key ?? ""), value: request?.value }],
+            request?.expectedVaultEpoch ?? null,
+            "ui"
+        );
+
+    const hostSetBatch = (request) =>
+        writeBatch(
+            request?.scope,
+            request?.bucket,
+            request?.entries,
+            request?.expectedVaultEpoch ?? null,
+            "ui"
+        );
+
+    const hostRemove = (request) =>
+        writeBatch(
+            request?.scope,
+            request?.bucket,
+            [{ key: String(request?.key ?? ""), remove: true }],
+            request?.expectedVaultEpoch ?? null,
+            "ui"
+        );
+
+    const hostResetScope = (request) =>
+        resetScope(request?.scope, request?.bucket, request?.expectedVaultEpoch ?? null, "ui");
+
+    const subscribeEvents = (listener) => {
+        if (typeof listener !== "function") {
+            return () => {};
+        }
+        eventListeners.add(listener);
+        return () => {
+            eventListeners.delete(listener);
+        };
+    };
+
+    const createPluginSettingsContext = (callingPluginId) => {
+        const resolveScope = (opts) =>
+            typeof opts?.global === "string" && opts.global.trim().length > 0
+                ? { kind: "global", name: opts.global.trim() }
+                : { kind: "plugin", name: callingPluginId };
+        return Object.freeze({
+            async get(key, readOptions = {}) {
+                const result = pluginGet({
+                    key,
+                    pluginId: callingPluginId,
+                    scope: resolveScope(readOptions),
+                    view: readOptions?.view ?? readOptions?.bucket ?? "effective",
+                });
+                return result.value;
+            },
+            async getAll(readOptions = {}) {
+                const result = pluginGet({
+                    key: null,
+                    pluginId: callingPluginId,
+                    scope: resolveScope(readOptions),
+                    view: readOptions?.view ?? readOptions?.bucket ?? "effective",
+                });
+                return result.entries;
+            },
+            async remove(key, writeOptions) {
+                return pluginRemove({
+                    bucket: writeOptions?.bucket,
+                    expectedVaultEpoch: writeOptions?.expectedVaultEpoch ?? null,
+                    key,
+                    pluginId: callingPluginId,
+                    scope: resolveScope(writeOptions),
+                });
+            },
+            async set(key, value, writeOptions) {
+                return pluginSet({
+                    bucket: writeOptions?.bucket,
+                    expectedVaultEpoch: writeOptions?.expectedVaultEpoch ?? null,
+                    key,
+                    pluginId: callingPluginId,
+                    scope: resolveScope(writeOptions),
+                    value,
+                });
+            },
+            async setBatch(entries, writeOptions) {
+                return pluginSetBatch({
+                    bucket: writeOptions?.bucket,
+                    entries: normalizeSettingsBatchEntries(entries),
+                    expectedVaultEpoch: writeOptions?.expectedVaultEpoch ?? null,
+                    pluginId: callingPluginId,
+                    scope: resolveScope(writeOptions),
+                });
+            },
+            watch(callback, watchOptions = {}) {
+                if (typeof callback !== "function") {
+                    return () => {};
+                }
+                const targetScope = resolveScope(watchOptions);
+                const bucketFilter =
+                    typeof watchOptions?.bucket === "string" && watchOptions.bucket.length > 0
+                        ? watchOptions.bucket
+                        : null;
+                const keysFilter =
+                    Array.isArray(watchOptions?.keys) && watchOptions.keys.length > 0
+                        ? new Set(watchOptions.keys)
+                        : null;
+                return subscribeEvents((envelope) => {
+                    const event = envelope?.event;
+                    if (!event || event.type !== "settings_changed") {
+                        return;
+                    }
+                    if (
+                        event.scope?.kind !== targetScope.kind ||
+                        event.scope?.name !== targetScope.name
+                    ) {
+                        return;
+                    }
+                    if (bucketFilter !== null && event.bucket !== bucketFilter) {
+                        return;
+                    }
+                    const changedKeys = Array.isArray(event.keys) ? event.keys : [];
+                    if (
+                        keysFilter !== null &&
+                        changedKeys.length > 0 &&
+                        !changedKeys.some((key) => keysFilter.has(key))
+                    ) {
+                        return;
+                    }
+                    callback({
+                        bucket: event.bucket,
+                        keys: [...changedKeys],
+                        scope: { kind: event.scope.kind, name: event.scope.name },
+                    });
+                });
+            },
+        });
+    };
+
+    return {
+        createPluginSettingsContext,
+        defaultPluginBucket: declaredSectionBucket,
+        hostGet,
+        hostRemove,
+        hostResetScope,
+        hostSet,
+        hostSetBatch,
+        pluginGet,
+        pluginRemove,
+        pluginSet,
+        pluginSetBatch,
+        readScope,
+        snapshot,
+        subscribeEvents,
+        writeBatch,
+    };
+}
+
+function normalizePluginGetArgs(requestOrPluginId, maybeScope, maybeKey, maybeView) {
+    if (requestOrPluginId && typeof requestOrPluginId === "object") {
+        return requestOrPluginId;
+    }
+    return {
+        key: maybeKey ?? null,
+        pluginId: requestOrPluginId,
+        scope: maybeScope,
+        view: maybeView ?? null,
+    };
+}
+
+function normalizeSettingsBatchEntries(rawEntries) {
+    /** @type {Array<{ key: string, remove: boolean, value: any }>} */
+    const normalized = [];
+    if (Array.isArray(rawEntries)) {
+        for (const item of rawEntries) {
+            if (!item || typeof item !== "object" || typeof item.key !== "string") {
+                throw createCodedError("config_invalid_key", "Batch entry requires a string key.");
+            }
+            const key = item.key.trim();
+            if (key.length === 0 || FORBIDDEN_SETTINGS_KEYS.has(key)) {
+                throw createCodedError("config_invalid_key", `Invalid settings key '${item.key}'.`);
+            }
+            const remove = item.remove === true || item.value === null || item.value === undefined;
+            normalized.push({ key, remove, value: remove ? null : item.value });
+        }
+        return normalized;
+    }
+    if (rawEntries && typeof rawEntries === "object") {
+        for (const [rawKey, value] of Object.entries(rawEntries)) {
+            const key = rawKey.trim();
+            if (key.length === 0 || FORBIDDEN_SETTINGS_KEYS.has(key)) {
+                throw createCodedError("config_invalid_key", `Invalid settings key '${rawKey}'.`);
+            }
+            const remove = value === null || value === undefined;
+            normalized.push({ key, remove, value: remove ? null : value });
+        }
+        return normalized;
+    }
+    throw createCodedError("config_invalid_value", "Batch entries must be an array or object.");
+}
+
 function extractLowercaseExtension(relativePath) {
     const normalized = String(relativePath ?? "").replace(/\\/g, "/");
     return path.posix.extname(normalized).toLowerCase();
@@ -1090,29 +1914,6 @@ function mergeNomContextPatch(currentContext, nextPatch, isEntitySurface) {
         merged.detail.file = nextPatch.file;
     }
     return merged;
-}
-
-function resolveConfigScopeName(targetPluginId, scopeOrSection) {
-    if (
-        scopeOrSection &&
-        typeof scopeOrSection === "object" &&
-        typeof scopeOrSection.name === "string"
-    ) {
-        const trimmedName = scopeOrSection.name.trim();
-        if (trimmedName.length > 0) {
-            return trimmedName;
-        }
-    }
-    if (typeof scopeOrSection === "string") {
-        const trimmed = scopeOrSection.trim();
-        if (trimmed.length === 0 || trimmed === "config" || trimmed === targetPluginId) {
-            return targetPluginId;
-        }
-        return trimmed.startsWith(`${targetPluginId}::`)
-            ? trimmed
-            : `${targetPluginId}::${trimmed}`;
-    }
-    return targetPluginId;
 }
 
 function resolveMatchingFileHandler(fileHandlers, relativePath, mimeType) {

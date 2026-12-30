@@ -2,131 +2,140 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure, transport-agnostic plugin configuration watch and scope validation primitives shared by
- * host-side `frontend/plugin-host/sandbox.js` and sandboxed external plugin iframes.
+ * Pure, transport-agnostic plugin unified settings watch, batch normalization, and scope ACL
+ * validation primitives shared by host-side `frontend/plugin-host/sandbox.js` and sandboxed
+ * external plugin iframes.
  */
 
-const BUILTIN_CORE_CONFIG_MODULES = new Set([
-    "app",
-    "core",
-    "editor",
-    "file-handling",
-    "global",
-    "history",
-    "link-handling",
-    "logging",
-    "plugins",
-    "server",
-    "sync",
-    "thumbnails",
-]);
-const CONFIG_MODULE_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
-const CONFIG_SECTION_SUFFIX_PATTERN = /^[a-z][a-z0-9-]{0,29}$/;
-const MAX_CONFIG_FREEZE_DEPTH = 8;
-const PUBLIC_EXTERNAL_CONFIG_MODULES = new Set(["editor", "global"]);
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const GLOBAL_DOMAIN_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,63}$/;
+const MAX_SETTINGS_FREEZE_DEPTH = 8;
+const PRIVILEGED_GLOBAL_WRITE_DOMAINS = new Set(["plugins", "vaults"]);
+const PUBLIC_READABLE_GLOBAL_DOMAINS = new Set(["editor", "global"]);
+const VALID_SETTINGS_BUCKETS = new Set(["device", "vault_local", "vault_shared"]);
+const VALID_SETTINGS_READ_VIEWS = new Set(["device", "effective", "vault_local", "vault_shared"]);
 
 /**
- * Deeply clones and freezes a JSON-like plugin configuration value with prototype-key filtering.
- * @param {unknown} value Raw configuration option or section object.
+ * Deeply clones and freezes a JSON-like plugin settings value with prototype-key filtering.
+ * @param {unknown} value Raw settings value or entries record.
  * @param {number} [depth] Current recursion depth.
  * @returns {any}
  */
-export function cloneAndFreezePluginConfigValue(value, depth = 0) {
-    if (value === null || typeof value !== "object" || depth > MAX_CONFIG_FREEZE_DEPTH) {
+export function cloneAndFreezePluginSettingsValue(value, depth = 0) {
+    if (value === null || typeof value !== "object" || depth > MAX_SETTINGS_FREEZE_DEPTH) {
         return value;
     }
     if (Array.isArray(value)) {
         return Object.freeze(
-            value.map((entry) => cloneAndFreezePluginConfigValue(entry, depth + 1))
+            value.map((entry) => cloneAndFreezePluginSettingsValue(entry, depth + 1))
         );
     }
     /** @type {Record<string, unknown>} */
     const copy = {};
     for (const [key, entryValue] of Object.entries(value)) {
-        if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        if (FORBIDDEN_OBJECT_KEYS.has(key)) {
             continue;
         }
-        copy[key] = cloneAndFreezePluginConfigValue(entryValue, depth + 1);
+        copy[key] = cloneAndFreezePluginSettingsValue(entryValue, depth + 1);
     }
     return Object.freeze(copy);
 }
 
 /**
- * Watches a readable plugin or module configuration scope for `core:config:changed` and
+ * Watches a readable plugin or global settings scope for `core:settings:changed` and
  * `core:resync` updates, coalescing bursts via microtask and discarding stale generation,
  * vault-epoch, or post-teardown async responses.
  * @param {{
- *   callbackOrOptions?: unknown,
- *   getConfig: (scope: Readonly<ConfigScope>) => Promise<unknown>,
+ *   callback: unknown,
+ *   getEntries: (scope: Readonly<SettingsScope>, view: SettingsReadView) => Promise<unknown>,
  *   getVaultEpoch?: (() => number) | null,
  *   isDisposed?: (() => boolean) | null,
  *   lifecycleSignal?: AbortSignal | null,
  *   makeError: (code: string, message: string) => Error,
- *   maybeOptions?: unknown,
  *   onShellEvent?: ((topic: string, handler: (envelope?: any) => void) => () => void) | null,
+ *   options?: PluginSettingsWatchOptions | null,
  *   plugin: Record<string, any>,
  *   registerCleanup?: ((fn: () => void) => void) | null,
- *   scopeOrCallback: unknown,
  *   unregisterCleanup?: ((fn: () => void) => void) | null,
  * }} deps Watcher dependencies.
  * @returns {() => void}
  */
-export function createPluginConfigWatcher(deps) {
+export function createPluginSettingsWatcher(deps) {
     const {
-        callbackOrOptions,
-        getConfig,
+        callback,
+        getEntries,
         getVaultEpoch = null,
         isDisposed: externalIsDisposed = null,
         lifecycleSignal = null,
         makeError,
-        maybeOptions,
         onShellEvent = null,
+        options = null,
         plugin,
         registerCleanup = null,
-        scopeOrCallback,
         unregisterCleanup = null,
     } = deps;
-    const pluginId = String(plugin?.id ?? "");
-
-    /** @type {unknown} */
-    let rawScope = null;
-    /** @type {Function | null} */
-    let callback = null;
-    /** @type {PluginConfigWatchOptions | undefined} */
-    let watchOptions = undefined;
-    if (typeof scopeOrCallback === "function") {
-        callback = scopeOrCallback;
-        watchOptions =
-            callbackOrOptions && typeof callbackOrOptions === "object"
-                ? /** @type {PluginConfigWatchOptions} */ (callbackOrOptions)
-                : undefined;
-    } else {
-        rawScope = scopeOrCallback;
-        callback = typeof callbackOrOptions === "function" ? callbackOrOptions : null;
-        watchOptions =
-            maybeOptions && typeof maybeOptions === "object"
-                ? /** @type {PluginConfigWatchOptions} */ (maybeOptions)
-                : undefined;
-    }
-    if (callback === null) {
+    if (typeof callback !== "function") {
         return () => {};
     }
-    const listener = /** @type {PluginConfigWatchCallback} */ (callback);
+    const listener = /** @type {PluginSettingsWatchCallback} */ (callback);
+    const watchOptions =
+        options && typeof options === "object"
+            ? /** @type {PluginSettingsWatchOptions} */ (options)
+            : {};
 
-    const watchedScope = normalizePluginConfigWatchScope(
-        rawScope,
-        plugin,
-        watchOptions?.tier,
-        makeError
-    );
-    if (lifecycleSignal?.aborted || (externalIsDisposed !== null && externalIsDisposed())) {
+    const watchedScope = normalizePluginSettingsWatchScope(watchOptions, plugin, makeError);
+    /** @type {SettingsBucket | null} */
+    let filterBucket = null;
+    if (watchOptions.bucket !== undefined && watchOptions.bucket !== null) {
+        if (typeof watchOptions.bucket !== "string" || !VALID_SETTINGS_BUCKETS.has(watchOptions.bucket)) {
+            throw makeError(
+                "settings_invalid_bucket",
+                "Settings watch bucket must be 'device', 'vault_local', or 'vault_shared'."
+            );
+        }
+        filterBucket = watchOptions.bucket;
+    }
+
+    /** @type {SettingsReadView} */
+    let readView = filterBucket ?? "effective";
+    if (watchOptions.view !== undefined && watchOptions.view !== null) {
+        if (typeof watchOptions.view !== "string" || !VALID_SETTINGS_READ_VIEWS.has(watchOptions.view)) {
+            throw makeError(
+                "settings_invalid_view",
+                "Settings watch view must be 'effective', 'device', 'vault_local', or 'vault_shared'."
+            );
+        }
+        readView = watchOptions.view;
+    }
+
+    /** @type {Set<string> | null} */
+    const filterKeys =
+        Array.isArray(watchOptions.keys) && watchOptions.keys.length > 0
+            ? new Set(
+                  watchOptions.keys
+                      .filter((entry) => typeof entry === "string" && entry.trim().length > 0)
+                      .map((entry) => entry.trim())
+              )
+            : null;
+    const optionSignal =
+        watchOptions.signal &&
+        typeof watchOptions.signal === "object" &&
+        typeof watchOptions.signal.aborted === "boolean"
+            ? watchOptions.signal
+            : null;
+
+    if (
+        lifecycleSignal?.aborted ||
+        optionSignal?.aborted ||
+        (externalIsDisposed !== null && externalIsDisposed())
+    ) {
         return () => {};
     }
 
     let unsubscribed = false;
     let scheduled = false;
     let generation = 0;
-    /** @type {{ keys: Set<string>, rawAll: boolean, reason: "config_changed" | "immediate" | "resync" } | null} */
+    /** @type {{ bucket: SettingsBucket | null, keys: Set<string>, mixedBuckets: boolean, rawAll: boolean, reason: "immediate" | "resync" | "settings_changed" } | null} */
     let pendingTrigger = null;
 
     const readVaultEpoch = () => {
@@ -140,10 +149,11 @@ export function createPluginConfigWatcher(deps) {
     const isDisposed = () =>
         unsubscribed ||
         Boolean(lifecycleSignal?.aborted) ||
+        Boolean(optionSignal?.aborted) ||
         (externalIsDisposed !== null && externalIsDisposed());
 
     /**
-     * @param {{ keys: Array<string>, reason: "config_changed" | "immediate" | "resync" }} trigger
+     * @param {{ bucket: SettingsBucket | null, keys: Array<string>, reason: "immediate" | "resync" | "settings_changed" }} trigger
      */
     const runFetch = async (trigger) => {
         if (isDisposed()) {
@@ -154,7 +164,7 @@ export function createPluginConfigWatcher(deps) {
         /** @type {unknown} */
         let fetched;
         try {
-            fetched = await getConfig(watchedScope);
+            fetched = await getEntries(watchedScope, readView);
         } catch {
             return;
         }
@@ -165,21 +175,22 @@ export function createPluginConfigWatcher(deps) {
         if (epochBefore !== null && epochAfter !== null && epochAfter !== epochBefore) {
             return;
         }
-        const frozenSection = /** @type {Readonly<Record<string, ConfigValue>>} */ (
+        const frozenEntries = /** @type {Readonly<Record<string, SettingsValue>>} */ (
             fetched !== null && typeof fetched === "object" && !Array.isArray(fetched)
-                ? cloneAndFreezePluginConfigValue(fetched, 0)
+                ? cloneAndFreezePluginSettingsValue(fetched, 0)
                 : Object.freeze({})
         );
         const meta = Object.freeze({
+            bucket: trigger.bucket,
             keys: Object.freeze([...trigger.keys]),
             reason: trigger.reason,
             scope: watchedScope,
             vaultEpoch: epochAfter,
         });
         try {
-            listener(frozenSection, meta);
+            listener(frozenEntries, meta);
         } catch {
-            // Isolate watcher callback errors from sibling config listeners.
+            // Isolate watcher callback errors from sibling settings listeners.
         }
     };
 
@@ -189,13 +200,19 @@ export function createPluginConfigWatcher(deps) {
         }
         if (pendingTrigger === null) {
             pendingTrigger = {
+                bucket: match.bucket,
                 keys: new Set(match.keys),
+                mixedBuckets: false,
                 rawAll: match.keys.length === 0,
                 reason: match.reason,
             };
         } else {
             if (match.reason === "resync") {
                 pendingTrigger.reason = "resync";
+            }
+            if (pendingTrigger.bucket !== match.bucket) {
+                pendingTrigger.mixedBuckets = true;
+                pendingTrigger.bucket = null;
             }
             if (match.keys.length === 0) {
                 pendingTrigger.rawAll = true;
@@ -218,6 +235,7 @@ export function createPluginConfigWatcher(deps) {
                 return;
             }
             void runFetch({
+                bucket: trigger.mixedBuckets ? null : trigger.bucket,
                 keys: trigger.rawAll ? [] : [...trigger.keys],
                 reason: trigger.reason,
             });
@@ -236,7 +254,12 @@ export function createPluginConfigWatcher(deps) {
         ) {
             return;
         }
-        const match = matchesPluginWatchedConfigEvent(envelope, watchedScope, pluginId);
+        const match = matchesPluginWatchedSettingsEvent(
+            envelope,
+            watchedScope,
+            filterBucket,
+            filterKeys
+        );
         if (match !== null) {
             scheduleFetch(match);
         }
@@ -254,15 +277,15 @@ export function createPluginConfigWatcher(deps) {
         ) {
             return;
         }
-        scheduleFetch({ keys: [], reason: "resync" });
+        scheduleFetch({ bucket: null, keys: [], reason: "resync" });
     };
 
     /** @type {Array<() => void>} */
     const cleanups = [];
     if (onShellEvent !== null) {
-        const stopConfig = onShellEvent("core:config:changed", handleEvent);
-        if (typeof stopConfig === "function") {
-            cleanups.push(stopConfig);
+        const stopSettings = onShellEvent("core:settings:changed", handleEvent);
+        if (typeof stopSettings === "function") {
+            cleanups.push(stopSettings);
         }
         const stopResync = onShellEvent("core:resync", handleResync);
         if (typeof stopResync === "function") {
@@ -281,11 +304,14 @@ export function createPluginConfigWatcher(deps) {
         if (lifecycleSignal !== null && typeof lifecycleSignal.removeEventListener === "function") {
             lifecycleSignal.removeEventListener("abort", dispose);
         }
+        if (optionSignal !== null && typeof optionSignal.removeEventListener === "function") {
+            optionSignal.removeEventListener("abort", dispose);
+        }
         for (const cleanup of [...cleanups]) {
             try {
                 cleanup();
             } catch {
-                // Isolate unsubscribe errors during config watch cleanup.
+                // Isolate unsubscribe errors during settings watch cleanup.
             }
         }
         cleanups.length = 0;
@@ -295,205 +321,251 @@ export function createPluginConfigWatcher(deps) {
     if (lifecycleSignal !== null && typeof lifecycleSignal.addEventListener === "function") {
         lifecycleSignal.addEventListener("abort", dispose, { once: true });
     }
+    if (optionSignal !== null && typeof optionSignal.addEventListener === "function") {
+        optionSignal.addEventListener("abort", dispose, { once: true });
+    }
 
-    if (watchOptions?.immediate === true) {
-        void runFetch({ keys: [], reason: "immediate" });
+    if (watchOptions.immediate === true) {
+        void runFetch({ bucket: null, keys: [], reason: "immediate" });
     }
 
     return dispose;
 }
 
 /**
- * Returns true when `plugin` is permitted to read or watch `scope` under `STRAT-CONFIG-010`.
+ * Returns true when `plugin` is permitted to read or watch `scope` under unified Settings ACLs.
  * @param {Record<string, any>} plugin Verified plugin descriptor.
- * @param {{ kind: "module" | "plugin", name: string }} scope Normalized configuration scope.
+ * @param {Readonly<SettingsScope>} scope Normalized settings scope.
  * @returns {boolean}
  */
-export function isPluginReadableConfigScope(plugin, scope) {
+export function isPluginReadableSettingsScope(plugin, scope) {
     const pluginId = String(plugin?.id ?? "");
-    if (scope.kind === "plugin") {
-        if (pluginId.length === 0) {
-            return false;
-        }
-        if (scope.name === pluginId) {
-            return true;
-        }
-        if (scope.name.startsWith(`${pluginId}::`)) {
-            return CONFIG_SECTION_SUFFIX_PATTERN.test(scope.name.slice(pluginId.length + 2));
-        }
+    if (!scope || typeof scope !== "object" || typeof scope.name !== "string") {
         return false;
     }
-    if (scope.kind === "module") {
-        if (!CONFIG_MODULE_NAME_PATTERN.test(scope.name)) {
+    if (scope.kind === "plugin") {
+        return pluginId.length > 0 && scope.name === pluginId;
+    }
+    if (scope.kind === "global") {
+        if (!GLOBAL_DOMAIN_NAME_PATTERN.test(scope.name)) {
             return false;
         }
-        return plugin?.origin === "core" || PUBLIC_EXTERNAL_CONFIG_MODULES.has(scope.name);
+        if (PUBLIC_READABLE_GLOBAL_DOMAINS.has(scope.name)) {
+            return true;
+        }
+        if (plugin?.origin !== "core") {
+            return false;
+        }
+        const readableDomains = Array.isArray(plugin?.globalReadDomains)
+            ? plugin.globalReadDomains
+            : [];
+        const writableDomains = Array.isArray(plugin?.globalWriteDomains)
+            ? plugin.globalWriteDomains
+            : [];
+        return readableDomains.includes(scope.name) || writableDomains.includes(scope.name);
     }
     return false;
 }
 
 /**
- * Matches an incoming `core:config:changed` or `core:resync` envelope against `watchedScope`.
- * @param {CoreEventEnvelope | null | undefined} envelope Incoming core event envelope.
- * @param {Readonly<ConfigScope>} watchedScope Normalized watched scope.
- * @param {string} pluginId Owning plugin identifier.
- * @returns {{ keys: Array<string>, reason: "config_changed" | "resync" } | null}
+ * Returns true when `plugin` is permitted to mutate `scope` under unified Settings ACLs.
+ * @param {Record<string, any>} plugin Verified plugin descriptor.
+ * @param {Readonly<SettingsScope>} scope Normalized settings scope.
+ * @returns {boolean}
  */
-export function matchesPluginWatchedConfigEvent(envelope, watchedScope, pluginId) {
+export function isPluginWritableSettingsScope(plugin, scope) {
+    const pluginId = String(plugin?.id ?? "");
+    if (!scope || typeof scope !== "object" || typeof scope.name !== "string") {
+        return false;
+    }
+    if (scope.kind === "plugin") {
+        return pluginId.length > 0 && scope.name === pluginId;
+    }
+    if (scope.kind === "global") {
+        if (
+            plugin?.origin !== "core" ||
+            !GLOBAL_DOMAIN_NAME_PATTERN.test(scope.name) ||
+            PRIVILEGED_GLOBAL_WRITE_DOMAINS.has(scope.name)
+        ) {
+            return false;
+        }
+        const writableDomains = Array.isArray(plugin?.globalWriteDomains)
+            ? plugin.globalWriteDomains
+            : [];
+        return writableDomains.includes(scope.name);
+    }
+    return false;
+}
+
+/**
+ * Matches an incoming `core:settings:changed` or `core:resync` envelope strictly against
+ * `watchedScope` and optional `filterBucket` / `filterKeys`.
+ * @param {CoreEventEnvelope | null | undefined} envelope Incoming core event envelope.
+ * @param {Readonly<SettingsScope>} watchedScope Normalized watched scope.
+ * @param {SettingsBucket | null} [filterBucket] Optional bucket filter.
+ * @param {Set<string> | null} [filterKeys] Optional key filter set.
+ * @returns {{ bucket: SettingsBucket | null, keys: Array<string>, reason: "resync" | "settings_changed" } | null}
+ */
+export function matchesPluginWatchedSettingsEvent(
+    envelope,
+    watchedScope,
+    filterBucket = null,
+    filterKeys = null
+) {
     const event = envelope?.event;
     if (!event || typeof event !== "object") {
         return null;
     }
     if (event.type === "resync_required") {
-        return { keys: [], reason: "resync" };
+        return { bucket: null, keys: [], reason: "resync" };
     }
-    if (event.type !== "config_changed") {
+    if (event.type !== "settings_changed") {
         return null;
-    }
-    if (Array.isArray(event.keys) && event.keys.length === 0) {
-        return { keys: [], reason: "config_changed" };
     }
     const eventScope = event.scope;
-    if (!eventScope || typeof eventScope !== "object" || typeof eventScope.name !== "string") {
+    if (
+        !eventScope ||
+        typeof eventScope !== "object" ||
+        (eventScope.kind !== "global" && eventScope.kind !== "plugin") ||
+        typeof eventScope.name !== "string"
+    ) {
         return null;
     }
-    const eventKind = eventScope.kind === "section" ? "module" : eventScope.kind;
-    const eventName = eventScope.name.trim();
-    const isExactMatch = eventKind === watchedScope.kind && eventName === watchedScope.name;
-    const isPrimarySectionAlias =
-        pluginId.length > 0 &&
-        watchedScope.kind === "plugin" &&
-        eventKind === "plugin" &&
-        ((watchedScope.name === `${pluginId}::config` && eventName === pluginId) ||
-            (watchedScope.name === pluginId && eventName === `${pluginId}::config`));
-    if (!isExactMatch && !isPrimarySectionAlias) {
+    if (eventScope.kind !== watchedScope.kind || eventScope.name.trim() !== watchedScope.name) {
         return null;
     }
-    const keys = Array.isArray(event.keys)
+    const eventBucket =
+        typeof event.bucket === "string" && VALID_SETTINGS_BUCKETS.has(event.bucket)
+            ? /** @type {SettingsBucket} */ (event.bucket)
+            : null;
+    if (filterBucket !== null && eventBucket !== filterBucket) {
+        return null;
+    }
+    const eventKeys = Array.isArray(event.keys)
         ? event.keys.filter((key) => typeof key === "string")
         : [];
-    return { keys, reason: "config_changed" };
+    if (filterKeys !== null && filterKeys.size > 0 && eventKeys.length > 0) {
+        const matchedKeys = eventKeys.filter((key) => filterKeys.has(key));
+        if (matchedKeys.length === 0) {
+            return null;
+        }
+        return { bucket: eventBucket, keys: matchedKeys, reason: "settings_changed" };
+    }
+    return { bucket: eventBucket, keys: eventKeys, reason: "settings_changed" };
 }
 
 /**
- * Validates and normalizes `context.config.watch` target scopes while enforcing `config:read`
- * and `STRAT-CONFIG-010` least-privilege scope isolation.
- * @param {unknown} rawScope Candidate scope string, scope object, or null/undefined default.
- * @param {Record<string, any>} plugin Verified plugin descriptor.
- * @param {unknown} optionTier Optional tier specified on watch options.
+ * Normalizes array or plain-object batch mutations into validated `SettingsBatchEntry[]`.
+ * @param {unknown} entries Batch array `[{ key, value?, remove? }]` or record `{ [key]: value | null }`.
  * @param {(code: string, message: string) => Error} makeError Typed error builder.
- * @returns {Readonly<ConfigScope>}
+ * @returns {Array<SettingsBatchEntry>}
  */
-export function normalizePluginConfigWatchScope(rawScope, plugin, optionTier, makeError) {
+export function normalizePluginSettingsBatchEntries(entries, makeError) {
+    /** @type {Array<SettingsBatchEntry>} */
+    const normalized = [];
+    if (Array.isArray(entries)) {
+        for (const rawEntry of entries) {
+            if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+                throw makeError(
+                    "settings_invalid_batch",
+                    "Settings batch entries must be objects with a non-empty string key."
+                );
+            }
+            const record = /** @type {Record<string, unknown>} */ (rawEntry);
+            const key = typeof record.key === "string" ? record.key.trim() : "";
+            if (key.length === 0 || FORBIDDEN_OBJECT_KEYS.has(key)) {
+                throw makeError(
+                    "settings_invalid_batch",
+                    "Settings batch entry key must be a non-empty safe string."
+                );
+            }
+            const isRemove =
+                record.remove === true || record.value === null || record.value === undefined;
+            if (isRemove) {
+                normalized.push({ key, remove: true });
+            } else {
+                normalized.push({ key, value: /** @type {SettingsValue} */ (record.value) });
+            }
+        }
+        return normalized;
+    }
+    if (entries && typeof entries === "object") {
+        for (const [rawKey, rawValue] of Object.entries(entries)) {
+            if (FORBIDDEN_OBJECT_KEYS.has(rawKey)) {
+                continue;
+            }
+            const key = rawKey.trim();
+            if (key.length === 0) {
+                throw makeError(
+                    "settings_invalid_batch",
+                    "Settings batch entry key must be a non-empty string."
+                );
+            }
+            if (rawValue === null || rawValue === undefined) {
+                normalized.push({ key, remove: true });
+            } else {
+                normalized.push({ key, value: /** @type {SettingsValue} */ (rawValue) });
+            }
+        }
+        return normalized;
+    }
+    throw makeError(
+        "settings_invalid_batch",
+        "Settings batch entries must be an array or plain object."
+    );
+}
+
+/**
+ * Validates and normalizes `context.settings.watch` target scope while enforcing `settings:read`
+ * and strict zero-cross-plugin isolation.
+ * @param {PluginSettingsWatchOptions | null | undefined} options Watch options.
+ * @param {Record<string, any>} plugin Verified plugin descriptor.
+ * @param {(code: string, message: string) => Error} makeError Typed error builder.
+ * @returns {Readonly<SettingsScope>}
+ */
+export function normalizePluginSettingsWatchScope(options, plugin, makeError) {
     const pluginId = String(plugin?.id ?? "");
     const permissions = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
-    if (pluginId.length > 0 && !permissions.has("config:read")) {
+    if (pluginId.length > 0 && !permissions.has("settings:read")) {
         throw makeError(
             "permission_denied",
-            `Plugin ${pluginId} lacks required permission config:read.`
+            `Plugin ${pluginId} lacks required permission settings:read.`
         );
     }
-
-    const isCore = plugin?.origin === "core";
-    const coreConfigModules = new Set(
-        isCore && Array.isArray(plugin?.configModules) ? plugin.configModules : []
-    );
-    const declaredConfigSections = new Set(
-        Array.isArray(plugin?.configSections)
-            ? plugin.configSections
-                  .map((entry) => (typeof entry?.section === "string" ? entry.section.trim() : ""))
-                  .filter((name) => name.length > 0)
-            : []
-    );
-
-    const rawTier =
-        rawScope &&
-        typeof rawScope === "object" &&
-        !Array.isArray(rawScope) &&
-        /** @type {Record<string, unknown>} */ (rawScope).tier !== undefined &&
-        /** @type {Record<string, unknown>} */ (rawScope).tier !== null
-            ? /** @type {Record<string, unknown>} */ (rawScope).tier
-            : optionTier;
-
-    /** @type {"device" | "vault_local" | undefined} */
-    let normalizedTier = undefined;
-    if (rawTier !== undefined && rawTier !== null) {
-        if (rawTier !== "device" && rawTier !== "vault_local") {
-            throw makeError(
-                "config_scope_forbidden",
-                "Config watch tier must be 'device' or 'vault_local'."
-            );
-        }
-        normalizedTier = rawTier;
-    }
-
-    /** @type {"module" | "plugin"} */
-    let kind;
-    /** @type {string} */
-    let name;
-    if (rawScope === null || rawScope === undefined) {
-        kind = "plugin";
-        name = pluginId;
-    } else if (typeof rawScope === "string") {
-        const trimmed = rawScope.trim();
-        if (trimmed.length === 0) {
-            throw makeError("config_scope_forbidden", "Config watch scope name must be non-empty.");
-        }
-        if (
-            PUBLIC_EXTERNAL_CONFIG_MODULES.has(trimmed) ||
-            (isCore &&
-                (coreConfigModules.has(trimmed) ||
-                    (BUILTIN_CORE_CONFIG_MODULES.has(trimmed) &&
-                        !declaredConfigSections.has(trimmed))))
-        ) {
-            kind = "module";
-            name = trimmed;
-        } else if (trimmed === pluginId) {
-            kind = "plugin";
-            name = pluginId;
-        } else if (trimmed.includes("::")) {
-            kind = "plugin";
-            name = trimmed;
-        } else if (CONFIG_SECTION_SUFFIX_PATTERN.test(trimmed) && pluginId.length > 0) {
-            kind = "plugin";
-            name = `${pluginId}::${trimmed}`;
-        } else {
-            throw makeError(
-                "config_scope_forbidden",
-                "Plugins may watch only readable configuration scopes."
-            );
-        }
-    } else if (typeof rawScope === "object" && !Array.isArray(rawScope)) {
-        const scopeRecord = /** @type {Record<string, unknown>} */ (rawScope);
-        const normalizedKind = scopeRecord.kind === "section" ? "module" : scopeRecord.kind;
-        const normalizedName =
-            typeof scopeRecord.name === "string" ? scopeRecord.name.trim() : "";
-        if (
-            (normalizedKind !== "plugin" && normalizedKind !== "module") ||
-            normalizedName.length === 0
-        ) {
-            throw makeError(
-                "config_scope_forbidden",
-                "Config watch scope must declare valid kind and non-empty name."
-            );
-        }
-        kind = normalizedKind;
-        name = normalizedName;
-    } else {
+    const scope = resolvePluginSettingsScope(pluginId, options, makeError);
+    if (!isPluginReadableSettingsScope(plugin, scope)) {
         throw makeError(
             "config_scope_forbidden",
-            "Config watch scope must be a string, scope object, or omitted."
+            "Plugins may watch only readable settings scopes."
         );
     }
+    return scope;
+}
 
-    if (!isPluginReadableConfigScope(plugin, { kind, name })) {
+/**
+ * Resolves a plugin-context settings scope from `{ global? }` options, defaulting to the caller's
+ * own plugin namespace `{ kind: "plugin", name: pluginId }`.
+ * @param {string} pluginId Verified caller plugin ID.
+ * @param {{ global?: string | null } | null | undefined} options Read, write, or watch options.
+ * @param {(code: string, message: string) => Error} makeError Typed error builder.
+ * @returns {Readonly<SettingsScope>}
+ */
+export function resolvePluginSettingsScope(pluginId, options, makeError) {
+    const rawGlobal = options?.global;
+    if (rawGlobal !== undefined && rawGlobal !== null) {
+        if (typeof rawGlobal !== "string" || rawGlobal.trim().length === 0) {
+            throw makeError(
+                "config_scope_forbidden",
+                "Global settings domain name must be a non-empty string."
+            );
+        }
+        return Object.freeze({ kind: "global", name: rawGlobal.trim() });
+    }
+    if (typeof pluginId !== "string" || pluginId.trim().length === 0) {
         throw makeError(
             "config_scope_forbidden",
-            "Plugins may watch only readable configuration scopes."
+            "Plugin settings scope requires a valid plugin identifier."
         );
     }
-
-    return normalizedTier !== undefined
-        ? Object.freeze({ kind, name, tier: normalizedTier })
-        : Object.freeze({ kind, name });
+    return Object.freeze({ kind: "plugin", name: pluginId.trim() });
 }

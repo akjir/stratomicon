@@ -89,22 +89,25 @@ export async function activate(context) {
             }
         },
         onUpdatePreference: async (key, value, successMessage) => {
-            if (!scope.isAlive() || typeof context.config?.setOption !== "function") {
+            if (!scope.isAlive() || typeof context.settings?.set !== "function") {
                 return;
             }
             preferencesGeneration += 1;
             const requestGeneration = preferencesGeneration;
             try {
-                const updatedSection = await context.config.setOption(key, value, {
-                    kind: "plugin",
-                    name: APP_GALLERY_PLUGIN_ID,
+                const snapshot = await context.settings.set(key, value, {
+                    bucket: "device",
                 });
                 if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
                     return;
                 }
-                if (updatedSection && typeof updatedSection === "object") {
+                const updatedEntries =
+                    snapshot && typeof snapshot === "object"
+                        ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                        : null;
+                if (updatedEntries && typeof updatedEntries === "object") {
                     preferences = normalizeGalleryPreferences(
-                        /** @type {Record<string, unknown>} */ (updatedSection)
+                        /** @type {Record<string, unknown>} */ (updatedEntries)
                     );
                 } else {
                     preferences = normalizeGalleryPreferences({
@@ -133,20 +136,13 @@ export async function activate(context) {
         ui: context.ui ?? null,
     });
 
-    const applyPreferencesSection = (rawSection) => {
-        preferencesGeneration += 1;
-        preferences = normalizeGalleryPreferences(rawSection);
-        workspaceController.applyPreferences(preferences);
-        settingsController.sync();
-    };
-
     const refreshPreferences = async () => {
-        if (!scope.isAlive() || typeof context.config?.get !== "function") {
+        if (!scope.isAlive() || typeof context.settings?.get !== "function") {
             return;
         }
         preferencesGeneration += 1;
         const requestGeneration = preferencesGeneration;
-        const loaded = await readGalleryPreferences(context.config);
+        const loaded = await readGalleryPreferences(context.settings);
         if (!scope.isAlive() || requestGeneration !== preferencesGeneration || loaded === null) {
             return;
         }
@@ -219,18 +215,18 @@ export async function activate(context) {
         }
     }
 
-    if (typeof context.config?.watch === "function") {
+    if (typeof context.settings?.watch === "function") {
         scope.add(
-            context.config.watch(APP_GALLERY_PLUGIN_ID, (section) => {
+            context.settings.watch(() => {
                 if (scope.isAlive()) {
-                    applyPreferencesSection(/** @type {Record<string, unknown>} */ (section));
+                    void refreshPreferences();
                 }
             })
         );
     } else if (typeof shell.on === "function") {
         scope.add(
-            shell.on("core:config:changed", (envelope) => {
-                if (isRelevantConfigChangeEvent(envelope)) {
+            shell.on("core:settings:changed", (envelope) => {
+                if (isRelevantSettingsChangeEvent(envelope)) {
                     void refreshPreferences();
                 }
             })
@@ -355,11 +351,11 @@ function handleVaultWatchBatch(workspaceController, batch) {
 }
 
 /**
- * Returns true when a `core:config:changed` event may affect `app-gallery` plugin preferences.
- * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped config-changed event.
+ * Returns true when a `core:settings:changed` event may affect `app-gallery` plugin preferences.
+ * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped settings-changed event.
  * @returns {boolean}
  */
-function isRelevantConfigChangeEvent(envelope) {
+function isRelevantSettingsChangeEvent(envelope) {
     const payload =
         envelope && typeof envelope === "object" && envelope.event ? envelope.event : envelope;
     if (!payload || typeof payload !== "object") {

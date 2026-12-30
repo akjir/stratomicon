@@ -67,7 +67,7 @@ const DE_MESSAGES = new Map([
     ["settings.appearance.windowFrameCustom", "Eigene Titelleiste"],
     [
         "settings.appearance.windowFrameDesc",
-        "Eigene rahmenlose Kopfleiste mit integrierten Steuerelementen oder nativen Systemrahmen verwenden (in config.nom gespeichert).",
+        "Eigene rahmenlose Kopfleiste mit integrierten Steuerelementen oder nativen Systemrahmen verwenden (in Geräteeinstellungen gespeichert).",
     ],
     ["settings.appearance.windowFrameNative", "Nativer Systemrahmen"],
     ["settings.appearance.windowHeaders", "Fensterkopfzeilen"],
@@ -278,7 +278,7 @@ const EN_MESSAGES = new Map([
     ["settings.appearance.windowFrameCustom", "Custom titlebar"],
     [
         "settings.appearance.windowFrameDesc",
-        "Use custom frameless top bar with integrated controls or native OS frame (saved in config.nom).",
+        "Use custom frameless top bar with integrated controls or native OS frame (saved in device settings).",
     ],
     ["settings.appearance.windowFrameNative", "Native OS frame"],
     ["settings.appearance.windowHeaders", "Window headers"],

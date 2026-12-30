@@ -7,10 +7,12 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
-use stratomicon_library::PathExclusionSet;
+use stratomicon_library::{NomUtcTimestamp, PathExclusionSet};
 
 use crate::error::CoreError;
 use crate::history::{
@@ -90,7 +92,16 @@ pub const VAULT_SHARED_SETTINGS_FILE_NAME: &str = "config.nom";
 pub const VAULT_SHARED_ROOT_ENTITY_ID: &str = "VaultCfg01";
 
 /// Default space indentation width used by the raw `.nom` editor and auto-formatter.
-const DEFAULT_EDITOR_TAB_WIDTH: usize = 4;
+pub const DEFAULT_EDITOR_TAB_WIDTH: usize = 4;
+
+/// Maximum space indentation width for `.nom` editing and formatting.
+pub const MAX_EDITOR_TAB_WIDTH: usize = 8;
+
+/// Minimum space indentation width for `.nom` editing and formatting.
+pub const MIN_EDITOR_TAB_WIDTH: usize = 1;
+
+/// Maximum number of registered vaults stored inside `global:vaults`.
+pub(crate) const MAX_KNOWN_VAULTS: usize = 64;
 
 /// Forbidden case-insensitive key substrings rejected across ALL settings scopes and buckets.
 const FORBIDDEN_SECRET_SUBSTRINGS: [&str; 10] = [
@@ -105,12 +116,6 @@ const FORBIDDEN_SECRET_SUBSTRINGS: [&str; 10] = [
     "secret",
     "token",
 ];
-
-/// Maximum space indentation width for `.nom` editing and formatting.
-const MAX_EDITOR_TAB_WIDTH: usize = 8;
-
-/// Minimum space indentation width for `.nom` editing and formatting.
-const MIN_EDITOR_TAB_WIDTH: usize = 1;
 
 /// Prefix for deterministic Top-Level `<block_id>`s of Global Store domains inside `vault_shared`.
 const NOM_GLOBAL_BLOCK_ID_PREFIX: &str = "g-";
@@ -175,6 +180,30 @@ impl Hash for FiniteFloat {
 impl PartialEq for FiniteFloat {
     fn eq(&self, other: &Self) -> bool {
         self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+/// Lock-free atomic snapshot of `server.mcp_enabled` shared with transport bridges so MCP
+/// endpoints can enforce the toggle without acquiring the [`crate::CoreApi`] mutex.
+#[derive(Clone, Debug)]
+pub struct McpEnabledGate(Arc<AtomicBool>);
+
+impl McpEnabledGate {
+    /// Returns `true` when `server.mcp_enabled` is currently enabled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Creates a new gate initialized with `enabled`.
+    #[must_use]
+    pub(crate) fn from_initial(enabled: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(enabled)))
+    }
+
+    /// Publishes an updated `server.mcp_enabled` state for lock-free readers.
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Relaxed);
     }
 }
 
@@ -387,7 +416,19 @@ impl SettingsDocument {
         &self.scopes
     }
 
-    /// Resolves effective raw `.nom` editor formatting options (`auto_format`, `tab_width`).
+    /// Resolves normalized raw `.nom` auto-formatting and tab-width options from `global:editor`.
+    #[must_use]
+    pub(crate) fn editor_format_options(&self) -> NomFormatOptions {
+        let auto_format = self
+            .get_global_bool("editor", "auto_format")
+            .unwrap_or(true);
+        NomFormatOptions {
+            auto_format,
+            tab_width: self.editor_tab_width(),
+        }
+    }
+
+    /// Resolves effective raw `.nom` editor indentation width (`1..=8`, default `4`).
     #[must_use]
     pub fn editor_tab_width(&self) -> usize {
         match self.get_global_i64("editor", "tab_width") {
@@ -748,6 +789,113 @@ impl SettingsWriteOptions {
         self.expected_vault_epoch = Some(epoch);
         self
     }
+}
+
+/// Normalized `.nom` formatting preferences derived from `global:editor`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct NomFormatOptions {
+    /// Whether valid raw `.nom` saves reformat and re-indent source text before writing to disk.
+    pub(crate) auto_format: bool,
+    /// Number of ASCII spaces emitted per indentation level (`1..=8`).
+    pub(crate) tab_width: usize,
+}
+
+impl Default for NomFormatOptions {
+    fn default() -> Self {
+        Self {
+            auto_format: true,
+            tab_width: DEFAULT_EDITOR_TAB_WIDTH,
+        }
+    }
+}
+
+/// Persisted per-plugin policy record stored inside `global:plugins.policies.<plugin_id>`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StoredPluginPolicy {
+    /// Sorted list of explicitly approved desktop host permissions (`clipboard:*`, `system_fs:*`, `os:launch`).
+    pub(crate) approved_permissions: Vec<String>,
+    /// True when an `approved_permissions` field appeared explicitly in the source policy record.
+    pub(crate) approved_permissions_present: bool,
+    /// Explicit enablement flag (`Some(false)` disables; `None` or `Some(true)` enables).
+    pub(crate) enabled: Option<bool>,
+    /// Optional UTC timestamp when desktop host permissions were approved.
+    pub(crate) permissions_approved_at: Option<NomUtcTimestamp>,
+    /// Optional 64-char lowercase SHA-256 hex digest pinned when desktop host permissions were approved.
+    pub(crate) permissions_sha256: Option<String>,
+    /// True when external WASM execution was explicitly approved by the user.
+    pub(crate) wasm_approved: bool,
+    /// Optional UTC timestamp when `wasm_approved` was granted.
+    pub(crate) wasm_approved_at: Option<NomUtcTimestamp>,
+    /// True when a `wasm_approved` field appeared explicitly in the source policy record.
+    pub(crate) wasm_approved_present: bool,
+    /// Optional 64-char lowercase SHA-256 hex digest pinned at WASM approval time.
+    pub(crate) wasm_sha256: Option<String>,
+}
+
+/// Persisted registered vault entry stored inside `global:vaults.entries`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredVaultRecord {
+    /// Stable 10-character Base62 vault identifier (`[0-9A-Za-z]{10}`).
+    pub(crate) id: String,
+    /// Display name derived from the vault directory basename.
+    pub(crate) name: String,
+    /// Normalized full directory path on disk.
+    pub(crate) path: String,
+}
+
+/// Targeted revocation applied to an active `vault_local` `global:plugins` override so explicit
+/// user revocations take durable effect without modifying unrelated `vault_local` settings.
+#[derive(Clone, Copy)]
+pub(crate) enum VaultLocalPluginPolicyRevocation<'a> {
+    /// Remove a `vault_local` `allow_external: true` grant while leaving explicit denies intact.
+    AllowExternal,
+    /// Clear `vault_local` host-permission grants and SHA-256 pins for `plugin_id` so the
+    /// updated device approval and current package digest take deterministic effect.
+    HostPermissions {
+        /// Canonical plugin identifier targeted by the host-permission update.
+        plugin_id: &'a str,
+    },
+    /// Remove a `vault_local` `enabled: true` override for `plugin_id` while leaving explicit denies intact.
+    PluginEnabled {
+        /// Canonical plugin identifier being disabled.
+        plugin_id: &'a str,
+    },
+    /// Remove a `vault_local` `wasm_approved: true` grant and SHA-256 pin for `plugin_id`
+    /// while leaving explicit `wasm_approved: false` denies intact.
+    WasmApproval {
+        /// Canonical plugin identifier whose WASM approval is updated or revoked.
+        plugin_id: &'a str,
+    },
+}
+
+/// Parses a [`JsonValue`] into a validated [`SettingsValue`] for `bucket`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when parsing, key hygiene, or bucket bound checks fail.
+pub fn json_to_settings_value(
+    raw: &JsonValue,
+    bucket: SettingsBucket,
+) -> Result<SettingsValue, CoreError> {
+    SettingsValue::from_json_value(raw, bucket)
+}
+
+/// Converts a [`SettingsValue`] into its canonical [`JsonValue`] representation.
+#[must_use]
+pub fn settings_value_to_json(value: &SettingsValue) -> JsonValue {
+    value.to_json_value()
+}
+
+/// Converts a scoped settings map into a deterministic [`JsonMap`].
+#[must_use]
+pub(crate) fn settings_scope_to_json(
+    entries: &BTreeMap<String, SettingsValue>,
+) -> JsonMap<String, JsonValue> {
+    let mut map = JsonMap::with_capacity(entries.len());
+    for (key, value) in entries {
+        map.insert(key.clone(), value.to_json_value());
+    }
+    map
 }
 
 /// Returns `true` when `key` matches any forbidden credential/secret substring (case-insensitive).

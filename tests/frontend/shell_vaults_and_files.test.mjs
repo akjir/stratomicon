@@ -1964,7 +1964,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
             missingDependencies: [],
             name: "Images",
             origin: "core",
-            permissions: ["config:read", "config:write", "file:read"],
+            permissions: ["settings:read", "settings:write", "file:read"],
             required: false,
             requires: [],
             riskLevel: "low",
@@ -1990,7 +1990,7 @@ test("authoritative Shell file routing opens window_slot handlers without Ribbon
             missingDependencies: [],
             name: "Gallery",
             origin: "core",
-            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            permissions: ["settings:read", "settings:write", "file:read", "file:write"],
             required: false,
             requires: ["app-images"],
             riskLevel: "low",
@@ -2657,11 +2657,16 @@ test("shell.openExternalLink routes URLs and local paths across OS external, non
         assert.deepEqual(revealedPaths, ["/home/user/docs"]);
         assert.equal(pluginLinkPayloads.length, 0);
 
-        // 2. "none" (synced via CoreEvent config_changed link-handling) suppresses opening without invoking OS or plugins.
+        // 2. "none" (synced via CoreEvent settings_changed link-handling) suppresses opening without invoking OS or plugins.
         urlHandlerAction = "none";
         localHandlerAction = "none";
         emitCoreEvent?.({
-            event: { scope: { kind: "module", name: "link-handling" }, type: "config_changed" },
+            event: {
+                bucket: "device",
+                keys: ["url", "local_path"],
+                scope: { kind: "global", name: "link-handling" },
+                type: "settings_changed",
+            },
             seq: 10,
             source: "core",
             vaultEpoch: 1,
@@ -2676,7 +2681,12 @@ test("shell.openExternalLink routes URLs and local paths across OS external, non
         urlHandlerAction = "plugin:link-viewer";
         localHandlerAction = "plugin:link-viewer";
         emitCoreEvent?.({
-            event: { scope: { kind: "module", name: "link-handling" }, type: "config_changed" },
+            event: {
+                bucket: "device",
+                keys: ["url", "local_path"],
+                scope: { kind: "global", name: "link-handling" },
+                type: "settings_changed",
+            },
             seq: 11,
             source: "core",
             vaultEpoch: 1,
@@ -3216,8 +3226,8 @@ test("shell.openSystemFile routes out-of-vault PDFs into the real app-pdf:viewer
             origin: "core",
             permissions: [
                 "clipboard:write",
-                "config:read",
-                "config:write",
+                "settings:read",
+                "settings:write",
                 "file:read",
                 "file:write",
                 "sync:rules",

@@ -307,19 +307,6 @@ pub(super) fn execute_get_change_group(
     to_compact_json_value(state.core().get_change_group(&parsed.change_group_id)?)
 }
 
-/// Executes `get_config`, omitting redundant `rawNom` (available via `stratomicon://config`).
-pub(super) fn execute_get_config(
-    state: &ServerState,
-    arguments: &JsonValue,
-) -> Result<JsonValue, ServerError> {
-    validation::ensure_empty_arguments(arguments)?;
-    let mut value = to_json_value(state.core().get_config()?)?;
-    if let Some(object) = value.as_object_mut() {
-        object.remove("rawNom");
-    }
-    Ok(value)
-}
-
 /// Executes `get_entity`.
 pub(super) fn execute_get_entity(
     state: &ServerState,
@@ -394,6 +381,15 @@ pub(super) fn execute_get_runtime_status(
 ) -> Result<JsonValue, ServerError> {
     validation::ensure_empty_arguments(arguments)?;
     to_json_value(state.get_runtime_status()?)
+}
+
+/// Executes `get_settings`, reading the full multi-tier settings snapshot (read-only).
+pub(super) fn execute_get_settings(
+    state: &ServerState,
+    arguments: &JsonValue,
+) -> Result<JsonValue, ServerError> {
+    validation::ensure_empty_arguments(arguments)?;
+    to_compact_json_value(state.core().get_settings()?)
 }
 
 /// Executes `get_sync_conflict` (read-only inspection).

@@ -13,7 +13,6 @@ use std::path::{Component, Path, PathBuf};
 
 use stratomicon_library::NomUtcTimestamp;
 
-use crate::config::McpEnabledGate;
 use crate::error::CoreError;
 use crate::fs_util::{
     ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
@@ -21,12 +20,17 @@ use crate::fs_util::{
 };
 use crate::revision::Revision;
 
+use super::domains::{
+    decode_plugin_policies_map, decode_vault_entries, encode_plugin_policies_map,
+    encode_vault_entries_batch, merge_effective_plugin_policies,
+};
 use super::json_codec::StoredJsonSettings;
 use super::nom_codec::StoredNomSettings;
-use super::registry::default_global_document;
+use super::registry::{default_global_document, ribbon_order_entry_plugin_id};
 use super::types::{
-    SettingsBucket, SettingsDocument, SettingsReadView, SettingsScope, SettingsSnapshot,
-    SettingsValue, LOCAL_SETTINGS_FILE_NAME, MAX_LOCAL_SETTINGS_FILE_BYTES,
+    McpEnabledGate, SettingsBucket, SettingsDocument, SettingsReadView, SettingsScope,
+    SettingsSnapshot, SettingsValue, StoredPluginPolicy, StoredVaultRecord,
+    VaultLocalPluginPolicyRevocation, LOCAL_SETTINGS_FILE_NAME, MAX_LOCAL_SETTINGS_FILE_BYTES,
     MAX_SYNCED_SETTINGS_FILE_BYTES, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
 
@@ -173,18 +177,207 @@ impl SettingsStore {
         &self.effective
     }
 
-    /// Returns `true` when any tier (`device`, `vault_shared`, or `vault_local`) explicitly stores `(scope, key)`.
+    /// Resolves a snapshot of built-in defaults plus `device`-tier settings only (never `vault_local`
+    /// or `vault_shared`), used when persisting targeted `device`-tier plugin policy updates.
     #[must_use]
-    pub(crate) fn has_explicit_setting(&self, scope: &SettingsScope, key: &str) -> bool {
-        self.device.read_scope(scope).contains_key(key)
-            || self
-                .vault_shared
-                .as_ref()
-                .is_some_and(|shared| shared.read_scope(scope).contains_key(key))
-            || self
-                .vault_local
-                .as_ref()
-                .is_some_and(|local| local.read_scope(scope).contains_key(key))
+    pub(crate) fn device_document_snapshot(&self) -> SettingsDocument {
+        resolve_effective_document(&self.device, None, None)
+    }
+
+    /// Returns the attached `device` `settings.json` path when configured.
+    #[must_use]
+    pub(crate) fn device_path(&self) -> Option<&Path> {
+        self.device_path.as_deref()
+    }
+
+    /// Returns the `core.excluded_paths` patterns stored strictly in the `device` tier.
+    #[must_use]
+    pub(crate) fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.device_document_snapshot().vault_excluded_paths()
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking `server.mcp_enabled`.
+    #[must_use]
+    pub(crate) fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.mcp_enabled_gate.clone()
+    }
+
+    /// Removes `disabled_plugins` entries from `app.ribbon_order` in the `Device` bucket, returning
+    /// `true` when at least one stale entry was pruned and persisted.
+    pub(crate) fn prune_ribbon_order_plugins(
+        &mut self,
+        disabled_plugins: &BTreeSet<String>,
+        now: NomUtcTimestamp,
+    ) -> bool {
+        if disabled_plugins.is_empty() {
+            return false;
+        }
+        let app_scope = SettingsScope::Global("app".to_owned());
+        let current = match self.device.read_scope(&app_scope).get("ribbon_order") {
+            Some(SettingsValue::StringList(items)) => items.clone(),
+            _ => return false,
+        };
+        let filtered: Vec<String> = current
+            .iter()
+            .filter(|entry| {
+                ribbon_order_entry_plugin_id(entry)
+                    .is_none_or(|plugin_id| !disabled_plugins.contains(plugin_id))
+            })
+            .cloned()
+            .collect();
+        if filtered.len() == current.len() {
+            return false;
+        }
+        let mut candidate = self.device.clone();
+        let next_value = if filtered.is_empty() {
+            None
+        } else {
+            Some(SettingsValue::StringList(filtered))
+        };
+        let apply_result = match next_value {
+            Some(value) => candidate.set_key(&app_scope, "ribbon_order", value, now),
+            None => candidate
+                .remove_key(&app_scope, "ribbon_order", now)
+                .map(|_| ()),
+        };
+        apply_result.is_ok() && self.commit_device(candidate).is_ok()
+    }
+
+    /// Reads effective per-plugin policies combining `device` and `vault_local` `global:plugins.policies`.
+    #[must_use]
+    pub(crate) fn read_effective_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        let device_policies = self.read_stored_plugin_policies();
+        let plugins_scope = SettingsScope::Global("plugins".to_owned());
+        let Some(ref local) = self.vault_local else {
+            return device_policies;
+        };
+        let local_map = local.read_scope(&plugins_scope);
+        let local_policies = decode_plugin_policies_map(local_map.get("policies"));
+        merge_effective_plugin_policies(device_policies, local_policies)
+    }
+
+    /// Reads `device`-tier per-plugin policies from `global:plugins.policies`.
+    #[must_use]
+    pub(crate) fn read_stored_plugin_policies(&self) -> BTreeMap<String, StoredPluginPolicy> {
+        let plugins_scope = SettingsScope::Global("plugins".to_owned());
+        let device_map = self.device.read_scope(&plugins_scope);
+        decode_plugin_policies_map(device_map.get("policies"))
+    }
+
+    /// Reads `(active_id, entries)` from `global:vaults` stored in the `Device` bucket.
+    #[must_use]
+    pub(crate) fn read_vault_entries(&self) -> (Option<String>, Vec<StoredVaultRecord>) {
+        let vaults_scope = SettingsScope::Global("vaults".to_owned());
+        let map = self.device.read_scope(&vaults_scope);
+        decode_vault_entries(&map)
+    }
+
+    /// Atomically persists the known vault registry (`global:vaults`) into `Device` `settings.json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic persistence fails.
+    pub(crate) fn replace_vault_entries(
+        &mut self,
+        entries: &[StoredVaultRecord],
+        active_id: Option<&str>,
+        now: NomUtcTimestamp,
+    ) -> Result<(), CoreError> {
+        let vaults_scope = SettingsScope::Global("vaults".to_owned());
+        let batch = encode_vault_entries_batch(entries, active_id);
+        let mut candidate = self.device.clone();
+        for (key, value_opt) in &batch {
+            match value_opt {
+                Some(value) => candidate.set_key(&vaults_scope, key, value.clone(), now)?,
+                None => {
+                    let _ = candidate.remove_key(&vaults_scope, key, now)?;
+                }
+            }
+        }
+        self.commit_device(candidate)
+    }
+
+    /// Atomically persists `global:plugins` policy updates into `Device` `settings.json` (plus
+    /// optional `app.ribbon_order` pruning and targeted `vault_local` revocation), returning `true`
+    /// when `app.ribbon_order` was pruned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when validation or atomic disk persistence fails.
+    pub(crate) fn set_plugin_policies_quiet(
+        &mut self,
+        allow_external: bool,
+        wasm_enabled: bool,
+        policies: &BTreeMap<String, StoredPluginPolicy>,
+        vault_local_revocation: Option<VaultLocalPluginPolicyRevocation<'_>>,
+        prune_ribbon_plugin_ids: &BTreeSet<String>,
+        now: NomUtcTimestamp,
+    ) -> Result<bool, CoreError> {
+        let plugins_scope = SettingsScope::Global("plugins".to_owned());
+        let mut device_candidate = self.device.clone();
+        device_candidate.set_key(
+            &plugins_scope,
+            "allow_external",
+            SettingsValue::Bool(allow_external),
+            now,
+        )?;
+        device_candidate.set_key(
+            &plugins_scope,
+            "wasm_enabled",
+            SettingsValue::Bool(wasm_enabled),
+            now,
+        )?;
+        match encode_plugin_policies_map(policies) {
+            Some(encoded) => device_candidate.set_key(&plugins_scope, "policies", encoded, now)?,
+            None => {
+                let _ = device_candidate.remove_key(&plugins_scope, "policies", now)?;
+            }
+        }
+
+        let mut ribbon_pruned = false;
+        if !prune_ribbon_plugin_ids.is_empty() {
+            let app_scope = SettingsScope::Global("app".to_owned());
+            if let Some(SettingsValue::StringList(current)) =
+                device_candidate.read_scope(&app_scope).get("ribbon_order")
+            {
+                let filtered: Vec<String> = current
+                    .iter()
+                    .filter(|entry| {
+                        ribbon_order_entry_plugin_id(entry)
+                            .is_none_or(|id| !prune_ribbon_plugin_ids.contains(id))
+                    })
+                    .cloned()
+                    .collect();
+                if filtered.len() < current.len() {
+                    if filtered.is_empty() {
+                        let _ = device_candidate.remove_key(&app_scope, "ribbon_order", now)?;
+                    } else {
+                        device_candidate.set_key(
+                            &app_scope,
+                            "ribbon_order",
+                            SettingsValue::StringList(filtered),
+                            now,
+                        )?;
+                    }
+                    ribbon_pruned = true;
+                }
+            }
+        }
+
+        // Revoke conflicting vault_local overrides first so security tightening still takes effect
+        // even if persisting device settings subsequently fails.
+        if let (Some(revocation), Some(existing_local)) =
+            (vault_local_revocation, self.vault_local.clone())
+        {
+            if let Some(updated_local) =
+                apply_vault_local_policy_revocation(existing_local, revocation, now)?
+            {
+                self.commit_vault_local(updated_local)?;
+            }
+        }
+
+        self.commit_device(device_candidate)?;
+        Ok(ribbon_pruned)
     }
 
     /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync,
@@ -684,6 +877,86 @@ impl SettingsStore {
             .get_global_bool("server", "mcp_enabled")
             .unwrap_or(true);
         self.mcp_enabled_gate.set_enabled(mcp_enabled);
+    }
+}
+
+/// Applies a targeted `vault_local` plugin-policy revocation when an overriding grant exists,
+/// returning `Ok(Some(updated))` only when `vault_local` actually changed.
+fn apply_vault_local_policy_revocation(
+    mut local: StoredJsonSettings,
+    revocation: VaultLocalPluginPolicyRevocation<'_>,
+    now: NomUtcTimestamp,
+) -> Result<Option<StoredJsonSettings>, CoreError> {
+    let plugins_scope = SettingsScope::Global("plugins".to_owned());
+    let mut changed = false;
+    match revocation {
+        VaultLocalPluginPolicyRevocation::AllowExternal => {
+            if matches!(
+                local.read_scope(&plugins_scope).get("allow_external"),
+                Some(SettingsValue::Bool(true))
+            ) {
+                changed = local.remove_key(&plugins_scope, "allow_external", now)?;
+            }
+        }
+        VaultLocalPluginPolicyRevocation::PluginEnabled { plugin_id } => {
+            let mut policies =
+                decode_plugin_policies_map(local.read_scope(&plugins_scope).get("policies"));
+            if let Some(entry) = policies.get_mut(plugin_id) {
+                if entry.enabled == Some(true) {
+                    entry.enabled = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                write_local_policies_back(&mut local, &plugins_scope, &policies, now)?;
+            }
+        }
+        VaultLocalPluginPolicyRevocation::WasmApproval { plugin_id } => {
+            let mut policies =
+                decode_plugin_policies_map(local.read_scope(&plugins_scope).get("policies"));
+            if let Some(entry) = policies.get_mut(plugin_id) {
+                if entry.wasm_approved {
+                    entry.wasm_approved = false;
+                    entry.wasm_approved_present = false;
+                    entry.wasm_sha256 = None;
+                    entry.wasm_approved_at = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                write_local_policies_back(&mut local, &plugins_scope, &policies, now)?;
+            }
+        }
+        VaultLocalPluginPolicyRevocation::HostPermissions { plugin_id } => {
+            let mut policies =
+                decode_plugin_policies_map(local.read_scope(&plugins_scope).get("policies"));
+            if let Some(entry) = policies.get_mut(plugin_id) {
+                if entry.approved_permissions_present || !entry.approved_permissions.is_empty() {
+                    entry.approved_permissions.clear();
+                    entry.approved_permissions_present = false;
+                    entry.permissions_sha256 = None;
+                    entry.permissions_approved_at = None;
+                    changed = true;
+                }
+            }
+            if changed {
+                write_local_policies_back(&mut local, &plugins_scope, &policies, now)?;
+            }
+        }
+    }
+    Ok(changed.then_some(local))
+}
+
+/// Persists updated `vault_local` `global:plugins.policies` entries (pruning empty entries).
+fn write_local_policies_back(
+    local: &mut StoredJsonSettings,
+    plugins_scope: &SettingsScope,
+    policies: &BTreeMap<String, StoredPluginPolicy>,
+    now: NomUtcTimestamp,
+) -> Result<(), CoreError> {
+    match encode_plugin_policies_map(policies) {
+        Some(encoded) => local.set_key(plugins_scope, "policies", encoded, now),
+        None => local.remove_key(plugins_scope, "policies", now).map(|_| ()),
     }
 }
 

@@ -86,26 +86,65 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
             }
         }),
         shell.on("theme:changed", (payload) => handleThemeChangedEvent(runtime, controllers, payload)),
-        shell.on("config:changed", (payload) => {
-            const editorSection = payload?.modules?.editor;
-            if (editorSection && typeof editorSection === "object") {
-                controllers.save.applyEditorConfig(editorSection);
-            }
-        }),
-        shell.on("core:config:changed", (envelope) => {
-            const scopeName = envelope?.event?.scope?.name ?? null;
-            if (scopeName === null || scopeName === "editor") {
-                void controllers.save.refreshEditorConfig();
-            }
-            if (scopeName === null || scopeName === "history") {
-                void controllers.save.refreshHistoryConfig?.();
-            }
-            if (scopeName === null || scopeName === runtime.pluginId) {
-                void controllers.bookmarksTags?.loadBookmarksFromConfig?.({
-                    ignoreWhileSaving: true,
-                });
-            }
-        }),
+        ...(typeof runtime.settingsApi?.watch === "function"
+            ? [
+                  runtime.settingsApi.watch(
+                      () => {
+                          if (!runtime.disposed) {
+                              void controllers.save.refreshEditorConfig();
+                          }
+                      },
+                      { global: "editor" }
+                  ),
+                  runtime.settingsApi.watch(
+                      () => {
+                          if (!runtime.disposed) {
+                              void controllers.save.refreshHistoryConfig?.();
+                          }
+                      },
+                      { global: "history" }
+                  ),
+                  runtime.settingsApi.watch(
+                      () => {
+                          if (!runtime.disposed) {
+                              void controllers.bookmarksTags?.loadBookmarksFromConfig?.({
+                                  ignoreWhileSaving: true,
+                              });
+                          }
+                      },
+                      { bucket: "vault_local", keys: ["bookmarks"] }
+                  ),
+              ]
+            : [
+                  shell.on("core:settings:changed", (envelope) => {
+                      const payload =
+                          envelope && typeof envelope === "object" && envelope.event
+                              ? envelope.event
+                              : envelope;
+                      const scopeKind = payload?.scope?.kind ?? null;
+                      const scopeName = payload?.scope?.name ?? null;
+                      if (
+                          scopeName === null ||
+                          (scopeKind === "global" && scopeName === "editor")
+                      ) {
+                          void controllers.save.refreshEditorConfig();
+                      }
+                      if (
+                          scopeName === null ||
+                          (scopeKind === "global" && scopeName === "history")
+                      ) {
+                          void controllers.save.refreshHistoryConfig?.();
+                      }
+                      if (
+                          scopeName === null ||
+                          (scopeKind === "plugin" && scopeName === runtime.pluginId)
+                      ) {
+                          void controllers.bookmarksTags?.loadBookmarksFromConfig?.({
+                              ignoreWhileSaving: true,
+                          });
+                      }
+                  }),
+              ]),
         shell.on("core:event", (envelope) => {
             observeCoreEventSequence(runtime, controllers, envelope);
         }),

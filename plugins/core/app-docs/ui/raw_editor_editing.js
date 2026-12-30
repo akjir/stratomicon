@@ -190,8 +190,8 @@ export function formatRawNomText(rawText, tabWidth = DEFAULT_EDITOR_TAB_WIDTH) {
 }
 
 /**
- * Normalizes a raw `editor` configuration object from `config.nom` into strict typed fields.
- * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` section map.
+ * Normalizes a raw `editor` settings object from the global `editor` domain into strict typed fields.
+ * @param {Record<string, unknown> | null | undefined} rawSection Raw `editor` settings map.
  * @returns {EditorConfig}
  */
 export function normalizeEditorConfig(rawSection) {

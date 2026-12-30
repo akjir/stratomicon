@@ -16,7 +16,6 @@ use stratomicon_plugin::PluginDescriptor;
 
 use crate::api::CoreApi;
 use crate::clock::SimulatedClock;
-use crate::config::{ConfigScope, ConfigValue};
 use crate::error::CoreError;
 use crate::events::{ExternalFileReconcileOutcome, MutationSource};
 use crate::fs_util::{is_symlink_or_reparse_point, write_bytes_atomically};
@@ -26,6 +25,7 @@ use crate::nom::{
     MoveBlockRequest, NewBlockInput, SetEntityFieldRequest, UpdateBlockRequest,
 };
 use crate::runtime::RelativeVaultPath;
+use crate::settings::{SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions};
 use crate::storage::files::ensure_contained_target_parent;
 use crate::sync::conflict::{SyncConflictReport, SyncStatusSnapshot};
 use crate::sync::engine::{SyncCycleSummary, SyncEngine, SyncEngineConfig};
@@ -474,16 +474,17 @@ impl SimulatedDevice {
         self.core.set_plugin_enabled(plugin_id, enabled)
     }
 
-    /// Persists `sync.tombstone_retention_days` (`1..=3650`) into this device's `config.nom`.
+    /// Persists `sync.tombstone_retention_days` (`1..=3650`) into this device's `settings.json`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when `retention_days` is out of bounds or config persistence fails.
+    /// Returns [`CoreError`] when `retention_days` is out of bounds or settings persistence fails.
     pub fn set_tombstone_retention_days(&mut self, retention_days: i64) -> Result<(), CoreError> {
-        let _ = self.core.set_config_option(
-            ConfigScope::Module("sync".to_owned()),
+        let _ = self.core.settings_set(
+            &SettingsScope::Global("sync".to_owned()),
             "tombstone_retention_days",
-            ConfigValue::Integer(retention_days),
+            SettingsValue::Int(retention_days),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )?;
         Ok(())
     }
@@ -503,7 +504,7 @@ impl SimulatedDevice {
     /// Returns this device's active `sync.tombstone_retention_days` setting.
     #[must_use]
     pub fn tombstone_retention_days(&self) -> i64 {
-        self.core.config_document().tombstone_retention_days()
+        self.core.settings_document().tombstone_retention_days()
     }
 
     /// Patches one existing Top-Level Block through [`CoreApi::update_block`] with live OCC.

@@ -432,7 +432,7 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when state locking or `config.nom` persistence fails.
+    /// Returns [`CoreBridgeError`] when state locking or settings persistence fails.
     pub fn set_allow_external_plugins(
         &self,
         allowed: bool,
@@ -450,7 +450,7 @@ impl CoreBridge {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreBridgeError`] when state locking or `config.nom` persistence fails.
+    /// Returns [`CoreBridgeError`] when state locking or settings persistence fails.
     pub fn set_global_wasm_enabled(
         &self,
         enabled: bool,
@@ -464,7 +464,7 @@ impl CoreBridge {
             .collect())
     }
 
-    /// Enables or disables a registered plugin and persists the choice to `config.nom`.
+    /// Enables or disables a registered plugin and persists the choice to device settings.
     ///
     /// # Errors
     ///

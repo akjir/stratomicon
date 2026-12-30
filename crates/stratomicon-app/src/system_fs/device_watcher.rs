@@ -734,7 +734,7 @@ mod tests {
     #[test]
     fn device_watch_emits_owner_scoped_hotplug_events_and_revokes_on_permission_drop() {
         let workspace = unique_temp_dir("owner-revoke");
-        let config_path = workspace.join("config.nom");
+        let settings_path = workspace.join(stratomicon_core::LOCAL_SETTINGS_FILE_NAME);
         let vault_dir = workspace.join("vault");
         fs::create_dir_all(&vault_dir).expect("create vault");
         write_device_plugin(&vault_dir, "dev-alpha", "8dEvAlP001");
@@ -745,7 +745,9 @@ mod tests {
         let observed_handle = Arc::clone(&observed);
         {
             let mut guard = core.lock().expect("lock core");
-            let _ = guard.configure_config_path(&config_path).expect("config");
+            let _ = guard
+                .configure_settings_path(&settings_path)
+                .expect("settings");
             let _ = guard
                 .set_allow_external_plugins(true)
                 .expect("allow external");

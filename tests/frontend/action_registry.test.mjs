@@ -532,7 +532,6 @@ test("sandboxed external plugin registerAction receives permission-filtered cont
         globalObject: harness.globalObject,
         onIframeMounted: harness.onSandboxIframeMounted,
         plugin: pluginDescriptor,
-        scopedConfig: { get: async () => ({}), removeOption: async () => {}, setOption: async () => {} },
         scopedLog: {
             batch: async () => ({ droppedCount: 0, recordedCount: 0 }),
             debug: async () => ({ recorded: true }),
@@ -540,6 +539,12 @@ test("sandboxed external plugin registerAction receives permission-filtered cont
             event: async () => ({ recorded: true }),
             info: async () => ({ recorded: true }),
             warn: async () => ({ recorded: true }),
+        },
+        scopedSettings: {
+            get: async () => ({}),
+            remove: async () => ({}),
+            set: async () => ({}),
+            setBatch: async () => ({}),
         },
         scopedTransport: { call: async () => null },
         shellApi,
@@ -614,7 +619,7 @@ test("app-graph contributes Open local graph to app-docs nom-entity context menu
         id,
         name: id,
         origin: "core",
-        permissions: ["config:read", "config:write", "file:read"],
+        permissions: ["settings:read", "settings:write", "file:read"],
         required: id === "app-docs",
         riskLevel: "none",
         status: "active",
@@ -923,8 +928,8 @@ test("regression: iframe RPC registerAction rejects invalid contexts without clo
     const table = buildRpcMethodTable(
         {
             plugin,
-            scopedConfig: {},
             scopedLog: {},
+            scopedSettings: {},
             scopedTransport: {},
             sendEvent() {},
             sharedCommandState: commandState,

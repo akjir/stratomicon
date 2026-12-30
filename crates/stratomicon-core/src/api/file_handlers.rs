@@ -2,13 +2,16 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Thin [`CoreApi`] facade delegating file-handler and link-handler preference operations to
-//! [`crate::services::ConfigService`].
+//! [`crate::settings::SettingsService`].
 
 use std::path::Path;
 
 use crate::api::CoreApi;
 use crate::error::CoreError;
+use crate::events::CoreEvent;
+use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::services::EventLogSink;
+use crate::settings::{SettingsBucket, SettingsScope};
 use crate::storage::files::{
     FileHandlerPreferenceEntry, LinkHandlerPreferenceEntry, SystemFileDispatch,
     VaultContainmentCheck,
@@ -25,7 +28,7 @@ impl CoreApi {
         sample: &[u8],
         size_bytes: u64,
     ) -> SystemFileDispatch {
-        self.config.classify_system_file(
+        self.settings.classify_system_file(
             self.plugins.registry(),
             file_name,
             mime_type,
@@ -59,61 +62,99 @@ impl CoreApi {
     /// and effective file handling routing sorted alphabetically by extension.
     #[must_use]
     pub fn list_file_handlers(&self) -> Vec<FileHandlerPreferenceEntry> {
-        self.config.list_file_handlers(self.plugins.registry())
+        self.settings.list_file_handlers(self.plugins.registry())
     }
 
     /// Lists all supported external link targets (`url`, `local_path`) with active plugin options,
     /// persisted overrides, and effective link routing.
     #[must_use]
     pub fn list_link_handlers(&self) -> Vec<LinkHandlerPreferenceEntry> {
-        self.config.list_link_handlers(self.plugins.registry())
+        self.settings.list_link_handlers(self.plugins.registry())
     }
 
     /// Sets or clears a local file handling override for a known non-`.nom` extension, persists it
-    /// in `config.nom` under `file-handling`, emits [`crate::CoreEvent::ConfigChanged`], and returns the
-    /// refreshed [`FileHandlerPreferenceEntry`] list.
+    /// in `Device` `global:file-handling`, emits [`crate::CoreEvent::SettingsChanged`], and returns
+    /// the refreshed [`FileHandlerPreferenceEntry`] list.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::UnsupportedFileHandlerExtension`] for `.nom` or unknown extensions,
     /// [`CoreError::InvalidFileHandlerSelection`] for invalid or non-matching handler targets,
-    /// or [`CoreError`] when persisting `config.nom` fails.
+    /// or [`CoreError`] when persisting `settings.json` fails.
     pub fn set_file_handler(
         &mut self,
         extension: &str,
         handler: &str,
     ) -> Result<Vec<FileHandlerPreferenceEntry>, CoreError> {
+        let now = self.now_utc();
+        let (normalized_extension, config_key, logged_handler, entries) = self
+            .settings
+            .set_file_handler(self.plugins.registry(), extension, handler, now)?;
+        let vault_epoch = self.vault_session.vault_epoch();
         let mut sink = EventLogSink::new(
             &mut self.events,
             self.logging.store_mut(),
-            self.vault_session.vault_epoch(),
+            vault_epoch,
             self.active_source,
         );
-        self.config
-            .set_file_handler(self.plugins.registry(), extension, handler, &mut sink)
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "settings.file_handler.updated",
+            None,
+            |fields| {
+                fields.insert("extension".to_owned(), normalized_extension);
+                fields.insert("handler".to_owned(), logged_handler);
+            },
+        );
+        sink.emit(CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::Device,
+            keys: vec![config_key],
+            scope: SettingsScope::Global("file-handling".to_owned()),
+        });
+        Ok(entries)
     }
 
     /// Sets or clears a local link handling override for a supported external link target
-    /// (`url` or `local_path`), persists it in `config.nom` under `link-handling`, emits
-    /// [`crate::CoreEvent::ConfigChanged`], and returns the refreshed [`LinkHandlerPreferenceEntry`] list.
+    /// (`url` or `local_path`), persists it in `Device` `global:link-handling`, emits
+    /// [`crate::CoreEvent::SettingsChanged`], and returns the refreshed [`LinkHandlerPreferenceEntry`] list.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::UnsupportedLinkHandlerTarget`] for unknown link targets,
     /// [`CoreError::InvalidLinkHandlerSelection`] for invalid or non-matching handler targets,
-    /// or [`CoreError`] when persisting `config.nom` fails.
+    /// or [`CoreError`] when persisting `settings.json` fails.
     pub fn set_link_handler(
         &mut self,
         target: &str,
         handler: &str,
     ) -> Result<Vec<LinkHandlerPreferenceEntry>, CoreError> {
+        let now = self.now_utc();
+        let (config_key, logged_handler, entries) =
+            self.settings
+                .set_link_handler(self.plugins.registry(), target, handler, now)?;
+        let vault_epoch = self.vault_session.vault_epoch();
         let mut sink = EventLogSink::new(
             &mut self.events,
             self.logging.store_mut(),
-            self.vault_session.vault_epoch(),
+            vault_epoch,
             self.active_source,
         );
-        self.config
-            .set_link_handler(self.plugins.registry(), target, handler, &mut sink)
+        sink.record_log_lazy(
+            LogLevel::Info,
+            &LogSource::CoreSubsystem(LogSubsystem::Core),
+            "settings.link_handler.updated",
+            None,
+            |fields| {
+                fields.insert("target".to_owned(), config_key.clone());
+                fields.insert("handler".to_owned(), logged_handler);
+            },
+        );
+        sink.emit(CoreEvent::SettingsChanged {
+            bucket: SettingsBucket::Device,
+            keys: vec![config_key],
+            scope: SettingsScope::Global("link-handling".to_owned()),
+        });
+        Ok(entries)
     }
 }

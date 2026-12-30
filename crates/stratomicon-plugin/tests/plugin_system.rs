@@ -23,7 +23,7 @@ use stratomicon_plugin::{
     PluginPermission, PluginRegistry, PluginStatus, PluginTrustPolicy, RiskLevel, SyncDecision,
     SyncFileState, SyncHookContext, SyncHookKind, SyncStrategy, WasmDependencyMode, WasmEngine,
     WasmFileInput, WasmMode, WasmModuleCacheKey, WasmModuleLoader, WasmPluginInfo,
-    WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, MAX_MANIFEST_CONFIG_MODULES, WASM_ABI_VERSION,
+    WasmSandboxLimits, KNOWN_HANDLED_EXTENSIONS, MAX_MANIFEST_GLOBAL_DOMAINS, WASM_ABI_VERSION,
 };
 
 static TEST_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -522,7 +522,7 @@ plugin 4sPoOfEd01 2026-12-06T00:00:00Z {
 }
 
 #[test]
-fn registry_enforces_config_read_and_write_permissions() {
+fn registry_enforces_settings_read_and_write_permissions() {
     use stratomicon_plugin::PluginPermission;
 
     let manifest = parse_plugin_manifest(
@@ -534,12 +534,30 @@ plugin 5rEaDeR001 2026-12-06T00:00:00Z {
     name "Reader only"
     version 0.1.0
     origin external
-    permissions config:read
+    permissions settings:read
 }
 "#,
     )
-    .expect("manifest with config:read must parse");
-    assert_eq!(manifest.permissions, vec![PluginPermission::ConfigRead]);
+    .expect("manifest with settings:read must parse");
+    assert_eq!(manifest.permissions, vec![PluginPermission::SettingsRead]);
+
+    let legacy_permission = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 5rEaDeR002 2026-12-06T00:00:00Z {
+    plugin_spec 0.5.0
+    id legacy-reader
+    name "Legacy reader"
+    version 0.1.0
+    origin external
+    permissions config:read
+}
+"#,
+    );
+    assert!(matches!(
+        legacy_permission,
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     registry.set_allow_external_plugins(true);
@@ -548,16 +566,16 @@ plugin 5rEaDeR001 2026-12-06T00:00:00Z {
         .expect("plugin must register");
 
     assert!(registry
-        .require_permission("reader-only", PluginPermission::ConfigRead)
+        .require_permission("reader-only", PluginPermission::SettingsRead)
         .is_ok());
     assert!(matches!(
-        registry.require_permission("reader-only", PluginPermission::ConfigWrite),
+        registry.require_permission("reader-only", PluginPermission::SettingsWrite),
         Err(PluginError::PermissionDenied {
-            permission: "config:write"
+            permission: "settings:write"
         })
     ));
     assert!(matches!(
-        registry.require_permission("missing", PluginPermission::ConfigRead),
+        registry.require_permission("missing", PluginPermission::SettingsRead),
         Err(PluginError::PluginNotFound)
     ));
 }
@@ -572,7 +590,7 @@ plugin 6aPpBaSe01 2026-12-24T00:00:00Z {
     description "Default multi-window visual workspace plugin."
     origin core
     required true
-    permissions config:read config:write file:read file:write
+    permissions settings:read settings:write file:read file:write
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-base.js"
@@ -774,12 +792,27 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .expect("bundled core app-docs plugin must be discovered");
 
     assert_eq!(app_docs.name, "Documents");
-    assert_eq!(app_docs.version, "0.45.0");
+    assert_eq!(app_docs.version, "0.46.0");
     assert_eq!(app_docs.origin, PluginOrigin::Core);
     assert!(app_docs.required, "app-docs must be marked required");
     assert_eq!(
-        app_docs.config_modules,
+        app_docs.global_write_domains,
         vec!["editor".to_owned(), "history".to_owned()]
+    );
+    assert!(app_docs
+        .global_read_domains
+        .iter()
+        .any(|domain| domain == "editor"));
+    assert!(app_docs
+        .global_read_domains
+        .iter()
+        .any(|domain| domain == "history"));
+    assert_eq!(
+        registry.plugin_global_domains("app-docs"),
+        (
+            app_docs.global_read_domains.clone(),
+            app_docs.global_write_domains.clone(),
+        )
     );
     assert_eq!(app_docs.risk_level, RiskLevel::High);
     assert_eq!(
@@ -842,8 +875,12 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-sync")
         .expect("bundled core app-sync plugin must be discovered");
     assert!(app_sync.required);
-    assert_eq!(app_sync.version, "0.6.0");
-    assert_eq!(app_sync.config_modules, vec!["sync".to_owned()]);
+    assert_eq!(app_sync.version, "0.7.0");
+    assert_eq!(app_sync.global_write_domains, vec!["sync".to_owned()]);
+    assert!(app_sync
+        .global_read_domains
+        .iter()
+        .any(|domain| domain == "sync"));
     assert!(app_sync.permissions.contains(&PluginPermission::SyncManage));
     assert!(app_sync
         .ui_slots
@@ -859,7 +896,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-images")
         .expect("bundled optional core app-images plugin must be discovered");
     assert_eq!(app_images.name, "Images");
-    assert_eq!(app_images.version, "0.25.0");
+    assert_eq!(app_images.version, "0.26.0");
     assert_eq!(app_images.origin, PluginOrigin::Core);
     assert!(!app_images.required, "app-images must be optional Core");
     assert!(!app_images.wasm_declared, "app-images must have zero WASM");
@@ -899,9 +936,13 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .resolve_file_handler("icon.ico", Some("image/x-icon"))
         .is_some_and(|handler| handler.plugin_id == "app-images"));
     assert_eq!(
-        registry.plugin_config_tier_policy("app-images", "config"),
-        stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
-        "app-images config section must enforce device_only tier policy"
+        app_images
+            .config_sections
+            .iter()
+            .find(|spec| spec.section == "config")
+            .map(|spec| spec.storage_bucket),
+        Some(stratomicon_plugin::SettingsSectionBucket::Device),
+        "app-images config section must use device storage bucket"
     );
 
     let app_gallery = plugins
@@ -909,7 +950,7 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-gallery")
         .expect("bundled optional core app-gallery plugin must be discovered");
     assert_eq!(app_gallery.name, "Gallery");
-    assert_eq!(app_gallery.version, "0.12.0");
+    assert_eq!(app_gallery.version, "0.13.0");
     assert_eq!(app_gallery.origin, PluginOrigin::Core);
     assert!(!app_gallery.required, "app-gallery must be optional Core");
     assert_eq!(app_gallery.requires, vec!["app-images".to_owned()]);
@@ -929,9 +970,13 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .iter()
         .any(|slot| slot.region == UiRegion::Settings && slot.id == "gallery-settings"));
     assert_eq!(
-        registry.plugin_config_tier_policy("app-gallery", "config"),
-        stratomicon_plugin::ConfigTierPolicy::DeviceOnly,
-        "app-gallery config section must enforce device_only tier policy"
+        app_gallery
+            .config_sections
+            .iter()
+            .find(|spec| spec.section == "config")
+            .map(|spec| spec.storage_bucket),
+        Some(stratomicon_plugin::SettingsSectionBucket::Device),
+        "app-gallery config section must use device storage bucket"
     );
 
     let app_pdf = plugins
@@ -939,21 +984,23 @@ fn bundled_core_app_docs_plugin_loads_with_required_ui_slots_and_zero_wasm() {
         .find(|entry| entry.id == "app-pdf")
         .expect("bundled optional core app-pdf plugin must be discovered");
     assert_eq!(app_pdf.name, "PDF viewer");
-    assert_eq!(app_pdf.version, "0.19.0");
+    assert_eq!(app_pdf.version, "0.20.0");
     assert_eq!(app_pdf.origin, PluginOrigin::Core);
     assert!(!app_pdf.required, "app-pdf must be optional Core");
     assert!(app_pdf.active);
     assert!(app_pdf.wasm_declared);
     assert!(app_pdf.wasm_artifact_available);
     assert!(app_pdf.wasm_enabled);
+    let mut pdf_permissions = app_pdf.permissions.clone();
+    pdf_permissions.sort();
     assert_eq!(
-        app_pdf.permissions,
+        pdf_permissions,
         vec![
             PluginPermission::ClipboardWrite,
-            PluginPermission::ConfigRead,
-            PluginPermission::ConfigWrite,
             PluginPermission::FileRead,
             PluginPermission::FileWrite,
+            PluginPermission::SettingsRead,
+            PluginPermission::SettingsWrite,
             PluginPermission::SyncRules,
             PluginPermission::WasmExecute,
         ]
@@ -1073,22 +1120,39 @@ fn classifier_enforces_avif_ftyp_box_bounds_and_ico_image_count() {
 }
 
 #[test]
-fn external_manifest_rejects_core_only_config_modules_and_sync_manage() {
-    let ext_config_modules = parse_plugin_manifest(
+fn external_manifest_rejects_core_only_global_domains_and_sync_manage() {
+    let ext_read_domains = parse_plugin_manifest(
         r#"NOM 1.0.0
 
 plugin 8eXtCfG001 2026-12-25T00:00:00Z {
     plugin_spec 0.5.0
-    id ext-config-mod
-    name "External config module"
+    id ext-read-domains
+    name "External read domains"
     version 0.1.0
     origin external
-    config_modules editor
+    permissions settings:read
+    global_read_domains editor
+}
+"#,
+    );
+    assert!(matches!(ext_read_domains, Err(PluginError::OriginMismatch)));
+
+    let ext_write_domains = parse_plugin_manifest(
+        r#"NOM 1.0.0
+
+plugin 8eXtCfG002 2026-12-25T00:00:00Z {
+    plugin_spec 0.5.0
+    id ext-write-domains
+    name "External write domains"
+    version 0.1.0
+    origin external
+    permissions settings:write
+    global_write_domains editor
 }
 "#,
     );
     assert!(matches!(
-        ext_config_modules,
+        ext_write_domains,
         Err(PluginError::OriginMismatch)
     ));
 
@@ -1303,7 +1367,7 @@ plugin 1sEtTiNgS1 2026-12-06T00:00:00Z {
     name "Custom settings"
     version 0.1.0
     origin external
-    permissions config:read config:write
+    permissions settings:read settings:write
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/settings.js"
@@ -1399,7 +1463,7 @@ plugin 4aPpLoG001 2026-12-24T00:00:00Z {
     name "Diagnostic logs"
     version 0.1.0
     origin core
-    permissions config:read log:read log:manage
+    permissions settings:read log:read log:manage
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/app-log.js"
@@ -1622,10 +1686,10 @@ fn disabling_core_pdf_plugin_unloads_runtime_access_while_required_plugins_stay_
         Err(PluginError::PluginDisabled)
     ));
     assert!(matches!(
-        registry.require_permission("app-pdf", PluginPermission::ConfigRead),
+        registry.require_permission("app-pdf", PluginPermission::SettingsRead),
         Err(PluginError::PluginDisabled)
     ));
-    assert!(!registry.has_permission("app-pdf", PluginPermission::ConfigRead));
+    assert!(!registry.has_permission("app-pdf", PluginPermission::SettingsRead));
 
     // Re-enabling core app-pdf restores file dispatch, assets, and permissions.
     let enabled_pdf = registry
@@ -2100,8 +2164,8 @@ plugin 1eXtWaSm02 2026-12-06T00:00:00Z {
 }
 
 #[test]
-fn config_section_tier_policy_and_active_rulesets_respect_activation_lifecycle() {
-    use stratomicon_plugin::ConfigTierPolicy;
+fn config_section_storage_bucket_and_active_rulesets_respect_activation_lifecycle() {
+    use stratomicon_plugin::SettingsSectionBucket;
 
     let manifest = parse_plugin_manifest(
         r#"NOM 1.0.0
@@ -2112,7 +2176,7 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
     name "Board view"
     version 0.1.0
     origin external
-    permissions config:read config:write
+    permissions settings:read settings:write
 
     ruleset_file rs-board 2026-12-06T00:00:00Z {
         path "rulesets/board.nom"
@@ -2120,13 +2184,22 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
 
     config_section cfg-ui 2026-12-06T00:00:00Z {
         section ui
-        tier_policy device_only
+        storage_bucket device
         description "Device-local UI preferences."
     }
 
     config_section cfg-cache 2026-12-06T00:00:00Z {
         section cache
-        tier_policy local_only
+        storage_bucket vault_local
+    }
+
+    config_section cfg-shared 2026-12-06T00:00:00Z {
+        section shared
+        storage_bucket vault_shared
+    }
+
+    config_section cfg-default 2026-12-06T00:00:00Z {
+        section default-sec
     }
 }
 "#,
@@ -2146,21 +2219,31 @@ plugin 2bOaRdVw01 2026-12-06T00:00:00Z {
         )
         .expect("inline ruleset registration must succeed");
 
+    let listed = registry.list_plugins();
+    let board = listed
+        .iter()
+        .find(|entry| entry.id == "board-view")
+        .expect("board-view descriptor");
+    assert_eq!(board.config_sections.len(), 4);
     assert_eq!(
-        registry.plugin_config_tier_policy("board-view", "ui"),
-        ConfigTierPolicy::DeviceOnly
+        board.config_sections[0].storage_bucket,
+        SettingsSectionBucket::Device
     );
     assert_eq!(
-        registry.plugin_config_tier_policy("board-view", "cache"),
-        ConfigTierPolicy::LocalOnly
+        board.config_sections[1].storage_bucket,
+        SettingsSectionBucket::VaultLocal
     );
     assert_eq!(
-        registry.plugin_config_tier_policy("board-view", "config"),
-        ConfigTierPolicy::Portable
+        board.config_sections[2].storage_bucket,
+        SettingsSectionBucket::VaultShared
     );
     assert_eq!(
-        registry.plugin_config_tier_policy("unknown-plugin", "ui"),
-        ConfigTierPolicy::Portable
+        board.config_sections[3].storage_bucket,
+        SettingsSectionBucket::Device
+    );
+    assert_eq!(
+        registry.plugin_global_domains("board-view"),
+        (Vec::new(), Vec::new())
     );
 
     // External plugin starts inactive while allow_external_plugins is false.
@@ -3096,10 +3179,10 @@ plugin 1a2b3c4d5e 2026-12-06T00:00:00Z {
 }
 
 #[test]
-fn manifest_rejects_unknown_and_host_only_config_modules_and_enforces_limit_of_8() {
-    assert_eq!(MAX_MANIFEST_CONFIG_MODULES, 8);
+fn manifest_validates_global_domains_allowlists_permissions_and_limit_of_8() {
+    assert_eq!(MAX_MANIFEST_GLOBAL_DOMAINS, 8);
 
-    let valid_all_four = parse_plugin_manifest(
+    let valid_core = parse_plugin_manifest(
         r#"NOM 1.0.0
 
 plugin 1a2b3c4d5e 2026-12-25T00:00:00Z {
@@ -3108,56 +3191,160 @@ plugin 1a2b3c4d5e 2026-12-25T00:00:00Z {
     name "Test core"
     version 0.1.0
     origin core
-    config_modules editor history logging sync
+    permissions settings:read settings:write
+    global_read_domains app core editor global history logging sync thumbnails
+    global_write_domains editor history logging sync
 }
 "#,
     )
-    .expect("all four allowlisted Core config_modules must parse");
+    .expect("all allowlisted Core global read and write domains must parse");
     assert_eq!(
-        valid_all_four.config_modules,
+        valid_core.global_read_domains,
+        vec![
+            "app",
+            "core",
+            "editor",
+            "global",
+            "history",
+            "logging",
+            "sync",
+            "thumbnails",
+        ]
+    );
+    assert_eq!(
+        valid_core.global_write_domains,
         vec!["editor", "history", "logging", "sync"]
     );
 
-    for forbidden_module in [
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry
+        .register_plugin(valid_core.clone(), PluginOrigin::Core, None, None)
+        .expect("register core plugin with global domains");
+    assert_eq!(
+        registry.plugin_global_domains("test-core"),
+        (
+            valid_core.global_read_domains.clone(),
+            valid_core.global_write_domains.clone(),
+        )
+    );
+    assert_eq!(
+        registry.plugin_global_domains("unregistered"),
+        (Vec::new(), Vec::new())
+    );
+
+    // Non-empty global_read_domains requires settings:read; global_write_domains requires settings:write.
+    let missing_read_perm = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    global_read_domains editor\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(missing_read_perm),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    let missing_write_perm = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:read\n    global_write_domains editor\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(missing_write_perm),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    let mut direct_missing_read = valid_core.clone();
+    direct_missing_read.permissions = vec![PluginPermission::SettingsWrite];
+    assert!(matches!(
+        direct_missing_read.validate(),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    let mut direct_missing_write = valid_core.clone();
+    direct_missing_write.permissions = vec![PluginPermission::SettingsRead];
+    assert!(matches!(
+        direct_missing_write.validate(),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+    let duplicate_read = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:read\n    global_read_domains editor editor\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(duplicate_read),
+        Err(PluginError::ManifestInvalidValue { .. })
+    ));
+
+    // Legacy config_modules directive must be rejected.
+    let legacy_config_modules = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:read settings:write\n    config_modules editor\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(legacy_config_modules),
+        Err(PluginError::ManifestUnexpectedDirective { directive, .. })
+            if directive == "config_modules"
+    ));
+
+    for forbidden_read in [
         "plugins",
         "server",
         "vaults",
         "file-handling",
-        "app",
-        "global",
-        "core",
         "unknown-module",
     ] {
         let source = format!(
-            "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {{\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    config_modules {forbidden_module}\n}}\n"
+            "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {{\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:read\n    global_read_domains {forbidden_read}\n}}\n"
         );
         assert!(
             matches!(
                 parse_plugin_manifest(&source),
                 Err(PluginError::ManifestInvalidValue { .. })
             ),
-            "parse_plugin_manifest must reject non-allowlisted or host-only module `{forbidden_module}`"
+            "parse_plugin_manifest must reject non-allowlisted read domain `{forbidden_read}`"
         );
 
-        let mut direct_manifest = valid_all_four.clone();
-        direct_manifest.config_modules = vec![forbidden_module.to_owned()];
+        let mut direct_manifest = valid_core.clone();
+        direct_manifest.global_read_domains = vec![forbidden_read.to_owned()];
         assert!(
             matches!(
                 direct_manifest.validate(),
                 Err(PluginError::ManifestInvalidValue { .. })
             ),
-            "PluginManifest::validate must reject non-allowlisted or host-only module `{forbidden_module}`"
+            "PluginManifest::validate must reject non-allowlisted read domain `{forbidden_read}`"
         );
     }
 
-    let nine_modules = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    config_modules m1 m2 m3 m4 m5 m6 m7 m8 m9\n}\n";
+    for forbidden_write in [
+        "app",
+        "core",
+        "global",
+        "thumbnails",
+        "plugins",
+        "server",
+        "vaults",
+        "file-handling",
+        "unknown-module",
+    ] {
+        let source = format!(
+            "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {{\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:write\n    global_write_domains {forbidden_write}\n}}\n"
+        );
+        assert!(
+            matches!(
+                parse_plugin_manifest(&source),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "parse_plugin_manifest must reject non-allowlisted write domain `{forbidden_write}`"
+        );
+
+        let mut direct_manifest = valid_core.clone();
+        direct_manifest.global_write_domains = vec![forbidden_write.to_owned()];
+        assert!(
+            matches!(
+                direct_manifest.validate(),
+                Err(PluginError::ManifestInvalidValue { .. })
+            ),
+            "PluginManifest::validate must reject non-allowlisted write domain `{forbidden_write}`"
+        );
+    }
+
+    let nine_read = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:read\n    global_read_domains m1 m2 m3 m4 m5 m6 m7 m8 m9\n}\n";
     assert!(matches!(
-        parse_plugin_manifest(nine_modules),
+        parse_plugin_manifest(nine_read),
         Err(PluginError::ManifestLimitExceeded { limit: 8 })
     ));
 
-    let mut direct_nine = valid_all_four;
-    direct_nine.config_modules = (0..9).map(|index| format!("m{index}")).collect();
+    let nine_write = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-25T00:00:00Z {\n    plugin_spec 0.5.0\n    id test-core\n    name \"Test core\"\n    version 0.1.0\n    origin core\n    permissions settings:write\n    global_write_domains m1 m2 m3 m4 m5 m6 m7 m8 m9\n}\n";
+    assert!(matches!(
+        parse_plugin_manifest(nine_write),
+        Err(PluginError::ManifestLimitExceeded { limit: 8 })
+    ));
+
+    let mut direct_nine = valid_core;
+    direct_nine.global_read_domains = (0..9).map(|index| format!("m{index}")).collect();
     assert!(matches!(
         direct_nine.validate(),
         Err(PluginError::ManifestLimitExceeded { limit: 8 })
@@ -3651,7 +3838,7 @@ fn bundled_core_app_graph_plugin_loads_as_optional_multi_window_pure_ui() {
         .expect("bundled core app-graph plugin must be discovered");
 
     assert_eq!(app_graph.name, "Graph");
-    assert_eq!(app_graph.version, "0.13.0");
+    assert_eq!(app_graph.version, "0.14.0");
     assert_eq!(app_graph.origin, PluginOrigin::Core);
     assert!(
         !app_graph.required,

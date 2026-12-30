@@ -253,6 +253,47 @@ export function cloneContextMenusConfig(config) {
 }
 
 /**
+ * Extracts and sanitizes a `ContextMenusConfig` from unified `global:context-menus` settings
+ * entries (`version`, `profiles`), returning `null` when no custom profiles are stored.
+ * @param {Record<string, unknown> | null | undefined} entries Raw `global:context-menus` entries.
+ * @returns {ContextMenusConfig | null}
+ */
+export function extractContextMenusConfigFromEntries(entries) {
+    if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
+        return null;
+    }
+    const rawVersion = entries.version ?? 1;
+    if (typeof rawVersion !== "number" || rawVersion !== 1) {
+        return null;
+    }
+    const rawProfiles = entries.profiles;
+    if (!rawProfiles || typeof rawProfiles !== "object" || Array.isArray(rawProfiles)) {
+        return null;
+    }
+    /** @type {Record<string, ContextMenuProfile>} */
+    const profiles = {};
+    let hasProfile = false;
+    for (const [profileKey, rawProfile] of Object.entries(rawProfiles)) {
+        if (
+            profileKey === "__proto__" ||
+            profileKey === "constructor" ||
+            profileKey === "prototype" ||
+            !rawProfile ||
+            typeof rawProfile !== "object" ||
+            Array.isArray(rawProfile)
+        ) {
+            continue;
+        }
+        const profileRecord = /** @type {Record<string, unknown>} */ (rawProfile);
+        profiles[profileKey] = {
+            items: sanitizeExtractedContextMenuNodes(profileRecord.items, 1),
+        };
+        hasProfile = true;
+    }
+    return hasProfile ? { profiles, version: 1 } : null;
+}
+
+/**
  * Generates a unique safe ASCII node ID within `existingIds`.
  * @param {Set<string>} existingIds Node IDs already present in the profile.
  * @param {string} [prefix] Short ASCII prefix.
@@ -517,4 +558,59 @@ function resolveNodeRing(nodes, depth, cleanedTargetItems, targetItemsByActionId
         }
     }
     return resolved;
+}
+
+/**
+ * Sanitizes raw persisted radial menu nodes read from `global:context-menus`.
+ * @param {unknown} rawNodes Candidate node list.
+ * @param {number} depth Current submenu nesting depth (1-based).
+ * @returns {Array<ContextMenuNode>}
+ */
+function sanitizeExtractedContextMenuNodes(rawNodes, depth) {
+    if (!Array.isArray(rawNodes) || depth > MAX_CUSTOM_MENU_DEPTH) {
+        return [];
+    }
+    /** @type {Array<ContextMenuNode>} */
+    const result = [];
+    for (const rawNode of rawNodes.slice(0, MAX_CUSTOM_MENU_RING_ITEMS)) {
+        if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
+            continue;
+        }
+        const record = /** @type {Record<string, unknown>} */ (rawNode);
+        const kind = record.kind;
+        if (kind !== "action" && kind !== "context_slot" && kind !== "submenu") {
+            continue;
+        }
+        const id = typeof record.id === "string" ? record.id.trim() : "";
+        if (id.length === 0) {
+            continue;
+        }
+        /** @type {ContextMenuNode} */
+        const node = { id, kind };
+        if (typeof record.actionId === "string" && record.actionId.trim().length > 0) {
+            node.actionId = record.actionId.trim();
+        }
+        if (
+            typeof record.angle === "number" &&
+            Number.isInteger(record.angle) &&
+            record.angle >= 0 &&
+            record.angle <= 359
+        ) {
+            node.angle = record.angle;
+        }
+        if (typeof record.icon === "string" && record.icon.trim().length > 0) {
+            node.icon = record.icon.trim();
+        }
+        if (typeof record.label === "string" && record.label.trim().length > 0) {
+            node.label = record.label.trim();
+        }
+        if (typeof record.shortLabel === "string" && record.shortLabel.trim().length > 0) {
+            node.shortLabel = record.shortLabel.trim();
+        }
+        if (kind === "submenu") {
+            node.children = sanitizeExtractedContextMenuNodes(record.children, depth + 1);
+        }
+        result.push(node);
+    }
+    return result;
 }

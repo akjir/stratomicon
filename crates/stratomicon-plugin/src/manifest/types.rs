@@ -25,10 +25,6 @@ pub const MAX_MANIFEST_BLOCK_HANDLERS: usize = 64;
 /// Maximum permitted raw UTF-8 byte length of a single `plugin.nom` manifest (`256 KiB`).
 pub const MAX_MANIFEST_BYTES: usize = 262_144;
 
-/// Maximum permitted Core-only built-in `config_modules` entries inside a single plugin manifest
-/// (`STRAT-PLUGIN-004`).
-pub const MAX_MANIFEST_CONFIG_MODULES: usize = 8;
-
 /// Maximum permitted `config_section` blocks inside a single plugin manifest (`STRAT-CONFIG-012`).
 pub const MAX_MANIFEST_CONFIG_SECTIONS: usize = 8;
 
@@ -46,6 +42,10 @@ pub const MAX_MANIFEST_ENTITY_HANDLERS: usize = 32;
 
 /// Maximum permitted `file_handler` blocks inside a single plugin manifest.
 pub const MAX_MANIFEST_FILE_HANDLERS: usize = 32;
+
+/// Maximum permitted Core-only `global_read_domains` or `global_write_domains` entries inside a
+/// single plugin manifest (`STRAT-PLUGIN-004`).
+pub const MAX_MANIFEST_GLOBAL_DOMAINS: usize = 8;
 
 /// Maximum permitted target entity directives in one `block_handler.applies_to` field.
 pub const MAX_MANIFEST_HANDLER_TARGETS: usize = 64;
@@ -130,7 +130,7 @@ pub struct BlockHandlerSpec {
     pub tag_name: String,
 }
 
-/// Declarative `STRAT-CONFIG 0.8.0` section declaration inside `plugin.nom` (`STRAT-PLUGIN-005`).
+/// Declarative settings section declaration inside `plugin.nom` (`STRAT-PLUGIN-005`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSectionSpec {
@@ -148,44 +148,9 @@ pub struct ConfigSectionSpec {
     /// Optional display title applied when `auto_form` registers a native Host Settings section.
     #[serde(default)]
     pub settings_title: Option<String>,
-    /// Storage tier restriction enforced by `STRAT-CONFIG 0.8.0` (`portable`, `local_only`, or `device_only`).
-    pub tier_policy: ConfigTierPolicy,
-}
-
-/// Storage tier policy restricting where a plugin configuration section may persist (`STRAT-CONFIG-009`).
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfigTierPolicy {
-    /// Permitted strictly in `tier device` (`vault_shared` and `vault_local` forbidden).
-    DeviceOnly,
-    /// Permitted in `tier device` and `tier vault_local` (`vault_shared` forbidden).
-    LocalOnly,
-    /// Permitted across all three tiers (`device`, `vault_shared`, and `vault_local`).
-    #[default]
-    Portable,
-}
-
-impl ConfigTierPolicy {
-    /// Returns the canonical lowercase `BareWord` tier policy token.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeviceOnly => "device_only",
-            Self::LocalOnly => "local_only",
-            Self::Portable => "portable",
-        }
-    }
-
-    /// Parses a manifest `tier_policy` token into [`ConfigTierPolicy`].
-    #[must_use]
-    pub fn from_str_name(value: &str) -> Option<Self> {
-        match value {
-            "device_only" => Some(Self::DeviceOnly),
-            "local_only" => Some(Self::LocalOnly),
-            "portable" => Some(Self::Portable),
-            _ => None,
-        }
-    }
+    /// Storage bucket where this plugin settings section persists (`device`, `vault_local`, or `vault_shared`).
+    #[serde(default)]
+    pub storage_bucket: SettingsSectionBucket,
 }
 
 /// Declarative `.nom` root Entity Web Component handler inside `plugin.nom` (`STRAT-PLUGIN-005`).
@@ -298,10 +263,7 @@ impl LinkTargetKind {
 pub struct PluginManifest {
     /// Declared `.nom` Top-Level Block Web Component handlers.
     pub block_handlers: Vec<BlockHandlerSpec>,
-    /// Core-only built-in `config.nom` module sections writable by this plugin (for example `editor`, `history`, `logging`, `sync`).
-    #[serde(default)]
-    pub config_modules: Vec<String>,
-    /// Optional explicit `STRAT-CONFIG 0.8.0` section and tier policy declarations.
+    /// Optional explicit settings section and storage bucket declarations.
     pub config_sections: Vec<ConfigSectionSpec>,
     /// Concise human-readable plugin description (empty when omitted).
     pub description: String,
@@ -311,6 +273,12 @@ pub struct PluginManifest {
     pub entity_id: String,
     /// Declared file handlers for non-`.nom` vault file types.
     pub file_handlers: Vec<FileHandlerSpec>,
+    /// Core-only Global Store domains readable by this plugin (for example `app`, `core`, `editor`, `global`, `history`, `logging`, `sync`, `thumbnails`).
+    #[serde(default)]
+    pub global_read_domains: Vec<String>,
+    /// Core-only Global Store domains writable by this plugin (for example `editor`, `history`, `logging`, `sync`).
+    #[serde(default)]
+    pub global_write_domains: Vec<String>,
     /// Canonical lowercase plugin identifier (`[a-z][a-z0-9-]{0,31}`, zero `_`, `!= "core"`).
     pub id: String,
     /// Declared external URL and local-path handlers.
@@ -386,7 +354,8 @@ impl PluginManifest {
     #[must_use]
     pub fn uses_core_only_features(&self) -> bool {
         self.required
-            || !self.config_modules.is_empty()
+            || !self.global_read_domains.is_empty()
+            || !self.global_write_domains.is_empty()
             || !self.vault_seeds.is_empty()
             || self
                 .ui_slots
@@ -454,12 +423,6 @@ pub enum PluginPermission {
     /// Write or clear Stratomicon and synchronized OS clipboard items.
     #[serde(rename = "clipboard:write")]
     ClipboardWrite,
-    /// Read allowed module and plugin configuration options through `CoreApi`.
-    #[serde(rename = "config:read")]
-    ConfigRead,
-    /// Write configuration options within the plugin's own scope through `CoreApi`.
-    #[serde(rename = "config:write")]
-    ConfigWrite,
     /// Read matching files inside the active vault through host APIs.
     #[serde(rename = "file:read")]
     FileRead,
@@ -481,6 +444,12 @@ pub enum PluginPermission {
     /// Store and delete secrets strictly within this plugin's isolated keyring namespace.
     #[serde(rename = "secrets:write")]
     SecretsWrite,
+    /// Read allowed global domain and plugin settings through `CoreApi`.
+    #[serde(rename = "settings:read")]
+    SettingsRead,
+    /// Write settings within the plugin's own scope or declared global write domains through `CoreApi`.
+    #[serde(rename = "settings:write")]
+    SettingsWrite,
     /// Configure, test, trigger, and resolve vault synchronization and conflicts through `CoreApi` (Core plugins only).
     #[serde(rename = "sync:manage")]
     SyncManage,
@@ -514,8 +483,6 @@ impl PluginPermission {
         match self {
             Self::ClipboardRead => "clipboard:read",
             Self::ClipboardWrite => "clipboard:write",
-            Self::ConfigRead => "config:read",
-            Self::ConfigWrite => "config:write",
             Self::FileRead => "file:read",
             Self::FileWrite => "file:write",
             Self::LogManage => "log:manage",
@@ -523,6 +490,8 @@ impl PluginPermission {
             Self::OsLaunch => "os:launch",
             Self::SecretsRead => "secrets:read",
             Self::SecretsWrite => "secrets:write",
+            Self::SettingsRead => "settings:read",
+            Self::SettingsWrite => "settings:write",
             Self::SyncManage => "sync:manage",
             Self::SyncRules => "sync:rules",
             Self::SystemDevicesManage => "system_devices:manage",
@@ -540,8 +509,6 @@ impl PluginPermission {
         match value {
             "clipboard:read" => Some(Self::ClipboardRead),
             "clipboard:write" => Some(Self::ClipboardWrite),
-            "config:read" => Some(Self::ConfigRead),
-            "config:write" => Some(Self::ConfigWrite),
             "file:read" => Some(Self::FileRead),
             "file:write" => Some(Self::FileWrite),
             "log:manage" => Some(Self::LogManage),
@@ -549,6 +516,8 @@ impl PluginPermission {
             "os:launch" => Some(Self::OsLaunch),
             "secrets:read" => Some(Self::SecretsRead),
             "secrets:write" => Some(Self::SecretsWrite),
+            "settings:read" => Some(Self::SettingsRead),
+            "settings:write" => Some(Self::SettingsWrite),
             "sync:manage" => Some(Self::SyncManage),
             "sync:rules" => Some(Self::SyncRules),
             "system_devices:manage" => Some(Self::SystemDevicesManage),
@@ -587,6 +556,42 @@ impl PluginPermission {
 pub struct RulesetDeclSpec {
     /// Normalized relative `.nom` path inside the plugin package (for example `rulesets/board.nom`).
     pub path: String,
+}
+
+/// Storage bucket determining where a plugin settings section persists (`device`, `vault_local`, or `vault_shared`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSectionBucket {
+    /// Stored in device-local settings (`device`), never synced across machines.
+    #[default]
+    Device,
+    /// Stored in vault-local settings (`vault_local`), scoped to one vault on this device.
+    VaultLocal,
+    /// Stored in vault-shared settings (`vault_shared`), synced with the vault.
+    VaultShared,
+}
+
+impl SettingsSectionBucket {
+    /// Returns the canonical lowercase `BareWord` storage bucket token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::VaultLocal => "vault_local",
+            Self::VaultShared => "vault_shared",
+        }
+    }
+
+    /// Parses a manifest `storage_bucket` token into [`SettingsSectionBucket`].
+    #[must_use]
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "device" => Some(Self::Device),
+            "vault_local" => Some(Self::VaultLocal),
+            "vault_shared" => Some(Self::VaultShared),
+            _ => None,
+        }
+    }
 }
 
 /// Declarative zero-code `.nom` view file entry declared inside `plugin.nom` (`STRAT-PLUGIN 0.5.0`).

@@ -4,29 +4,33 @@
 //! Plugin WASM ABI `v2` command preparation, commit mediation, asset reads, and desktop host
 //! permission verification on [`PluginService`].
 
+use std::collections::BTreeMap;
 use std::fs;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
-use stratomicon_library::mime_type_for_path;
+use stratomicon_library::{mime_type_for_path, NomUtcTimestamp};
 use stratomicon_plugin::{
     PluginError, PluginPermission, PreparedWasmInvocation, ResolvedPluginAsset, WasmFileInput,
 };
 
-use crate::config::{ConfigScope, ConfigValue};
 use crate::error::CoreError;
+use crate::events::CoreEvent;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
 use crate::runtime::RelativeVaultPath;
+use crate::settings::{
+    SettingsBucket, SettingsCaller, SettingsScope, SettingsService, SettingsValue,
+    SettingsWriteContext, SettingsWriteOptions,
+};
 use crate::storage::files::{FileStore, MAX_PLUGIN_ASSET_BYTES};
 
-use super::config::ConfigService;
 use super::plugin::PluginService;
 use super::plugin_helpers::{
-    build_plugin_config_payload, parse_wasm_config_mutation, record_single_wasm_log_entry,
+    build_plugin_settings_payload, parse_wasm_settings_mutation, record_single_wasm_log_entry,
 };
 use super::telemetry::EventLogSink;
 
-/// Maximum configuration mutations accepted from a single WASM command response.
-const MAX_WASM_CONFIG_MUTATIONS_PER_CALL: usize = 64;
+/// Maximum settings mutations accepted from a single WASM command response.
+const MAX_WASM_SETTINGS_MUTATIONS_PER_CALL: usize = 64;
 
 /// Maximum structured log entries accepted from a single WASM command response.
 const MAX_WASM_LOG_ENTRIES_PER_CALL: usize = 32;
@@ -92,18 +96,19 @@ impl PluginService {
             .approved_host_permissions_for_active(plugin_id)?)
     }
 
-    /// Applies validated `"configMutations"` and `"logs"` from an off-lock WASM command response
+    /// Applies validated `"settingsMutations"` and `"logs"` from an off-lock WASM command response
     /// after re-verifying the vault epoch and active execution policy.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::StaleVaultEpoch`] or [`CoreError`] on policy revocation or config errors.
+    /// Returns [`CoreError::StaleVaultEpoch`] or [`CoreError`] on policy revocation or settings errors.
     pub(crate) fn commit_plugin_command(
         &self,
         current_vault_epoch: u64,
         prepared: &PreparedCorePluginCommand,
         response: &JsonValue,
-        config: &mut ConfigService,
+        settings: &mut SettingsService,
+        now: NomUtcTimestamp,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
         let plugin_id = prepared.plugin_id();
@@ -120,7 +125,14 @@ impl PluginService {
             record_plugin_command_commit_failure(sink, plugin_id, prepared.command(), &error);
             return Err(error);
         }
-        if let Err(error) = self.apply_wasm_config_mutations(plugin_id, response, config, sink) {
+        if let Err(error) = self.apply_wasm_settings_mutations(
+            current_vault_epoch,
+            prepared,
+            response,
+            settings,
+            now,
+            sink,
+        ) {
             record_plugin_command_commit_failure(sink, plugin_id, prepared.command(), &error);
             return Err(error);
         }
@@ -150,13 +162,13 @@ impl PluginService {
         command: &str,
         payload: &JsonValue,
         vault_epoch: u64,
-        config: &ConfigService,
+        settings: &SettingsService,
         files: Option<&FileStore>,
     ) -> Result<PreparedCorePluginCommand, CoreError> {
         let invocation = self.registry().prepare_command(plugin_id, command)?;
         let package_sha256 = invocation.package_sha256().map(str::to_owned);
         let (prepared_payload, file_input) =
-            self.prepare_plugin_command_inputs(plugin_id, payload, config, files)?;
+            self.prepare_plugin_command_inputs(plugin_id, payload, settings, files)?;
         Ok(PreparedCorePluginCommand {
             command: command.to_owned(),
             file_input,
@@ -215,17 +227,21 @@ impl PluginService {
         Ok((resolved, mime_type))
     }
 
-    /// Applies optional guest-emitted `"configMutations"` atomically to `plugin_id`'s own scope.
-    fn apply_wasm_config_mutations(
+    /// Applies optional guest-emitted `"settingsMutations"` atomically to `plugin_id`'s own scope.
+    fn apply_wasm_settings_mutations(
         &self,
-        plugin_id: &str,
+        current_vault_epoch: u64,
+        prepared: &PreparedCorePluginCommand,
         response: &JsonValue,
-        config: &mut ConfigService,
+        settings: &mut SettingsService,
+        now: NomUtcTimestamp,
         sink: &mut EventLogSink<'_>,
     ) -> Result<(), CoreError> {
+        let plugin_id = prepared.plugin_id();
+        let expected_vault_epoch = prepared.vault_epoch();
         let Some(mutations) = response
             .as_object()
-            .and_then(|object| object.get("configMutations"))
+            .and_then(|object| object.get("settingsMutations"))
             .and_then(JsonValue::as_array)
         else {
             return Ok(());
@@ -234,28 +250,81 @@ impl PluginService {
             return Ok(());
         }
         self.registry()
-            .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        if mutations.len() > MAX_WASM_CONFIG_MUTATIONS_PER_CALL {
+            .require_permission(plugin_id, PluginPermission::SettingsWrite)?;
+        if mutations.len() > MAX_WASM_SETTINGS_MUTATIONS_PER_CALL {
             return Err(CoreError::ConfigMaxOptionsExceeded {
-                max_options: MAX_WASM_CONFIG_MUTATIONS_PER_CALL,
+                max_options: MAX_WASM_SETTINGS_MUTATIONS_PER_CALL,
             });
         }
-        let own_scope = ConfigScope::plugin(plugin_id)?;
-        let enforce_external_quota = !self.registry().is_core_plugin(plugin_id);
-        let mut batch: Vec<(String, Option<ConfigValue>)> = Vec::with_capacity(mutations.len());
-        let mut changed_keys: Vec<String> = Vec::with_capacity(mutations.len());
+        let own_scope = SettingsScope::plugin(plugin_id)?;
+        let mut by_bucket: BTreeMap<SettingsBucket, Vec<(String, Option<SettingsValue>)>> =
+            BTreeMap::new();
         for entry in mutations {
-            let (key, value_option) = parse_wasm_config_mutation(entry)?;
-            changed_keys.push(key.clone());
-            batch.push((key, value_option));
+            let (bucket, key, value_option) = parse_wasm_settings_mutation(entry)?;
+            if matches!(
+                bucket,
+                SettingsBucket::VaultLocal | SettingsBucket::VaultShared
+            ) && settings.vault_local_id().is_none()
+            {
+                return Err(CoreError::VaultNotOpen);
+            }
+            if let Some(ref value) = value_option {
+                value.validate_for_bucket(bucket)?;
+            }
+            by_bucket
+                .entry(bucket)
+                .or_default()
+                .push((key, value_option));
         }
-        config.apply_plugin_mutations(
-            &own_scope,
-            &batch,
-            enforce_external_quota,
-            changed_keys,
-            sink,
-        )
+
+        let is_core = self.registry().is_core_plugin(plugin_id);
+        let (read_domains, write_domains) = self.registry().plugin_global_domains(plugin_id);
+        let caller = if is_core {
+            SettingsCaller::VerifiedCorePlugin {
+                global_read_domains: &read_domains,
+                global_write_domains: &write_domains,
+                plugin_id,
+            }
+        } else {
+            SettingsCaller::ExternalPlugin { plugin_id }
+        };
+        let context = SettingsWriteContext {
+            allow_privileged_host: false,
+            caller,
+            current_vault_epoch,
+            now,
+        };
+        for (bucket, batch) in by_bucket {
+            let options = SettingsWriteOptions {
+                bucket,
+                expected_vault_epoch: Some(expected_vault_epoch),
+            };
+            let outcome = settings.set_batch(context, &own_scope, &batch, options)?;
+            if !outcome.changed_keys.is_empty() {
+                let key_count = outcome.changed_keys.len();
+                sink.record_log_lazy(
+                    LogLevel::Info,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "settings.changed",
+                    None,
+                    |fields| {
+                        fields.insert(
+                            "scope".to_owned(),
+                            format!("{}:{}", outcome.scope.kind_str(), outcome.scope.name()),
+                        );
+                        fields.insert("bucket".to_owned(), outcome.bucket.as_str().to_owned());
+                        fields.insert("key_count".to_owned(), key_count.to_string());
+                        fields.insert("plugin_id".to_owned(), plugin_id.to_owned());
+                    },
+                );
+                sink.emit(CoreEvent::SettingsChanged {
+                    bucket: outcome.bucket,
+                    keys: outcome.changed_keys,
+                    scope: outcome.scope,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Records optional structured `"logs"` entries emitted by a WASM guest under `PLUGIN:<plugin_id>`,
@@ -297,12 +366,12 @@ impl PluginService {
         recorded_count
     }
 
-    /// Enriches a command payload with config (`config:read`) and binds an optional vault file (`file:read`).
+    /// Enriches a command payload with settings (`settings:read`) and binds an optional vault file (`file:read`).
     fn prepare_plugin_command_inputs(
         &self,
         plugin_id: &str,
         payload: &JsonValue,
-        config: &ConfigService,
+        settings: &SettingsService,
         files: Option<&FileStore>,
     ) -> Result<(JsonValue, WasmFileInput), CoreError> {
         let Some(object) = payload.as_object() else {
@@ -310,17 +379,20 @@ impl PluginService {
         };
         let mut enriched: JsonMap<String, JsonValue> = object.clone();
 
-        if !enriched.contains_key("config")
+        if !enriched.contains_key("settings")
             && self
                 .registry()
-                .has_permission(plugin_id, PluginPermission::ConfigRead)
+                .has_permission(plugin_id, PluginPermission::SettingsRead)
         {
+            let (read_domains, write_domains) = self.registry().plugin_global_domains(plugin_id);
             enriched.insert(
-                "config".to_owned(),
-                build_plugin_config_payload(
-                    config.document(),
+                "settings".to_owned(),
+                build_plugin_settings_payload(
+                    settings,
                     plugin_id,
                     self.registry().is_core_plugin(plugin_id),
+                    &read_domains,
+                    &write_domains,
                 ),
             );
         }

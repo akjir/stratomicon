@@ -9,7 +9,7 @@
  */
 
 import { isPluginActive } from "../plugin-host/helpers.js";
-import { createScopedPluginConfigApi, createScopedPluginTransport } from "../plugin-host/sandbox.js";
+import { createScopedPluginSettingsApi, createScopedPluginTransport } from "../plugin-host/sandbox.js";
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
 import { runCleanup } from "./dom.js";
 
@@ -52,7 +52,7 @@ export function createShellAutoSettingsManager(context) {
         const isCore = plugin.origin === "core";
         const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
         const pluginController = new AbortController();
-        const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin, {
+        const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin, {
             getVaultEpoch: () => (Number.isFinite(state.activeVaultEpoch) ? state.activeVaultEpoch : 0),
             isCurrentEpoch: () => !pluginController.signal.aborted && !state.disposed,
             onShellEvent: typeof on === "function" ? on : null,
@@ -68,7 +68,11 @@ export function createShellAutoSettingsManager(context) {
                 continue;
             }
             const directive = `${plugin.id}::${sectionName}`;
-            const scopeName = sectionName === "config" ? plugin.id : directive;
+            const storageBucket =
+                sectionSpec.storageBucket === "vault_local" ||
+                sectionSpec.storageBucket === "vault_shared"
+                    ? sectionSpec.storageBucket
+                    : "device";
             const sectionId =
                 sections.length === 1 && sectionName === "config"
                     ? `${plugin.id}-settings`
@@ -138,36 +142,9 @@ export function createShellAutoSettingsManager(context) {
                                         documentObject,
                                         {
                                             activeSchema: schema ?? undefined,
-                                            bindConfig: {
-                                                config: {
-                                                    get: (scope, key) =>
-                                                        scopedConfig.get(
-                                                            scope ?? {
-                                                                kind: "plugin",
-                                                                name: scopeName,
-                                                            },
-                                                            key ?? null
-                                                        ),
-                                                    setOption: (key, value, scope) =>
-                                                        scopedConfig.setOption(
-                                                            key,
-                                                            value,
-                                                            scope ?? {
-                                                                kind: "plugin",
-                                                                name: scopeName,
-                                                            }
-                                                        ),
-                                                    watch: (scope, cb, opts = undefined) =>
-                                                        scopedConfig.watch(
-                                                            scope ?? {
-                                                                kind: "plugin",
-                                                                name: scopeName,
-                                                            },
-                                                            cb,
-                                                            opts
-                                                        ),
-                                                },
-                                                scope: { kind: "plugin", name: scopeName },
+                                            bindSettings: {
+                                                bucket: storageBucket,
+                                                settings: scopedSettings,
                                             },
                                             directive,
                                             emptyState:
@@ -314,7 +291,7 @@ function buildAutoSettingsSignature(plugin, sections) {
             section: entry.section,
             settingsOrder: entry.settingsOrder ?? null,
             settingsTitle: entry.settingsTitle ?? null,
-            tierPolicy: entry.tierPolicy ?? "portable",
+            storageBucket: entry.storageBucket ?? "device",
         })),
         version: plugin.version ?? "",
     });
@@ -332,7 +309,7 @@ function collectEligibleAutoSections(plugin) {
         return [];
     }
     const permissions = new Set(Array.isArray(plugin.permissions) ? plugin.permissions : []);
-    if (!permissions.has("config:read") || !permissions.has("config:write")) {
+    if (!permissions.has("settings:read") || !permissions.has("settings:write")) {
         return [];
     }
     const manualSettingsSlots = new Set(

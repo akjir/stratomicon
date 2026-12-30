@@ -106,7 +106,7 @@ export function appendSummaryStatusBadges(documentObject, titleLine, plugin, tru
         const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
         devBadge.setAttribute("data-role", "plugin-dev-badge");
         devBadge.title =
-            "Development mode: in-memory dev session trust survives live code reloads without writing to config.nom.";
+            "Development mode: in-memory dev session trust survives live code reloads without modifying saved settings.";
         titleLine.appendChild(devBadge);
     }
     const summaryHintLabel = SUMMARY_HINT_LABELS.get(plugin.status);
@@ -151,7 +151,7 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
         const devBadge = createStyledSpan(documentObject, "plugin-badge plugin-dev-badge", "DEV");
         devBadge.setAttribute("data-role", "plugin-dev-badge");
         devBadge.title =
-            "Development mode: in-memory dev session trust survives live code reloads without writing to config.nom.";
+            "Development mode: in-memory dev session trust survives live code reloads without modifying saved settings.";
         badges.appendChild(devBadge);
     }
     const isolationBadge = createStyledSpan(
@@ -172,7 +172,7 @@ export function buildPluginBadgesRow(documentObject, plugin, wasmModeKey, trustP
 
 /**
  * Builds an informative dev-mode notice explaining that in-memory dev session trust survives
- * live code reloads without modifying `config.nom`. Returns `null` when `plugin.devMode` is false.
+ * live code reloads without modifying saved settings. Returns `null` when `plugin.devMode` is false.
  * @param {Document} documentObject DOM document factory.
  * @param {PluginDescriptor} plugin Plugin descriptor DTO.
  * @returns {HTMLParagraphElement | null}
@@ -186,8 +186,8 @@ export function buildPluginDevModeNotice(documentObject, plugin) {
     notice.setAttribute("data-role", "plugin-dev-notice");
     notice.textContent =
         plugin.devTrustActive === true
-            ? "Development mode: dev session trust is active in memory only and survives live code reloads without writing to config.nom."
-            : "Development mode: dev session trust is in-memory only and survives live code reloads without writing to config.nom.";
+            ? "Development mode: dev session trust is active in memory only and survives live code reloads without modifying saved settings."
+            : "Development mode: dev session trust is in-memory only and survives live code reloads without modifying saved settings.";
     return notice;
 }
 

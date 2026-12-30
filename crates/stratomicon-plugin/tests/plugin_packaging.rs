@@ -351,7 +351,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     zip_entries.push(ZipTestEntry::deflated("pdf_toolkit.wasm", &wasm_bytes));
 
     let archive_bytes = build_zip_bytes(&zip_entries).expect("build app-pdf zip");
-    fs::write(temp.join("app-pdf-0.19.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
+    fs::write(temp.join("app-pdf-0.20.0.NOMP"), archive_bytes).expect("write app-pdf.nomp");
 
     let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
     let loaded = registry
@@ -362,7 +362,7 @@ fn nomp_archive_has_full_runtime_parity_with_unpacked_core_pdf_plugin() {
     let list = registry.list_plugins();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, "app-pdf");
-    assert_eq!(list[0].version, "0.19.0");
+    assert_eq!(list[0].version, "0.20.0");
     assert_eq!(list[0].package_format, PluginPackageFormat::Archive);
     assert!(list[0].wasm_artifact_available);
     assert!(list[0].wasm_enabled);
@@ -3298,7 +3298,7 @@ fn verified_core_load_resists_manifest_swap_toctou_between_parse_and_hash() {
     fs::create_dir_all(dir.join("ui")).expect("mkdir ui");
     fs::write(dir.join("ui").join("view.js"), "export const ok = true;\n").expect("write view.js");
     let good_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
-    let evil_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    permissions system_fs:write os:launch config:write file:write log:manage sync:manage\n    config_modules editor history logging sync\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
+    let evil_manifest = "NOM 1.0.0\n\nplugin 7aLpHa0001 2026-12-06T00:00:00Z {\n    plugin_spec 0.5.0\n    id alpha\n    name \"Alpha\"\n    version 0.1.0\n    origin core\n    permissions system_fs:write os:launch settings:write file:write log:manage sync:manage\n    global_write_domains editor history logging sync\n    ui ui-main 2026-12-06T00:00:00Z {\n        entry \"ui/view.js\"\n    }\n}\n";
     fs::write(dir.join("plugin.nom"), good_manifest).expect("write good manifest");
     let good_hash = compute_directory_package_sha256(&dir).expect("hash good alpha");
     let whitelist =

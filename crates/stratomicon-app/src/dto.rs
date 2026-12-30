@@ -7,15 +7,17 @@ use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 
 pub use stratomicon_protocol::{
-    AppendBlockRequestDto, BeginChangeGroupRequestDto, ConfigScopeDto,
-    ConfigureWebDavSyncRequestDto, ContextMenusConfigDto, CoreEventEnvelopeDto,
-    CreateEntityRequestDto, DeleteBlockRequestDto, EntityFilterDto, InsertBlockAfterRequestDto,
-    LinkGraphRequestDto, ListDocumentHistoryRequestDto, MoveBlockRequestDto, NomFileDto,
-    PluginDescriptorDto, PluginLogBatchEntryDto, PurgeDocumentHistoryRequestDto,
-    RemoveEntityFieldRequestDto, ResolveSyncConflictRequestDto, RestoreDocumentVersionRequestDto,
-    RuntimeStatusDto, ServerStatusDto, SetEntityFieldRequestDto, TestWebDavConnectionRequestDto,
-    UpdateBlockRequestDto, VaultFileFilterDto, VaultQueryDto, VaultSnapshotDto,
-    WorkspaceStateBatchUpdateDto,
+    AppendBlockRequestDto, BeginChangeGroupRequestDto, ConfigureWebDavSyncRequestDto,
+    CoreEventEnvelopeDto, CreateEntityRequestDto, DeleteBlockRequestDto, EntityFilterDto,
+    InsertBlockAfterRequestDto, LinkGraphRequestDto, ListDocumentHistoryRequestDto,
+    MoveBlockRequestDto, NomFileDto, PluginDescriptorDto, PluginLogBatchEntryDto,
+    PluginSettingsGetRequestDto, PluginSettingsRemoveRequestDto, PluginSettingsSetBatchRequestDto,
+    PluginSettingsSetRequestDto, PurgeDocumentHistoryRequestDto, RemoveEntityFieldRequestDto,
+    ResolveSyncConflictRequestDto, RestoreDocumentVersionRequestDto, RuntimeStatusDto,
+    ServerStatusDto, SetEntityFieldRequestDto, SettingsGetRequestDto, SettingsRemoveRequestDto,
+    SettingsResetScopeRequestDto, SettingsScopeDto, SettingsSetBatchRequestDto,
+    SettingsSetRequestDto, TestWebDavConnectionRequestDto, UpdateBlockRequestDto,
+    VaultFileFilterDto, VaultQueryDto, VaultSnapshotDto, WorkspaceStateBatchUpdateDto,
 };
 
 pub use crate::system_fs::dto::{

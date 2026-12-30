@@ -17,7 +17,7 @@ use crate::manifest::blocks::args::{
 };
 use crate::manifest::paths;
 use crate::manifest::types::{
-    ConfigSectionSpec, ConfigTierPolicy, RulesetDeclSpec, VaultSeedSpec, ViewDeclSpec,
+    ConfigSectionSpec, RulesetDeclSpec, SettingsSectionBucket, VaultSeedSpec, ViewDeclSpec,
     WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_NAME_SCALARS,
     MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS,
 };
@@ -34,7 +34,7 @@ struct ConfigSectionAccumulator {
     section: Option<String>,
     settings_order: Option<u32>,
     settings_title: Option<String>,
-    tier_policy: ConfigTierPolicy,
+    storage_bucket: SettingsSectionBucket,
 }
 
 impl ConfigSectionAccumulator {
@@ -46,7 +46,7 @@ impl ConfigSectionAccumulator {
             section: None,
             settings_order: None,
             settings_title: None,
-            tier_policy: ConfigTierPolicy::Portable,
+            storage_bucket: SettingsSectionBucket::Device,
         }
     }
 }
@@ -111,7 +111,7 @@ pub(crate) fn parse_config_section_block(
         section,
         settings_order: accumulator.settings_order,
         settings_title: accumulator.settings_title,
-        tier_policy: accumulator.tier_policy,
+        storage_bucket: accumulator.storage_bucket,
     })
 }
 
@@ -253,10 +253,10 @@ fn apply_config_section_field(
             }
             accumulator.section = Some(raw.to_owned());
         }
-        "tier_policy" => {
-            args::mark_unique_field(seen_mask, SEEN_BIT_1, "tier_policy", line)?;
+        "storage_bucket" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_1, "storage_bucket", line)?;
             let raw = args::single_bare_argument(field)?;
-            accumulator.tier_policy = ConfigTierPolicy::from_str_name(raw)
+            accumulator.storage_bucket = SettingsSectionBucket::from_str_name(raw)
                 .ok_or(PluginError::ManifestInvalidValue { line })?;
         }
         "description" => {

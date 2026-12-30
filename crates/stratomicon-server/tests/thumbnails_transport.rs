@@ -17,8 +17,8 @@ use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Map as JsonMap, Value};
 use stratomicon_core::{
-    ConfigScope, ConfigValue, CoreError, OsThumbnailBackend, OsThumbnailOutcome,
-    OsThumbnailRequest, RuntimeMode,
+    CoreError, OsThumbnailBackend, OsThumbnailOutcome, OsThumbnailRequest, RuntimeMode,
+    SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions, LOCAL_SETTINGS_FILE_NAME,
 };
 use stratomicon_library::crc32_ieee;
 use stratomicon_server::{
@@ -194,16 +194,17 @@ async fn http_vault_thumbnails_support_etag_304_strict_errors_exclusions_and_cac
     let state = ServerState::new(RuntimeMode::LocalVault);
     {
         let mut core = state.core().lock_core()?;
-        core.configure_config_path(&cache_guard.path().join("config.nom"))?;
+        core.configure_settings_path(&cache_guard.path().join(LOCAL_SETTINGS_FILE_NAME))?;
         core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
         core.set_os_thumbnail_backend(Arc::new(FakeOsBackend {
             behavior: FakeBackendBehavior::ValidPng(minimal_valid_png_1x1()),
         }));
         core.open_vault(&vault_dir.to_string_lossy(), false)?;
-        core.set_config_option(
-            ConfigScope::module("core")?,
+        core.settings_set(
+            &SettingsScope::global("core")?,
             "excluded_paths",
-            ConfigValue::StringList(vec!["secret/".to_owned()]),
+            SettingsValue::StringList(vec!["secret/".to_owned()]),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )?;
     }
 
@@ -473,7 +474,7 @@ async fn http_thumbnail_cors_preserves_error_code_and_all_thumbnail_expose_heade
     let state = ServerState::new(RuntimeMode::LocalVault);
     {
         let mut core = state.core().lock_core()?;
-        core.configure_config_path(&cache_guard.path().join("config.nom"))?;
+        core.configure_settings_path(&cache_guard.path().join(LOCAL_SETTINGS_FILE_NAME))?;
         core.set_thumbnail_cache_dir(cache_guard.path().join("thumbs"));
         core.set_os_thumbnail_backend(Arc::new(FakeOsBackend {
             behavior: FakeBackendBehavior::ValidPng(minimal_valid_png_1x1()),

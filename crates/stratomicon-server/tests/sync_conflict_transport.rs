@@ -25,6 +25,7 @@ mod tests {
     use stratomicon_core::{
         ArgumentToken, BlockMember, BlockNode, BlockUpdatePatch, CreateEntityRequest, DeviceConfig,
         FieldNode, NomUtcTimestamp, RuntimeMode, SyncEngineConfig, SyncSimulator,
+        LOCAL_SETTINGS_FILE_NAME,
     };
     use stratomicon_server::{
         build_router, handle_mcp_value, McpOutcome, ServerState, MCP_PROTOCOL_VERSION,
@@ -234,20 +235,20 @@ mod tests {
         let conflict_id = cycle.conflicts[0].conflict_id.clone();
         let device_b = simulator.device("device-b").expect("b");
         let vault_dir = device_b.vault_dir().to_path_buf();
-        let config_path = device_b.app_data_dir().join("config.nom");
-        (vault_dir, config_path, conflict_id, entity_id)
+        let settings_path = device_b.app_data_dir().join(LOCAL_SETTINGS_FILE_NAME);
+        (vault_dir, settings_path, conflict_id, entity_id)
     }
 
     #[tokio::test]
     async fn http_and_mcp_sync_conflict_endpoints_enforce_occ_validation_and_mcp_boundaries() {
         let sim_root = unique_temp_root("http-mcp");
-        let (vault_dir, config_path, conflict_id, entity_id) =
+        let (vault_dir, settings_path, conflict_id, entity_id) =
             seed_persisted_sync_conflict(&sim_root);
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
-            .configure_config_path(&config_path)
-            .expect("configure device-b config path");
+            .configure_settings_path(&settings_path)
+            .expect("configure device-b settings path");
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("core plugins");
@@ -442,13 +443,13 @@ mod tests {
     {
         let root = unique_temp_root("webdav-transport");
         let vault_dir = root.join("vault");
-        let config_path = root.join("config.nom");
+        let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
-            .configure_config_path(&config_path)
-            .expect("configure config path");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings path");
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("load core plugins");
@@ -606,13 +607,13 @@ mod tests {
     async fn webdav_sync_endpoints_reject_malformed_wrapped_payloads_without_wiping_config() {
         let root = unique_temp_root("webdav-malformed-wrapper");
         let vault_dir = root.join("vault");
-        let config_path = root.join("config.nom");
+        let settings_path = root.join(LOCAL_SETTINGS_FILE_NAME);
         fs::create_dir_all(&vault_dir).expect("create vault dir");
 
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
-            .configure_config_path(&config_path)
-            .expect("configure config path");
+            .configure_settings_path(&settings_path)
+            .expect("configure settings path");
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("load core plugins");

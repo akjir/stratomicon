@@ -33,8 +33,6 @@ import {
     normalizeRestoreDocumentVersionResult,
 } from "./norm_nom.js";
 import {
-    normalizeConfigSnapshot,
-    normalizeContextMenusSnapshot,
     normalizeLockTelemetrySnapshot,
     normalizeLogBatchRecordResponse,
     normalizeLogDeltaSnapshot,
@@ -47,6 +45,9 @@ import {
     normalizePluginList,
     normalizeRuntimeStatus,
     normalizeServerStatus,
+    normalizeSettingsReadResult,
+    normalizeSettingsScopeSnapshot,
+    normalizeSettingsSnapshot,
     normalizeWorkspaceStateEntry,
     normalizeWorkspaceStateMutation,
     normalizeWorkspaceStateSnapshot,
@@ -89,6 +90,11 @@ import {
 
 /** @type {() => null} */
 const NORMALIZE_NULL = () => null;
+/** @type {(request: unknown) => Record<string, unknown>} */
+const PASS_PLAIN_REQUEST = (request) =>
+    typeof request === "object" && request !== null && !Array.isArray(request)
+        ? /** @type {Record<string, unknown>} */ (request)
+        : {};
 
 /**
  * Declarative argument-coercion and response-normalization contracts for all RPC methods
@@ -185,8 +191,6 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (changeGroupId) => ({ changeGroupId }),
         normalize: normalizeChangeGroupSummary,
     },
-    getConfig: { normalize: normalizeConfigSnapshot },
-    getContextMenus: { normalize: normalizeContextMenusSnapshot },
     getEntity: {
         buildArgs: (entityId) => ({ entityId }),
         normalize: normalizeEntityDetail,
@@ -204,6 +208,7 @@ const SHARED_RPC_SPECS = Object.freeze({
     getLogs: { normalize: normalizeLogSnapshot },
     getRuntimeStatus: { normalize: normalizeRuntimeStatus },
     getServerStatus: { normalize: normalizeServerStatus },
+    getSettings: { normalize: normalizeSettingsSnapshot },
     getSyncConflict: {
         buildArgs: (conflictId) => ({ conflictId }),
         normalize: normalizeSyncConflictDetail,
@@ -365,9 +370,6 @@ const SHARED_RPC_SPECS = Object.freeze({
         }),
         normalize: normalizeIndexStats,
     },
-    pluginGetConfig: {
-        buildArgs: (pluginId, scope, key = null) => ({ key, pluginId, scope }),
-    },
     pluginGetLockTelemetry: {
         buildArgs: (pluginId) => ({ pluginId }),
         normalize: normalizeLockTelemetrySnapshot,
@@ -445,9 +447,6 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (pluginId, relativePath) => ({ pluginId, relativePath }),
         normalize: normalizeVaultBinaryFile,
     },
-    pluginRemoveConfigOption: {
-        buildArgs: (pluginId, key, scope = null) => ({ key, pluginId, scope }),
-    },
     pluginRenameFolder: {
         buildArgs: (pluginId, oldRelativePath, newName) => ({
             newName,
@@ -489,8 +488,21 @@ const SHARED_RPC_SPECS = Object.freeze({
         ) => requestOptions,
         normalize: normalizeWorkspaceStateMutation,
     },
-    pluginSetConfigOption: {
-        buildArgs: (pluginId, key, value, scope = null) => ({ key, pluginId, scope, value }),
+    pluginSettingsGet: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsReadResult,
+    },
+    pluginSettingsRemove: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
+    },
+    pluginSettingsSet: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
+    },
+    pluginSettingsSetBatch: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
     },
     purgeDocumentHistory: {
         buildArgs: (request) => ({ request }),
@@ -507,10 +519,6 @@ const SHARED_RPC_SPECS = Object.freeze({
     },
     rebuildIndex: { normalize: normalizeIndexStats },
     reloadExternalPlugins: { normalize: normalizePluginList },
-    removeConfigOption: {
-        buildArgs: (scope, key) => ({ key, scope }),
-        normalize: normalizeConfigSnapshot,
-    },
     removeEntityField: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeEntityMutationResult,
@@ -531,7 +539,6 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (forceRebuild = false) => ({ forceRebuild: Boolean(forceRebuild) }),
         normalize: normalizeIndexRepairReport,
     },
-    resetContextMenus: { normalize: normalizeContextMenusSnapshot },
     resetLockTelemetry: { normalize: normalizeLockTelemetrySnapshot },
     resolveSyncConflict: {
         buildArgs: (request) => ({ request }),
@@ -549,20 +556,12 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (vaultId) => ({ vaultId }),
         normalize: NORMALIZE_NULL,
     },
-    saveContextMenus: {
-        buildArgs: (config) => ({ config }),
-        normalize: normalizeContextMenusSnapshot,
-    },
     saveEntity: {
         buildArgs: (file, expectedRevision, changeGroupId = null) =>
             changeGroupId === null || changeGroupId === undefined
                 ? { expectedRevision, file }
                 : { changeGroupId, expectedRevision, file },
         normalize: normalizeEntityDetail,
-    },
-    saveRawConfigNom: {
-        buildArgs: (rawSource) => ({ rawSource }),
-        normalize: normalizeConfigSnapshot,
     },
     saveRawNom: {
         buildArgs: (entityId, rawSource, expectedRevision) => ({
@@ -607,10 +606,6 @@ const SHARED_RPC_SPECS = Object.freeze({
         buildArgs: (allowed) => ({ allowed: Boolean(allowed) }),
         normalize: normalizePluginList,
     },
-    setConfigOption: {
-        buildArgs: (scope, key, value) => ({ key, scope, value }),
-        normalize: normalizeConfigSnapshot,
-    },
     setEntityField: {
         buildArgs: (request) => ({ request }),
         normalize: normalizeEntityMutationResult,
@@ -645,6 +640,26 @@ const SHARED_RPC_SPECS = Object.freeze({
     setVaultPath: {
         buildArgs: (rawPath) => ({ rawPath }),
         normalize: normalizeRuntimeStatus,
+    },
+    settingsGet: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsReadResult,
+    },
+    settingsRemove: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
+    },
+    settingsResetScope: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
+    },
+    settingsSet: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
+    },
+    settingsSetBatch: {
+        buildArgs: PASS_PLAIN_REQUEST,
+        normalize: normalizeSettingsScopeSnapshot,
     },
     startServer: { normalize: normalizeServerStatus },
     stopServer: { normalize: normalizeServerStatus },

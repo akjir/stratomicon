@@ -538,12 +538,13 @@ mod tests {
             }
             let manifest = PluginManifest {
                 block_handlers: Vec::new(),
-                config_modules: Vec::new(),
                 config_sections: Vec::new(),
                 description: String::new(),
                 entity_handlers: Vec::new(),
                 entity_id: format!("7fLoOd00{plugin_index:02}"),
                 file_handlers: Vec::new(),
+                global_read_domains: Vec::new(),
+                global_write_domains: Vec::new(),
                 id: format!("ext-flood-{plugin_index:02}"),
                 link_handlers: Vec::new(),
                 name: format!("Flood {plugin_index}"),

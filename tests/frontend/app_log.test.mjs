@@ -117,12 +117,16 @@ function createLoggingHarnessTransport(plugins) {
             revision += 1;
             return buildLogSnapshot();
         },
-        async getConfig() {
+        async getSettings() {
             return {
-                configPath: "/tmp/stratomicon/config.nom",
-                modules: structuredClone(configModules),
-                plugins: {},
-                rawNom: "config {\n}\n",
+                device: { global: structuredClone(configModules), plugins: {} },
+                devicePath: "/tmp/stratomicon/settings.json",
+                effective: { global: structuredClone(configModules), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: "/tmp/stratomicon/vault-local/settings.json",
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: "/tmp/test-vault/.stratomicon/config.nom",
+                vaultSharedWarning: null,
             };
         },
         async getLogs() {
@@ -186,9 +190,14 @@ function createLoggingHarnessTransport(plugins) {
             revision += 1;
             return buildLogSnapshot();
         },
-        async pluginGetConfig(_pluginId, scope, key = null) {
-            const section = configModules[scope?.name] ?? {};
-            return key ? (section[key] ?? null) : structuredClone(section);
+        async pluginSettingsGet(request) {
+            const scopeName = request?.scope?.name;
+            const section = configModules[scopeName] ?? {};
+            const view = request?.view ?? "effective";
+            if (typeof request?.key === "string" && request.key.length > 0) {
+                return { entries: {}, value: section[request.key] ?? null, view };
+            }
+            return { entries: structuredClone(section), value: null, view };
         },
         async pluginGetLogs(pluginId) {
             if (pluginId !== "app-log") {
@@ -200,7 +209,8 @@ function createLoggingHarnessTransport(plugins) {
             recordedPluginEvents.push({ event, fields, level, message, pluginId });
             return { recorded: Boolean(configModules.logging.enabled) };
         },
-        async pluginSetConfigOption(pluginId, key, value, scope = null) {
+        async pluginSettingsSet(request) {
+            const { bucket = "device", key, pluginId, scope, value } = request;
             const targetName = scope?.name ?? pluginId;
             configModules[targetName] = { ...(configModules[targetName] ?? {}), [key]: value };
             if (targetName === "logging" && key === "enabled") {
@@ -211,12 +221,19 @@ function createLoggingHarnessTransport(plugins) {
                     revision += 1;
                 }
             }
-            return structuredClone(configModules[targetName]);
+            const entries = structuredClone(configModules[targetName]);
+            return {
+                bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope: scope ?? { kind: "plugin", name: pluginId },
+            };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;
         },
-        async setConfigOption(scope, key, value) {
+        async settingsSet(request) {
+            const { bucket = "device", key, scope, value } = request;
             configModules[scope.name] = { ...(configModules[scope.name] ?? {}), [key]: value };
             if (scope.name === "logging" && key === "enabled") {
                 if (value) {
@@ -226,7 +243,13 @@ function createLoggingHarnessTransport(plugins) {
                     revision += 1;
                 }
             }
-            return this.getConfig();
+            const entries = structuredClone(configModules[scope.name]);
+            return {
+                bucket,
+                bucketEntries: entries,
+                effectiveEntries: entries,
+                scope,
+            };
         },
     };
 }
@@ -257,11 +280,12 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
             ],
         },
         {
-            configModules: ["logging"],
+            globalReadDomains: ["global", "logging"],
+            globalWriteDomains: ["logging"],
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["clipboard:write", "config:read", "config:write", "log:read", "log:manage"],
+            permissions: ["clipboard:write", "settings:read", "settings:write", "log:read", "log:manage"],
             required: false,
             riskLevel: "medium",
             status: "active",
@@ -491,7 +515,7 @@ test("app-log hides bottom ribbon icon by default, mounts above vault switcher w
     }
 });
 
-test("without app-log plugin Settings shows no Diagnostics or logging options while core config.nom retains logging section", async () => {
+test("without app-log plugin Settings shows no Diagnostics or logging options while core settings retain logging domain", async () => {
     const doc = createMockDocumentFromIndexHtml();
     const transport = createLoggingHarnessTransport([]);
     const app = mountApp({
@@ -511,9 +535,9 @@ test("without app-log plugin Settings shows no Diagnostics or logging options wh
         assert.equal(doc.getElementById("settings-logging-enabled"), null);
         assert.equal(doc.getElementById("settings-plugin-nav-section").hidden, true);
 
-        const coreConfig = await transport.getConfig();
-        assert.equal(typeof coreConfig.modules.logging.enabled, "boolean");
-        assert.equal(coreConfig.modules.logging.level, "info");
+        const coreSettings = await transport.getSettings();
+        assert.equal(typeof coreSettings.effective.global.logging.enabled, "boolean");
+        assert.equal(coreSettings.effective.global.logging.level, "info");
     } finally {
         app.dispose();
     }
@@ -661,11 +685,12 @@ test("app-log virtualizes large log histories with bounded DOM rows, updates on 
 
     const plugins = [
         {
-            configModules: ["logging"],
+            globalReadDomains: ["global", "logging"],
+            globalWriteDomains: ["logging"],
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["clipboard:write", "config:read", "config:write", "log:read", "log:manage"],
+            permissions: ["clipboard:write", "settings:read", "settings:write", "log:read", "log:manage"],
             required: false,
             riskLevel: "medium",
             status: "active",
@@ -986,16 +1011,71 @@ function createDirectPluginTestHarness(overrides = {}) {
     };
 
     const abortController = new AbortController();
+    const rawSettingsGet =
+        overrides.configGet ?? (async () => ({ enabled: true, include_plugins: true, level: "info" }));
+    const rawSettingsSet =
+        overrides.configSetOption ??
+        (async (_key, value) => ({ enabled: Boolean(value), include_plugins: true, level: "info" }));
+    const resolveScopeFromOptions = (options) =>
+        typeof options?.global === "string" && options.global.length > 0
+            ? { kind: "global", name: options.global }
+            : { kind: "plugin", name: "app-log" };
     const context = {
-        config: {
-            get: overrides.configGet ?? (async () => ({ enabled: true, include_plugins: true, level: "info" })),
-            setOption:
-                overrides.configSetOption ??
-                (async (_key, value) => ({ enabled: Boolean(value), include_plugins: true, level: "info" })),
-        },
         documentObject: doc,
         globalObject,
         plugin: { id: "app-log" },
+        settings: {
+            async get(keyOrOptions = null, maybeOptions = undefined) {
+                if (typeof keyOrOptions === "string" && keyOrOptions.length > 0) {
+                    const all = await rawSettingsGet(resolveScopeFromOptions(maybeOptions));
+                    return all?.[keyOrOptions] ?? null;
+                }
+                const readOpts =
+                    keyOrOptions && typeof keyOrOptions === "object" ? keyOrOptions : maybeOptions;
+                return rawSettingsGet(resolveScopeFromOptions(readOpts));
+            },
+            async getAll(readOptions = undefined) {
+                return rawSettingsGet(resolveScopeFromOptions(readOptions));
+            },
+            async remove(key, writeOptions = {}) {
+                const scope = resolveScopeFromOptions(writeOptions);
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: {},
+                    effectiveEntries: {},
+                    scope,
+                };
+            },
+            async set(key, value, writeOptions = {}) {
+                const scope = resolveScopeFromOptions(writeOptions);
+                const result = await rawSettingsSet(key, value, scope);
+                if (result && typeof result === "object" && (result.effectiveEntries || result.bucketEntries)) {
+                    return result;
+                }
+                const entries = result && typeof result === "object" ? result : { [key]: value };
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: entries,
+                    effectiveEntries: entries,
+                    scope,
+                };
+            },
+            async setBatch(entries, writeOptions = {}) {
+                const scope = resolveScopeFromOptions(writeOptions);
+                const map = {};
+                for (const entry of entries ?? []) {
+                    if (entry.remove !== true && entry.value !== undefined && entry.value !== null) {
+                        map[entry.key] = entry.value;
+                    }
+                }
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: map,
+                    effectiveEntries: map,
+                    scope,
+                };
+            },
+        },
         shell,
         signal: overrides.signal ?? abortController.signal,
         state: {
@@ -1487,13 +1567,27 @@ test("app-log clears selection on clear/disable/vault-close/unmount/reset, avoid
     };
     let currentSnapshot = sampleSnapshot;
 
+    let loggingEnabled = false;
+    let loggingLevel = "info";
     const harness = createDirectPluginTestHarness({
-        configGet: async () => ({ enabled: false, include_plugins: true, level: "info" }),
-        configSetOption: async (key, value) => ({
-            enabled: key === "enabled" ? Boolean(value) : true,
+        configGet: async () => ({
+            enabled: loggingEnabled,
             include_plugins: true,
-            level: key === "level" ? String(value) : "info",
+            level: loggingLevel,
         }),
+        configSetOption: async (key, value) => {
+            if (key === "enabled") {
+                loggingEnabled = Boolean(value);
+            }
+            if (key === "level") {
+                loggingLevel = String(value);
+            }
+            return {
+                enabled: loggingEnabled,
+                include_plugins: true,
+                level: loggingLevel,
+            };
+        },
         pluginClearLogs: async () => {
             currentSnapshot = emptySnapshot;
             return emptySnapshot;
@@ -1588,19 +1682,24 @@ test("app-log clears selection on clear/disable/vault-close/unmount/reset, avoid
         assert.equal(badgeCalls.length, 2, "clearing errors must update header badge to null");
         assert.deepEqual(badgeCalls[1], { text: null, tone: undefined });
 
-        // Config-driven refresh coalesces via scheduleLogRefresh instead of firing immediate duplicate fetches.
+        // Settings-driven refresh coalesces via scheduleLogRefresh instead of firing immediate duplicate fetches.
         currentSnapshot = sampleSnapshot;
         const callsBeforeBurst = getLogCalls;
-        harness.shell.emit("config:changed", {
-            modules: { logging: { enabled: true, include_plugins: true, level: "debug" } },
+        harness.shell.emit("core:settings:changed", {
+            bucket: "device",
+            keys: ["enabled", "include_plugins", "level"],
+            scope: { kind: "global", name: "logging" },
         });
-        harness.shell.emit("config:changed", {
-            modules: { logging: { enabled: true, include_plugins: true, level: "warn" } },
+        harness.shell.emit("core:settings:changed", {
+            bucket: "device",
+            keys: ["level"],
+            scope: { kind: "global", name: "logging" },
         });
+        await flushMicrotasks();
         assert.equal(
             getLogCalls,
             callsBeforeBurst,
-            "config:changed burst must coalesce via scheduleLogRefresh timer rather than immediate fetches"
+            "core:settings:changed burst must coalesce via scheduleLogRefresh timer rather than immediate fetches"
         );
         assert.equal(harness.activeTimeouts.size, 1, "burst must schedule a single debounced refresh timer");
 
@@ -2719,8 +2818,9 @@ test("app-log handles escaped quotes in search queries, defers export Blob URL r
     }
 });
 
-test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile trim and context.config.watch for logging updates", async (t) => {
+test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile trim and context.settings.watch for logging updates", async (t) => {
     let getLogsCalls = 0;
+    let loggingState = { enabled: true, include_plugins: true, level: "info" };
     const watchScopes = [];
     const watchCallbacks = new Map();
     let watchDisposals = 0;
@@ -2729,7 +2829,7 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
         configGet: async (scope) =>
             scope?.kind === "plugin"
                 ? { confirm_clear: false, timestamp_mode: "utc", wrap_lines: false }
-                : { enabled: true, include_plugins: true, level: "info" },
+                : { ...loggingState },
         pluginGetLogs: async () => {
             getLogsCalls += 1;
             return {
@@ -2763,8 +2863,11 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
         },
     });
     harness.context.ui = STRATOMICON_UI;
-    harness.context.config.watch = (scope, callback) => {
-        const key = `${scope.kind}:${scope.name}`;
+    harness.context.settings.watch = (callback, watchOptions = null) => {
+        const key =
+            typeof watchOptions?.global === "string" && watchOptions.global.length > 0
+                ? `global:${watchOptions.global}`
+                : "plugin:app-log";
         watchScopes.push(key);
         watchCallbacks.set(key, callback);
         return () => {
@@ -2779,7 +2882,7 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
     });
     await flushMicrotasks();
 
-    assert.deepEqual(watchScopes, ["module:logging", "plugin:app-log"]);
+    assert.deepEqual(watchScopes, ["global:logging", "plugin:app-log"]);
     const container = harness.doc.createElement("div");
     harness.doc.body.appendChild(container);
     const mockShell = createMockWindowShell(harness.doc);
@@ -2818,9 +2921,10 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
     await flushMicrotasks();
     assert.equal(getLogsCalls, beforeRestore + 1, "re-showing trimmed log tile must restore snapshot");
 
-    // config.watch update for module:logging applies capture level cleanly after coalesced refresh.
+    // settings.watch update for global:logging applies capture level cleanly after coalesced refresh.
     harness.activeTimeouts.clear();
-    watchCallbacks.get("module:logging")({ enabled: true, include_plugins: true, level: "warn" });
+    loggingState = { enabled: true, include_plugins: true, level: "warn" };
+    watchCallbacks.get("global:logging")({ enabled: true, include_plugins: true, level: "warn" });
     for (const [id, entry] of [...harness.activeTimeouts.entries()]) {
         harness.activeTimeouts.delete(id);
         entry.callback();
@@ -2830,5 +2934,5 @@ test("app-log adopts context.ui.dom.observeTileVisibility for 15s hidden-tile tr
 
     unmountViewer();
     handle.dispose();
-    assert.equal(watchDisposals, 2, "dispose must unsubscribe both config.watch handles");
+    assert.equal(watchDisposals, 2, "dispose must unsubscribe both settings.watch handles");
 });

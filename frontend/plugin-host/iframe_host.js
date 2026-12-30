@@ -40,9 +40,9 @@ import {
     sanitizeHostPluginErrorMessage,
 } from "./iframe_slots.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
     createScopedPluginSecretsApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
@@ -164,8 +164,8 @@ export function mountSandboxedPluginIframe(container, options) {
 
     const scopedTransport =
         options.scopedTransport ?? createScopedPluginTransport(options.transport, plugin);
-    const scopedConfig =
-        options.scopedConfig ?? createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings =
+        options.scopedSettings ?? createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedFiles =
         options.scopedFiles !== undefined
             ? options.scopedFiles
@@ -433,11 +433,11 @@ export function mountSandboxedPluginIframe(container, options) {
                     ? requestClipboardAction(actionId, payload, surfaceContext)
                     : Promise.resolve({ accepted: false, consumeCut: false, effect: "none", message: null }),
             rpcTimeoutMs: options.rpcTimeoutMs,
-            scopedConfig,
             scopedFiles,
             scopedLog,
             scopedPreviews,
             scopedSecrets,
+            scopedSettings,
             scopedState: options.scopedState ?? null,
             scopedSystemFs,
             scopedThumbnailRpc,

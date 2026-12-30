@@ -124,7 +124,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
             bootstrap::initialize_credentials(app.handle());
             bootstrap::initialize_core_event_bridge(app.handle());
             bootstrap::initialize_system_fs_job_progress_bridge(app.handle());
-            bootstrap::initialize_config(app.handle());
+            bootstrap::initialize_settings(app.handle());
             bootstrap::initialize_window_state(app.handle());
             bootstrap::initialize_core_plugins(app.handle());
             bootstrap::initialize_dev_plugins(app.handle(), &cli_options);
@@ -374,7 +374,9 @@ fn record_panic_crash_nonblocking(
 
 #[cfg(test)]
 mod panic_hook_tests {
-    use stratomicon_core::{ConfigScope, ConfigValue, RuntimeMode};
+    use stratomicon_core::{
+        RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    };
 
     use super::*;
 
@@ -383,9 +385,14 @@ mod panic_hook_tests {
         let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
         {
             let mut core = shared.lock().expect("lock core");
-            let scope = ConfigScope::module("logging").expect("logging scope");
+            let scope = SettingsScope::global("logging").expect("logging scope");
             let _ = core
-                .set_config_option(scope, "enabled", ConfigValue::Bool(true))
+                .settings_set(
+                    &scope,
+                    "enabled",
+                    SettingsValue::Bool(true),
+                    SettingsWriteOptions::new(SettingsBucket::Device),
+                )
                 .expect("enable logging");
         }
         let weak = Arc::downgrade(&shared);

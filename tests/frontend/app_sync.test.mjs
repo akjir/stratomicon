@@ -422,7 +422,7 @@ function createDeferred() {
     return { promise, reject, resolve };
 }
 
-test("app-sync settings resets clearStoredCredentials on password input, filters core:config:changed, protects dirty/focused inputs, and guards configGeneration races", async () => {
+test("app-sync settings resets clearStoredCredentials on password input, filters core:settings:changed, protects dirty/focused inputs, and guards configGeneration races", async () => {
     const harness = createAppSyncHarness();
     let getConfigCalls = 0;
     let getStatusCalls = 0;
@@ -485,11 +485,16 @@ test("app-sync settings resets clearStoredCredentials on password input, filters
             "entering a new password after clicking Clear must not send clearCredentials"
         );
 
-        // 2. Unrelated core:config:changed scope must NOT trigger status/config refresh.
+        // 2. Unrelated core:settings:changed scope must NOT trigger status/config refresh.
         const statusCallsBefore = getStatusCalls;
         const configCallsBefore = getConfigCalls;
-        harness.shell.emit("core:config:changed", {
-            event: { keys: ["theme"], scope: { kind: "module", name: "global" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "device",
+                keys: ["theme"],
+                scope: { kind: "global", name: "global" },
+                type: "settings_changed",
+            },
         });
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(getStatusCalls, statusCallsBefore);
@@ -498,8 +503,13 @@ test("app-sync settings resets clearStoredCredentials on password input, filters
         // 3. Background sync config refresh skips overwriting dirty or focused form inputs.
         urlInput.value = "https://draft.example.com/dav";
         urlInput.dispatchEvent({ type: "input" });
-        harness.shell.emit("core:config:changed", {
-            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "vault_local",
+                keys: ["webdav_url"],
+                scope: { kind: "global", name: "sync" },
+                type: "settings_changed",
+            },
         });
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(getConfigCalls, configCallsBefore + 1);
@@ -514,8 +524,13 @@ test("app-sync settings resets clearStoredCredentials on password input, filters
         await new Promise((resolve) => setTimeout(resolve, 10));
         harness.state.config.url = "https://remote-changed.example.com/dav";
         harness.documentObject.activeElement = urlInput;
-        harness.shell.emit("core:config:changed", {
-            event: { keys: [], scope: { kind: "module", name: "global" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "device",
+                keys: [],
+                scope: { kind: "global", name: "global" },
+                type: "settings_changed",
+            },
         });
         await new Promise((resolve) => setTimeout(resolve, 10));
         assert.equal(
@@ -527,8 +542,13 @@ test("app-sync settings resets clearStoredCredentials on password input, filters
 
         // 4. Shared configGeneration drops stale refresh() resolving after handleSaveConfig().
         deferNextConfig = true;
-        harness.shell.emit("core:config:changed", {
-            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "vault_local",
+                keys: ["webdav_url"],
+                scope: { kind: "global", name: "sync" },
+                type: "settings_changed",
+            },
         });
         await new Promise((resolve) => setTimeout(resolve, 5));
         assert.equal(deferredConfigs.length, 1);
@@ -707,8 +727,13 @@ test("app-sync monotonic dialogGeneration, conflictsGeneration, and statusGenera
 
         // 4. Stale getSyncStatus (syncInProgress: false) resolving after core:sync:started must not clobber syncInProgress: true.
         deferStatus = true;
-        harness.shell.emit("core:config:changed", {
-            event: { keys: ["sync_mode"], scope: { kind: "module", name: "sync" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "vault_local",
+                keys: ["webdav_sync_mode"],
+                scope: { kind: "global", name: "sync" },
+                type: "settings_changed",
+            },
         });
         await new Promise((resolve) => setTimeout(resolve, 5));
         assert.equal(deferredStatusCalls.length, 1);
@@ -734,14 +759,19 @@ test("app-sync monotonic dialogGeneration, conflictsGeneration, and statusGenera
     }
 });
 
-test("app-sync save completes and clears busy even when core:config:changed triggers mid-save", async () => {
+test("app-sync save completes and clears busy even when core:settings:changed triggers mid-save", async () => {
     const abortController = new AbortController();
     /** @type {((value: any) => void) | null} */
     let resolveSave = null;
     const harness = createAppSyncHarness();
     harness.transport.configureWebdavSync = async (request) => {
-        harness.shell.emit("core:config:changed", {
-            event: { keys: ["url"], scope: { kind: "module", name: "sync" } },
+        harness.shell.emit("core:settings:changed", {
+            event: {
+                bucket: "vault_local",
+                keys: ["webdav_url"],
+                scope: { kind: "global", name: "sync" },
+                type: "settings_changed",
+            },
         });
         return new Promise((resolve) => {
             resolveSave = resolve;
@@ -778,7 +808,7 @@ test("app-sync save completes and clears busy even when core:config:changed trig
         assert.equal(
             saveButton.disabled,
             false,
-            "save button must re-enable after save completes even when core:config:changed fired mid-save"
+            "save button must re-enable after save completes even when core:settings:changed fired mid-save"
         );
         assert.equal(
             urlInput.value,

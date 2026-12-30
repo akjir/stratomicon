@@ -177,11 +177,6 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
-        "plugin_get_config",
-        (adapter, parameters) =>
-            adapter.pluginGetConfig(parameters.pluginId, parameters.scope, parameters.key ?? null),
-    ],
-    [
         "plugin_get_lock_telemetry",
         (adapter, parameters) =>
             resolveOptionalTransportCall(
@@ -277,15 +272,6 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             adapter.pluginReadVaultFileBase64(parameters.pluginId, parameters.relativePath),
     ],
     [
-        "plugin_remove_config_option",
-        (adapter, parameters) =>
-            adapter.pluginRemoveConfigOption(
-                parameters.pluginId,
-                parameters.key,
-                parameters.scope ?? null
-            ),
-    ],
-    [
         "plugin_rename_folder",
         (adapter, parameters) =>
             adapter.pluginRenameFolder(
@@ -334,13 +320,39 @@ const TRANSPORT_CALL_HANDLERS = new Map([
             ),
     ],
     [
-        "plugin_set_config_option",
+        "plugin_settings_get",
         (adapter, parameters) =>
-            adapter.pluginSetConfigOption(
-                parameters.pluginId,
-                parameters.key,
-                parameters.value,
-                parameters.scope ?? null
+            adapter.pluginSettingsGet(
+                /** @type {PluginSettingsGetRequest} */ (
+                    isPlainFieldBag(parameters.request) ? parameters.request : parameters
+                )
+            ),
+    ],
+    [
+        "plugin_settings_remove",
+        (adapter, parameters) =>
+            adapter.pluginSettingsRemove(
+                /** @type {PluginSettingsRemoveRequest} */ (
+                    isPlainFieldBag(parameters.request) ? parameters.request : parameters
+                )
+            ),
+    ],
+    [
+        "plugin_settings_set",
+        (adapter, parameters) =>
+            adapter.pluginSettingsSet(
+                /** @type {PluginSettingsSetRequest} */ (
+                    isPlainFieldBag(parameters.request) ? parameters.request : parameters
+                )
+            ),
+    ],
+    [
+        "plugin_settings_set_batch",
+        (adapter, parameters) =>
+            adapter.pluginSettingsSetBatch(
+                /** @type {PluginSettingsSetBatchRequest} */ (
+                    isPlainFieldBag(parameters.request) ? parameters.request : parameters
+                )
             ),
     ],
     [

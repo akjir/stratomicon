@@ -58,10 +58,10 @@ pub(crate) fn list_resource_templates() -> &'static [JsonValue] {
 pub(crate) fn list_resources(state: &ServerState) -> Result<Vec<JsonValue>, McpRpcError> {
     let mut resources = vec![
         json!({
-            "uri": "stratomicon://config",
-            "name": "Configuration (config.nom)",
-            "description": "Canonical plain-text config.nom with per-module and per-plugin options.",
-            "mimeType": "text/plain"
+            "uri": "stratomicon://settings",
+            "name": "Settings",
+            "description": "Resolved multi-tier Stratomicon settings snapshot across global domains and plugins.",
+            "mimeType": "application/json"
         }),
         json!({
             "uri": "stratomicon://schema",
@@ -124,15 +124,11 @@ pub(crate) fn read_resource(state: &ServerState, uri: &str) -> Result<Vec<JsonVa
         ));
     };
 
-    if remainder == "config" {
-        let config = state.core().get_config().map_err(|error| {
+    if remainder == "settings" {
+        let settings = state.core().get_settings().map_err(|error| {
             McpRpcError::from_resource_error(&ServerError::from(error), Some(uri))
         })?;
-        return Ok(vec![json!({
-            "uri": uri,
-            "mimeType": "text/plain",
-            "text": config.raw_nom
-        })]);
+        return ok_compact_json_resource(uri, &settings);
     }
 
     if remainder == "schema" {

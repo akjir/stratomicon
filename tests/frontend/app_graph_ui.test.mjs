@@ -324,18 +324,53 @@ function createFakeGraphHarness(options = {}) {
     };
 
     const context = {
-        config: {
-            async get() {
-                return { ...configStore };
-            },
-            async setOption(key, value) {
-                configStore[key] = value;
-                return { ...configStore };
-            },
-        },
         documentObject,
         globalObject,
         log: { warn: async () => ({ recorded: true }) },
+        settings: {
+            async get(key = null) {
+                if (typeof key === "string" && key.length > 0) {
+                    return configStore[key] ?? null;
+                }
+                return { ...configStore };
+            },
+            async getAll() {
+                return { ...configStore };
+            },
+            async remove(key, writeOptions = {}) {
+                delete configStore[key];
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: { ...configStore },
+                    effectiveEntries: { ...configStore },
+                    scope: { kind: "plugin", name: "app-graph" },
+                };
+            },
+            async set(key, value, writeOptions = {}) {
+                configStore[key] = value;
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: { ...configStore },
+                    effectiveEntries: { ...configStore },
+                    scope: { kind: "plugin", name: "app-graph" },
+                };
+            },
+            async setBatch(entries, writeOptions = {}) {
+                for (const entry of entries ?? []) {
+                    if (entry.remove === true || entry.value === undefined || entry.value === null) {
+                        delete configStore[entry.key];
+                    } else {
+                        configStore[entry.key] = entry.value;
+                    }
+                }
+                return {
+                    bucket: writeOptions?.bucket ?? "device",
+                    bucketEntries: { ...configStore },
+                    effectiveEntries: { ...configStore },
+                    scope: { kind: "plugin", name: "app-graph" },
+                };
+            },
+        },
         shell,
         signal: new AbortController().signal,
         state: {
@@ -2327,13 +2362,11 @@ test("app-graph clears activePath on null/vault-close/reset, defers hidden vault
     );
 });
 
-test("app-graph adopts context.config.watch and cleans up watcher and settings listeners on dispose", async (t) => {
+test("app-graph adopts context.settings.watch and cleans up watcher and settings listeners on dispose", async (t) => {
     const harness = createFakeGraphHarness();
-    let watchedScope = null;
     let watchCallback = null;
     let watchDisposed = false;
-    harness.context.config.watch = (scope, callback) => {
-        watchedScope = scope;
+    harness.context.settings.watch = (callback) => {
         watchCallback = callback;
         return () => {
             watchDisposed = true;
@@ -2346,7 +2379,6 @@ test("app-graph adopts context.config.watch and cleans up watcher and settings l
         disposePluginRuntime();
     });
 
-    assert.deepEqual(watchedScope, { kind: "plugin", name: "app-graph" });
     assert.equal(typeof watchCallback, "function");
 
     const settingsHost = harness.documentObject.createElement("div");
@@ -2358,10 +2390,13 @@ test("app-graph adopts context.config.watch and cleans up watcher and settings l
     assert.ok(hopsSelect !== undefined);
     assert.equal(hopsSelect.value, "1");
 
+    harness.configStore.default_local_hops = 3;
+    harness.configStore.default_mode = "local";
     watchCallback({ default_local_hops: 3, default_mode: "local" });
-    assert.equal(hopsSelect.value, "3", "config.watch delivery must update Settings -> Graph controls");
+    await flushMicrotasks();
+    assert.equal(hopsSelect.value, "3", "settings.watch delivery must update Settings -> Graph controls");
 
     unmountSettings();
     pluginHandle.dispose();
-    assert.equal(watchDisposed, true, "dispose must unsubscribe context.config.watch handle");
+    assert.equal(watchDisposed, true, "dispose must unsubscribe context.settings.watch handle");
 });

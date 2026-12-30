@@ -24,7 +24,7 @@ mod tests {
     use serde_json::{json, Map as JsonMap, Value};
     use stratomicon_core::{CoreApi, RuntimeMode};
     use stratomicon_library::encode_base64;
-    use stratomicon_protocol::ConfigScopeDto;
+    use stratomicon_protocol::{SettingsScopeDto, SettingsSetRequestDto};
     use stratomicon_server::{
         build_router, handle_mcp_raw_message, run_stdio_loop, spawn_http_server, McpOutcome,
         ServerState, MAX_HTTP_BODY_BYTES, MAX_MCP_HEADER_VALUE_BYTES, MAX_MCP_MESSAGE_BYTES,
@@ -1087,15 +1087,16 @@ mod tests {
 
         state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
-                "mcp_enabled",
-                &json!(false),
-            )
+                value: json!(false),
+            })
             .expect("disable server.mcp_enabled");
 
         for method in [Method::POST, Method::GET, Method::DELETE, Method::HEAD] {
@@ -1135,6 +1136,7 @@ mod tests {
         for bad_uri in [
             "https://example.com/note",
             "stratomicon://unknown",
+            "stratomicon://config",
             "stratomicon://entities/4wElC0mE1a",
             "stratomicon://files/notes.txt",
             "stratomicon://files/../secret.txt",
@@ -1358,15 +1360,16 @@ mod tests {
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
             .core()
-            .set_config_option(
-                ConfigScopeDto {
-                    kind: "module".to_owned(),
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "mcp_enabled".to_owned(),
+                scope: SettingsScopeDto {
+                    kind: "global".to_owned(),
                     name: "server".to_owned(),
-                    tier: None,
                 },
-                "mcp_enabled",
-                &json!(false),
-            )
+                value: json!(false),
+            })
             .expect("disable HTTP server.mcp_enabled");
 
         let mut missing_res_params = JsonMap::new();

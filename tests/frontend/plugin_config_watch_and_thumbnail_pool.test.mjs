@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Red-Green-Refactor TDD suite for `context.config.watch(...)`,
+ * Red-Green-Refactor TDD suite for `context.settings.watch(...)`,
  * `context.thumbnails.createPool(...)`, and Host -> Iframe `memory:trim` propagation
  * across Verified Core plugins, `.nom`/file handlers, and isolated `<iframe sandbox="allow-scripts">`
  * External plugins.
@@ -19,7 +19,7 @@ import {
 } from "../../frontend/plugin-host/iframe_host.js";
 import { mountNomPluginElement } from "../../frontend/plugin-host/nom_views.js";
 import {
-    createScopedPluginConfigApi,
+    createScopedPluginSettingsApi,
     createScopedPluginTransport,
 } from "../../frontend/plugin-host/sandbox.js";
 import { buildSandboxFrameDocument } from "../../frontend/plugin-host/sandbox_bootstrap.js";
@@ -111,50 +111,56 @@ function createDeferred() {
     return { promise, reject, resolve };
 }
 
-test("Core context.config.watch normalizes scopes, coalesces bursts, enforces isolation, and guards generation/epoch/teardown", async (t) => {
+test("Core context.settings.watch normalizes scopes, coalesces bursts, enforces isolation, and guards generation/epoch/teardown", async (t) => {
     const bus = createSimpleEventBus();
     let currentVaultEpoch = 1;
     const getCalls = [];
     const pendingByCall = [];
     const sectionState = new Map([
         ["plugin:app-sample", { nested: ["a"], viewMode: "list" }],
-        ["plugin:app-sample::preferences", { sortBy: "name" }],
-        ["module:editor", { tabWidth: 4 }],
-        ["module:global", { theme: "dark" }],
-        ["module:logging", { level: "info" }],
+        ["global:editor", { tabWidth: 4 }],
+        ["global:global", { theme: "dark" }],
+        ["global:logging", { level: "info" }],
     ]);
 
     const rawTransport = {
         kind: "tauri",
-        async pluginGetConfig(_pluginId, scope, key = null) {
+        async pluginSettingsGet(request) {
+            const scope = request.scope;
             const scopeKey = `${scope.kind}:${scope.name}`;
-            getCalls.push({ key, scope: { ...scope } });
+            const view = request.view ?? "effective";
+            getCalls.push({ key: request.key ?? null, scope: { ...scope }, view });
             if (pendingByCall.length > 0) {
-                return pendingByCall.shift().promise;
+                const raw = await pendingByCall.shift().promise;
+                return { entries: raw, value: null, view };
             }
             const data = sectionState.get(scopeKey) ?? {};
-            return key ? (data[key] ?? null) : { ...data };
+            if (typeof request.key === "string" && request.key.length > 0) {
+                return { entries: {}, value: data[request.key] ?? null, view };
+            }
+            return { entries: { ...data }, value: null, view };
         },
     };
 
     const corePlugin = {
-        configModules: ["logging"],
+        globalReadDomains: ["global", "logging"],
+        globalWriteDomains: ["logging"],
         id: "app-sample",
         origin: "core",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
     };
     const coreAbort = new AbortController();
     const scopedCoreTransport = createScopedPluginTransport(rawTransport, corePlugin);
-    const coreConfig = createScopedPluginConfigApi(scopedCoreTransport, corePlugin, {
+    const coreSettings = createScopedPluginSettingsApi(scopedCoreTransport, corePlugin, {
         getVaultEpoch: () => currentVaultEpoch,
         onShellEvent: bus.on,
         signal: coreAbort.signal,
     });
-    assert.equal(typeof coreConfig.watch, "function", "core config must expose watch()");
+    assert.equal(typeof coreSettings.watch, "function", "core settings must expose watch()");
 
     // 1. immediate: true fetches initial value and freezes payload.
     const defaultEvents = [];
-    const unsubDefault = coreConfig.watch(
+    const unsubDefault = coreSettings.watch(
         (values, meta) => {
             defaultEvents.push({
                 frozen: Object.isFrozen(values),
@@ -167,7 +173,7 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
                 viewMode: values.viewMode,
             });
         },
-        { immediate: true, tier: "vault_local" }
+        { immediate: true, view: "vault_local" }
     );
     t.after(() => unsubDefault());
     await flushMicrotasks();
@@ -182,60 +188,81 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
         vaultEpoch: 1,
         viewMode: "list",
     });
-    assert.equal(getCalls[0].scope.tier, "vault_local");
+    assert.equal(getCalls[0].view, "vault_local");
 
-    // 2. String shorthands: "preferences" -> plugin:app-sample::preferences, "editor" -> module:editor, Core config_modules "logging" -> module:logging.
-    const prefEvents = [];
+    // 2. Global domain watch for Core globalReadDomains ("logging") and public ("editor").
+    const editorEvents = [];
     const loggingEvents = [];
-    const unsubPrefs = coreConfig.watch("preferences", (values, meta) => {
-        prefEvents.push({ scopeName: meta.scope.name, sortBy: values.sortBy });
-    });
-    const unsubLogging = coreConfig.watch("logging", (values, meta) => {
-        loggingEvents.push({ level: values.level, scopeKind: meta.scope.kind, scopeName: meta.scope.name });
-    });
+    const unsubEditor = coreSettings.watch(
+        (values, meta) => {
+            editorEvents.push({ scopeName: meta.scope.name, tabWidth: values.tabWidth });
+        },
+        { global: "editor" }
+    );
+    const unsubLogging = coreSettings.watch(
+        (values, meta) => {
+            loggingEvents.push({
+                level: values.level,
+                scopeKind: meta.scope.kind,
+                scopeName: meta.scope.name,
+            });
+        },
+        { global: "logging" }
+    );
     t.after(() => {
-        unsubPrefs();
+        unsubEditor();
         unsubLogging();
     });
 
     // Unrelated scope event must not trigger watchers.
     const callsBeforeNoise = getCalls.length;
-    bus.emit("core:config:changed", {
-        event: { keys: ["port"], scope: { kind: "module", name: "server" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["bind_address"],
+            scope: { kind: "global", name: "server" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
     assert.equal(getCalls.length, callsBeforeNoise, "unrelated scope must not trigger get()");
 
-    // Burst of 5 matching events for preferences coalesces into 1 config.get call.
-    sectionState.set("plugin:app-sample::preferences", { sortBy: "modified" });
+    // Burst of 5 matching events for global:editor coalesces into 1 pluginSettingsGet call.
+    sectionState.set("global:editor", { tabWidth: 2 });
     const callsBeforeBurst = getCalls.length;
     for (let i = 0; i < 5; i += 1) {
-        bus.emit("core:config:changed", {
+        bus.emit("core:settings:changed", {
             event: {
-                keys: ["sortBy"],
-                scope: { kind: "plugin", name: "app-sample::preferences" },
-                type: "config_changed",
+                bucket: "device",
+                keys: ["tabWidth"],
+                scope: { kind: "global", name: "editor" },
+                type: "settings_changed",
             },
             vaultEpoch: 1,
         });
     }
     await flushMicrotasks();
     assert.equal(getCalls.length, callsBeforeBurst + 1, "rapid burst must coalesce into 1 fetch");
-    assert.deepEqual(prefEvents, [{ scopeName: "app-sample::preferences", sortBy: "modified" }]);
-    assert.equal(defaultEvents.length, 1, "preferences change must not trigger primary scope watcher");
+    assert.deepEqual(editorEvents, [{ scopeName: "editor", tabWidth: 2 }]);
+    assert.equal(defaultEvents.length, 1, "editor change must not trigger primary plugin scope watcher");
 
-    // Raw config save (keys: []) and core:resync refresh matching watchers.
-    sectionState.set("module:logging", { level: "debug" });
-    bus.emit("core:config:changed", {
-        event: { keys: [], scope: { kind: "module", name: "global" }, type: "config_changed" },
+    // Scope-wide clear (keys: []) and core:resync refresh matching watchers.
+    sectionState.set("global:logging", { level: "debug" });
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: [],
+            scope: { kind: "global", name: "logging" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
     assert.equal(loggingEvents.length, 1);
-    assert.deepEqual(loggingEvents[0], { level: "debug", scopeKind: "module", scopeName: "logging" });
+    assert.deepEqual(loggingEvents[0], { level: "debug", scopeKind: "global", scopeName: "logging" });
 
-    sectionState.set("module:logging", { level: "warn" });
+    sectionState.set("global:logging", { level: "warn" });
     bus.emit("core:resync", {
         event: { reason: "sequence_gap", type: "resync_required" },
         vaultEpoch: 1,
@@ -248,13 +275,23 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     const slowFirst = createDeferred();
     const fastSecond = createDeferred();
     pendingByCall.push(slowFirst, fastSecond);
-    bus.emit("core:config:changed", {
-        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["viewMode"],
+            scope: { kind: "plugin", name: "app-sample" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
-    bus.emit("core:config:changed", {
-        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["viewMode"],
+            scope: { kind: "plugin", name: "app-sample" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
@@ -265,15 +302,20 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     assert.equal(
         defaultEvents.at(-1).viewMode,
         "grid",
-        "older out-of-order config.get must be discarded"
+        "older out-of-order settings fetch must be discarded"
     );
 
     // 4. Stale vaultEpoch discards in-flight response when vault switches mid-fetch.
     const epochDeferred = createDeferred();
     pendingByCall.push(epochDeferred);
     const countBeforeEpoch = defaultEvents.length;
-    bus.emit("core:config:changed", {
-        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["viewMode"],
+            scope: { kind: "plugin", name: "app-sample" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
@@ -283,65 +325,61 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
     assert.equal(
         defaultEvents.length,
         countBeforeEpoch,
-        "in-flight config.get from stale vaultEpoch must be discarded"
+        "in-flight settings fetch from stale vaultEpoch must be discarded"
     );
 
-    // 5. External scope isolation blocks foreign plugins and private modules synchronously.
+    // 5. External scope isolation blocks private global domains and invalid views synchronously.
     const extPlugin = {
         id: "ext-alpha",
         origin: "external",
-        permissions: ["config:read"],
+        permissions: ["settings:read"],
     };
-    const extConfig = createScopedPluginConfigApi(
+    const extSettings = createScopedPluginSettingsApi(
         createScopedPluginTransport(rawTransport, extPlugin),
         extPlugin,
         { getVaultEpoch: () => currentVaultEpoch, onShellEvent: bus.on }
     );
     assert.throws(
-        () => extConfig.watch({ kind: "plugin", name: "ext-beta" }, () => {}),
+        () => extSettings.watch(() => {}, { global: "server" }),
         (err) => err instanceof TransportError && err.code === "config_scope_forbidden"
     );
     assert.throws(
-        () => extConfig.watch("ext-beta::prefs", () => {}),
+        () => extSettings.watch(() => {}, { global: "plugins" }),
         (err) => err instanceof TransportError && err.code === "config_scope_forbidden"
     );
     assert.throws(
-        () => extConfig.watch({ kind: "module", name: "server" }, () => {}),
-        (err) => err instanceof TransportError && err.code === "config_scope_forbidden"
+        () => extSettings.watch(() => {}, { view: /** @type {any} */ ("bogus") }),
+        (err) => err instanceof TransportError && err.code === "settings_invalid_view"
     );
-    assert.throws(
-        () => extConfig.watch({ kind: "plugin", name: "ext-alpha", tier: "vault_shared" }, () => {}),
-        (err) => err instanceof TransportError && err.code === "config_scope_forbidden"
-    );
-    // Allowed public "editor" scope succeeds for external plugin.
-    const editorUnwatch = extConfig.watch("editor", () => {});
+    // Allowed public "editor" global domain succeeds for external plugin.
+    const editorUnwatch = extSettings.watch(() => {}, { global: "editor" });
     editorUnwatch();
 
-    // Missing config:read throws permission_denied.
+    // Missing settings:read throws permission_denied.
     const noPermPlugin = { id: "ext-noperm", origin: "external", permissions: [] };
-    const noPermConfig = createScopedPluginConfigApi(
+    const noPermSettings = createScopedPluginSettingsApi(
         createScopedPluginTransport(rawTransport, noPermPlugin),
         noPermPlugin,
         { onShellEvent: bus.on }
     );
     assert.throws(
-        () => noPermConfig.watch(() => {}),
+        () => noPermSettings.watch(() => {}),
         (err) => err instanceof TransportError && err.code === "permission_denied"
     );
 
-    // 6. 2-arg backwards-compatible caller safely exposes watch() without throwing.
-    const twoArgConfig = createScopedPluginConfigApi(scopedCoreTransport, corePlugin);
-    const twoArgUnsub = twoArgConfig.watch(() => {});
+    // 6. 2-arg caller safely exposes watch() without throwing.
+    const twoArgSettings = createScopedPluginSettingsApi(scopedCoreTransport, corePlugin);
+    const twoArgUnsub = twoArgSettings.watch(() => {});
     assert.equal(typeof twoArgUnsub, "function");
     twoArgUnsub();
     twoArgUnsub();
 
     // Listener error isolation: a throwing watcher must not disrupt sibling watchers.
     const siblingAfterThrow = [];
-    const unsubThrower = coreConfig.watch(() => {
+    const unsubThrower = coreSettings.watch(() => {
         throw new Error("watcher boom");
     });
-    const unsubHealthy = coreConfig.watch((section) => {
+    const unsubHealthy = coreSettings.watch((section) => {
         siblingAfterThrow.push(section.viewMode);
     });
     t.after(() => {
@@ -349,8 +387,13 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
         unsubHealthy();
     });
     sectionState.set("plugin:app-sample", { viewMode: "timeline" });
-    bus.emit("core:config:changed", {
-        event: { keys: ["viewMode"], scope: { kind: "plugin", name: "app-sample" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["viewMode"],
+            scope: { kind: "plugin", name: "app-sample" },
+            type: "settings_changed",
+        },
         vaultEpoch: currentVaultEpoch,
     });
     await flushMicrotasks();
@@ -358,11 +401,11 @@ test("Core context.config.watch normalizes scopes, coalesces bursts, enforces is
 
     // 7. signal abort automatically unsubscribes all listeners on the bus.
     coreAbort.abort();
-    assert.equal(bus.listenerCount("core:config:changed"), 0);
+    assert.equal(bus.listenerCount("core:settings:changed"), 0);
     assert.equal(bus.listenerCount("core:resync"), 0);
 });
 
-test("Core nom_views and file_views wire context.config.watch with signal teardown", async (t) => {
+test("Core nom_views and file_views wire context.settings.watch with signal teardown", async (t) => {
     const doc = createMockDocument();
     const bus = createSimpleEventBus();
     const capturedNomWatch = [];
@@ -371,8 +414,12 @@ test("Core nom_views and file_views wire context.config.watch with signal teardo
 
     const rawTransport = {
         kind: "tauri",
-        async pluginGetConfig(_pluginId, scope) {
-            return { scopeName: scope.name, value: 42 };
+        async pluginSettingsGet(request) {
+            return {
+                entries: { scopeName: request.scope.name, value: 42 },
+                value: null,
+                view: request.view ?? "effective",
+            };
         },
         resolvePluginAssetUrl: (id, asset) => `mock://${id}/${asset}`,
     };
@@ -385,7 +432,7 @@ test("Core nom_views and file_views wire context.config.watch with signal teardo
         enabled: true,
         id: "app-test",
         origin: "core",
-        permissions: ["config:read"],
+        permissions: ["settings:read"],
         ui: { entry: "ui/nom.js", styles: null },
     };
     let nomElementContext = null;
@@ -405,7 +452,7 @@ test("Core nom_views and file_views wire context.config.watch with signal teardo
     assert.ok(nomHandle, "nom handler must mount");
     t.after(() => nomHandle.dispose());
     nomElementContext = nomHandle.element.pluginContext;
-    nomElementContext.config.watch((section) => capturedNomWatch.push(section.value));
+    nomElementContext.settings.watch((section) => capturedNomWatch.push(section.value));
 
     const fileContainer = doc.createElement("div");
     doc.body.appendChild(fileContainer);
@@ -438,10 +485,15 @@ test("Core nom_views and file_views wire context.config.watch with signal teardo
     t.after(() => fileHandle.dispose());
     const fileElement = fileContainer.querySelector("x-file-watch");
     assert.ok(fileElement && fileElement.pluginContext);
-    fileElement.pluginContext.config.watch((section) => capturedFileWatch.push(section.value));
+    fileElement.pluginContext.settings.watch((section) => capturedFileWatch.push(section.value));
 
-    bus.emit("core:config:changed", {
-        event: { keys: ["value"], scope: { kind: "plugin", name: "app-test" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "device",
+            keys: ["value"],
+            scope: { kind: "plugin", name: "app-test" },
+            type: "settings_changed",
+        },
         vaultEpoch: 3,
     });
     await flushMicrotasks();
@@ -451,10 +503,10 @@ test("Core nom_views and file_views wire context.config.watch with signal teardo
     // Disposing both views auto-unsubscribes their watchers.
     nomHandle.dispose();
     fileHandle.dispose();
-    assert.equal(bus.listenerCount("core:config:changed"), 0);
+    assert.equal(bus.listenerCount("core:settings:changed"), 0);
 });
 
-test("Sandbox iframe context.config.watch fans out across sibling iframes, enforces scope isolation, and guards vaultEpoch and unmount", async (t) => {
+test("Sandbox iframe context.settings.watch fans out across sibling iframes, enforces scope isolation, and guards vaultEpoch and unmount", async (t) => {
     const doc = createMockDocument();
     const bus = createSimpleEventBus();
     const receivedByFrame = { a: [], b: [] };
@@ -468,7 +520,7 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
         id: "ext-watch",
         name: "Watch Ext",
         origin: "external",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
         ui: { entry: "ui/app.js", styles: null },
         uiSlots: [{ id: "main", order: 10, region: "window", title: "Watch" }],
         version: "1.0.0",
@@ -481,19 +533,19 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
                     const frameKey = ctx.shell.getVaultEpoch() >= 0 && !receivedByFrame._boundA ? "a" : "b";
                     if (frameKey === "a") {
                         receivedByFrame._boundA = true;
-                        for (const badScope of [
-                            { kind: "plugin", name: "foreign-plugin" },
-                            { kind: "module", name: "server" },
-                            "foreign-plugin::prefs",
+                        for (const badOpts of [
+                            { global: "server" },
+                            { global: "plugins" },
+                            { view: "bogus" },
                         ]) {
                             try {
-                                ctx.config.watch(badScope, () => {});
+                                ctx.settings.watch(() => {}, badOpts);
                             } catch (err) {
                                 scopeErrors.push(err?.code ?? "unknown");
                             }
                         }
                     }
-                    const unsub = ctx.config.watch(
+                    const unsub = ctx.settings.watch(
                         (section, meta) => {
                             receivedByFrame[frameKey].push({
                                 frozen: Object.isFrozen(section),
@@ -513,11 +565,13 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
 
     const rawTransport = {
         kind: "tauri",
-        async pluginGetConfig() {
+        async pluginSettingsGet(request) {
+            const view = request?.view ?? "effective";
             if (deferredGets.length > 0) {
-                return deferredGets.shift().promise;
+                const raw = await deferredGets.shift().promise;
+                return { entries: raw, value: null, view };
             }
-            return { mode: currentValue };
+            return { entries: { mode: currentValue }, value: null, view };
         },
     };
 
@@ -561,7 +615,7 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
     assert.deepEqual(scopeErrors, [
         "config_scope_forbidden",
         "config_scope_forbidden",
-        "config_scope_forbidden",
+        "settings_invalid_view",
     ]);
     assert.deepEqual(receivedByFrame.a[0], {
         frozen: true,
@@ -576,9 +630,14 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
         vaultEpoch: 5,
     });
 
-    // Foreign plugin config_changed must never reach either iframe.
+    // Foreign plugin settings_changed must never reach either iframe.
     bus.emit("core:event", {
-        event: { keys: ["secret"], scope: { kind: "plugin", name: "foreign-plugin" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["secret"],
+            scope: { kind: "plugin", name: "foreign-plugin" },
+            type: "settings_changed",
+        },
         seq: 1,
         source: "core",
         vaultEpoch: 5,
@@ -587,10 +646,15 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
     assert.equal(receivedByFrame.a.length, 1);
     assert.equal(receivedByFrame.b.length, 1);
 
-    // Own plugin config_changed fans out to BOTH sibling iframes.
+    // Own plugin settings_changed fans out to BOTH sibling iframes.
     currentValue = "grid";
     bus.emit("core:event", {
-        event: { keys: ["mode"], scope: { kind: "plugin", name: "ext-watch" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["mode"],
+            scope: { kind: "plugin", name: "ext-watch" },
+            type: "settings_changed",
+        },
         seq: 2,
         source: "core",
         vaultEpoch: 5,
@@ -604,7 +668,12 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
     const slowB = createDeferred();
     deferredGets.push(slowA, slowB);
     bus.emit("core:event", {
-        event: { keys: ["mode"], scope: { kind: "plugin", name: "ext-watch" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["mode"],
+            scope: { kind: "plugin", name: "ext-watch" },
+            type: "settings_changed",
+        },
         seq: 3,
         source: "core",
         vaultEpoch: 5,
@@ -623,7 +692,12 @@ test("Sandbox iframe context.config.watch fans out across sibling iframes, enfor
     await handleB.disposeAsync({ immediate: true });
     currentValue = "after-unmount";
     bus.emit("core:event", {
-        event: { keys: ["mode"], scope: { kind: "plugin", name: "ext-watch" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["mode"],
+            scope: { kind: "plugin", name: "ext-watch" },
+            type: "settings_changed",
+        },
         seq: 4,
         source: "core",
         vaultEpoch: 6,
@@ -1228,12 +1302,12 @@ test("Core createShellPluginManager wires config.watch and thumbnails.createPool
 
     const corePlugin = {
         active: true,
-        configModules: ["editor"],
         enabled: true,
+        globalReadDomains: ["editor"],
         id: "app-core-demo",
         name: "Core Demo",
         origin: "core",
-        permissions: ["config:read", "file:read"],
+        permissions: ["settings:read", "file:read"],
         ui: { entry: "ui/core-demo.js", styles: null },
         uiSlots: [],
         version: "1.0.0",
@@ -1241,8 +1315,8 @@ test("Core createShellPluginManager wires config.watch and thumbnails.createPool
 
     const rawTransport = {
         kind: "tauri",
-        async pluginGetConfig() {
-            return { accent: "blue" };
+        async pluginSettingsGet() {
+            return { entries: { accent: "blue" }, value: null, view: "effective" };
         },
         async pluginGetVaultThumbnail() {
             return {
@@ -1299,7 +1373,7 @@ test("Core createShellPluginManager wires config.watch and thumbnails.createPool
         },
         importPluginModule: async () => ({
             async activate(ctx) {
-                ctx.config.watch((section) => watchDeliveries.push(section.accent));
+                ctx.settings.watch((section) => watchDeliveries.push(section.accent));
                 capturedPool = ctx.thumbnails.createPool({ maxConcurrent: 2, maxEntries: 16 });
                 await capturedPool.acquire({
                     size: "sm",
@@ -1341,16 +1415,21 @@ test("Core createShellPluginManager wires config.watch and thumbnails.createPool
     assert.ok(capturedPool, "Core plugin must receive thumbnails.createPool");
     assert.equal(capturedPool.getStats().pinnedCount, 1);
 
-    bus.emit("core:config:changed", {
-        event: { keys: ["accent"], scope: { kind: "plugin", name: "app-core-demo" }, type: "config_changed" },
+    bus.emit("core:settings:changed", {
+        event: {
+            bucket: "vault_shared",
+            keys: ["accent"],
+            scope: { kind: "plugin", name: "app-core-demo" },
+            type: "settings_changed",
+        },
         vaultEpoch: 1,
     });
     await flushMicrotasks();
     assert.deepEqual(watchDeliveries, ["blue"]);
 
-    // Unloading the Core plugin aborts signal -> unsubscribes config.watch AND disposes thumbnail pool (revoking pinned blob!).
+    // Unloading the Core plugin aborts signal -> unsubscribes settings.watch AND disposes thumbnail pool (revoking pinned blob!).
     pluginManager.unloadPluginById(corePlugin.id);
-    assert.equal(bus.listenerCount("core:config:changed"), 0);
+    assert.equal(bus.listenerCount("core:settings:changed"), 0);
     assert.equal(capturedPool.getStats().cacheSize, 0);
     assert.equal(revokedUrls.length, 1);
 });

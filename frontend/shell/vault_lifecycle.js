@@ -41,7 +41,7 @@ const WINDOW_CLOSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * Creates vault activation, open, transition-guard, rebuild, workspace-state setting, and window-close helpers.
- * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile?: () => Promise<void>, getConfigFetchGeneration?: () => number, getPluginsFetchGeneration?: () => number, hasReconciledPluginsForEpoch?: (epoch: number) => boolean, nextConfigFetchGeneration?: () => number, nextPluginsFetchGeneration?: () => number, reconcileActivatingVaultRuntime?: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier?: () => void } | null, getPluginManager: () => ShellPluginManager | null, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<boolean>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController | null, getTilingStage?: () => { canCloseAllWindows?: () => Promise<boolean> } | null, getVaultController: () => ShellVaultController | null, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
+ * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, flushPendingShellConfigWrites?: () => Promise<void>, getEventController: () => { applyConfigSnapshotToShell: (config: SettingsSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile?: () => Promise<void>, getConfigFetchGeneration?: () => number, getPluginsFetchGeneration?: () => number, hasReconciledPluginsForEpoch?: (epoch: number) => boolean, nextConfigFetchGeneration?: () => number, nextPluginsFetchGeneration?: () => number, reconcileActivatingVaultRuntime?: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier?: () => void } | null, getPluginManager: () => ShellPluginManager | null, getSessionStateController: () => { captureAndFlushAll: () => Promise<boolean>, flush: (options?: { immediate?: boolean, keepalive?: boolean }) => Promise<boolean>, prepareForOpenVault: () => Promise<void>, resetSavedState: () => Promise<boolean>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void } | null, getSettingsController: () => ShellSettingsController | null, getTilingStage?: () => { canCloseAllWindows?: () => Promise<boolean> } | null, getVaultController: () => ShellVaultController | null, notify: (message: string, tone?: string) => void, state: VaultLifecycleHostState }} context Vault lifecycle dependencies.
  * @returns {{ activateVaultSnapshot: (snapshot: VaultSnapshot, statusMessage?: string | null) => Promise<VaultSnapshot | null>, flushAndCloseWindow: () => Promise<void>, flushSessionStateBeforeVaultChange: () => Promise<void>, handleResetWorkspaceState: () => Promise<void>, handleRestoreWorkspaceStateChange: (nextEnabled: boolean) => Promise<void>, openVaultPath: (rawPath: string | null, openOptions?: { mustExist?: boolean, seedIfEmpty?: boolean, throwOnError?: boolean }) => Promise<VaultSnapshot | null>, runVaultTransition: <T>(pendingTargetPath: string | null, executeMutation: (transition: { isStale: () => boolean, setTargetPath: (nextPath: string | null | undefined) => void }) => Promise<T>, transitionOptions?: { willSwitchVault?: boolean }) => Promise<T | null>, triggerRebuildIndex: () => Promise<IndexStats | null> }}
  */
 export function createShellVaultLifecycle(context) {
@@ -124,7 +124,7 @@ export function createShellVaultLifecycle(context) {
             state.activatingVaultAwaitingRuntime = true;
             /** @type {RuntimeStatus | null} */
             let latestRuntime = null;
-            /** @type {ConfigSnapshot | null} */
+            /** @type {SettingsSnapshot | null} */
             let config = null;
             /** @type {Array<PluginDescriptor>} */
             let plugins = [];
@@ -433,7 +433,7 @@ export function createShellVaultLifecycle(context) {
         if (
             state.vaultSnapshot === null ||
             sessionStateController === null ||
-            typeof state.transport?.setConfigOption !== "function"
+            typeof state.transport?.settingsSet !== "function"
         ) {
             settingsController?.setRestoreWorkspaceState?.(
                 state.restoreWorkspaceState,
@@ -449,11 +449,13 @@ export function createShellVaultLifecycle(context) {
             state.activeVaultEpoch !== initialEpoch ||
             (state.vaultTransitionGeneration ?? 0) !== initialGeneration;
         try {
-            await state.transport.setConfigOption(
-                { kind: "module", name: "app" },
-                "restore_workspace_state",
-                normalized
-            );
+            await state.transport.settingsSet({
+                bucket: "vault_local",
+                expectedVaultEpoch: initialEpoch,
+                key: "restore_workspace_state",
+                scope: { kind: "global", name: "app" },
+                value: normalized,
+            });
             if (isStale()) {
                 return;
             }
@@ -578,13 +580,13 @@ export async function resolveStartupVaultTarget(runtime, vaultController) {
 }
 
 async function fetchOptionalConfigSnapshot(transport) {
-    if (typeof transport?.getConfig !== "function") {
+    if (typeof transport?.getSettings !== "function") {
         return null;
     }
     try {
-        return await transport.getConfig();
+        return await transport.getSettings();
     } catch {
-        // Keep existing config snapshot on transient config fetch error.
+        // Keep existing settings snapshot on transient fetch error.
         return null;
     }
 }

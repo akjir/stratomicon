@@ -103,8 +103,8 @@ impl CoreApi {
         &mut self,
         request: &CreateEntityRequest,
     ) -> Result<EntityDetail, CoreError> {
-        let tab_width = self.config.editor_format_options().tab_width;
-        let retention_days = self.config.tombstone_retention_days();
+        let tab_width = self.settings.editor_format_options().tab_width;
+        let retention_days = self.settings.tombstone_retention_days();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::create_entity(&mut coordinator, request, tab_width, retention_days)
@@ -360,7 +360,7 @@ impl CoreApi {
         source_relative_path: &str,
         target_relative_path: &str,
     ) -> Result<CopiedFolder, CoreError> {
-        let tab_width = self.config.editor_format_options().tab_width;
+        let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::copy_folder(
@@ -400,7 +400,7 @@ impl CoreApi {
     ) -> Result<CopiedFolder, CoreError> {
         self.plugins
             .require_permission(plugin_id, PluginPermission::FileWrite)?;
-        let tab_width = self.config.editor_format_options().tab_width;
+        let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::plugin(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::copy_folder(
@@ -634,8 +634,8 @@ impl CoreApi {
                 return Err(error);
             }
         };
-        let tab_width = self.config.editor_format_options().tab_width;
-        let retention_days = self.config.tombstone_retention_days();
+        let tab_width = self.settings.editor_format_options().tab_width;
+        let retention_days = self.settings.tombstone_retention_days();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let options = PatchExecutionOptions {
             change_group_id,
@@ -710,7 +710,7 @@ impl CoreApi {
         expected_revision: &str,
     ) -> Result<EntityDetail, CoreError> {
         let parsed_revision = Revision::parse(expected_revision)?;
-        let tab_width = self.config.editor_format_options().tab_width;
+        let tab_width = self.settings.editor_format_options().tab_width;
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::save_raw_nom(
@@ -738,7 +738,7 @@ impl CoreApi {
         expected_revision: &str,
     ) -> Result<RawNomSaveResult, CoreError> {
         let parsed_revision = Revision::parse(expected_revision)?;
-        let format_options = self.config.editor_format_options();
+        let format_options = self.settings.editor_format_options();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let mut coordinator = self.mutation_coordinator(origin)?;
         DocumentService::save_raw_nom_file(
@@ -864,8 +864,8 @@ impl CoreApi {
                 return Err(error);
             }
         };
-        let tab_width = self.config.editor_format_options().tab_width;
-        let retention_days = self.config.tombstone_retention_days();
+        let tab_width = self.settings.editor_format_options().tab_width;
+        let retention_days = self.settings.tombstone_retention_days();
         let origin = MutationOrigin::from_active_source(self.active_source);
         let options = PatchExecutionOptions {
             change_group_id,

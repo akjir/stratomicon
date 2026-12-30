@@ -200,101 +200,187 @@ function createMockCoreState() {
     ];
     let allowExternalPlugins = false;
     let globalWasmEnabled = true;
-    const configState = {
-        configPath: "/tmp/config.nom",
-        modules: {
-            core: { seed_starter_vault: true },
-            global: { theme: "dark" },
-            server: {
-                auto_start: false,
-                bind_address: "127.0.0.1:3847",
-                mcp_enabled: true,
+    const settingsBuckets = {
+        device: {
+            global: {
+                core: { seed_starter_vault: true },
+                global: { theme: "dark" },
+                server: {
+                    auto_start: false,
+                    bind_address: "127.0.0.1:3847",
+                    mcp_enabled: true,
+                },
             },
+            plugins: {},
         },
-        plugins: {},
+        vault_local: { global: {}, plugins: {} },
+        vault_shared: { global: {}, plugins: {} },
     };
     let serverRunning = false;
 
-    function buildConfigSnapshot() {
+    function mergeSettingsTiers() {
+        const merged = { global: {}, plugins: {} };
+        for (const bucketName of ["device", "vault_shared", "vault_local"]) {
+            const tier = settingsBuckets[bucketName];
+            for (const [domain, entries] of Object.entries(tier.global)) {
+                merged.global[domain] = { ...(merged.global[domain] ?? {}), ...structuredClone(entries) };
+            }
+            for (const [pluginId, entries] of Object.entries(tier.plugins)) {
+                merged.plugins[pluginId] = {
+                    ...(merged.plugins[pluginId] ?? {}),
+                    ...structuredClone(entries),
+                };
+            }
+        }
+        return merged;
+    }
+
+    function readScopeEntries(scope, view = "effective") {
+        const source = view === "effective" ? mergeSettingsTiers() : settingsBuckets[view];
+        if (!source) {
+            return {};
+        }
+        const map = scope.kind === "plugin" ? source.plugins : source.global;
+        return structuredClone(map[scope.name] ?? {});
+    }
+
+    function buildSettingsSnapshot() {
         return {
-            configPath: configState.configPath,
-            modules: structuredClone(configState.modules),
-            plugins: structuredClone(configState.plugins),
-            rawNom: "config {\n}\n",
+            device: structuredClone(settingsBuckets.device),
+            devicePath: "/tmp/settings.json",
+            effective: mergeSettingsTiers(),
+            vaultLocal: structuredClone(settingsBuckets.vault_local),
+            vaultLocalPath: "/tmp/vault-local/settings.json",
+            vaultShared: structuredClone(settingsBuckets.vault_shared),
+            vaultSharedPath: "/tmp/default-vault/.stratomicon/config.nom",
+            vaultSharedWarning: null,
         };
     }
 
     function buildServerStatus() {
-        const bindAddress = configState.modules.server.bind_address;
+        const serverEntries = mergeSettingsTiers().global.server ?? {};
+        const bindAddress = serverEntries.bind_address ?? "127.0.0.1:3847";
         return {
-            autoStart: Boolean(configState.modules.server.auto_start),
+            autoStart: Boolean(serverEntries.auto_start),
             bindAddress,
             listenAddress: serverRunning ? bindAddress : null,
-            mcpEnabled: Boolean(configState.modules.server.mcp_enabled),
+            mcpEnabled: Boolean(serverEntries.mcp_enabled),
             mcpUrl: serverRunning ? `http://${bindAddress}/mcp` : null,
             mode: "embedded",
             state: serverRunning ? "running" : "stopped",
         };
     }
 
+    function mutateScopeEntries(scope, bucket, updater) {
+        const tier = settingsBuckets[bucket];
+        if (!tier) {
+            return { error: { code: "config_invalid_value", message: "Invalid settings bucket." } };
+        }
+        const map = scope.kind === "plugin" ? tier.plugins : tier.global;
+        const current = { ...(map[scope.name] ?? {}) };
+        updater(current);
+        map[scope.name] = current;
+        return {
+            ok: {
+                bucket,
+                bucketEntries: structuredClone(current),
+                effectiveEntries: readScopeEntries(scope, "effective"),
+                scope: { kind: scope.kind, name: scope.name },
+            },
+        };
+    }
+
     return {
-        getConfig() {
-            return { ok: buildConfigSnapshot() };
+        getSettings() {
+            return { ok: buildSettingsSnapshot() };
         },
         getServerStatus() {
             return { ok: buildServerStatus() };
         },
-        pluginGetConfig(pluginId, scope, key) {
-            if (pluginId !== "pdf") {
+        pluginSettingsGet(request) {
+            if (request?.pluginId !== "pdf") {
                 return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
             }
-            const bucket =
-                scope?.kind === "plugin"
-                    ? configState.plugins[scope.name] ?? {}
-                    : configState.modules[scope?.name] ?? {};
-            return { ok: key ? (bucket[key] ?? null) : structuredClone(bucket) };
+            const view = request.view ?? "effective";
+            const entries = readScopeEntries(request.scope, view);
+            if (typeof request.key === "string" && request.key.length > 0) {
+                return { ok: { entries: {}, value: entries[request.key] ?? null, view } };
+            }
+            return { ok: { entries, value: null, view } };
         },
-        pluginRemoveConfigOption(pluginId, key) {
-            if (pluginId !== "pdf") {
+        pluginSettingsRemove(request) {
+            if (request?.pluginId !== "pdf") {
                 return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
             }
-            const bucket = configState.plugins[pluginId] ?? {};
-            delete bucket[key];
-            configState.plugins[pluginId] = bucket;
-            return { ok: structuredClone(bucket) };
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                delete current[request.key];
+            });
         },
-        pluginSetConfigOption(pluginId, key, value, scope) {
-            if (pluginId !== "pdf") {
+        pluginSettingsSet(request) {
+            if (request?.pluginId !== "pdf") {
                 return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
             }
-            if (scope && (scope.kind !== "plugin" || scope.name !== pluginId)) {
+            if (request.scope.kind !== "plugin" || request.scope.name !== request.pluginId) {
                 return {
                     error: {
                         code: "config_scope_forbidden",
-                        message: "Plugins may only modify their own config scope.",
+                        message: "Plugins may only modify their own settings scope.",
                     },
                 };
             }
-            configState.plugins[pluginId] = {
-                ...(configState.plugins[pluginId] ?? {}),
-                [key]: value,
-            };
-            return { ok: structuredClone(configState.plugins[pluginId]) };
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                current[request.key] = request.value;
+            });
         },
-        removeConfigOption(scope, key) {
-            const group = scope.kind === "plugin" ? configState.plugins : configState.modules;
-            if (group[scope.name]) {
-                delete group[scope.name][key];
+        pluginSettingsSetBatch(request) {
+            if (request?.pluginId !== "pdf") {
+                return { error: { code: "plugin_permission_denied", message: "Permission denied." } };
             }
-            return { ok: buildConfigSnapshot() };
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                for (const entry of request.entries ?? []) {
+                    if (entry.remove === true || entry.value === undefined || entry.value === null) {
+                        delete current[entry.key];
+                    } else {
+                        current[entry.key] = entry.value;
+                    }
+                }
+            });
         },
-        saveRawConfigNom() {
-            return { ok: buildConfigSnapshot() };
+        settingsGet(request) {
+            const view = request.view ?? "effective";
+            const entries = readScopeEntries(request.scope, view);
+            if (typeof request.key === "string" && request.key.length > 0) {
+                return { ok: { entries: {}, value: entries[request.key] ?? null, view } };
+            }
+            return { ok: { entries, value: null, view } };
         },
-        setConfigOption(scope, key, value) {
-            const group = scope.kind === "plugin" ? configState.plugins : configState.modules;
-            group[scope.name] = { ...(group[scope.name] ?? {}), [key]: value };
-            return { ok: buildConfigSnapshot() };
+        settingsRemove(request) {
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                delete current[request.key];
+            });
+        },
+        settingsResetScope(request) {
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                for (const existingKey of Object.keys(current)) {
+                    delete current[existingKey];
+                }
+            });
+        },
+        settingsSet(request) {
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                current[request.key] = request.value;
+            });
+        },
+        settingsSetBatch(request) {
+            return mutateScopeEntries(request.scope, request.bucket, (current) => {
+                for (const entry of request.entries ?? []) {
+                    if (entry.remove === true || entry.value === undefined || entry.value === null) {
+                        delete current[entry.key];
+                    } else {
+                        current[entry.key] = entry.value;
+                    }
+                }
+            });
         },
         startServer() {
             serverRunning = true;
@@ -818,23 +904,33 @@ function writeOutcome(response, outcome) {
 async function startLoopbackBackend() {
     const state = createMockCoreState();
     const server = http.createServer(async (request, response) => {
-        if (request.method === "GET" && request.url === "/api/config") {
-            writeOutcome(response, state.getConfig());
+        if (request.method === "GET" && request.url === "/api/settings") {
+            writeOutcome(response, state.getSettings());
             return;
         }
-        if (request.method === "POST" && request.url === "/api/config/set") {
+        if (request.method === "POST" && request.url === "/api/settings/get") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.setConfigOption(payload.scope, payload.key, payload.value));
+            writeOutcome(response, state.settingsGet(payload));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/config/remove") {
+        if (request.method === "POST" && request.url === "/api/settings/set") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.removeConfigOption(payload.scope, payload.key));
+            writeOutcome(response, state.settingsSet(payload));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/config/save-raw") {
+        if (request.method === "POST" && request.url === "/api/settings/set-batch") {
             const payload = await readJsonBody(request);
-            writeOutcome(response, state.saveRawConfigNom(payload.rawSource));
+            writeOutcome(response, state.settingsSetBatch(payload));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/settings/remove") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.settingsRemove(payload));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/settings/reset-scope") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.settingsResetScope(payload));
             return;
         }
         if (request.method === "GET" && request.url === "/api/server/status") {
@@ -849,33 +945,24 @@ async function startLoopbackBackend() {
             writeOutcome(response, state.stopServer());
             return;
         }
-        if (request.method === "POST" && request.url === "/api/plugins/config/get") {
+        if (request.method === "POST" && request.url === "/api/plugins/settings/get") {
             const payload = await readJsonBody(request);
-            writeOutcome(
-                response,
-                state.pluginGetConfig(payload.pluginId, payload.scope, payload.key)
-            );
+            writeOutcome(response, state.pluginSettingsGet(payload));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/plugins/config/set") {
+        if (request.method === "POST" && request.url === "/api/plugins/settings/set") {
             const payload = await readJsonBody(request);
-            writeOutcome(
-                response,
-                state.pluginSetConfigOption(
-                    payload.pluginId,
-                    payload.key,
-                    payload.value,
-                    payload.scope
-                )
-            );
+            writeOutcome(response, state.pluginSettingsSet(payload));
             return;
         }
-        if (request.method === "POST" && request.url === "/api/plugins/config/remove") {
+        if (request.method === "POST" && request.url === "/api/plugins/settings/set-batch") {
             const payload = await readJsonBody(request);
-            writeOutcome(
-                response,
-                state.pluginRemoveConfigOption(payload.pluginId, payload.key)
-            );
+            writeOutcome(response, state.pluginSettingsSetBatch(payload));
+            return;
+        }
+        if (request.method === "POST" && request.url === "/api/plugins/settings/remove") {
+            const payload = await readJsonBody(request);
+            writeOutcome(response, state.pluginSettingsRemove(payload));
             return;
         }
         if (request.method === "GET" && request.url === "/api/runtime/status") {
@@ -1044,10 +1131,10 @@ function createMockTauriGlobal() {
                     create_folder: () => state.createFolder(payload?.relativePath),
                     delete_entity: () => state.deleteEntity(payload?.entityId),
                     get_active_schema: () => state.getActiveSchema(),
-                    get_config: () => state.getConfig(),
                     get_entity: () => state.getEntity(payload?.entityId),
                     get_runtime_status: () => ({ ok: state.getRuntimeStatus() }),
                     get_server_status: () => state.getServerStatus(),
+                    get_settings: () => state.getSettings(),
                     get_sync_rules_for: () => state.getSyncRulesFor(payload?.relativePath),
                     invoke_plugin_command: () =>
                         state.invokePluginCommand(
@@ -1064,23 +1151,13 @@ function createMockTauriGlobal() {
                     open_file_externally: () => state.openFileExternally(payload?.relativePath),
                     open_vault: () => state.openVault(payload?.rawPath),
                     open_vault_file: () => state.openVaultFile(payload?.relativePath),
-                    plugin_get_config: () =>
-                        state.pluginGetConfig(payload?.pluginId, payload?.scope, payload?.key),
-                    plugin_remove_config_option: () =>
-                        state.pluginRemoveConfigOption(payload?.pluginId, payload?.key),
-                    plugin_set_config_option: () =>
-                        state.pluginSetConfigOption(
-                            payload?.pluginId,
-                            payload?.key,
-                            payload?.value,
-                            payload?.scope
-                        ),
+                    plugin_settings_get: () => state.pluginSettingsGet(payload?.request),
+                    plugin_settings_remove: () => state.pluginSettingsRemove(payload?.request),
+                    plugin_settings_set: () => state.pluginSettingsSet(payload?.request),
+                    plugin_settings_set_batch: () => state.pluginSettingsSetBatch(payload?.request),
                     read_vault_file_base64: () => state.readVaultFileBase64(payload?.relativePath),
                     rebuild_index: () => state.rebuildIndex(),
-                    remove_config_option: () =>
-                        state.removeConfigOption(payload?.scope, payload?.key),
                     save_entity: () => state.saveEntity(payload?.file),
-                    save_raw_config_nom: () => state.saveRawConfigNom(payload?.rawSource),
                     save_raw_nom: () => state.saveRawNom(payload?.entityId, payload?.rawSource),
                     save_raw_nom_file: () =>
                         state.saveRawNomFile(payload?.relativePath, payload?.rawSource),
@@ -1088,14 +1165,17 @@ function createMockTauriGlobal() {
                         state.saveRawTextFile(payload?.relativePath, payload?.content),
                     set_allow_external_plugins: () =>
                         state.setAllowExternalPlugins(payload?.allowed),
-                    set_config_option: () =>
-                        state.setConfigOption(payload?.scope, payload?.key, payload?.value),
                     set_global_wasm_enabled: () => state.setGlobalWasmEnabled(payload?.enabled),
                     set_plugin_enabled: () =>
                         state.setPluginEnabled(payload?.pluginId, payload?.enabled),
                     set_plugin_wasm_approval: () =>
                         state.setPluginWasmApproval(payload?.pluginId, payload?.approved),
                     set_vault_path: () => state.setVaultPath(payload?.rawPath),
+                    settings_get: () => state.settingsGet(payload?.request),
+                    settings_remove: () => state.settingsRemove(payload?.request),
+                    settings_reset_scope: () => state.settingsResetScope(payload?.request),
+                    settings_set: () => state.settingsSet(payload?.request),
+                    settings_set_batch: () => state.settingsSetBatch(payload?.request),
                     start_server: () => state.startServer(),
                     stop_server: () => state.stopServer(),
                     validate_raw_nom: () =>
@@ -1324,34 +1404,114 @@ test("transport parity: Tauri IPC and HTTP adapters behave identically across al
             (error) => error instanceof TransportError && error.code === "unknown_command"
         );
 
-        // Config.nom, plugin-mediated config, and embedded server lifecycle parity
-        assert.deepEqual(await tauri.getConfig(), await httpAdapter.getConfig());
+        // Unified Settings Store, plugin-mediated settings, and embedded server lifecycle parity
+        assert.deepEqual(await tauri.getSettings(), await httpAdapter.getSettings());
         assert.deepEqual(
-            await tauri.setConfigOption({ kind: "module", name: "server" }, "auto_start", true),
-            await httpAdapter.setConfigOption({ kind: "module", name: "server" }, "auto_start", true)
-        );
-        assert.deepEqual(
-            await tauri.call("plugin_get_config", {
+            await tauri.settingsSet({
+                bucket: "device",
                 key: "auto_start",
-                pluginId: "pdf",
-                scope: { kind: "module", name: "server" },
+                scope: { kind: "global", name: "server" },
+                value: true,
             }),
-            await httpAdapter.call("plugin_get_config", {
+            await httpAdapter.settingsSet({
+                bucket: "device",
                 key: "auto_start",
-                pluginId: "pdf",
-                scope: { kind: "module", name: "server" },
+                scope: { kind: "global", name: "server" },
+                value: true,
             })
         );
         assert.deepEqual(
-            await tauri.call("plugin_set_config_option", {
+            await tauri.settingsGet({
+                key: "auto_start",
+                scope: { kind: "global", name: "server" },
+            }),
+            await httpAdapter.settingsGet({
+                key: "auto_start",
+                scope: { kind: "global", name: "server" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.settingsSetBatch({
+                bucket: "device",
+                entries: [
+                    { key: "version", value: 1 },
+                    { key: "profiles", value: {} },
+                ],
+                scope: { kind: "global", name: "context-menus" },
+            }),
+            await httpAdapter.settingsSetBatch({
+                bucket: "device",
+                entries: [
+                    { key: "version", value: 1 },
+                    { key: "profiles", value: {} },
+                ],
+                scope: { kind: "global", name: "context-menus" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.settingsResetScope({
+                bucket: "device",
+                scope: { kind: "global", name: "context-menus" },
+            }),
+            await httpAdapter.settingsResetScope({
+                bucket: "device",
+                scope: { kind: "global", name: "context-menus" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_settings_get", {
+                key: "auto_start",
+                pluginId: "pdf",
+                scope: { kind: "global", name: "server" },
+            }),
+            await httpAdapter.call("plugin_settings_get", {
+                key: "auto_start",
+                pluginId: "pdf",
+                scope: { kind: "global", name: "server" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_settings_set", {
+                bucket: "device",
                 key: "default_zoom",
                 pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
                 value: 120,
             }),
-            await httpAdapter.call("plugin_set_config_option", {
+            await httpAdapter.call("plugin_settings_set", {
+                bucket: "device",
                 key: "default_zoom",
                 pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
                 value: 120,
+            })
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_settings_set_batch", {
+                bucket: "device",
+                entries: [{ key: "fit_mode", value: "page" }],
+                pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
+            }),
+            await httpAdapter.call("plugin_settings_set_batch", {
+                bucket: "device",
+                entries: [{ key: "fit_mode", value: "page" }],
+                pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
+            })
+        );
+        assert.deepEqual(
+            await tauri.call("plugin_settings_remove", {
+                bucket: "device",
+                key: "fit_mode",
+                pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
+            }),
+            await httpAdapter.call("plugin_settings_remove", {
+                bucket: "device",
+                key: "fit_mode",
+                pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
             })
         );
         assert.deepEqual(await tauri.getServerStatus(), await httpAdapter.getServerStatus());
@@ -3213,13 +3373,21 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
                     });
                     return savedPayload;
                 }
-                if (command === "plugin_remove_config_option") {
+                if (command === "plugin_settings_remove") {
                     assert.deepEqual(args, {
-                        key: "show_line_numbers",
-                        pluginId: "app-base",
-                        scope: { kind: "module", name: "editor" },
+                        request: {
+                            bucket: "device",
+                            key: "show_line_numbers",
+                            pluginId: "app-docs",
+                            scope: { kind: "global", name: "editor" },
+                        },
                     });
-                    return {};
+                    return {
+                        bucket: "device",
+                        bucketEntries: {},
+                        effectiveEntries: {},
+                        scope: { kind: "global", name: "editor" },
+                    };
                 }
                 throw new Error(`Unexpected Tauri command: ${command}`);
             },
@@ -3254,13 +3422,24 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
                 });
                 return { ok: true, async json() { return savedPayload; } };
             }
-            if (parsedUrl.pathname === "/api/plugins/config/remove" && init.method === "POST") {
+            if (parsedUrl.pathname === "/api/plugins/settings/remove" && init.method === "POST") {
                 assert.deepEqual(parsedBody, {
+                    bucket: "device",
                     key: "show_line_numbers",
-                    pluginId: "app-base",
-                    scope: { kind: "module", name: "editor" },
+                    pluginId: "app-docs",
+                    scope: { kind: "global", name: "editor" },
                 });
-                return { ok: true, async json() { return {}; } };
+                return {
+                    ok: true,
+                    async json() {
+                        return {
+                            bucket: "device",
+                            bucketEntries: {},
+                            effectiveEntries: {},
+                            scope: { kind: "global", name: "editor" },
+                        };
+                    },
+                };
             }
             throw new Error(`Unexpected HTTP call: ${init.method} ${parsedUrl.pathname}`);
         },
@@ -3302,12 +3481,25 @@ test("Transport adapters enforce parity for plugin-scoped file, sync-rules, conf
             }),
             savedPayload
         );
+        const removedSnapshot = await adapter.pluginSettingsRemove({
+            bucket: "device",
+            key: "show_line_numbers",
+            pluginId: "app-docs",
+            scope: { kind: "global", name: "editor" },
+        });
         assert.deepEqual(
-            await adapter.pluginRemoveConfigOption("app-base", "show_line_numbers", {
-                kind: "module",
-                name: "editor",
-            }),
-            {}
+            {
+                bucket: removedSnapshot.bucket,
+                bucketEntries: { ...removedSnapshot.bucketEntries },
+                effectiveEntries: { ...removedSnapshot.effectiveEntries },
+                scope: removedSnapshot.scope,
+            },
+            {
+                bucket: "device",
+                bucketEntries: {},
+                effectiveEntries: {},
+                scope: { kind: "global", name: "editor" },
+            }
         );
 
         await assert.rejects(
@@ -4838,11 +5030,12 @@ test("transport parity: Tauri IPC and HTTP adapters normalize plugin requires, m
             activeWasmEnabled: false,
             approvedHostPermissions: [],
             blockHandlers: [],
-            configModules: [],
             description: "Gallery plugin",
             enabled: true,
             entityHandlers: [],
             fileHandlers: [],
+            globalReadDomains: [],
+            globalWriteDomains: [],
             hasWasm: false,
             id: "app-gallery",
             missingDependencies: ["app-images"],

@@ -59,7 +59,7 @@ fn write_plugin_manifest(
 ) -> Result<(), std::io::Error> {
     fs::create_dir_all(dir)?;
     let manifest = format!(
-        "NOM 1.0.0\n\nplugin 6pLgTst001 2026-12-30T10:00:00Z {{\n    plugin_spec 0.5.0\n    id {plugin_id}\n    name \"Plugin {plugin_id}\"\n    version 0.1.0\n    origin {origin}\n    permissions config:read config:write\n{extra}}}\n"
+        "NOM 1.0.0\n\nplugin 6pLgTst001 2026-12-30T10:00:00Z {{\n    plugin_spec 0.5.0\n    id {plugin_id}\n    name \"Plugin {plugin_id}\"\n    version 0.1.0\n    origin {origin}\n    permissions settings:read settings:write\n{extra}}}\n"
     );
     fs::write(dir.join("plugin.nom"), manifest)
 }
@@ -76,9 +76,6 @@ fn bijective_round_trip_across_device_json_and_vault_shared_nom() {
         RuntimeMode::LocalVault,
         fixed_clock("2026-12-30T10:00:00Z").expect("valid utc"),
     );
-    let _ = core
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("attach legacy config");
     let _ = core
         .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
         .expect("attach settings.json");
@@ -191,9 +188,6 @@ fn bijective_round_trip_across_device_json_and_vault_shared_nom() {
         fixed_clock("2026-12-30T10:05:00Z").expect("valid utc"),
     );
     let _ = reloaded
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("attach legacy config");
-    let _ = reloaded
         .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
         .expect("attach settings.json");
     let _ = reloaded
@@ -282,9 +276,6 @@ fn three_bucket_precedence_and_stale_epoch_and_closed_vault_guards() {
         RuntimeMode::LocalVault,
         fixed_clock("2026-12-30T11:00:00Z").expect("valid utc"),
     );
-    let _ = core
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("config");
     let _ = core
         .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
         .expect("settings");
@@ -407,7 +398,7 @@ fn zero_cross_plugin_isolation_and_global_store_acls() {
         &core_plugins_dir.join("core-alpha"),
         "core-alpha",
         "core",
-        "    config_modules editor\n",
+        "    global_write_domains editor\n",
     )
     .expect("manifest");
     write_plugin_manifest(&core_plugins_dir.join("core-beta"), "core-beta", "core", "")
@@ -437,9 +428,6 @@ fn zero_cross_plugin_isolation_and_global_store_acls() {
         RuntimeMode::LocalVault,
         fixed_clock("2026-12-30T12:00:00Z").expect("valid utc"),
     );
-    let _ = core
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("config");
     let _ = core
         .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
         .expect("settings");
@@ -621,9 +609,6 @@ fn vault_shared_security_boundaries_secret_guard_quotas_and_corrupt_split() {
         RuntimeMode::LocalVault,
         fixed_clock("2026-12-30T13:00:00Z").expect("valid utc"),
     );
-    let _ = core
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("config");
     let settings_json_path = app_dir.join(LOCAL_SETTINGS_FILE_NAME);
     let _ = core
         .configure_settings_path(&settings_json_path)
@@ -765,6 +750,11 @@ fn vault_shared_security_boundaries_secret_guard_quotas_and_corrupt_split() {
         "    }\n",
         "}\n"
     );
+    // Ensure Device policy has allow_external=false before testing hostile vault_shared escalation.
+    let _ = core
+        .set_allow_external_plugins(false)
+        .expect("disable external plugins in Device before escalation check");
+
     fs::write(&shared_path, hostile_nom).expect("write hostile shared nom");
     let _ = core
         .reload_vault_shared_settings()
@@ -804,9 +794,6 @@ fn vault_shared_security_boundaries_secret_guard_quotas_and_corrupt_split() {
         RuntimeMode::LocalVault,
         fixed_clock("2026-12-30T13:10:00Z").expect("valid utc"),
     );
-    let _ = fresh
-        .configure_config_path(&app_dir.join("config.nom"))
-        .expect("config");
     let _ = fresh
         .configure_settings_path(&settings_json_path)
         .expect("corrupt local settings.json must reset cleanly");

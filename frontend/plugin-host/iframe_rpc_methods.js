@@ -103,7 +103,7 @@ let nextFallbackFrameSeq = 0;
 
 /**
  * Builds the complete `plugin-bridge/1` RPC handler table scoped to one verified plugin's
- * transport, config, files, log, state, systemFs, shell, windowShell, and surface callbacks.
+ * transport, settings, files, log, state, systemFs, shell, windowShell, and surface callbacks.
  * @param {Record<string, any>} options Bound host capabilities and policy checks.
  * @param {Set<() => void>} activeModalReleasers Modal release hooks invoked on dispose/unmount.
  * @returns {Map<string, (params: Record<string, any>) => unknown>}
@@ -123,7 +123,6 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
         onCustomShellEvent = null,
         plugin,
         requestClipboardAction = null,
-        scopedConfig,
         scopedFiles = null,
         scopedLog,
         scopedPreviews = null,
@@ -267,9 +266,43 @@ export function buildRpcMethodTable(options, activeModalReleasers) {
             invokeOptionalTransport(methodName, buildArgs(params))
         );
 
-    table.set("config.get", (params) => scopedConfig.get(params.scope, params.key ?? null));
-    table.set("config.removeOption", (params) => scopedConfig.removeOption(params.key, params.scope ?? null));
-    table.set("config.setOption", (params) => scopedConfig.setOption(params.key, params.value, params.scope ?? null));
+    // Settings RPC strictly pins verified session `pluginId` (never trusts `params.pluginId`).
+    table.set("settings.get", (params) =>
+        scopedTransport.pluginSettingsGet({
+            key: typeof params.key === "string" ? params.key : null,
+            pluginId,
+            scope: params.scope ?? { kind: "plugin", name: pluginId },
+            view: params.view ?? "effective",
+        })
+    );
+    table.set("settings.remove", (params) =>
+        scopedTransport.pluginSettingsRemove({
+            bucket: params.bucket ?? "device",
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            key: params.key,
+            pluginId,
+            scope: params.scope ?? { kind: "plugin", name: pluginId },
+        })
+    );
+    table.set("settings.set", (params) =>
+        scopedTransport.pluginSettingsSet({
+            bucket: params.bucket ?? "device",
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            key: params.key,
+            pluginId,
+            scope: params.scope ?? { kind: "plugin", name: pluginId },
+            value: params.value,
+        })
+    );
+    table.set("settings.setBatch", (params) =>
+        scopedTransport.pluginSettingsSetBatch({
+            bucket: params.bucket ?? "device",
+            entries: params.entries,
+            expectedVaultEpoch: parseExpectedVaultEpoch(params.expectedVaultEpoch),
+            pluginId,
+            scope: params.scope ?? { kind: "plugin", name: pluginId },
+        })
+    );
     // Secrets RPC strictly uses the host-bound `scopedSecrets` (never accepts `params.pluginId`).
     const requireScopedSecrets = (methodName) => {
         if (!scopedSecrets || typeof scopedSecrets[methodName] !== "function") {

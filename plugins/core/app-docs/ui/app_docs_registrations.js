@@ -1336,12 +1336,17 @@ function isEditableKeyboardTarget(target) {
 }
 
 async function updateHistoryConfigOption(runtime, controllers, key, value, successMessage) {
-    const { configApi } = runtime;
-    if (typeof configApi?.setOption !== "function") {
+    const { settingsApi } = runtime;
+    if (typeof settingsApi?.set !== "function") {
         return;
     }
+    const bucket =
+        typeof runtime.shell?.getVaultSnapshot === "function" &&
+        runtime.shell.getVaultSnapshot() === null
+            ? "device"
+            : "vault_local";
     try {
-        await configApi.setOption(key, value, { kind: "module", name: "history" });
+        await settingsApi.set(key, value, { bucket, global: "history" });
         await controllers.save.refreshHistoryConfig?.();
         controllers.save.setNotice(successMessage, "success");
     } catch (error) {
@@ -1404,7 +1409,7 @@ async function openDefaultViewInPane(runtime, controllers, pane) {
 }
 
 /**
- * Persists one `section "editor"` setting in `config.nom` and notifies listeners.
+ * Persists one `global:editor` setting in device settings and notifies listeners.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} key Option key (`tab_width`, `auto_format`, `auto_indent`, or `word_wrap`).
@@ -1413,19 +1418,40 @@ async function openDefaultViewInPane(runtime, controllers, pane) {
  * @returns {Promise<void>}
  */
 async function updateEditorConfigOption(runtime, controllers, key, value, successMessage) {
-    const { configApi } = runtime;
-    if (typeof configApi?.setOption !== "function") {
+    const { settingsApi } = runtime;
+    if (typeof settingsApi?.set !== "function") {
         return;
     }
     try {
-        const updatedSection = await configApi.setOption(key, value, {
-            kind: "module",
-            name: "editor",
+        const snapshot = await settingsApi.set(key, value, {
+            bucket: "device",
+            global: "editor",
         });
+        const updatedEntries =
+            snapshot && typeof snapshot === "object"
+                ? (snapshot.effectiveEntries ?? snapshot.bucketEntries ?? null)
+                : null;
         controllers.save.applyEditorConfig(
-            updatedSection && typeof updatedSection === "object"
-                ? /** @type {Record<string, unknown>} */ (updatedSection)
-                : null
+            updatedEntries && typeof updatedEntries === "object"
+                ? /** @type {Record<string, unknown>} */ (updatedEntries)
+                : {
+                      auto_format:
+                          key === "auto_format"
+                              ? Boolean(value)
+                              : runtime.state.editorConfig.autoFormat,
+                      auto_indent:
+                          key === "auto_indent"
+                              ? Boolean(value)
+                              : runtime.state.editorConfig.autoIndent,
+                      tab_width:
+                          key === "tab_width"
+                              ? Number(value)
+                              : runtime.state.editorConfig.tabWidth,
+                      word_wrap:
+                          key === "word_wrap"
+                              ? Boolean(value)
+                              : runtime.state.editorConfig.wordWrap,
+                  }
         );
         controllers.save.setNotice(successMessage, "success");
     } catch (error) {

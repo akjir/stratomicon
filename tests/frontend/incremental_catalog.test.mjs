@@ -262,22 +262,27 @@ function createCountingReactiveHarness() {
         async getActiveSchema() {
             return createDefaultActiveSchema();
         },
-        async getConfig() {
-            return {
-                configPath: "/vault/config.nom",
-                modules: {
-                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
-                    editor: { auto_format: true, auto_indent: true, tab_width: 4 },
-                    global: { language: "en", theme: "dark" },
-                    server: {
-                        allow_remote_vault_switch: false,
-                        auto_start: false,
-                        bind_address: "127.0.0.1:3847",
-                        mcp_enabled: true,
-                    },
+        async getSettings() {
+            const global = {
+                app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                editor: { auto_format: true, auto_indent: true, tab_width: 4 },
+                global: { language: "en", theme: "dark" },
+                server: {
+                    allow_remote_vault_switch: false,
+                    auto_start: false,
+                    bind_address: "127.0.0.1:3847",
+                    mcp_enabled: true,
                 },
-                plugins: {},
-                rawNom: "config {}\n",
+            };
+            return {
+                device: { global: structuredClone(global), plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: structuredClone(global), plugins: {} },
+                vaultLocal: { global: {}, plugins: {} },
+                vaultLocalPath: "/tmp/vault-local/settings.json",
+                vaultShared: { global: {}, plugins: {} },
+                vaultSharedPath: "/vault-incremental/.stratomicon/config.nom",
+                vaultSharedWarning: null,
             };
         },
         async getEntity(entityId) {
@@ -406,8 +411,13 @@ function createCountingReactiveHarness() {
                 vaultPath: rawPath ?? "/vault-incremental",
             };
         },
-        async pluginGetConfig() {
-            return { auto_format: true, auto_indent: true, tab_width: 4 };
+        async pluginSettingsGet(request) {
+            const entries = { auto_format: true, auto_indent: true, tab_width: 4 };
+            const view = request?.view ?? "effective";
+            if (typeof request?.key === "string" && request.key.length > 0) {
+                return { entries: {}, value: entries[request.key] ?? null, view };
+            }
+            return { entries, value: null, view };
         },
         async pluginMoveVaultFile(_pluginId, oldRelativePath, newRelativePath) {
             const matchingEntity = [...entitiesById.values()].find(

@@ -50,7 +50,7 @@ export function buildDiagnosticsSettingsDom(documentObject) {
     const levelRow = buildSelectSettingsRow(documentObject, {
         ariaLabel: "Minimum log level",
         description:
-            "Choose the lowest severity written to memory and local log files (saved in config.nom).",
+            "Choose the lowest severity written to memory and local log files (device-local).",
         options: SETTINGS_LEVEL_OPTIONS,
         selectId: "settings-logging-level",
         title: "Minimum log level",

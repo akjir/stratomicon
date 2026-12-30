@@ -1196,7 +1196,7 @@ plugin 4fIlEsEx01 2026-12-06T00:00:00Z {
     name "Stratomicon files"
     version 0.1.0
     origin external
-    permissions config:read config:write system_fs:read system_fs:write system_fs:trash os:launch
+    permissions settings:read settings:write system_fs:read system_fs:write system_fs:trash os:launch
 
     ui ui-main 2026-12-06T00:00:00Z {
         entry "ui/stratomicon-files.js"

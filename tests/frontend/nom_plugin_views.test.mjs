@@ -780,7 +780,7 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
                 return {};
             },
             onIframeMounted,
-            plugin: { id: "other-plugin", origin: "core", permissions: ["file:read", "config:write", "wasm:execute"] },
+            plugin: { id: "other-plugin", origin: "core", permissions: ["file:read", "settings:write", "wasm:execute"] },
             transport,
         }
     );
@@ -790,11 +790,11 @@ test("mountPluginHostView passes AbortSignal, cleans up throwing setPluginContex
         assert.equal(unverifiedImportCalled, false, "mismatched options.plugin must isolate in sandboxed iframe");
         assert.ok(capturedUnverifiedContext?.signal instanceof AbortSignal);
         await assert.rejects(
-            () => capturedUnverifiedContext.config.get({ kind: "module", name: "global" }, "theme"),
+            () => capturedUnverifiedContext.settings.get("theme", { global: "global" }),
             (err) => err?.code === "permission_denied"
         );
         await assert.rejects(
-            () => capturedUnverifiedContext.config.setOption("k", "v"),
+            () => capturedUnverifiedContext.settings.set("k", "v", { bucket: "device" }),
             (err) => err?.code === "permission_denied"
         );
         await assert.rejects(

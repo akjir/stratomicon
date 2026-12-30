@@ -4,10 +4,10 @@
 //! Shared wire DTOs for reactive `CoreEvent` and `CoreEventEnvelope` notifications.
 
 use serde::Serialize;
-use stratomicon_core::{ConfigScope, CoreEvent, CoreEventEnvelope};
+use stratomicon_core::{CoreEvent, CoreEventEnvelope};
 
-use crate::config::ConfigScopeDto;
 use crate::entities::{IndexHealthSnapshotDto, IndexStatsDto};
+use crate::settings::SettingsScopeDto;
 
 /// Forwards identically structured [`CoreEvent`] variants into [`CoreEventDto`].
 macro_rules! forward_core_event {
@@ -46,14 +46,6 @@ pub enum CoreEventDto {
         succeeded_count: usize,
         /// Short title identifying the change group.
         title: String,
-    },
-    /// One or more configuration options changed in `config.nom`.
-    #[serde(rename_all = "camelCase")]
-    ConfigChanged {
-        /// Changed option keys inside `scope` (empty when raw `config.nom` was replaced).
-        keys: Vec<String>,
-        /// Target module or plugin configuration scope.
-        scope: ConfigScopeDto,
     },
     /// A new `.nom` entity was created and indexed.
     #[serde(rename_all = "camelCase")]
@@ -166,6 +158,16 @@ pub enum CoreEventDto {
     ResyncRequired {
         /// Machine-readable reason code.
         reason: String,
+    },
+    /// One or more settings keys changed in a `SettingsStore` bucket.
+    #[serde(rename_all = "camelCase")]
+    SettingsChanged {
+        /// Storage bucket modified (`"device"`, `"vault_local"`, or `"vault_shared"`).
+        bucket: &'static str,
+        /// Changed option keys inside `scope`.
+        keys: Vec<String>,
+        /// Target Global domain or Plugin namespace.
+        scope: SettingsScopeDto,
     },
     /// A synchronization cycle finished cleanly (possibly recording unresolved conflicts).
     #[serde(rename_all = "camelCase")]
@@ -402,7 +404,6 @@ impl From<CoreEvent> for CoreEventDto {
                     succeeded_count,
                     title,
                 },
-                CoreEvent::ConfigChanged { keys, scope } => config_changed(keys, scope),
                 CoreEvent::IndexHealthChanged { health } => Self::IndexHealthChanged {
                     health: IndexHealthSnapshotDto::from(health),
                 },
@@ -411,6 +412,15 @@ impl From<CoreEvent> for CoreEventDto {
                 },
                 CoreEvent::LogsCleared => Self::LogsCleared,
                 CoreEvent::PluginsChanged => Self::PluginsChanged,
+                CoreEvent::SettingsChanged {
+                    bucket,
+                    keys,
+                    scope,
+                } => Self::SettingsChanged {
+                    bucket: bucket.as_str(),
+                    keys,
+                    scope: SettingsScopeDto::from_core(&scope),
+                },
                 CoreEvent::VaultFileChanged {
                     change_kind,
                     relative_path,
@@ -453,21 +463,5 @@ impl From<CoreEventEnvelope> for CoreEventEnvelopeDto {
             source: envelope.source.as_str(),
             vault_epoch: envelope.vault_epoch,
         }
-    }
-}
-
-/// Builds a [`CoreEventDto::ConfigChanged`] payload from a core scope and key list.
-fn config_changed(keys: Vec<String>, scope: ConfigScope) -> CoreEventDto {
-    let (kind, name) = match scope {
-        ConfigScope::Module(name) => ("module", name),
-        ConfigScope::Plugin(name) => ("plugin", name),
-    };
-    CoreEventDto::ConfigChanged {
-        keys,
-        scope: ConfigScopeDto {
-            kind: kind.to_owned(),
-            name,
-            tier: None,
-        },
     }
 }

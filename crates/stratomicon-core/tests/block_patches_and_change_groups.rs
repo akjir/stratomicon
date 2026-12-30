@@ -15,11 +15,12 @@ mod tests {
 
     use stratomicon_core::{
         AppendBlockRequest, ArgumentToken, BeginChangeGroupRequest, BlockMember, BlockMoveTarget,
-        BlockNode, BlockUpdatePatch, ChangeGroupStatus, ChangeGroupStepOutcome, ConfigScope,
-        ConfigValue, CoreApi, CoreError, CoreEvent, CreateEntityRequest, DeleteBlockRequest,
-        EventReplay, FieldNode, IndexHealthStatus, InsertBlockAfterRequest, MoveBlockRequest,
-        MutationSource, NewBlockInput, NomBaseErrorCode, RemoveEntityFieldRequest, Revision,
-        RuntimeMode, SetEntityFieldRequest, UpdateBlockRequest, MAX_RETAINED_CHANGE_GROUPS,
+        BlockNode, BlockUpdatePatch, ChangeGroupStatus, ChangeGroupStepOutcome, CoreApi, CoreError,
+        CoreEvent, CreateEntityRequest, DeleteBlockRequest, EventReplay, FieldNode,
+        IndexHealthStatus, InsertBlockAfterRequest, MoveBlockRequest, MutationSource,
+        NewBlockInput, NomBaseErrorCode, RemoveEntityFieldRequest, Revision, RuntimeMode,
+        SetEntityFieldRequest, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+        UpdateBlockRequest, MAX_RETAINED_CHANGE_GROUPS,
     };
 
     use super::common::{core_with_app_plugins, unique_temp_vault};
@@ -537,10 +538,11 @@ mod tests {
         let mut core = core_with_app_plugins();
         core.open_vault(vault_dir.to_str().expect("utf8"), false)
             .expect("open vault");
-        core.set_config_option(
-            ConfigScope::Module("logging".to_owned()),
+        core.settings_set(
+            &SettingsScope::global("logging").expect("logging scope"),
             "enabled",
-            ConfigValue::Bool(true),
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("enable logging for audit verification");
 

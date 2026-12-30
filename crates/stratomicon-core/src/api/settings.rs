@@ -2,47 +2,147 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Thin [`CoreApi`] facade exposing the unified domain-scoped Key-Value Settings Store
-//! (`device` JSON, `vault_local` JSON, and synced `vault_shared` `NOM Base 1.0.0`).
+//! (`device` JSON, `vault_local` JSON, and synced `vault_shared` `NOM Base 1.0.0`),
+//! reactive subsystem synchronization, and device-local application data root configuration.
 
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path};
+use std::sync::Arc;
 
-use stratomicon_library::PathExclusionSet;
+use stratomicon_library::{is_forbidden_control_or_bidi, PathExclusionSet};
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
-use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
-use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::fs_util::ensure_dir_not_symlinked;
+use crate::logging::{LogLevel, LogSource, LogSubsystem, SessionStartContext};
 use crate::revision::Revision;
 use crate::services::EventLogSink;
 use crate::settings::{
-    SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult, SettingsReadView,
-    SettingsScope, SettingsScopeSnapshot, SettingsService, SettingsSnapshot, SettingsValue,
-    SettingsWriteContext, SettingsWriteOptions,
+    McpEnabledGate, SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult,
+    SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsService, SettingsSnapshot,
+    SettingsValue, SettingsWriteContext, SettingsWriteOptions,
 };
+use crate::sync::webdav_config::WebDavConfig;
 
 impl CoreApi {
+    /// Configures an explicit device-local application storage root for per-vault runtime state
+    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`), default diagnostic logs,
+    /// and thumbnails when no `device` `settings.json` path is attached yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVaultPathSegment`] when `directory` is empty, contains null
+    /// bytes, parent traversal (`..`), control/`BiDi` characters, or points to an existing
+    /// symlink or non-directory file.
+    pub fn configure_local_data_dir(&mut self, directory: &Path) -> Result<(), CoreError> {
+        validate_local_data_dir_path(directory)?;
+        self.vault_session
+            .set_local_data_dir(directory.to_path_buf());
+        if self.settings.device_path().is_none() {
+            self.logging.configure_default_directory_under(directory);
+            self.thumbnails
+                .set_cache_root(directory.join("caches").join("thumbnails"));
+        }
+        Ok(())
+    }
+
     /// Attaches `<app_local_data_dir>/settings.json` (or explicit CLI path) as the `device` tier
-    /// of the unified settings store, loading existing JSON or creating a fresh empty file.
+    /// of the unified settings store, loading existing JSON or creating a fresh empty file, and
+    /// synchronizing all dependent subsystems (logging, thumbnails, workspace state, exclusions,
+    /// plugin trust policy, and `WebDAV` credentials).
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] on invalid path, symlink refusal, or disk I/O failure.
     pub fn configure_settings_path(&mut self, path: &Path) -> Result<SettingsSnapshot, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let now = self.now_utc();
         let _ = self.settings.configure_device_path(path, now)?;
-        if let Some(vault) = self.vault_session.optional_open_vault_ref() {
-            let vault_root = vault.files().root_directory().to_path_buf();
-            let vault_id = self.config.vault_local_id().map(str::to_owned);
+        if let Some(parent) = path.parent() {
+            self.logging.configure_default_directory_under(parent);
+            self.thumbnails
+                .set_cache_root(parent.join("caches").join("thumbnails"));
+        }
+        if let Some(vault_root) = self
+            .vault_session
+            .optional_open_vault_ref()
+            .map(|vault| vault.files().root_directory().to_path_buf())
+        {
+            let vault_id = self.list_vaults().active_vault_id;
             let _ = self
                 .settings
                 .attach_vault(vault_id.as_deref(), Some(vault_root.as_path()));
         }
+
+        self.clear_webdav_credentials_if_origin_changed(previous_webdav);
+        let session_context = self.build_log_session_start_context_if_enabling();
+        self.logging
+            .sync_from_settings_with_context(self.settings.effective(), session_context);
+        let restore_enabled = self.settings.is_workspace_state_enabled();
+        let vault_epoch = self.vault_session.vault_epoch();
+        {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.workspace
+                .clear_when_disabled(restore_enabled, &mut sink);
+        }
+        self.sync_exclusions_from_effective_settings();
+
+        let (policy_changed, newly_inactive) = self
+            .plugins
+            .sync_policy_from_settings_collecting_disabled(&self.settings);
+        if !newly_inactive.is_empty()
+            && self
+                .settings
+                .prune_ribbon_order_plugins(&newly_inactive, now)
+        {
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            sink.emit(CoreEvent::SettingsChanged {
+                bucket: SettingsBucket::Device,
+                keys: vec!["ribbon_order".to_owned()],
+                scope: SettingsScope::Global("app".to_owned()),
+            });
+        }
+        if policy_changed {
+            let open_vault = self.vault_session.optional_open_vault_mut();
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.plugins.sync_active_rulesets(open_vault, &mut sink);
+            sink.emit(CoreEvent::PluginsChanged);
+        }
+
         Ok(self.settings.snapshot())
     }
 
-    /// Reads one key or an entire scope on behalf of `plugin_id` enforcing `config:read`, zero
+    /// Returns the `core.excluded_paths` patterns currently persisted in the `device` tier.
+    #[must_use]
+    pub fn device_vault_excluded_paths(&self) -> Vec<String> {
+        self.settings.device_vault_excluded_paths()
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking `server.mcp_enabled` across all
+    /// settings loads and mutations.
+    #[must_use]
+    pub fn mcp_enabled_gate(&self) -> McpEnabledGate {
+        self.settings.mcp_enabled_gate()
+    }
+
+    /// Reads one key or an entire scope on behalf of `plugin_id` enforcing `settings:read`, zero
     /// plugin-to-plugin cross-access, and Global Store ACLs.
     ///
     /// # Errors
@@ -57,14 +157,15 @@ impl CoreApi {
     ) -> Result<SettingsReadResult, CoreError> {
         self.plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::ConfigRead)?;
-        let (read_domains, write_domains) = self.resolve_plugin_global_domains(plugin_id);
+            .require_permission(plugin_id, PluginPermission::SettingsRead)?;
+        let (read_domains, write_domains) =
+            self.plugins.registry().plugin_global_domains(plugin_id);
         let caller = self.settings_caller_for_plugin(plugin_id, &read_domains, &write_domains);
         self.settings.get(caller, scope, key, view)
     }
 
     /// Removes one key inside `plugin_id`'s writable scope and chosen bucket (`device`,
-    /// `vault_local`, or `vault_shared`), enforcing `config:write`, zero cross-plugin access, and
+    /// `vault_local`, or `vault_shared`), enforcing `settings:write`, zero cross-plugin access, and
     /// `expected_vault_epoch`.
     ///
     /// # Errors
@@ -79,8 +180,10 @@ impl CoreApi {
     ) -> Result<SettingsScopeSnapshot, CoreError> {
         self.plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        let (read_domains, write_domains) = self.resolve_plugin_global_domains(plugin_id);
+            .require_permission(plugin_id, PluginPermission::SettingsWrite)?;
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
+        let (read_domains, write_domains) =
+            self.plugins.registry().plugin_global_domains(plugin_id);
         let caller = self.settings_caller_for_plugin(plugin_id, &read_domains, &write_domains);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
@@ -89,17 +192,18 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.remove(context, scope, key, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             Some(plugin_id),
+            previous_webdav,
         );
         Ok(outcome.snapshot)
     }
 
     /// Sets one key inside `plugin_id`'s writable scope and chosen bucket (`device`, `vault_local`,
-    /// or `vault_shared`), enforcing `config:write`, zero cross-plugin access, quotas, and
+    /// or `vault_shared`), enforcing `settings:write`, zero cross-plugin access, quotas, and
     /// `expected_vault_epoch`.
     ///
     /// # Errors
@@ -132,8 +236,10 @@ impl CoreApi {
     ) -> Result<SettingsScopeSnapshot, CoreError> {
         self.plugins
             .registry()
-            .require_permission(plugin_id, PluginPermission::ConfigWrite)?;
-        let (read_domains, write_domains) = self.resolve_plugin_global_domains(plugin_id);
+            .require_permission(plugin_id, PluginPermission::SettingsWrite)?;
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
+        let (read_domains, write_domains) =
+            self.plugins.registry().plugin_global_domains(plugin_id);
         let caller = self.settings_caller_for_plugin(plugin_id, &read_domains, &write_domains);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
@@ -142,109 +248,18 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.set_batch(context, scope, entries, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             Some(plugin_id),
+            previous_webdav,
         );
         Ok(outcome.snapshot)
     }
 
-    /// Applies reconciled or pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom`
-    /// with optional OCC verification, reloads `vault_shared`, emits change events, and refreshes
-    /// active vault path exclusions immediately for the same sync cycle.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when no vault is open, OCC fails, validation fails, or disk I/O fails.
-    pub(crate) fn apply_synced_vault_shared_bytes(
-        &mut self,
-        bytes: &[u8],
-        expected_revision: Option<&Revision>,
-    ) -> Result<Revision, CoreError> {
-        let applied = self
-            .settings
-            .apply_synced_vault_shared_bytes(bytes, expected_revision)?;
-        let mut core_changed = false;
-        for (scope, keys) in &applied.diffs {
-            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
-                core_changed = true;
-            }
-            self.emit_settings_mutation_event(
-                scope,
-                SettingsBucket::VaultShared,
-                keys.clone(),
-                None,
-            );
-        }
-        if core_changed {
-            self.sync_exclusions_from_effective_settings();
-        }
-        Ok(applied.revision)
-    }
-
-    /// Deletes `<vault>/.stratomicon/config.nom` on a clean remote deletion when OCC matches,
-    /// clears `vault_shared`, emits change events, and refreshes active vault path exclusions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when no vault is open, OCC fails, symlink check fails, or disk I/O fails.
-    pub(crate) fn delete_synced_vault_shared_file(
-        &mut self,
-        expected_revision: Option<&Revision>,
-    ) -> Result<(), CoreError> {
-        let diffs = self.settings.delete_vault_shared_file(expected_revision)?;
-        let mut core_changed = false;
-        for (scope, keys) in &diffs {
-            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
-                core_changed = true;
-            }
-            self.emit_settings_mutation_event(
-                scope,
-                SettingsBucket::VaultShared,
-                keys.clone(),
-                None,
-            );
-        }
-        if core_changed {
-            self.sync_exclusions_from_effective_settings();
-        }
-        Ok(())
-    }
-
-    /// Resolves effective `sync.tombstone_retention_days`, honoring explicit unified settings
-    /// values before falling back to legacy config during the Package 2 transition.
-    #[must_use]
-    pub(crate) fn effective_tombstone_retention_days(&self) -> i64 {
-        let sync_scope = SettingsScope::Global("sync".to_owned());
-        if self
-            .settings
-            .has_explicit_setting(&sync_scope, "tombstone_retention_days")
-        {
-            self.settings.effective().tombstone_retention_days()
-        } else {
-            self.config.tombstone_retention_days()
-        }
-    }
-
-    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
-    pub(crate) fn read_vault_shared_settings_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        self.settings.read_vault_shared_bytes()
-    }
-
-    /// Returns the active non-fatal `vault_shared` load warning code, if any.
-    #[must_use]
-    pub(crate) const fn vault_shared_settings_warning(&self) -> Option<&'static str> {
-        self.settings.vault_shared_warning()
-    }
-
     /// Reloads `<vault>/.stratomicon/config.nom` from disk after external edits and emits change
-    /// events for every affected scope.
+    /// events and reactive updates for every affected scope.
     ///
     /// # Errors
     ///
@@ -252,22 +267,9 @@ impl CoreApi {
     pub fn reload_vault_shared_settings(
         &mut self,
     ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
         let diffs = self.settings.reload_vault_shared_from_disk()?;
-        let mut core_changed = false;
-        for (scope, keys) in &diffs {
-            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
-                core_changed = true;
-            }
-            self.emit_settings_mutation_event(
-                scope,
-                SettingsBucket::VaultShared,
-                keys.clone(),
-                None,
-            );
-        }
-        if core_changed {
-            self.sync_exclusions_from_effective_settings();
-        }
+        self.apply_vault_shared_diffs(&diffs, previous_webdav);
         Ok(diffs)
     }
 
@@ -301,6 +303,20 @@ impl CoreApi {
         self.settings.get(SettingsCaller::Host, scope, key, view)
     }
 
+    /// Reads one key or an entire scope from the unified settings store as read-only MCP.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `scope` or `key` fails validation.
+    pub fn settings_get_for_mcp(
+        &self,
+        scope: &SettingsScope,
+        key: Option<&str>,
+        view: SettingsReadView,
+    ) -> Result<SettingsReadResult, CoreError> {
+        self.settings.get(SettingsCaller::Mcp, scope, key, view)
+    }
+
     /// Removes one key from `(scope, options.bucket)` as Host.
     ///
     /// # Errors
@@ -312,6 +328,7 @@ impl CoreApi {
         key: &str,
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
             caller: SettingsCaller::Host,
@@ -319,15 +336,13 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.remove(context, scope, key, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
+            previous_webdav,
         );
-        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
-            self.sync_exclusions_from_effective_settings();
-        }
         Ok(outcome.snapshot)
     }
 
@@ -341,6 +356,7 @@ impl CoreApi {
         scope: &SettingsScope,
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
             caller: SettingsCaller::Host,
@@ -348,15 +364,13 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.reset_scope(context, scope, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
+            previous_webdav,
         );
-        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
-            self.sync_exclusions_from_effective_settings();
-        }
         Ok(outcome.snapshot)
     }
 
@@ -372,6 +386,7 @@ impl CoreApi {
         value: SettingsValue,
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
             caller: SettingsCaller::Host,
@@ -379,15 +394,13 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.set(context, scope, key, value, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
+            previous_webdav,
         );
-        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
-            self.sync_exclusions_from_effective_settings();
-        }
         Ok(outcome.snapshot)
     }
 
@@ -402,6 +415,7 @@ impl CoreApi {
         entries: &[(String, Option<SettingsValue>)],
         options: SettingsWriteOptions,
     ) -> Result<SettingsScopeSnapshot, CoreError> {
+        let previous_webdav = self.capture_webdav_if_sync_scope(scope);
         let context = SettingsWriteContext {
             allow_privileged_host: false,
             caller: SettingsCaller::Host,
@@ -409,15 +423,13 @@ impl CoreApi {
             now: self.now_utc(),
         };
         let outcome = self.settings.set_batch(context, scope, entries, options)?;
-        self.emit_settings_mutation_event(
+        self.apply_post_settings_effects(
             &outcome.scope,
             outcome.bucket,
             outcome.changed_keys,
             None,
+            previous_webdav,
         );
-        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
-            self.sync_exclusions_from_effective_settings();
-        }
         Ok(outcome.snapshot)
     }
 
@@ -427,7 +439,192 @@ impl CoreApi {
         self.settings.snapshot()
     }
 
-    /// Emits a structured change event and value-free audit log entry for a committed settings mutation.
+    /// Applies reconciled or pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom`
+    /// with optional OCC verification, reloads `vault_shared`, emits change events, and refreshes
+    /// active vault path exclusions immediately for the same sync cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, OCC fails, validation fails, or disk I/O fails.
+    pub(crate) fn apply_synced_vault_shared_bytes(
+        &mut self,
+        bytes: &[u8],
+        expected_revision: Option<&Revision>,
+    ) -> Result<Revision, CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
+        let applied = self
+            .settings
+            .apply_synced_vault_shared_bytes(bytes, expected_revision)?;
+        self.apply_vault_shared_diffs(&applied.diffs, previous_webdav);
+        Ok(applied.revision)
+    }
+
+    /// Deletes `<vault>/.stratomicon/config.nom` on a clean remote deletion when OCC matches,
+    /// clears `vault_shared`, emits change events, and refreshes active vault path exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, OCC fails, symlink check fails, or disk I/O fails.
+    pub(crate) fn delete_synced_vault_shared_file(
+        &mut self,
+        expected_revision: Option<&Revision>,
+    ) -> Result<(), CoreError> {
+        let previous_webdav = self.capture_active_webdav_origin_state();
+        let diffs = self.settings.delete_vault_shared_file(expected_revision)?;
+        self.apply_vault_shared_diffs(&diffs, previous_webdav);
+        Ok(())
+    }
+
+    /// Resolves effective `sync.tombstone_retention_days`.
+    #[must_use]
+    pub(crate) fn effective_tombstone_retention_days(&self) -> i64 {
+        self.settings.tombstone_retention_days()
+    }
+
+    /// Returns `true` when file `relative_path` matches active vault path exclusion rules.
+    #[must_use]
+    pub(crate) fn is_path_excluded(&self, relative_path: &str) -> bool {
+        if let Ok(open_vault) = self.vault_session.open_vault_ref() {
+            open_vault
+                .files()
+                .exclusions()
+                .is_file_excluded(relative_path)
+        } else {
+            self.settings
+                .vault_exclusion_rules()
+                .is_file_excluded(relative_path)
+        }
+    }
+
+    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
+    pub(crate) fn read_vault_shared_settings_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        self.settings.read_vault_shared_bytes()
+    }
+
+    /// Returns a shared handle to the active vault path exclusion rules.
+    #[must_use]
+    pub(crate) fn vault_exclusions_arc(&self) -> Arc<PathExclusionSet> {
+        if let Ok(open_vault) = self.vault_session.open_vault_ref() {
+            open_vault.files().exclusions_arc()
+        } else {
+            Arc::new(self.settings.vault_exclusion_rules())
+        }
+    }
+
+    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    #[must_use]
+    pub(crate) const fn vault_shared_settings_warning(&self) -> Option<&'static str> {
+        self.settings.vault_shared_warning()
+    }
+
+    /// Synchronizes dependent subsystems and emits [`CoreEvent::SettingsChanged`] after one write.
+    fn apply_post_settings_effects(
+        &mut self,
+        scope: &SettingsScope,
+        bucket: SettingsBucket,
+        keys: Vec<String>,
+        plugin_id: Option<&str>,
+        previous_webdav: Option<(String, WebDavConfig)>,
+    ) {
+        if matches!(scope, SettingsScope::Global(domain) if domain == "sync") {
+            self.clear_webdav_credentials_if_origin_changed(previous_webdav);
+        }
+        if matches!(scope, SettingsScope::Global(domain) if domain == "app") {
+            let restore_enabled = self.settings.is_workspace_state_enabled();
+            let vault_epoch = self.vault_session.vault_epoch();
+            let mut sink = EventLogSink::new(
+                &mut self.events,
+                self.logging.store_mut(),
+                vault_epoch,
+                self.active_source,
+            );
+            self.workspace
+                .clear_when_disabled(restore_enabled, &mut sink);
+        }
+        if matches!(scope, SettingsScope::Global(domain) if domain == "logging") {
+            let session_context = self.build_log_session_start_context_if_enabling();
+            self.logging
+                .sync_from_settings_with_context(self.settings.effective(), session_context);
+        }
+        if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
+            self.sync_exclusions_from_effective_settings();
+        }
+        self.emit_settings_mutation_event(scope, bucket, keys, plugin_id);
+    }
+
+    /// Publishes per-scope diffs and refreshes exclusions after a `vault_shared` reload or sync.
+    fn apply_vault_shared_diffs(
+        &mut self,
+        diffs: &[(SettingsScope, Vec<String>)],
+        previous_webdav: Option<(String, WebDavConfig)>,
+    ) {
+        let mut core_changed = false;
+        let mut sync_changed = false;
+        for (scope, keys) in diffs {
+            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
+                core_changed = true;
+            }
+            if matches!(scope, SettingsScope::Global(domain) if domain == "sync") {
+                sync_changed = true;
+            }
+            self.emit_settings_mutation_event(
+                scope,
+                SettingsBucket::VaultShared,
+                keys.clone(),
+                None,
+            );
+        }
+        if core_changed {
+            self.sync_exclusions_from_effective_settings();
+        }
+        if sync_changed {
+            self.clear_webdav_credentials_if_origin_changed(previous_webdav);
+        }
+    }
+
+    /// Builds a lightweight runtime summary only when diagnostic logging transitions from
+    /// disabled to enabled, preserving zero allocations on normal settings writes.
+    fn build_log_session_start_context_if_enabling(&self) -> Option<SessionStartContext> {
+        let will_enable = self
+            .settings
+            .effective()
+            .get_global_bool("logging", "enabled")
+            .unwrap_or(false);
+        if !will_enable || self.logging.is_enabled() {
+            return None;
+        }
+        let open_vault = self.vault_session.open_vault_ref().ok();
+        let registry = self.plugins.registry();
+        let active_plugins = registry
+            .list_plugins()
+            .iter()
+            .filter(|descriptor| registry.is_plugin_active(&descriptor.id))
+            .count();
+        Some(SessionStartContext {
+            active_plugins,
+            index_status: open_vault.map(|vault| vault.index().health_status().as_str()),
+            vault_epoch: self.vault_session.vault_epoch(),
+            vault_open: open_vault.is_some(),
+        })
+    }
+
+    /// Captures active `WebDAV` endpoint origin state only when mutating `global:sync`.
+    fn capture_webdav_if_sync_scope(
+        &self,
+        scope: &SettingsScope,
+    ) -> Option<(String, WebDavConfig)> {
+        if matches!(scope, SettingsScope::Global(domain) if domain == "sync") {
+            self.capture_active_webdav_origin_state()
+        } else {
+            None
+        }
+    }
+
+    /// Emits [`CoreEvent::SettingsChanged`] and a value-free audit log entry outside `global:logging`.
     fn emit_settings_mutation_event(
         &mut self,
         scope: &SettingsScope,
@@ -439,82 +636,37 @@ impl CoreApi {
             return;
         }
         let vault_epoch = self.vault_session.vault_epoch();
-        let legacy_scope = match scope {
-            SettingsScope::Global(name) => ConfigScope::Module(name.clone()),
-            SettingsScope::Plugin(id) => ConfigScope::Plugin(id.clone()),
-        };
         let mut sink = EventLogSink::new(
             &mut self.events,
             self.logging.store_mut(),
             vault_epoch,
             self.active_source,
         );
-        sink.record_log_lazy(
-            LogLevel::Info,
-            &LogSource::CoreSubsystem(LogSubsystem::Core),
-            "settings.changed",
-            None,
-            |fields| {
-                fields.insert(
-                    "scope".to_owned(),
-                    format!("{}:{}", scope.kind_str(), scope.name()),
-                );
-                fields.insert("bucket".to_owned(), bucket.as_str().to_owned());
-                fields.insert("key_count".to_owned(), keys.len().to_string());
-                if let Some(caller_id) = plugin_id {
-                    fields.insert("plugin_id".to_owned(), caller_id.to_owned());
-                }
-            },
-        );
-        sink.emit(CoreEvent::ConfigChanged {
+        if !matches!(scope, SettingsScope::Global(domain) if domain == "logging") {
+            let key_count = keys.len();
+            sink.record_log_lazy(
+                LogLevel::Info,
+                &LogSource::CoreSubsystem(LogSubsystem::Core),
+                "settings.changed",
+                None,
+                |fields| {
+                    fields.insert(
+                        "scope".to_owned(),
+                        format!("{}:{}", scope.kind_str(), scope.name()),
+                    );
+                    fields.insert("bucket".to_owned(), bucket.as_str().to_owned());
+                    fields.insert("key_count".to_owned(), key_count.to_string());
+                    if let Some(caller_id) = plugin_id {
+                        fields.insert("plugin_id".to_owned(), caller_id.to_owned());
+                    }
+                },
+            );
+        }
+        sink.emit(CoreEvent::SettingsChanged {
+            bucket,
             keys,
-            scope: legacy_scope,
+            scope: scope.clone(),
         });
-    }
-
-    /// Resolves declared Global Store read/write domains for a verified Core plugin.
-    fn resolve_plugin_global_domains(&self, plugin_id: &str) -> (Vec<String>, Vec<String>) {
-        if !self.plugins.registry().is_core_plugin(plugin_id) {
-            return (Vec::new(), Vec::new());
-        }
-        let write_domains = self
-            .plugins
-            .registry()
-            .list_plugins()
-            .into_iter()
-            .find(|descriptor| descriptor.id == plugin_id)
-            .map_or_default(|descriptor| descriptor.config_modules);
-        // Core plugins always may read domains they own for writing; dedicated global_read_domains
-        // manifest declarations arrive in the Package 3 manifest cutover.
-        let read_domains = write_domains.clone();
-        (read_domains, write_domains)
-    }
-
-    /// Synchronizes active vault path exclusion rules from unified settings (merging any legacy
-    /// config exclusions during the Package 2 transition), reconciling `FileStore` and `SQLite`.
-    fn sync_exclusions_from_effective_settings(&mut self) {
-        let mut combined = self.settings.effective().vault_excluded_paths();
-        for legacy in self.config.document().vault_excluded_paths() {
-            if !combined.contains(&legacy) {
-                combined.push(legacy);
-            }
-        }
-        let next_rules = if combined.is_empty() {
-            PathExclusionSet::empty()
-        } else {
-            PathExclusionSet::new(&combined)
-        };
-        let exclusions_changed = self.vault_session.sync_exclusions_with_rules(
-            next_rules,
-            &self.plugins,
-            &mut self.events,
-            &mut self.logging,
-            self.active_source,
-        );
-        if exclusions_changed {
-            self.clear_active_vault_thumbnail_cache();
-            self.notify_visible_sync_conflicts_if_present();
-        }
     }
 
     /// Builds the [`SettingsCaller`] identity for an active plugin.
@@ -533,5 +685,49 @@ impl CoreApi {
         } else {
             SettingsCaller::ExternalPlugin { plugin_id }
         }
+    }
+
+    /// Synchronizes active vault path exclusion rules from unified settings, reconciling `FileStore`,
+    /// `SQLite`, active thumbnail cache partition, and visible sync conflicts.
+    fn sync_exclusions_from_effective_settings(&mut self) {
+        let exclusions_changed = self.vault_session.sync_exclusions_from_settings(
+            &self.settings,
+            &self.plugins,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        );
+        if exclusions_changed {
+            self.clear_active_vault_thumbnail_cache();
+            self.notify_visible_sync_conflicts_if_present();
+        }
+    }
+}
+
+/// Rejects empty, null-byte, traversal, control/`BiDi`, symlinked, or non-directory local data roots.
+fn validate_local_data_dir_path(directory: &Path) -> Result<(), CoreError> {
+    if directory.as_os_str().is_empty() || directory.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    if let Some(text) = directory.to_str() {
+        if text.trim().is_empty() || text.chars().any(is_forbidden_control_or_bidi) {
+            return Err(CoreError::InvalidVaultPathSegment);
+        }
+    }
+    if directory
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::InvalidVaultPathSegment);
+    }
+    match ensure_dir_not_symlinked(
+        directory,
+        "Local data directory must be a non-symlink directory.",
+    ) {
+        Ok(()) => Ok(()),
+        Err(CoreError::Io(error)) if error.kind() == ErrorKind::InvalidInput => {
+            Err(CoreError::InvalidVaultPathSegment)
+        }
+        Err(error) => Err(error),
     }
 }

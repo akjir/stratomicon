@@ -2,13 +2,11 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! Thin public [`CoreApi`] facade delegating all domain operations to internal services
-//! (`VaultSession`, `DocumentService`, `QueryService`, `PluginService`, `ConfigService`,
+//! (`VaultSession`, `DocumentService`, `QueryService`, `PluginService`, `SettingsService`,
 //! `WorkspaceService`, `LogService`) and routing all vault content writes through
 //! [`crate::mutation::MutationCoordinator`].
 
 mod change_groups;
-mod config;
-mod context_menus;
 mod entities;
 mod events;
 mod file_handlers;
@@ -33,7 +31,6 @@ use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::WasmEngine;
 
 use crate::clock::{SyncClock, SystemClock};
-use crate::context_menus::ContextMenuStore;
 use crate::error::CoreError;
 use crate::events::{CoreEvent, EventBus, MutationSource};
 use crate::index_health::IndexHealthSnapshot;
@@ -43,8 +40,8 @@ use crate::runtime::{
     INTERNAL_METADATA_DIRECTORY,
 };
 use crate::services::{
-    ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginSecretService,
-    PluginService, VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
+    ChangeGroupService, CoreReadHandle, LogService, PluginSecretService, PluginService,
+    VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
 use crate::settings::SettingsService;
 use crate::sync::credentials::{
@@ -65,8 +62,6 @@ pub struct CoreApi {
     active_sync_trigger: Option<String>,
     change_groups: ChangeGroupService,
     clock: Arc<dyn SyncClock>,
-    config: ConfigService,
-    context_menus: ContextMenuStore,
     events: EventBus,
     host_secret_store: Option<Arc<dyn HostSecretStore>>,
     logging: LogService,
@@ -102,8 +97,6 @@ impl CoreApi {
             active_sync_trigger: None,
             change_groups: ChangeGroupService::new(),
             clock,
-            config: ConfigService::new(),
-            context_menus: ContextMenuStore::new(),
             events: EventBus::new(),
             host_secret_store: None,
             logging: LogService::with_runtime_mode(mode),
@@ -137,8 +130,6 @@ impl CoreApi {
             active_sync_trigger: None,
             change_groups: ChangeGroupService::new(),
             clock,
-            config: ConfigService::new(),
-            context_menus: ContextMenuStore::new(),
             events: EventBus::new(),
             host_secret_store: None,
             logging: LogService::with_runtime_mode(mode),
@@ -210,7 +201,7 @@ impl CoreApi {
         origin: MutationOrigin,
     ) -> Result<MutationCoordinator<'_>, CoreError> {
         let vault_epoch = self.vault_session.vault_epoch();
-        let history_policy = self.config.history_retention_policy();
+        let history_policy = self.settings.history_retention_policy();
         let now_utc = self.clock.now_utc();
         let open_vault = self.vault_session.open_vault_mut()?;
         Ok(MutationCoordinator::new(
@@ -234,7 +225,7 @@ impl CoreApi {
         let mut deps = VaultLifecycleDeps {
             active_source: self.active_source,
             change_groups: &mut self.change_groups,
-            config: &mut self.config,
+            clock: self.clock.as_ref(),
             events: &mut self.events,
             logging: &mut self.logging,
             plugins: &mut self.plugins,
@@ -256,7 +247,7 @@ impl CoreApi {
     fn workspace_access_context(&self) -> WorkspaceAccessContext {
         WorkspaceAccessContext {
             is_vault_open: self.vault_session.is_open(),
-            restore_enabled: self.config.is_workspace_state_enabled(),
+            restore_enabled: self.settings.is_workspace_state_enabled(),
             vault_epoch: self.vault_session.vault_epoch(),
         }
     }

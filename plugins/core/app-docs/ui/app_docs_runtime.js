@@ -227,7 +227,6 @@ export function createWorkspaceRuntime(context) {
         autoSaveDebounceMs,
         autocomplete,
         bookmarkDialogHandle: null,
-        configApi: context.config ?? null,
         contextMenuActions: null,
         disposed: false,
         documentObject,
@@ -258,6 +257,7 @@ export function createWorkspaceRuntime(context) {
         setCreateStubLinkHandler: (handler) => {
             createStubLinkHandler = typeof handler === "function" ? handler : null;
         },
+        settingsApi: context.settings ?? null,
         shell: context.shell,
         state,
         stateApi: context.state ?? null,

@@ -6,15 +6,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::common;
-
 use std::fs;
 
 use stratomicon_core::{
-    ArgumentToken, BlockMember, BlockNode, ConfigScope, ConfigValue, CoreApi, CoreError,
-    CreateEntityRequest, EntityFilter, ExternalFileReconcileOutcome, FieldNode, MutationSource,
-    OpenedVaultFile, RawNomSaveResult, RuntimeMode, VaultFileChangeKind,
+    ArgumentToken, BlockMember, BlockNode, CoreApi, CoreError, CreateEntityRequest, EntityFilter,
+    ExternalFileReconcileOutcome, FieldNode, MutationSource, OpenedVaultFile, RawNomSaveResult,
+    RuntimeMode, SettingsBucket, SettingsScope, SettingsValue, SettingsWriteOptions,
+    VaultFileChangeKind, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
+
+use crate::common;
 
 #[test]
 fn core_api_executes_full_entity_move_and_rebuild_lifecycle() {
@@ -310,25 +311,25 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
         .open_vault(vault_str, true)
         .expect("starter vault must open");
 
-    let editor_scope = ConfigScope::module("editor").expect("editor scope");
-    let config_snapshot = core.get_config();
+    let editor_scope = SettingsScope::global("editor").expect("editor scope");
+    let settings_snapshot = core.settings_snapshot();
     assert_eq!(
-        config_snapshot
-            .document
-            .get_bool(&editor_scope, "auto_format"),
+        settings_snapshot
+            .effective
+            .get_global_bool("editor", "auto_format"),
         Some(true),
         "editor.auto_format must default to true"
     );
     assert_eq!(
-        config_snapshot
-            .document
-            .get_bool(&editor_scope, "auto_indent"),
+        settings_snapshot
+            .effective
+            .get_global_bool("editor", "auto_indent"),
         Some(true),
         "editor.auto_indent must default to true"
     );
     assert_eq!(
-        config_snapshot.document.get(&editor_scope, "tab_width"),
-        Some(&ConfigValue::Integer(4)),
+        settings_snapshot.effective.get(&editor_scope, "tab_width"),
+        Some(&SettingsValue::Int(4)),
         "editor.tab_width must default to 4"
     );
 
@@ -353,7 +354,12 @@ fn editor_config_controls_raw_nom_auto_formatting_and_tab_width() {
     .expect("expected valid save");
 
     let _ = core
-        .set_config_option(editor_scope.clone(), "tab_width", ConfigValue::Integer(2))
+        .settings_set(
+            &editor_scope,
+            "tab_width",
+            SettingsValue::Int(2),
+            SettingsWriteOptions::new(SettingsBucket::VaultShared),
+        )
         .expect("setting editor.tab_width must succeed");
     let saved_two_spaces = core
         .save_raw_nom_file("Welcome to Stratomicon.nom", messy_source, &default_rev)
@@ -396,12 +402,13 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
         .open_vault(vault_str, true)
         .expect("starter vault must open");
 
-    let editor_scope = ConfigScope::module("editor").expect("editor scope");
+    let editor_scope = SettingsScope::global("editor").expect("editor scope");
     let _ = core
-        .set_config_option(
-            editor_scope.clone(),
+        .settings_set(
+            &editor_scope,
             "auto_format",
-            ConfigValue::Bool(false),
+            SettingsValue::Bool(false),
+            SettingsWriteOptions::new(SettingsBucket::Device),
         )
         .expect("disabling editor.auto_format must succeed");
     let welcome_rev = core
@@ -430,36 +437,48 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
     );
 
     let _ = core
-        .set_config_option(editor_scope.clone(), "auto_format", ConfigValue::Bool(true))
+        .settings_set(
+            &editor_scope,
+            "auto_format",
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
         .expect("re-enabling auto_format");
     assert!(
         matches!(
-            core.set_config_option(editor_scope, "tab_width", ConfigValue::Integer(99)),
+            core.settings_set(
+                &editor_scope,
+                "tab_width",
+                SettingsValue::Int(99),
+                SettingsWriteOptions::new(SettingsBucket::Device),
+            ),
             Err(CoreError::ConfigInvalidValue { .. })
         ),
         "writing out-of-range editor.tab_width must be rejected"
     );
 
-    // Per STRAT-CONFIG-014, an out-of-range hand-edited editor.tab_width falls back to default 4.
-    let hand_edited_config = vault_dir.join(".stratomicon").join("config.nom");
+    // An out-of-range hand-edited vault_shared editor.tab_width falls back to default 4.
+    let hand_edited_config = vault_dir
+        .join(".stratomicon")
+        .join(VAULT_SHARED_SETTINGS_FILE_NAME);
     fs::write(
         &hand_edited_config,
         concat!(
             "NOM 1.0.0\n\n",
-            "config 4cFgEdIt01 2026-12-06T12:00:00Z {\n",
-            "    config_spec 0.8.0\n",
-            "    tier device\n\n",
-            "    editor 3eDtAb01 2026-12-06T12:00:00Z {\n",
+            "config VaultCfg01 2026-12-06T12:00:00Z {\n",
+            "    config_spec 1.0.0\n",
+            "    tier vault_shared\n\n",
+            "    editor g-editor 2026-12-06T12:00:00Z {\n",
             "        auto_format true\n",
             "        tab_width 99\n",
             "    }\n",
             "}\n",
         ),
     )
-    .expect("write hand-edited config with out-of-range tab_width");
+    .expect("write hand-edited vault_shared config with out-of-range tab_width");
     let _ = core
-        .configure_config_path(&hand_edited_config)
-        .expect("loading hand-edited config must succeed");
+        .reload_vault_shared_settings()
+        .expect("reloading hand-edited vault_shared config must succeed");
     let messy_source =
         "NOM 1.0.0\n\ndocument 4wElC0mE1a 2026-12-06T12:00:00Z {\ndoc_spec 0.1.0\n}\n";
     let saved_clamped = core

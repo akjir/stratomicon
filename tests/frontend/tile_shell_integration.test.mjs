@@ -30,16 +30,17 @@ function createAppLogDescriptor() {
     return {
         active: true,
         blockHandlers: [],
-        configModules: ["logging"],
         description: "Core diagnostic log viewer.",
         enabled: true,
         entityHandlers: [],
         fileHandlers: [],
+        globalReadDomains: ["global", "logging"],
+        globalWriteDomains: ["logging"],
         id: "app-log",
         name: "Logs",
         origin: "core",
         packageFormat: "directory",
-        permissions: ["config:read", "log:read", "log:manage"],
+        permissions: ["settings:read", "settings:write", "log:read", "log:manage"],
         required: true,
         riskCategory: "inspectable_script",
         riskLabel: "Medium",
@@ -89,7 +90,7 @@ function createMockExternalDescriptor() {
         name: "Mock external",
         origin: "external",
         packageFormat: "directory",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
         required: false,
         riskCategory: "external_script",
         riskLabel: "Medium",
@@ -201,20 +202,27 @@ async function createProductionTileShellHarness() {
         async clearLogs() {
             return { deletedFiles: 0 };
         },
-        async getConfig() {
-            const config = await baseTransport.getConfig();
-            config.modules.app = {
+        async getSettings() {
+            const settings = await baseTransport.getSettings();
+            const appEntries = {
                 restore_workspace_state: true,
                 window_frame: "custom",
                 window_header_mode: appHeaderMode,
                 window_hover_focus: appHoverFocus,
             };
-            config.modules.global = { theme: "dark" };
-            config.modules.logging = {
+            const globalEntries = { theme: "dark" };
+            const loggingEntries = {
                 enabled: loggingEnabled,
+                include_plugins: true,
                 level: "info",
             };
-            return config;
+            settings.device.global.app = { ...appEntries };
+            settings.device.global.global = { ...globalEntries };
+            settings.device.global.logging = { ...loggingEntries };
+            settings.effective.global.app = { ...appEntries };
+            settings.effective.global.global = { ...globalEntries };
+            settings.effective.global.logging = { ...loggingEntries };
+            return settings;
         },
         async getLogStatus() {
             return {
@@ -270,12 +278,16 @@ async function createProductionTileShellHarness() {
                 },
             ];
         },
-        async pluginGetConfig(pluginId, scope, key = null) {
-            if (scope?.kind === "module" && scope?.name === "logging") {
+        async pluginSettingsGet(request) {
+            if (request?.scope?.kind === "global" && request?.scope?.name === "logging") {
                 const section = { enabled: loggingEnabled, include_plugins: true, level: "info" };
-                return typeof key === "string" && key.length > 0 ? (section[key] ?? null) : section;
+                const view = request.view ?? "effective";
+                if (typeof request.key === "string" && request.key.length > 0) {
+                    return { entries: {}, value: section[request.key] ?? null, view };
+                }
+                return { entries: section, value: null, view };
             }
-            return baseTransport.pluginGetConfig(pluginId, scope, key);
+            return baseTransport.pluginSettingsGet(request);
         },
         async pluginGetLogs() {
             return {
@@ -322,18 +334,19 @@ async function createProductionTileShellHarness() {
                 totalMatched: 1,
             };
         },
-        async setConfigOption(scope, key, value) {
-            configWrites.push({ key, scope, value });
-            if (scope?.kind === "module" && scope?.name === "app" && key === "window_header_mode") {
+        async settingsSet(request) {
+            const { bucket, key, scope, value } = request;
+            configWrites.push({ bucket, key, scope, value });
+            if (scope?.kind === "global" && scope?.name === "app" && key === "window_header_mode") {
                 appHeaderMode = value;
             }
-            if (scope?.kind === "module" && scope?.name === "app" && key === "window_hover_focus") {
+            if (scope?.kind === "global" && scope?.name === "app" && key === "window_hover_focus") {
                 appHoverFocus = Boolean(value);
             }
-            if (scope?.kind === "module" && scope?.name === "logging" && key === "enabled") {
+            if (scope?.kind === "global" && scope?.name === "logging" && key === "enabled") {
                 loggingEnabled = Boolean(value);
             }
-            return baseTransport.setConfigOption(scope, key, value);
+            return baseTransport.settingsSet(request);
         },
     };
 
@@ -741,7 +754,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
         assert.ok(
             configWrites.some(
                 (write) =>
-                    write.scope?.kind === "module" &&
+                    write.scope?.kind === "global" &&
                     write.scope?.name === "app" &&
                     write.key === "window_hover_focus" &&
                     write.value === true
@@ -908,7 +921,7 @@ test("desktop hover-to-focus defaults to off, toggles via Settings, routes hotke
         assert.ok(
             configWrites.some(
                 (write) =>
-                    write.scope?.kind === "module" &&
+                    write.scope?.kind === "global" &&
                     write.scope?.name === "app" &&
                     write.key === "window_hover_focus" &&
                     write.value === false

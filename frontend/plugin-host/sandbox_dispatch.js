@@ -171,11 +171,6 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
                 parameters.expectedRevision ?? null
             ),
     ],
-    [
-        "plugin_get_config",
-        (scoped, parameters) =>
-            scoped.pluginGetConfig(null, parameters.scope, parameters.key ?? null),
-    ],
     ["plugin_get_lock_telemetry", (scoped) => scoped.pluginGetLockTelemetry()],
     ["plugin_get_logs", (scoped) => scoped.pluginGetLogs()],
     [
@@ -232,11 +227,6 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
         (scoped, parameters) => scoped.pluginReadVaultFileBase64(null, parameters.relativePath),
     ],
     [
-        "plugin_remove_config_option",
-        (scoped, parameters) =>
-            scoped.pluginRemoveConfigOption(null, parameters.key, parameters.scope ?? null),
-    ],
-    [
         "plugin_rename_folder",
         (scoped, parameters) =>
             scoped.pluginRenameFolder(null, parameters.oldRelativePath, parameters.newName),
@@ -264,13 +254,39 @@ const SCOPED_PLUGIN_CALL_HANDLERS = new Map(
             ),
     ],
     [
-        "plugin_set_config_option",
+        "plugin_settings_get",
         (scoped, parameters) =>
-            scoped.pluginSetConfigOption(
-                null,
-                parameters.key,
-                parameters.value,
-                parameters.scope ?? null
+            scoped.pluginSettingsGet(
+                parameters.request && typeof parameters.request === "object"
+                    ? parameters.request
+                    : parameters
+            ),
+    ],
+    [
+        "plugin_settings_remove",
+        (scoped, parameters) =>
+            scoped.pluginSettingsRemove(
+                parameters.request && typeof parameters.request === "object"
+                    ? parameters.request
+                    : parameters
+            ),
+    ],
+    [
+        "plugin_settings_set",
+        (scoped, parameters) =>
+            scoped.pluginSettingsSet(
+                parameters.request && typeof parameters.request === "object"
+                    ? parameters.request
+                    : parameters
+            ),
+    ],
+    [
+        "plugin_settings_set_batch",
+        (scoped, parameters) =>
+            scoped.pluginSettingsSetBatch(
+                parameters.request && typeof parameters.request === "object"
+                    ? parameters.request
+                    : parameters
             ),
     ],
     [

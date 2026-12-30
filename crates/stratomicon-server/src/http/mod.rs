@@ -5,8 +5,6 @@
 
 mod binary;
 mod change_groups;
-mod config_logs;
-mod context_menus;
 mod entities;
 mod entity_patches;
 mod files;
@@ -14,6 +12,7 @@ mod history;
 mod mcp_http;
 mod middleware;
 mod plugins;
+mod settings_logs;
 mod sync;
 mod thumbnails;
 mod vaults;
@@ -127,8 +126,7 @@ pub fn build_router(state: ServerState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/api/events", get(handle_events_sse))
-        .merge(config_logs::router())
-        .merge(context_menus::router())
+        .merge(settings_logs::router())
         .merge(change_groups::router())
         .merge(vaults::router())
         .merge(entities::router())

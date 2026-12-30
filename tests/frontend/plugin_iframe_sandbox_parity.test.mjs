@@ -30,8 +30,8 @@ import { canAcceptSandboxFocus } from "../../frontend/plugin-host/iframe_slots.j
 import { disposeAllLazyPluginRuntimes } from "../../frontend/plugin-host/lazy_runtime.js";
 import { mountNomPluginElement, resolveBlockHandler, resolveEntityHandler } from "../../frontend/plugin-host/nom_views.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSettingsApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "../../frontend/plugin-host/sandbox.js";
@@ -1717,7 +1717,7 @@ test("sandbox iframe context.log supports batch, withContext, scalar normalizati
         isCurrentEpoch: () => true,
         isPluginActive: () => true,
         plugin,
-        scopedConfig: createScopedPluginConfigApi(scopedTransport, plugin),
+        scopedSettings: createScopedPluginSettingsApi(scopedTransport, plugin),
         scopedLog,
         scopedTransport,
     });

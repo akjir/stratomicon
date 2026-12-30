@@ -453,24 +453,21 @@ export function normalizeZoomPercent(value) {
 }
 
 /**
- * Reads persisted `app-images` viewer preferences from `config.get` with safe default fallback.
- * @param {Readonly<PluginConfigApi> | null | undefined} configApi Scoped plugin config API.
+ * Reads persisted `app-images` viewer preferences from `settings.get` with safe default fallback.
+ * @param {ShellPluginContext["settings"] | null | undefined} settingsApi Scoped plugin settings API.
  * @returns {Promise<ImagePreferences | null>}
  */
-export async function readPluginPreferences(configApi) {
-    if (typeof configApi?.get !== "function") {
+export async function readPluginPreferences(settingsApi) {
+    if (typeof settingsApi?.get !== "function") {
         return null;
     }
     try {
-        const section = await configApi.get({
-            kind: "plugin",
-            name: APP_IMAGES_PLUGIN_ID,
-        });
+        const section = await settingsApi.get(null);
         if (section && typeof section === "object") {
             return normalizeImagePreferences(/** @type {Record<string, unknown>} */ (section));
         }
     } catch {
-        // Keep defaults when the plugin config section has not been written yet.
+        // Keep defaults when the plugin settings scope has not been written yet.
     }
     return null;
 }

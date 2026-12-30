@@ -5,7 +5,7 @@
  * Interactive visual Kando-style radial pie menu configurator mounted inside
  * `Settings -> Context menu`. Supports profile switching, live SVG wedge preview, nested submenu
  * drill-down (up to depth 4), searchable Action Registry binding, pinned angles, live preview,
- * atomic persistence to `context_menus.json`, and reset to default.
+ * atomic persistence to `global:context-menus`, and reset to default.
  */
 
 import { createShellIcon } from "../shared/icons.js";

@@ -3,7 +3,7 @@
 
 /**
  * Self-contained sandbox plugin context factory assembling scoped RPC proxies for `bridge`,
- * `config`, `files`, `log`, `state`, `transport`, `systemFs`, `shell`, `.nom` handlers,
+ * `files`, `log`, `settings`, `state`, `transport`, `systemFs`, `shell`, `.nom` handlers,
  * file handlers, and the frozen `context.ui` kit. Captures zero module-level bindings so
  * `createSandboxPluginContext.toString()` executes directly inside isolated
  * `<iframe sandbox="allow-scripts">` documents.
@@ -159,19 +159,33 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const makeSandboxRuntimeError = (code, message) => Object.assign(new Error(message), { code });
 
-    const watchSandboxConfig = (scopeOrCallback, callbackOrOptions, maybeOptions) =>
-        sandboxKit.createPluginConfigWatcher({
-            callbackOrOptions,
-            getConfig: (scope) => sendRpcRequest("config.get", { key: null, scope }),
+    const resolveSandboxSettingsWriteEpoch = (bucket, writeOptions) => {
+        if (
+            writeOptions &&
+            typeof writeOptions === "object" &&
+            Object.hasOwn(writeOptions, "expectedVaultEpoch") &&
+            writeOptions.expectedVaultEpoch !== undefined
+        ) {
+            return writeOptions.expectedVaultEpoch;
+        }
+        return bucket !== "device" ? runtime.activeVaultEpoch : null;
+    };
+
+    const watchSandboxSettings = (callback, watchOptions = null) =>
+        sandboxKit.createPluginSettingsWatcher({
+            callback,
+            getEntries: (scope, view) =>
+                sendRpcRequest("settings.get", { key: null, scope, view }).then((result) =>
+                    result?.entries && typeof result.entries === "object" ? result.entries : {}
+                ),
             getVaultEpoch: () => runtime.activeVaultEpoch,
             isDisposed: () => runtime.disposed,
             lifecycleSignal,
             makeError: makeSandboxRuntimeError,
-            maybeOptions,
             onShellEvent: onLocal,
+            options: watchOptions,
             plugin: pluginMeta,
             registerCleanup: (fn) => mountedCleanups.push(fn),
-            scopeOrCallback,
             unregisterCleanup: (fn) => {
                 const cleanupIndex = mountedCleanups.indexOf(fn);
                 if (cleanupIndex >= 0) {
@@ -180,12 +194,100 @@ export function createSandboxPluginContext(runtimeDeps) {
             },
         });
 
-    const config = Object.freeze({
-        get: (scope, key = null) => sendRpcRequest("config.get", { key, scope }),
-        removeOption: (key, scope = null) => sendRpcRequest("config.removeOption", { key, scope }),
-        setOption: (key, value, scope = null) =>
-            sendRpcRequest("config.setOption", { key, scope, value }),
-        watch: watchSandboxConfig,
+    /**
+     * @param {string | null} [key]
+     * @param {PluginSettingsReadOptions | null} [readOptions]
+     */
+    const getSandboxSettings = (key = null, readOptions = null) => {
+        const scope = sandboxKit.resolvePluginSettingsScope(
+            pluginId,
+            readOptions,
+            makeSandboxRuntimeError
+        );
+        const view = readOptions?.view ?? readOptions?.bucket ?? "effective";
+        const normalizedKey =
+            typeof key === "string" && key.trim().length > 0 ? key.trim() : null;
+        return sendRpcRequest("settings.get", {
+            key: normalizedKey,
+            scope,
+            view,
+        }).then((result) => {
+            if (normalizedKey !== null) {
+                return result?.value === null || result?.value === undefined
+                    ? undefined
+                    : result.value;
+            }
+            return result?.entries && typeof result.entries === "object"
+                ? result.entries
+                : {};
+        });
+    };
+
+    const settings = Object.freeze({
+        get: getSandboxSettings,
+        /** @param {PluginSettingsReadOptions | null} [readOptions] */
+        getAll: (readOptions = null) => getSandboxSettings(null, readOptions),
+        /**
+         * @param {string} key
+         * @param {PluginSettingsWriteOptions | null} [writeOptions]
+         */
+        remove: (key, writeOptions = null) => {
+            const scope = sandboxKit.resolvePluginSettingsScope(
+                pluginId,
+                writeOptions,
+                makeSandboxRuntimeError
+            );
+            const bucket = writeOptions?.bucket ?? "device";
+            return sendRpcRequest("settings.remove", {
+                bucket,
+                expectedVaultEpoch: resolveSandboxSettingsWriteEpoch(bucket, writeOptions),
+                key,
+                scope,
+            });
+        },
+        /**
+         * @param {string} key
+         * @param {SettingsValue} value
+         * @param {PluginSettingsWriteOptions | null} [writeOptions]
+         */
+        set: (key, value, writeOptions = null) => {
+            const scope = sandboxKit.resolvePluginSettingsScope(
+                pluginId,
+                writeOptions,
+                makeSandboxRuntimeError
+            );
+            const bucket = writeOptions?.bucket ?? "device";
+            return sendRpcRequest("settings.set", {
+                bucket,
+                expectedVaultEpoch: resolveSandboxSettingsWriteEpoch(bucket, writeOptions),
+                key,
+                scope,
+                value,
+            });
+        },
+        /**
+         * @param {SettingsBatchEntry[] | Record<string, SettingsValue | null>} entries
+         * @param {PluginSettingsWriteOptions | null} [writeOptions]
+         */
+        setBatch: (entries, writeOptions = null) => {
+            const scope = sandboxKit.resolvePluginSettingsScope(
+                pluginId,
+                writeOptions,
+                makeSandboxRuntimeError
+            );
+            const bucket = writeOptions?.bucket ?? "device";
+            const normalizedEntries = sandboxKit.normalizePluginSettingsBatchEntries(
+                entries,
+                makeSandboxRuntimeError
+            );
+            return sendRpcRequest("settings.setBatch", {
+                bucket,
+                entries: normalizedEntries,
+                expectedVaultEpoch: resolveSandboxSettingsWriteEpoch(bucket, writeOptions),
+                scope,
+            });
+        },
+        watch: watchSandboxSettings,
     });
 
     const files = Object.freeze({
@@ -525,8 +627,6 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("transport.openVaultFile", { mimeType, relativePath }),
         pluginClearWorkspaceState: (_ignored, expectedVaultEpoch = null) =>
             sendRpcRequest("state.clear", { expectedVaultEpoch }),
-        pluginGetConfig: (_ignored, scope, key = null) =>
-            sendRpcRequest("config.get", { key, scope }),
         pluginGetWorkspaceState: () => sendRpcRequest("state.load", {}),
         pluginLogBatch: (_ignored, entries = []) => log.batch(entries),
         pluginLogEvent: (_ignored, level, event, fields = {}, message = null) =>
@@ -536,12 +636,36 @@ export function createSandboxPluginContext(runtimeDeps) {
                 level,
                 message,
             }),
-        pluginRemoveConfigOption: (_ignored, key, scope = null) =>
-            sendRpcRequest("config.removeOption", { key, scope }),
         pluginSaveWorkspaceState: (_ignored, version, data, expectedVaultEpoch = null) =>
             sendRpcRequest("state.save", { data, expectedVaultEpoch, version }),
-        pluginSetConfigOption: (_ignored, key, value, scope = null) =>
-            sendRpcRequest("config.setOption", { key, scope, value }),
+        pluginSettingsGet: (request = {}) =>
+            sendRpcRequest("settings.get", {
+                key: request?.key ?? null,
+                scope: request?.scope ?? { kind: "plugin", name: pluginId },
+                view: request?.view ?? "effective",
+            }),
+        pluginSettingsRemove: (request = {}) =>
+            sendRpcRequest("settings.remove", {
+                bucket: request?.bucket ?? "device",
+                expectedVaultEpoch: request?.expectedVaultEpoch ?? null,
+                key: request?.key,
+                scope: request?.scope ?? { kind: "plugin", name: pluginId },
+            }),
+        pluginSettingsSet: (request = {}) =>
+            sendRpcRequest("settings.set", {
+                bucket: request?.bucket ?? "device",
+                expectedVaultEpoch: request?.expectedVaultEpoch ?? null,
+                key: request?.key,
+                scope: request?.scope ?? { kind: "plugin", name: pluginId },
+                value: request?.value,
+            }),
+        pluginSettingsSetBatch: (request = {}) =>
+            sendRpcRequest("settings.setBatch", {
+                bucket: request?.bucket ?? "device",
+                entries: request?.entries ?? [],
+                expectedVaultEpoch: request?.expectedVaultEpoch ?? null,
+                scope: request?.scope ?? { kind: "plugin", name: pluginId },
+            }),
         queryVault: (query = {}) => sendRpcRequest("transport.queryVault", { query }),
         readVaultFileBase64: (relativePath) =>
             sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
@@ -1546,7 +1670,6 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const sandboxContext = Object.freeze({
         bridge,
-        config,
         documentObject,
         files,
         globalObject: windowObject,
@@ -1555,6 +1678,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         pluginId,
         previews,
         secrets,
+        settings,
         shell,
         signal: lifecycleSignal,
         state,
@@ -1602,12 +1726,12 @@ export function createSandboxPluginContext(runtimeDeps) {
     const buildNomBaseContext = () =>
         Object.freeze({
             clipboard: sandboxContext.shell.clipboard,
-            config: sandboxContext.config,
             handler: Object.freeze({ ...(initPayload.handler ?? {}) }),
             log: sandboxContext.log,
             pluginId: sandboxContext.pluginId,
             previews: sandboxContext.previews,
             resolveAssetUrl: () => null,
+            settings: sandboxContext.settings,
             signal: sandboxContext.signal,
             thumbnails: sandboxContext.thumbnails,
             transport: sandboxContext.transport,
@@ -1616,7 +1740,6 @@ export function createSandboxPluginContext(runtimeDeps) {
 
     const buildFileHandlerContext = () =>
         Object.freeze({
-            config: sandboxContext.config,
             file: Object.freeze({ ...(initPayload.fileContext?.file ?? {}) }),
             handler: Object.freeze({ ...(initPayload.fileContext?.handler ?? {}) }),
             hasWasm: Boolean(initPayload.fileContext?.hasWasm),
@@ -1624,6 +1747,7 @@ export function createSandboxPluginContext(runtimeDeps) {
             openExternally: () => sendRpcRequest("file.openExternally", {}),
             pluginId: sandboxContext.pluginId,
             previews: sandboxContext.previews,
+            settings: sandboxContext.settings,
             signal: sandboxContext.signal,
             syncRules: initPayload.fileContext?.syncRules ?? null,
             thumbnails: sandboxContext.thumbnails,

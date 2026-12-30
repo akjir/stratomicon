@@ -230,6 +230,7 @@ mod tests {
         assert_eq!(tool_names.len(), 44);
         assert!(tool_names.contains(&"get_file_preview"));
         assert!(tool_names.contains(&"get_link_graph"));
+        assert!(tool_names.contains(&"get_settings"));
         assert!(tool_names.contains(&"query_vault"));
         assert!(tool_names.contains(&"list_sync_conflicts"));
         assert!(tool_names.contains(&"get_sync_conflict"));
@@ -241,7 +242,12 @@ mod tests {
             "tools/list must return tools sorted ascending by name"
         );
         assert!(
-            !tool_names.contains(&"set_plugin_wasm_approval")
+            !tool_names.contains(&"get_config")
+                && !tool_names.contains(&"settings_set")
+                && !tool_names.contains(&"settings_set_batch")
+                && !tool_names.contains(&"settings_remove")
+                && !tool_names.contains(&"settings_reset_scope")
+                && !tool_names.contains(&"set_plugin_wasm_approval")
                 && !tool_names.contains(&"set_global_wasm_enabled")
                 && !tool_names.contains(&"set_plugin_host_permissions")
                 && !tool_names.contains(&"reveal_file_in_explorer")
@@ -379,6 +385,16 @@ mod tests {
         assert_eq!(res_list_body["result"]["resultType"], json!("complete"));
         assert_eq!(res_list_body["result"]["ttlMs"], json!(0));
         assert_eq!(res_list_body["result"]["cacheScope"], json!("private"));
+        assert!(res_list_body["result"]["resources"]
+            .as_array()
+            .expect("resources array")
+            .iter()
+            .any(|entry| entry["uri"] == "stratomicon://settings"));
+        assert!(res_list_body["result"]["resources"]
+            .as_array()
+            .expect("resources array")
+            .iter()
+            .all(|entry| entry["uri"] != "stratomicon://config"));
         assert!(res_list_body["result"]["resources"]
             .as_array()
             .expect("resources array")

@@ -268,7 +268,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                             button.type = "button";
                             button.textContent = "Save custom option";
                             button.addEventListener("click", () => {
-                                void context.config.setOption("viewMode", "grid");
+                                void context.settings.set("viewMode", "grid", { bucket: "device" });
                             });
                             row.appendChild(button);
                             container.replaceChildren(row);
@@ -298,7 +298,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                     id: "core-backups",
                     name: "Core backups",
                     origin: "core",
-                    permissions: ["config:read"],
+                    permissions: ["settings:read"],
                     required: false,
                     riskLevel: "medium",
                     status: "active",
@@ -311,7 +311,7 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                     id: "custom-options",
                     name: "Custom options plugin",
                     origin: "external",
-                    permissions: ["config:read", "config:write"],
+                    permissions: ["settings:read", "settings:write"],
                     required: false,
                     riskLevel: "medium",
                     status: customOptionsActive ? "active" : "disabled",
@@ -320,9 +320,15 @@ test("Core plugin settings merge alphabetically into Settings while non-Core plu
                 },
             ];
         },
-        async pluginSetConfigOption(pluginId, key, value) {
+        async pluginSettingsSet(request) {
+            const { bucket, key, pluginId, scope, value } = request;
             pluginConfigWrites.push({ key, pluginId, value });
-            return { [key]: value };
+            return {
+                bucket,
+                bucketEntries: { [key]: value },
+                effectiveEntries: { [key]: value },
+                scope,
+            };
         },
         subscribeEvents(handler) {
             pushCoreEvent = handler;

@@ -12,10 +12,12 @@ use std::time::{Duration, Instant};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind};
 use stratomicon_core::{
-    ConfigScope, ExternalVaultChangeBatch, VaultWatchTarget, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
+    ExternalVaultChangeBatch, SettingsScope, VaultWatchTarget, MAX_EXTERNAL_INCREMENTAL_BATCH_PATHS,
 };
 
-use super::platform::{has_contained_non_symlink_entry, hash_regular_file_if_bounded};
+use super::platform::{
+    has_contained_non_symlink_entry, hash_regular_file_if_bounded, VaultSharedFileDigest,
+};
 
 /// Maximum buffered self-echo records retained inside the inbox or worker ring.
 pub(super) const MAX_ECHO_RECORDS: usize = 256;
@@ -35,6 +37,7 @@ pub(super) struct DrainedInbox {
     pub(super) echo_records: VecDeque<SelfEchoRecord>,
     pub(super) overflow_rescan: bool,
     pub(super) raw_fs_events: VecDeque<RawFsEvent>,
+    pub(super) refresh_vault_shared_digest: bool,
     pub(super) sync_in_progress_hint: Option<bool>,
     pub(super) sync_vault_target: bool,
     pub(super) window_focused: bool,
@@ -61,20 +64,23 @@ pub(super) struct PendingBatch {
     pub(super) deleted_folders: BTreeSet<String>,
     pub(super) files: BTreeMap<String, PendingFileFlags>,
     pub(super) rescan_vault: bool,
+    pub(super) vault_shared_changed: bool,
 }
 
 impl PendingBatch {
-    /// Clears all pending folders, files, and rescan markers.
+    /// Clears all pending folders, files, vault-shared checks, and rescan markers.
     pub(super) fn clear(&mut self) {
         self.created_folders.clear();
         self.deleted_folders.clear();
         self.files.clear();
         self.rescan_vault = false;
+        self.vault_shared_changed = false;
     }
 
-    /// Returns true when no folder, file, or rescan work is pending.
+    /// Returns true when no folder, file, vault-shared check, or rescan work is pending.
     pub(super) fn is_empty(&self) -> bool {
         !self.rescan_vault
+            && !self.vault_shared_changed
             && self.created_folders.is_empty()
             && self.deleted_folders.is_empty()
             && self.files.is_empty()
@@ -184,6 +190,7 @@ pub(super) struct WorkerInbox {
     pub(super) echo_records: VecDeque<SelfEchoRecord>,
     pub(super) overflow_rescan: bool,
     pub(super) raw_fs_events: VecDeque<RawFsEvent>,
+    pub(super) refresh_vault_shared_digest: bool,
     pub(super) shutdown: bool,
     pub(super) sync_in_progress_hint: Option<bool>,
     pub(super) sync_vault_target: bool,
@@ -197,6 +204,7 @@ impl WorkerInbox {
             echo_records: VecDeque::new(),
             overflow_rescan: false,
             raw_fs_events: VecDeque::new(),
+            refresh_vault_shared_digest: false,
             shutdown: false,
             sync_in_progress_hint: None,
             sync_vault_target: false,
@@ -210,11 +218,13 @@ impl WorkerInbox {
             echo_records: std::mem::take(&mut self.echo_records),
             overflow_rescan: self.overflow_rescan,
             raw_fs_events: std::mem::take(&mut self.raw_fs_events),
+            refresh_vault_shared_digest: self.refresh_vault_shared_digest,
             sync_in_progress_hint: self.sync_in_progress_hint.take(),
             sync_vault_target: self.sync_vault_target,
             window_focused: self.window_focused,
         };
         self.overflow_rescan = false;
+        self.refresh_vault_shared_digest = false;
         self.sync_vault_target = false;
         self.window_focused = false;
         drained
@@ -224,6 +234,7 @@ impl WorkerInbox {
     pub(super) fn has_activity(&self) -> bool {
         self.sync_vault_target
             || self.overflow_rescan
+            || self.refresh_vault_shared_digest
             || self.window_focused
             || self.sync_in_progress_hint.is_some()
             || !self.raw_fs_events.is_empty()
@@ -240,11 +251,14 @@ pub(super) struct WorkerState {
     pub(super) known_folders: BTreeSet<String>,
     pub(super) last_seen_enabled: Option<bool>,
     pub(super) last_seen_epoch: Option<u64>,
+    pub(super) last_vault_shared_digest: VaultSharedFileDigest,
     pub(super) needs_focus_catchup: bool,
     pub(super) pending: PendingBatch,
     pub(super) retry_deadline: Option<Instant>,
     pub(super) retry_paths: Vec<String>,
     pub(super) sync_in_progress: bool,
+    #[cfg(not(windows))]
+    pub(super) vault_shared_dir_watched: Option<PathBuf>,
     #[cfg(not(windows))]
     pub(super) watched_dirs: BTreeMap<PathBuf, String>,
 }
@@ -260,11 +274,14 @@ impl WorkerState {
             known_folders: BTreeSet::new(),
             last_seen_enabled: None,
             last_seen_epoch: None,
+            last_vault_shared_digest: VaultSharedFileDigest::Absent,
             needs_focus_catchup: false,
             pending: PendingBatch::default(),
             retry_deadline: None,
             retry_paths: Vec::new(),
             sync_in_progress: false,
+            #[cfg(not(windows))]
+            vault_shared_dir_watched: None,
             #[cfg(not(windows))]
             watched_dirs: BTreeMap::new(),
         }
@@ -408,12 +425,16 @@ impl WorkerState {
         self.degraded = false;
         self.flush_deadline = None;
         self.known_folders.clear();
+        self.last_vault_shared_digest = VaultSharedFileDigest::Absent;
         self.needs_focus_catchup = false;
         self.pending.clear();
         self.retry_deadline = None;
         self.retry_paths.clear();
         #[cfg(not(windows))]
-        self.watched_dirs.clear();
+        {
+            self.vault_shared_dir_watched = None;
+            self.watched_dirs.clear();
+        }
     }
 
     /// Re-queues a batch deferred by [`stratomicon_core::CoreError::SyncInProgress`].
@@ -522,16 +543,16 @@ impl WorkerState {
     }
 }
 
-/// Returns true when a [`stratomicon_core::CoreEvent::ConfigChanged`] may affect vault watching.
-pub(super) fn config_change_affects_watcher(scope: &ConfigScope, keys: &[String]) -> bool {
+/// Returns true when a [`stratomicon_core::CoreEvent::SettingsChanged`] may affect vault watching.
+pub(super) fn settings_change_affects_watcher(scope: &SettingsScope, keys: &[String]) -> bool {
     if keys.is_empty() {
         return true;
     }
     match scope {
-        ConfigScope::Module(name) if name == "app" => {
+        SettingsScope::Global(name) if name == "app" => {
             keys.iter().any(|key| key == "vault_watch_enabled")
         }
-        ConfigScope::Module(name) if name == "core" => {
+        SettingsScope::Global(name) if name == "core" => {
             keys.iter().any(|key| key == "excluded_paths")
         }
         _ => false,

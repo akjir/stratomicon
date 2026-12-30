@@ -4,12 +4,13 @@ plugin 4bAsE1mN9p 2026-12-25T00:00:00Z {
     plugin_spec 0.5.0
     id app-docs
     name "Documents"
-    version 0.45.0
+    version 0.46.0
     description "Mandatory core multi-window document workspace providing per-window file explorer, search, .nom block and raw editing, version history, backlinks, outgoing links, and blocks outline."
     origin core
     required true
-    permissions clipboard:read clipboard:write config:read config:write file:read file:write
-    config_modules editor history
+    permissions clipboard:read clipboard:write file:read file:write settings:read settings:write
+    global_read_domains core editor global history
+    global_write_domains editor history
 
     ui ui-main 2026-12-25T00:00:00Z {
         entry "ui/app-docs.js"

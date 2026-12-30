@@ -17,7 +17,7 @@ use stratomicon_core::{
     CreateEntityRequest, EntityFilter, EntityValidationStatus, FieldFilterOp, FieldNode,
     LengthRange, LinkKind, OpenedVaultFile, QueryFilter, QueryPagination, QueryTarget, QueryValue,
     RawNomSaveResult, RemoveEntityFieldRequest, RulesetOrigin, RuntimeMode, SetEntityFieldRequest,
-    VaultQuery,
+    VaultQuery, LOCAL_SETTINGS_FILE_NAME,
 };
 
 const ACME_BOARD_MANIFEST: &str = r#"NOM 1.0.0
@@ -323,12 +323,13 @@ fn app_base_ruleset_compiles_and_all_six_core_vault_seeds_pass_layer2_validation
 fn external_ruleset_only_plugin_achieves_full_entity_block_link_validation_and_degradation_parity()
 {
     let workspace = unique_temp_dir("external-parity");
-    let config_file = workspace.join("config.nom");
+    let settings_file = workspace.join(LOCAL_SETTINGS_FILE_NAME);
     let vault_dir = workspace.join("vault");
     install_acme_board_plugin(&vault_dir);
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
-    core.configure_config_path(&config_file).expect("config");
+    core.configure_settings_path(&settings_file)
+        .expect("settings");
     core.configure_core_plugins_dir(&core_plugins_dir())
         .expect("core plugins");
     let _ = core
@@ -909,9 +910,11 @@ fn image_block_validates_fields_preserves_unknown_fields_and_rebuilds_cleanly() 
 
     // Disabling optional Core app-images removes app-images::image from CompiledRegistry,
     // deactivates app-gallery, and preserves existing app-images::image blocks losslessly.
-    let config_file = vault_dir.join(".stratomicon").join("test-config.nom");
-    core.configure_config_path(&config_file)
-        .expect("configure config path");
+    let settings_file = vault_dir
+        .join(".stratomicon")
+        .join(LOCAL_SETTINGS_FILE_NAME);
+    core.configure_settings_path(&settings_file)
+        .expect("configure settings path");
     let disabled_images = core
         .set_plugin_enabled("app-images", false)
         .expect("disabling optional app-images must succeed");

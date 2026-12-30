@@ -4,7 +4,7 @@
 //! Entity-blind MCP `2026-07-28` tool schema catalog and tool execution dispatch over [`ServerState`].
 //!
 //! Privileged user trust mutations (`set_global_wasm_enabled`, `set_plugin_wasm_approval`,
-//! `set_plugin_host_permissions`, plugin enablement, external plugin policy, and config writes)
+//! `set_plugin_host_permissions`, plugin enablement, external plugin policy, and settings writes)
 //! are intentionally excluded from the MCP tool surface so AI agents cannot weaken host trust boundaries.
 
 mod executors;
@@ -39,13 +39,13 @@ pub(crate) fn call_tool(
         "finish_change_group" => executors::execute_finish_change_group(&mcp_state, arguments),
         "get_active_schema" => executors::execute_get_active_schema(&mcp_state, &arguments),
         "get_change_group" => executors::execute_get_change_group(&mcp_state, arguments),
-        "get_config" => executors::execute_get_config(&mcp_state, &arguments),
         "get_entity" => executors::execute_get_entity(&mcp_state, arguments),
         "get_file_preview" => executors::execute_get_file_preview(&mcp_state, arguments),
         "get_history_snapshot" => executors::execute_get_history_snapshot(&mcp_state, arguments),
         "get_index_health" => executors::execute_get_index_health(&mcp_state, &arguments),
         "get_link_graph" => executors::execute_get_link_graph(&mcp_state, arguments),
         "get_runtime_status" => executors::execute_get_runtime_status(&mcp_state, &arguments),
+        "get_settings" => executors::execute_get_settings(&mcp_state, &arguments),
         "get_sync_conflict" => executors::execute_get_sync_conflict(&mcp_state, arguments),
         "get_sync_rules_for" => executors::execute_get_sync_rules_for(&mcp_state, arguments),
         "get_sync_status" => executors::execute_get_sync_status(&mcp_state, &arguments),

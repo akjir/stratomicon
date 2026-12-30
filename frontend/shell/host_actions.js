@@ -4,7 +4,7 @@
 /**
  * Tile App Shell window actions (spawn, close, focus, split, duplicate, resize, move, rename,
  * presets, workspace context menu, shortcuts), appearance/i18n preference management, entity-blind
- * routing (`openEntity`, `openVaultFile`), plugin reload, and tracked `config.nom` persistence.
+ * routing (`openEntity`, `openVaultFile`), plugin reload, and tracked settings persistence.
  */
 
 import { translateUi } from "../shared/i18n.js";

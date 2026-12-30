@@ -643,8 +643,8 @@ fn plugin_and_sync_tool_definitions() -> Vec<JsonValue> {
 fn vault_and_folder_tool_definitions() -> Vec<JsonValue> {
     vec![
         json!({
-            "name": "get_config",
-            "description": "Read active scoped config.nom sections (modules, plugins; raw text via stratomicon://config).",
+            "name": "get_settings",
+            "description": "Read active multi-tier settings snapshot (read-only; full JSON also at stratomicon://settings).",
             "inputSchema": { "type": "object", "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
@@ -800,7 +800,6 @@ mod tests {
 
         let zero_param = [
             "get_active_schema",
-            "get_config",
             "get_index_health",
             "get_runtime_status",
             "get_sync_status",

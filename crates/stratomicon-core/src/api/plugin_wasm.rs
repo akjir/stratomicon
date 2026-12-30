@@ -24,19 +24,20 @@ impl CoreApi {
         self.plugins.approved_host_permissions_for_active(plugin_id)
     }
 
-    /// Applies validated `"configMutations"` and structured `"logs"` from an off-lock WASM command
+    /// Applies validated `"settingsMutations"` and structured `"logs"` from an off-lock WASM command
     /// response after re-verifying the vault lifecycle epoch, active plugin status, `wasm:execute`,
     /// global WASM enablement, and hash-pinned external WASM approval.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::StaleVaultEpoch`] when the vault changed mid-flight, or [`CoreError`]
-    /// when the plugin or WASM execution policy was revoked mid-flight or config mutations fail.
+    /// when the plugin or WASM execution policy was revoked mid-flight or settings mutations fail.
     pub fn commit_plugin_command(
         &mut self,
         prepared: &PreparedCorePluginCommand,
         response: &JsonValue,
     ) -> Result<(), CoreError> {
+        let now = self.now_utc();
         let vault_epoch = self.vault_session.vault_epoch();
         let mut sink = EventLogSink::new(
             &mut self.events,
@@ -48,7 +49,8 @@ impl CoreApi {
             vault_epoch,
             prepared,
             response,
-            &mut self.config,
+            &mut self.settings,
+            now,
             &mut sink,
         )
     }
@@ -58,9 +60,9 @@ impl CoreApi {
     /// When `payload` contains a `"relativePath"` string and the target plugin holds `file:read`
     /// permission, the host binds the validated regular vault file to the sandbox's ABI `v2`
     /// `stratomicon_host::{file_size, read_file_slice}` streaming imports without copying or Base64
-    /// encoding file bytes into JSON. When the plugin holds `config:read`, the host injects a read-only
-    /// `"config"` snapshot. When the guest returns `"configMutations"`, the host enforces
-    /// `config:write` and applies validated changes atomically strictly to `ConfigScope::Plugin(plugin_id)`.
+    /// encoding file bytes into JSON. When the plugin holds `settings:read`, the host injects a read-only
+    /// `"settings"` snapshot (`{ own, global }`). When the guest returns `"settingsMutations"`, the host
+    /// enforces `settings:write` and applies validated changes atomically strictly to `SettingsScope::Plugin(plugin_id)`.
     /// Optional guest-emitted `"logs"` arrays are recorded under `PLUGIN:<plugin_id>`.
     ///
     /// # Errors
@@ -99,7 +101,7 @@ impl CoreApi {
             command,
             payload,
             self.vault_session.vault_epoch(),
-            &self.config,
+            &self.settings,
             files,
         )
     }

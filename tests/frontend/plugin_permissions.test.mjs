@@ -18,8 +18,8 @@ import {
 } from "../../frontend/plugin-host/iframe_host.js";
 import { createPluginBridgeRpcDispatcher } from "../../frontend/plugin-host/iframe_rpc.js";
 import {
-    createScopedPluginConfigApi,
     createScopedPluginFilesApi,
+    createScopedPluginSettingsApi,
     createScopedPluginTransport,
     dispatchScopedPluginCall,
 } from "../../frontend/plugin-host/sandbox.js";
@@ -38,9 +38,18 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
             rawCalls.push("getActiveSchema");
             return { blockRules: [], entityRules: [], subBlockRules: [] };
         },
-        async getConfig() {
-            rawCalls.push("getConfig");
-            return { modules: {}, plugins: {}, rawNom: "" };
+        async getSettings() {
+            rawCalls.push("getSettings");
+            return {
+                device: { global: {}, plugins: {} },
+                devicePath: "/tmp/settings.json",
+                effective: { global: {}, plugins: {} },
+                vaultLocal: null,
+                vaultLocalPath: null,
+                vaultShared: null,
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
+            };
         },
         async invokePluginCommand(pluginId, command, payload) {
             rawCalls.push({ command, op: "invokePluginCommand", payload, pluginId });
@@ -62,9 +71,15 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
             rawCalls.push({ op: "pluginClearLogs", pluginId });
             return {};
         },
-        async pluginGetConfig(pluginId, scope, key) {
-            rawCalls.push({ key, op: "pluginGetConfig", pluginId, scope });
-            return "dark";
+        async pluginSettingsGet(request) {
+            rawCalls.push({
+                key: request.key,
+                op: "pluginSettingsGet",
+                pluginId: request.pluginId,
+                scope: request.scope,
+                view: request.view,
+            });
+            return { entries: {}, value: "dark", view: request.view ?? "effective" };
         },
         async pluginGetLogs(pluginId) {
             rawCalls.push({ op: "pluginGetLogs", pluginId });
@@ -86,9 +101,21 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
             rawCalls.push({ content, op: "pluginSaveRawTextFile", pluginId, relativePath });
             return {};
         },
-        async pluginSetConfigOption(pluginId, key, value, scope) {
-            rawCalls.push({ key, op: "pluginSetConfigOption", pluginId, scope, value });
-            return { [key]: value };
+        async pluginSettingsSet(request) {
+            rawCalls.push({
+                bucket: request.bucket,
+                key: request.key,
+                op: "pluginSettingsSet",
+                pluginId: request.pluginId,
+                scope: request.scope,
+                value: request.value,
+            });
+            return {
+                bucket: request.bucket,
+                bucketEntries: { [request.key]: request.value },
+                effectiveEntries: { [request.key]: request.value },
+                scope: request.scope,
+            };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `plugin://${pluginId}/${assetPath}`;
@@ -100,8 +127,8 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
             rawCalls.push("setAllowExternalPlugins");
             return [];
         },
-        async setConfigOption() {
-            rawCalls.push("setConfigOption");
+        async settingsSet() {
+            rawCalls.push("settingsSet");
             return {};
         },
         async setGlobalWasmEnabled() {
@@ -117,7 +144,7 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     const externalPlugin = {
         id: "mock-external",
         origin: "external",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
     };
     const scoped = createScopedPluginTransport(rawTransport, externalPlugin);
 
@@ -125,8 +152,8 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
     assert.equal(scoped.setAllowExternalPlugins, undefined);
     assert.equal(scoped.setGlobalWasmEnabled, undefined);
     assert.equal(scoped.setPluginWasmApproval, undefined);
-    assert.equal(scoped.setConfigOption, undefined);
-    assert.equal(scoped.getConfig, undefined);
+    assert.equal(scoped.settingsSet, undefined);
+    assert.equal(scoped.getSettings, undefined);
     assert.equal(scoped.openVault, undefined);
 
     // Shell-admin commands via call() must be rejected.
@@ -134,7 +161,8 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
         "set_allow_external_plugins",
         "set_global_wasm_enabled",
         "set_plugin_wasm_approval",
-        "set_config_option",
+        "settings_set",
+        "get_settings",
         "open_vault",
     ]) {
         await assert.rejects(
@@ -184,19 +212,43 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
         (error) => error instanceof TransportError && error.code === "origin_mismatch"
     );
 
-    // Cross-scope config writes (module or other plugin) must fail with config_scope_forbidden.
+    // Cross-scope settings writes (global or other plugin) must fail with config_scope_forbidden.
     await assert.rejects(
-        () => scoped.pluginSetConfigOption("app-base", "tab_width", 2, { kind: "module", name: "editor" }),
+        () =>
+            scoped.pluginSettingsSet({
+                bucket: "device",
+                key: "tab_width",
+                pluginId: "app-base",
+                scope: { kind: "global", name: "editor" },
+                value: 2,
+            }),
         (error) => error instanceof TransportError && error.code === "config_scope_forbidden"
     );
     await assert.rejects(
-        () => scoped.pluginSetConfigOption("pdf", "zoom", 200, { kind: "plugin", name: "pdf" }),
+        () =>
+            scoped.pluginSettingsSet({
+                bucket: "device",
+                key: "zoom",
+                pluginId: "pdf",
+                scope: { kind: "plugin", name: "pdf" },
+                value: 200,
+            }),
         (error) => error instanceof TransportError && error.code === "config_scope_forbidden"
     );
 
     // Spoofed pluginId arguments must be ignored and forcibly pinned to "mock-external".
-    await scoped.pluginGetConfig("app-base", { kind: "module", name: "global" }, "theme");
-    await scoped.pluginSetConfigOption("app-base", "ping_count", 1, null);
+    await scoped.pluginSettingsGet({
+        key: "theme",
+        pluginId: "app-base",
+        scope: { kind: "global", name: "global" },
+    });
+    await scoped.pluginSettingsSet({
+        bucket: "device",
+        key: "ping_count",
+        pluginId: "app-base",
+        scope: { kind: "plugin", name: "mock-external" },
+        value: 1,
+    });
     await scoped.pluginLogEvent("app-base", "info", "spoof.attempt");
     assert.equal(
         scoped.resolvePluginAssetUrl("app-base", "ui/app-docs.js"),
@@ -207,15 +259,17 @@ test("createScopedPluginTransport enforces manifest permissions, pins pluginId, 
         "getActiveSchema",
         {
             key: "theme",
-            op: "pluginGetConfig",
+            op: "pluginSettingsGet",
             pluginId: "mock-external",
-            scope: { kind: "module", name: "global" },
+            scope: { kind: "global", name: "global" },
+            view: "effective",
         },
         {
+            bucket: "device",
             key: "ping_count",
-            op: "pluginSetConfigOption",
+            op: "pluginSettingsSet",
             pluginId: "mock-external",
-            scope: undefined,
+            scope: { kind: "plugin", name: "mock-external" },
             value: 1,
         },
         {
@@ -239,11 +293,12 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         {
             active: true,
             enabled: true,
-            configModules: ["editor", "history"],
+            globalReadDomains: ["core", "editor", "global", "history"],
+            globalWriteDomains: ["editor", "history"],
             id: "app-docs",
             name: "Documents",
             origin: "core",
-            permissions: ["config:read", "config:write", "file:read", "file:write"],
+            permissions: ["settings:read", "settings:write", "file:read", "file:write"],
             required: true,
             riskLevel: "low",
             status: "active",
@@ -268,7 +323,7 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
             id: "rogue-ext",
             name: "Rogue external",
             origin: "external",
-            permissions: ["config:read"],
+            permissions: ["settings:read"],
             required: false,
             riskLevel: "medium",
             status: "active",
@@ -369,7 +424,7 @@ test("App Shell enforces event topic protection, window/settings ownership, and 
         // External plugin cannot emit reserved core:* or shell lifecycle topics (including logging:changed) over plugin-bridge/1.
         for (const reservedTopic of [
             "core:vault:opened",
-            "config:changed",
+            "settings:changed",
             "logging:changed",
             "plugins:changed",
             "vault:opened",
@@ -535,7 +590,7 @@ test("mountPluginHostView isolates external file-handler Web Components in sandb
             (error) => error?.code === "permission_denied"
         );
         await assert.rejects(
-            () => capturedContext.config.setOption("foo", "bar"),
+            () => capturedContext.settings.set("foo", "bar"),
             (error) => error?.code === "permission_denied"
         );
     } finally {
@@ -779,8 +834,8 @@ test("openFileExternally and file.openExternally require os:launch for external 
         isAlive: () => true,
         isAuthorizedInteractive: () => interactiveAuthorized,
         plugin: approvedExternal,
-        scopedConfig: createScopedPluginConfigApi(approvedScoped, approvedExternal),
         scopedLog: createPluginLogApi(approvedScoped, approvedExternal.id),
+        scopedSettings: createScopedPluginSettingsApi(approvedScoped, approvedExternal),
         scopedTransport: approvedScoped,
     });
 
@@ -876,8 +931,8 @@ test("openFileExternally and file.openExternally require os:launch for external 
         isAlive: () => true,
         isAuthorizedInteractive: () => true,
         plugin: unapprovedFilePlugin,
-        scopedConfig: createScopedPluginConfigApi(unapprovedScoped, unapprovedFilePlugin),
         scopedLog: createPluginLogApi(unapprovedScoped, unapprovedFilePlugin.id),
+        scopedSettings: createScopedPluginSettingsApi(unapprovedScoped, unapprovedFilePlugin),
         scopedTransport: unapprovedScoped,
     });
     const deniedFileRes = await unapprovedDispatcher.handleRequest({
@@ -1065,7 +1120,7 @@ test("app-log 0.10.0 permissions: Core-only log/telemetry/reveal routes stay blo
     const appLogScoped = createScopedPluginTransport(rawTransport, {
         id: "app-log",
         origin: "core",
-        permissions: ["config:read", "config:write", "log:read", "log:manage"],
+        permissions: ["settings:read", "settings:write", "log:read", "log:manage"],
     });
     const externalScoped = createScopedPluginTransport(rawTransport, {
         id: "ext-demo",
@@ -1235,7 +1290,7 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
         resolvePluginAssetUrl: (id, path) => `mock-plugin://${id}/${path}`,
     };
     const scopedTransport = createScopedPluginTransport(rawTransport, plugin);
-    const scopedConfig = createScopedPluginConfigApi(scopedTransport, plugin);
+    const scopedSettings = createScopedPluginSettingsApi(scopedTransport, plugin);
     const scopedLog = createPluginLogApi(scopedTransport, plugin.id);
 
     // 1. iframe_rpc_methods shellApi.getFocusedWindowId() fallback must be gated by isModalOpen().
@@ -1247,8 +1302,8 @@ test("Pass 2 audit regressions (interactive modal authorization): iframe_slots a
         isAlive: () => true,
         isModalOpen: () => explicitModalOpen,
         plugin,
-        scopedConfig,
         scopedLog,
+        scopedSettings,
         scopedTransport,
         shellApi: {
             getFocusedWindowId: () => "win-1",

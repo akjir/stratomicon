@@ -2,9 +2,10 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Core event stream dispatcher, config snapshot applier, and resync controller for the App Shell.
+ * Core event stream dispatcher, settings snapshot applier, and resync controller for the App Shell.
  */
 
+import { extractContextMenusConfigFromEntries } from "../shared/radial_menu_config.js";
 import {
     advanceVaultTransitionGeneration,
     deriveExternalPluginsPath,
@@ -14,7 +15,6 @@ import {
 
 const CORE_EVENT_TOPIC_MAP = new Map([
     ["change_group_updated", "core:change_group:updated"],
-    ["config_changed", "core:config:changed"],
     ["entity_created", "core:entity:created"],
     ["entity_deleted", "core:entity:deleted"],
     ["entity_moved", "core:entity:moved"],
@@ -28,6 +28,7 @@ const CORE_EVENT_TOPIC_MAP = new Map([
     ["logs_updated", "core:logs:updated"],
     ["plugins_changed", "core:plugins:changed"],
     ["resync_required", "core:resync"],
+    ["settings_changed", "core:settings:changed"],
     ["sync_completed", "core:sync:completed"],
     ["sync_conflicts_changed", "core:sync:conflicts_changed"],
     ["sync_conflicts_detected", "core:sync:conflicts_detected"],
@@ -76,7 +77,7 @@ const MAX_ENTITY_HYDRATION_PAGES = 1_250;
 /**
  * Creates the core event, config reconciliation, and vault hydration controller.
  * @param {{ captureConfigWriteState?: () => ConfigWriteStateSnapshot, emit: (eventName: string, payload?: unknown) => void, emitAsync: (eventName: string, payload?: unknown) => Promise<void>, hasPendingContextMenuModeWrite?: () => boolean, hasPendingHeaderModeWrite?: () => boolean, hasPendingLanguageWrite?: () => boolean, hasPendingRadialMarkingModeWrite?: () => boolean, hasPendingRadialMenuTriggerWrite?: () => boolean, hasPendingReducedMotionWrite?: () => boolean, hasPendingRibbonOrderWrite?: () => boolean, hasPendingThemeWrite?: () => boolean, hasPendingWindowHoverFocusWrite?: () => boolean, notify: (message: string, tone?: string) => void, pluginManager: { reconcileUiPlugins: (plugins: Array<PluginDescriptor>, reconcileOptions?: { skipDefaultWindow?: boolean }) => Promise<void>, trimLazyPluginRuntimes?: () => void, unloadExternalUiPlugins: () => void }, pruneRibbonOrderForDisabledPlugins?: (plugins: Array<PluginDescriptor>) => boolean, refreshWindowState: () => Promise<WindowState>, sessionStateController?: { captureAndFlushAll: () => Promise<boolean>, clearVaultContext: () => void, isEnabled: () => boolean, prepareForOpenVault: () => Promise<void>, restoreAllPendingPlugins: () => Promise<void>, setEnabled: (enabled: boolean) => void }, setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger", modeOptions?: { persist?: boolean }) => void, setLanguage?: (languageCode: string, languageOptions?: { persist?: boolean }) => void, setRadialMarkingMode?: (enabled: boolean, markingOptions?: { persist?: boolean }) => void, setRadialMenuTrigger?: (trigger: string, triggerOptions?: { persist?: boolean }) => void, setReducedMotion?: (mode: "no-preference" | "reduce" | "system", motionOptions?: { persist?: boolean }) => void, setRibbonOrder?: (nextOrder: unknown, orderOptions?: { persist?: boolean }) => string[], setTheme: (theme: string) => void, setWindowHeaderMode: (mode: "auto" | "pinned", headerOptions?: { persist?: boolean }) => void, setWindowHoverFocus?: (enabled: boolean, hoverOptions?: { persist?: boolean }) => void, settingsController: ShellSettingsController, state: ShellHostState, vaultController: ShellVaultController }} options Event controller dependencies.
- * @returns {{ applyConfigSnapshotToShell: (config: ConfigSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
+ * @returns {{ applyConfigSnapshotToShell: (config: SettingsSnapshot | null | undefined, applyOptions?: { captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }) => void, awaitPendingPluginsReconcile: () => Promise<void>, getConfigFetchGeneration: () => number, getPluginsFetchGeneration: () => number, handleCoreEvent: (envelope: CoreEventEnvelope) => void, handleCoreResync: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalConfigChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalPluginsChanged: (envelope: CoreEventEnvelope) => Promise<void>, handleExternalVaultOpened: (envelope: CoreEventEnvelope) => Promise<void>, hasReconciledPluginsForEpoch: (epoch: number) => boolean, hydrateOpenVaultSnapshot: (vaultPath: string, stats: IndexStats | null, existingGeneration?: number | null) => Promise<(Omit<VaultSnapshot, "stats"> & { stats: IndexStats | null }) | null>, nextConfigFetchGeneration: () => number, nextPluginsFetchGeneration: () => number, reconcileActivatingVaultRuntime: (runtime: RuntimeStatus | null, activeVaultPath: string, previousVaultEpoch?: number) => boolean, resetActivatingVaultBarrier: () => void }}
  */
 export function createShellEventController(options) {
     const {
@@ -259,11 +260,11 @@ export function createShellEventController(options) {
         void vaultController.refreshVaults();
         void settingsController.refreshPluginsList();
         void settingsController.refreshFileHandlers();
-        if (state.openingVaultPath === null && typeof state.transport?.getConfig === "function") {
+        if (state.openingVaultPath === null && typeof state.transport?.getSettings === "function") {
             const capturedWriteState = readConfigWriteState(runtimeContext);
             const capturedConfigGeneration = nextConfigFetchGeneration();
             void state.transport
-                .getConfig()
+                .getSettings()
                 .then((config) => {
                     if (
                         runtimeState.disposed ||
@@ -523,7 +524,7 @@ export function createShellEventController(options) {
             }
             return;
         }
-        if (eventType === "config_changed") {
+        if (eventType === "settings_changed") {
             void handleExternalConfigChanged(envelope);
             return;
         }
@@ -556,10 +557,10 @@ export function createShellEventController(options) {
 }
 
 /**
- * Applies a backend `ConfigSnapshot` onto shell theme, language, window header visibility mode,
+ * Applies a backend `SettingsSnapshot` onto shell theme, language, window header visibility mode,
  * workspace restoration, and plugin policy controls.
- * @param {Record<string, any>} context Config application dependencies.
- * @param {ConfigSnapshot | null | undefined} config Backend configuration snapshot.
+ * @param {Record<string, any>} context Settings application dependencies.
+ * @param {SettingsSnapshot | null | undefined} config Backend unified settings snapshot.
  * @param {{ captureOnEnable?: boolean, capturedWriteState?: ConfigWriteStateSnapshot | null }} applyOptions Extra reconciliation flags.
  */
 function applyConfigSnapshot(context, config, applyOptions) {
@@ -581,10 +582,14 @@ function applyConfigSnapshot(context, config, applyOptions) {
     if (!config || typeof config !== "object") {
         return;
     }
+    const globalDomains = config?.effective?.global;
+    if (!globalDomains || typeof globalDomains !== "object") {
+        return;
+    }
     const capturedWriteState = applyOptions?.capturedWriteState ?? null;
     const currentWriteState = readConfigWriteState(context);
     const skipTheme = shouldSkipSettingFromSnapshot("theme", capturedWriteState, currentWriteState);
-    const savedTheme = config?.modules?.global?.theme;
+    const savedTheme = globalDomains?.global?.theme;
     const currentThemePreference = state.themePreference ?? state.theme;
     if (
         !skipTheme &&
@@ -598,7 +603,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
         capturedWriteState,
         currentWriteState
     );
-    const savedLanguage = config?.modules?.global?.language;
+    const savedLanguage = globalDomains?.global?.language;
     if (!skipLanguage && typeof savedLanguage === "string" && savedLanguage.length > 0) {
         if (typeof setLanguage === "function") {
             setLanguage(savedLanguage, { persist: false });
@@ -606,7 +611,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
             vaultController.setLanguage(savedLanguage);
         }
     }
-    const appConfiguration = config?.modules?.app;
+    const appConfiguration = globalDomains?.app;
     const skipHeader = shouldSkipSettingFromSnapshot(
         "headerMode",
         capturedWriteState,
@@ -719,7 +724,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
             state.vaultSnapshot !== null
         );
     }
-    const coreConfiguration = config?.modules?.core;
+    const coreConfiguration = globalDomains?.core;
     if (coreConfiguration && typeof coreConfiguration === "object") {
         const rawExcluded = coreConfiguration.excluded_paths;
         const normalizedExcluded = Array.isArray(rawExcluded)
@@ -733,7 +738,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
             state.vaultSnapshot?.vaultPath ?? null
         );
     }
-    const pluginsConfiguration = config?.modules?.plugins;
+    const pluginsConfiguration = globalDomains?.plugins;
     if (pluginsConfiguration && typeof pluginsConfiguration === "object") {
         settingsController.setPluginPolicy({
             allowExternalPlugins:
@@ -746,7 +751,7 @@ function applyConfigSnapshot(context, config, applyOptions) {
                     : undefined,
         });
     }
-    const thumbnailsConfiguration = config?.modules?.thumbnails;
+    const thumbnailsConfiguration = globalDomains?.thumbnails;
     if (thumbnailsConfiguration && typeof thumbnailsConfiguration === "object") {
         settingsController.setThumbnailLimits?.({
             maxCacheMb:
@@ -929,11 +934,11 @@ async function hydrateVaultSnapshot(context, vaultPath, stats, existingGeneratio
     }
     state.vaultSnapshot = hydratedSnapshot;
     runtimeState.vaultSnapshotEpoch = state.activeVaultEpoch;
-    if (typeof state.transport.getConfig === "function") {
+    if (typeof state.transport.getSettings === "function") {
         try {
             const capturedWriteState = readConfigWriteState(context);
             const capturedConfigGeneration = context.nextConfigFetchGeneration?.();
-            const config = await state.transport.getConfig();
+            const config = await state.transport.getSettings();
             if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
                 return null;
             }
@@ -1180,10 +1185,12 @@ async function reconcileCoreResync(context, envelope) {
         if (!sameOpenVault) {
             pluginManager.unloadExternalUiPlugins();
         }
-        if (typeof state.transport.getConfig === "function") {
+        /** @type {SettingsSnapshot | null} */
+        let refreshedSettings = null;
+        if (typeof state.transport.getSettings === "function") {
             const capturedWriteState = readConfigWriteState(context);
             const capturedConfigGeneration = context.nextConfigFetchGeneration?.();
-            const config = await state.transport.getConfig();
+            const config = await state.transport.getSettings();
             if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
                 return;
             }
@@ -1191,14 +1198,19 @@ async function reconcileCoreResync(context, envelope) {
                 typeof context.getConfigFetchGeneration !== "function" ||
                 context.getConfigFetchGeneration() === capturedConfigGeneration
             ) {
+                refreshedSettings = config;
                 applyConfigSnapshotToShell(config, { capturedWriteState });
-                emit("config:changed", config);
+                emit("settings:changed", config);
             }
         }
-        if (typeof state.transport.getContextMenus === "function") {
+        if (typeof state.transport.settingsGet === "function") {
             try {
                 const capturedContextMenusGeneration = context.getConfigFetchGeneration?.();
-                const contextMenusSnapshot = await state.transport.getContextMenus();
+                const contextMenusResult = await state.transport.settingsGet({
+                    key: null,
+                    scope: { kind: "global", name: "context-menus" },
+                    view: "device",
+                });
                 if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
                     return;
                 }
@@ -1206,12 +1218,19 @@ async function reconcileCoreResync(context, envelope) {
                     typeof context.getConfigFetchGeneration !== "function" ||
                     context.getConfigFetchGeneration() === capturedContextMenusGeneration
                 ) {
-                    state.customContextMenus = contextMenusSnapshot?.config ?? null;
+                    state.customContextMenus = extractContextMenusConfigFromEntries(
+                        contextMenusResult?.entries
+                    );
                     settingsController.setCustomContextMenus?.(state.customContextMenus);
                 }
             } catch {
                 // Keep existing context menus on transient resync refresh failure.
             }
+        } else if (refreshedSettings?.effective?.global?.["context-menus"]) {
+            state.customContextMenus = extractContextMenusConfigFromEntries(
+                refreshedSettings.effective.global["context-menus"]
+            );
+            settingsController.setCustomContextMenus?.(state.customContextMenus);
         }
         await refreshWindowState();
         if (isStaleVaultTransition(runtimeState, transitionGeneration)) {
@@ -1302,9 +1321,9 @@ async function reconcileCoreResync(context, envelope) {
 }
 
 /**
- * Reconciles config, window chrome, server status, plugins, and file handlers on `config_changed`.
+ * Reconciles settings, window chrome, server status, plugins, and file handlers on `settings_changed`.
  * @param {Record<string, any>} context Event runtime context.
- * @param {CoreEventEnvelope} envelope Config change envelope.
+ * @param {CoreEventEnvelope} envelope Settings change envelope.
  * @returns {Promise<void>}
  */
 async function reconcileExternalConfigChanged(context, envelope) {
@@ -1337,53 +1356,71 @@ async function reconcileExternalConfigChanged(context, envelope) {
         isStaleVaultTransition(runtimeState, capturedTransitionGeneration) ||
         state.activeVaultEpoch !== capturedVaultEpoch;
 
-    if (typeof state.transport?.getConfig === "function") {
+    /** @type {SettingsSnapshot | null} */
+    let refreshedSettings = null;
+    if (typeof state.transport?.getSettings === "function") {
         try {
             const capturedWriteState = readConfigWriteState(context);
-            const config = await state.transport.getConfig();
+            const config = await state.transport.getSettings();
             if (isStaleVault()) {
                 return;
             }
             if (getConfigFetchGeneration() === capturedConfigGeneration) {
+                refreshedSettings = config;
                 applyConfigSnapshotToShell(config, { capturedWriteState, captureOnEnable: true });
-                emit("config:changed", config);
+                emit("settings:changed", config);
             }
         } catch {
-            // Keep existing shell state if config reload fails transiently.
+            // Keep existing shell state if settings reload fails transiently.
         }
     }
     if (isStaleVault()) {
         return;
     }
+    const scopeKind = envelope.event?.scope?.kind ?? null;
     const scopeName = envelope.event?.scope?.name ?? null;
+    const isGlobalScope = scopeKind === "global" || scopeKind === null;
     const keys = Array.isArray(envelope.event?.keys) ? envelope.event.keys : [];
     if (
-        keys.includes("context_menus") &&
-        typeof state.transport?.getContextMenus === "function"
+        (isGlobalScope && scopeName === "context-menus") ||
+        keys.length === 0
     ) {
-        try {
-            const contextMenusSnapshot = await state.transport.getContextMenus();
-            if (!isStaleVault() && getConfigFetchGeneration() === capturedConfigGeneration) {
-                state.customContextMenus = contextMenusSnapshot?.config ?? null;
-                settingsController.setCustomContextMenus?.(state.customContextMenus);
+        if (typeof state.transport?.settingsGet === "function") {
+            try {
+                const contextMenusResult = await state.transport.settingsGet({
+                    key: null,
+                    scope: { kind: "global", name: "context-menus" },
+                    view: "device",
+                });
+                if (!isStaleVault() && getConfigFetchGeneration() === capturedConfigGeneration) {
+                    state.customContextMenus = extractContextMenusConfigFromEntries(
+                        contextMenusResult?.entries
+                    );
+                    settingsController.setCustomContextMenus?.(state.customContextMenus);
+                }
+            } catch {
+                // Ignore transient context-menu refresh failures.
             }
-        } catch {
-            // Ignore transient context-menu refresh failures.
+        } else if (refreshedSettings?.effective?.global?.["context-menus"]) {
+            state.customContextMenus = extractContextMenusConfigFromEntries(
+                refreshedSettings.effective.global["context-menus"]
+            );
+            settingsController.setCustomContextMenus?.(state.customContextMenus);
         }
     }
-    if (scopeName === "app" || keys.includes("window_frame")) {
+    if (isGlobalScope && (scopeName === "app" || keys.includes("window_frame"))) {
         await refreshWindowState();
         if (isStaleVault()) {
             return;
         }
     }
-    if (scopeName === "server") {
+    if (isGlobalScope && scopeName === "server") {
         await settingsController.refreshServerStatus();
         if (isStaleVault()) {
             return;
         }
     }
-    if (scopeName === "plugins") {
+    if (isGlobalScope && scopeName === "plugins") {
         const reconcileScopePlugins = async () => {
             const capturedPluginsGeneration = nextPluginsFetchGeneration?.();
             const isCurrentPluginsFetch = () =>
@@ -1419,10 +1456,11 @@ async function reconcileExternalConfigChanged(context, envelope) {
             return;
         }
     } else if (
-        scopeName === "file-handling" ||
-        scopeName === "file_handling" ||
-        scopeName === "link-handling" ||
-        scopeName === "link_handling" ||
+        (isGlobalScope &&
+            (scopeName === "file-handling" ||
+                scopeName === "file_handling" ||
+                scopeName === "link-handling" ||
+                scopeName === "link_handling")) ||
         keys.length === 0
     ) {
         await settingsController.refreshFileHandlers();
@@ -1431,7 +1469,7 @@ async function reconcileExternalConfigChanged(context, envelope) {
         }
     }
     if (!isStaleVault()) {
-        emit("core:config:changed", envelope);
+        emit("core:settings:changed", envelope);
     }
 }
 
@@ -1623,8 +1661,8 @@ async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoc
 }
 
 /**
- * Returns true when a local write for `settingName` was in flight before `getConfig()`, is still
- * pending now, or committed a newer local generation during the config fetch round-trip.
+ * Returns true when a local write for `settingName` was in flight before `getSettings()`, is still
+ * pending now, or committed a newer local generation during the settings fetch round-trip.
  * @param {keyof ConfigWriteStateSnapshot} settingName Setting slot name.
  * @param {ConfigWriteStateSnapshot | null} capturedWriteState Pre-fetch state snapshot.
  * @param {ConfigWriteStateSnapshot} currentWriteState Post-fetch state snapshot.

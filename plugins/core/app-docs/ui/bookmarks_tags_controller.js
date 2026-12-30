@@ -3,7 +3,7 @@
 
 /**
  * Interactive controller for the `app-docs` Left drawer `Bookmarks` (hierarchical `group/subgroup`,
- * persisted per vault in `vault_local` `config.nom`) and `Tags` (`tag1/subtag` hierarchy with
+ * persisted per vault in `vault_local` settings) and `Tags` (`tag1/subtag` hierarchy with
  * rolled-up deduplicated counts and Search prefix filtering) views.
  */
 
@@ -56,11 +56,8 @@ import {
  * @returns {AppBaseBookmarksTagsController}
  */
 export function createBookmarksTagsController(runtime, controllers) {
-    const vaultLocalScope = Object.freeze({
-        kind: "plugin",
-        name: runtime.pluginId,
-        tier: "vault_local",
-    });
+    const bookmarksReadOptions = Object.freeze({ view: "vault_local" });
+    const bookmarksWriteOptions = Object.freeze({ bucket: "vault_local" });
 
     let bookmarkMutationSeq = 0;
     let bookmarkSaveTail = Promise.resolve();
@@ -81,10 +78,10 @@ export function createBookmarksTagsController(runtime, controllers) {
     });
 
     const persistBookmarks = () => {
-        const { configApi, state } = runtime;
+        const { settingsApi, state } = runtime;
         if (
-            typeof configApi?.setOption !== "function" &&
-            typeof configApi?.removeOption !== "function"
+            typeof settingsApi?.set !== "function" &&
+            typeof settingsApi?.remove !== "function"
         ) {
             return Promise.resolve();
         }
@@ -101,11 +98,11 @@ export function createBookmarksTagsController(runtime, controllers) {
             inFlightLocalWrites += 1;
             try {
                 if (serialized === null) {
-                    if (typeof configApi.removeOption === "function") {
-                        await configApi.removeOption(BOOKMARKS_CONFIG_KEY, vaultLocalScope);
+                    if (typeof settingsApi.remove === "function") {
+                        await settingsApi.remove(BOOKMARKS_CONFIG_KEY, bookmarksWriteOptions);
                     }
-                } else if (typeof configApi.setOption === "function") {
-                    await configApi.setOption(BOOKMARKS_CONFIG_KEY, serialized, vaultLocalScope);
+                } else if (typeof settingsApi.set === "function") {
+                    await settingsApi.set(BOOKMARKS_CONFIG_KEY, serialized, bookmarksWriteOptions);
                 }
             } catch (error) {
                 if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
@@ -138,19 +135,19 @@ export function createBookmarksTagsController(runtime, controllers) {
     };
 
     const loadBookmarksFromConfig = async (options = {}) => {
-        const { configApi, state } = runtime;
+        const { settingsApi, state } = runtime;
         if (options.ignoreWhileSaving && inFlightLocalWrites > 0) {
             return;
         }
         const capturedGeneration = state.vaultGeneration;
         const capturedSeq = bookmarkMutationSeq;
-        if (typeof configApi?.get !== "function") {
+        if (typeof settingsApi?.get !== "function") {
             renderBookmarksDrawers();
             syncHeaderBookmarkButton();
             return;
         }
         try {
-            const rawValue = await configApi.get(vaultLocalScope, BOOKMARKS_CONFIG_KEY);
+            const rawValue = await settingsApi.get(BOOKMARKS_CONFIG_KEY, bookmarksReadOptions);
             if (
                 runtime.disposed ||
                 state.vaultGeneration !== capturedGeneration ||

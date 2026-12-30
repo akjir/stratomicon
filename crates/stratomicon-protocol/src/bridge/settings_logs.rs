@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! Unified settings persistence, plugin settings mediation, and diagnostic logging on [`CoreBridge`].
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use stratomicon_core::{
+    CoreApi, CoreError, LogLevel, LogSubsystem, McpEnabledGate, PluginLogBatchEntry,
+    SettingsWriteOptions, MAX_PLUGIN_LOG_BATCH_SIZE,
+};
+
+use crate::bridge::{CoreBridge, CoreBridgeError};
+use crate::logging::{
+    normalize_json_log_fields, LogBatchRecordResponseDto, LogDeltaSnapshotDto, LogFileContentDto,
+    LogFileSummaryDto, LogRecordResponseDto, LogSnapshotDto, PluginLogBatchEntryDto,
+};
+use crate::settings::{
+    convert_settings_batch_entries, json_to_settings_value, parse_settings_bucket,
+    parse_settings_read_view, PluginSettingsGetRequestDto, PluginSettingsRemoveRequestDto,
+    PluginSettingsSetBatchRequestDto, PluginSettingsSetRequestDto, SettingsGetRequestDto,
+    SettingsReadResultDto, SettingsRemoveRequestDto, SettingsResetScopeRequestDto,
+    SettingsScopeDto, SettingsScopeSnapshotDto, SettingsSetBatchRequestDto, SettingsSetRequestDto,
+    SettingsSnapshotDto,
+};
+use crate::telemetry::LockTelemetrySnapshotDto;
+
+impl CoreBridge {
+    /// Clears buffered diagnostic logs and deletes local log files for the active stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking or disk reinitialization fails.
+    pub fn clear_logs(&self) -> Result<LogSnapshotDto, CoreBridgeError> {
+        self.mutate_core("clear_logs", CoreApi::clear_logs)
+            .map(LogSnapshotDto::from)
+    }
+
+    /// Configures an explicit device-local application storage root for per-vault runtime state
+    /// (`index.sqlite3`, `index-recovery.json`, `history/`, `sync/`) when no `device`
+    /// `settings.json` path is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking or path validation fails.
+    pub fn configure_local_data_dir(&self, directory: &Path) -> Result<(), CoreBridgeError> {
+        self.mutate_core("configure_local_data_dir", |api| {
+            api.configure_local_data_dir(directory)
+        })
+    }
+
+    /// Attaches an explicit on-disk `device` `settings.json` path, loading existing options or
+    /// initializing a fresh canonical file and synchronizing dependent subsystems.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when locking, path validation, or disk persistence fails.
+    pub fn configure_settings_path(
+        &self,
+        path: &Path,
+    ) -> Result<SettingsSnapshotDto, CoreBridgeError> {
+        self.mutate_core("configure_settings_path", |api| {
+            let snapshot = api.configure_settings_path(path)?;
+            Ok(SettingsSnapshotDto::from_core_with_api(api, &snapshot))
+        })
+    }
+
+    /// Returns the `core.excluded_paths` patterns currently persisted in the `device` tier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn device_vault_excluded_paths(&self) -> Result<Vec<String>, CoreBridgeError> {
+        self.read_core("device_vault_excluded_paths", |core| {
+            Ok(core.device_vault_excluded_paths())
+        })
+    }
+
+    /// Returns the complete diagnostic log snapshot for host UI consumers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn get_logs(&self) -> Result<LogSnapshotDto, CoreBridgeError> {
+        self.read_core("get_logs", |core| Ok(core.get_log_snapshot()))
+            .map(LogSnapshotDto::from)
+    }
+
+    /// Returns the complete multi-tier unified settings snapshot across `device`, `vault_local`,
+    /// `vault_shared`, and resolved `effective` layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn get_settings(&self) -> Result<SettingsSnapshotDto, CoreBridgeError> {
+        self.read_core("get_settings", |core| {
+            let snapshot = core.settings_snapshot();
+            Ok(SettingsSnapshotDto::from_core_with_api(core, &snapshot))
+        })
+    }
+
+    /// Records a structured host, transport, or UI diagnostic event under a canonical subsystem,
+    /// short-circuiting lock-free when logging is disabled or below the active threshold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when level/subsystem parsing or state locking fails.
+    pub fn log_event(
+        &self,
+        level_raw: &str,
+        subsystem_raw: &str,
+        event: &str,
+        fields: &BTreeMap<String, String>,
+        message: Option<&str>,
+    ) -> Result<LogRecordResponseDto, CoreBridgeError> {
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
+        let subsystem =
+            LogSubsystem::from_str_name(subsystem_raw).ok_or(CoreError::InvalidLogSubsystem)?;
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = self.log_filter_gate() {
+            if !gate.allows_core(level) {
+                return Ok(LogRecordResponseDto { recorded: false });
+            }
+        }
+        let recorded = self.mutate_core("log_event", |api| {
+            Ok(api.log_event(level, subsystem, event, fields, message))
+        })?;
+        Ok(LogRecordResponseDto { recorded })
+    }
+
+    /// Records a structured host, transport, or UI diagnostic event lazily with zero allocations
+    /// and zero [`CoreApi`] lock contention when logging is disabled or below the active threshold.
+    ///
+    /// Runs `build_fields` off-lock so caller closures cannot deadlock or poison [`CoreApi`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn log_event_lazy<F>(
+        &self,
+        level: LogLevel,
+        subsystem: LogSubsystem,
+        event: &str,
+        message: Option<&str>,
+        build_fields: F,
+    ) -> Result<bool, CoreBridgeError>
+    where
+        F: FnOnce(&mut BTreeMap<String, String>),
+    {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = self.log_filter_gate() {
+            if !gate.allows_core(level) {
+                return Ok(false);
+            }
+        }
+        let mut fields = BTreeMap::new();
+        build_fields(&mut fields);
+        self.mutate_core("log_event_lazy", |api| {
+            Ok(api.log_event(level, subsystem, event, &fields, message))
+        })
+    }
+
+    /// Returns a cloned lock-free [`McpEnabledGate`] tracking `server.mcp_enabled`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError::StateUnavailable`] if the internal state lock is poisoned.
+    pub fn mcp_enabled_gate(&self) -> Result<McpEnabledGate, CoreBridgeError> {
+        if self.core.is_poisoned() {
+            return Err(CoreBridgeError::StateUnavailable);
+        }
+        if let Some(gate) = self.cached_mcp_enabled_gate() {
+            return Ok(gate.clone());
+        }
+        self.read_core("mcp_enabled_gate", |core| Ok(core.mcp_enabled_gate()))
+    }
+
+    /// Clears diagnostic logs on behalf of a verified Core plugin holding `log:manage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, lacks `log:manage`, or I/O fails.
+    pub fn plugin_clear_logs(&self, plugin_id: &str) -> Result<LogSnapshotDto, CoreBridgeError> {
+        self.mutate_core("plugin_clear_logs", |api| api.plugin_clear_logs(plugin_id))
+            .map(LogSnapshotDto::from)
+    }
+
+    /// Reads lock contention telemetry on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when `plugin_id` is missing, non-Core, or lacks `log:read`.
+    pub fn plugin_get_lock_telemetry(
+        &self,
+        plugin_id: &str,
+    ) -> Result<LockTelemetrySnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_get_lock_telemetry", |core| {
+            core.plugin_require_log_permission(plugin_id, false)
+        })?;
+        Ok(self.lock_telemetry_snapshot())
+    }
+
+    /// Reads diagnostic logs on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, or lacks `log:read`.
+    pub fn plugin_get_logs(&self, plugin_id: &str) -> Result<LogSnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_get_logs", |core| core.plugin_get_logs(plugin_id))
+            .map(LogSnapshotDto::from)
+    }
+
+    /// Reads an incremental diagnostic log delta on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin is missing, non-Core, or lacks `log:read`.
+    pub fn plugin_get_logs_since(
+        &self,
+        plugin_id: &str,
+        after_seq: u64,
+    ) -> Result<LogDeltaSnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_get_logs_since", |core| {
+            core.plugin_get_logs_since(plugin_id, after_seq)
+        })
+        .map(LogDeltaSnapshotDto::from)
+    }
+
+    /// Lists retained local daily log files on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization or local directory listing fails.
+    pub fn plugin_list_log_files(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Vec<LogFileSummaryDto>, CoreBridgeError> {
+        self.read_core("plugin_list_log_files", |core| {
+            core.plugin_list_log_files(plugin_id)
+        })
+        .map(|files| files.into_iter().map(LogFileSummaryDto::from).collect())
+    }
+
+    /// Emits a bounded batch of structured diagnostic entries attributed strictly to `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when any processed entry has an invalid level, `plugin_id` is
+    /// missing/disabled, or locking fails.
+    pub fn plugin_log_batch(
+        &self,
+        plugin_id: &str,
+        entries: &[PluginLogBatchEntryDto],
+    ) -> Result<LogBatchRecordResponseDto, CoreBridgeError> {
+        let processed = entries.len().min(MAX_PLUGIN_LOG_BATCH_SIZE);
+        let overflow_dropped = entries.len().saturating_sub(processed);
+        let mut parsed_entries = Vec::with_capacity(processed);
+        for entry in &entries[..processed] {
+            let level = LogLevel::from_str_name(&entry.level).ok_or(CoreError::InvalidLogLevel)?;
+            parsed_entries.push(PluginLogBatchEntry {
+                event: entry.event.clone(),
+                fields: normalize_json_log_fields(entry.fields.as_ref()),
+                level,
+                message: entry.message.clone(),
+            });
+        }
+        let mut outcome = self.mutate_core("plugin_log_batch", |api| {
+            api.plugin_log_batch(plugin_id, &parsed_entries)
+        })?;
+        outcome.dropped_count = outcome.dropped_count.saturating_add(overflow_dropped);
+        Ok(LogBatchRecordResponseDto::from(outcome))
+    }
+
+    /// Emits a structured diagnostic log entry attributed strictly to registered `plugin_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the level is invalid, `plugin_id` is unregistered, or locking fails.
+    pub fn plugin_log_event(
+        &self,
+        plugin_id: &str,
+        level_raw: &str,
+        event: &str,
+        fields: &BTreeMap<String, String>,
+        message: Option<&str>,
+    ) -> Result<LogRecordResponseDto, CoreBridgeError> {
+        let level = LogLevel::from_str_name(level_raw).ok_or(CoreError::InvalidLogLevel)?;
+        let recorded = self.mutate_core("plugin_log_event", |api| {
+            api.plugin_log_event(plugin_id, level, event, fields, message)
+        })?;
+        Ok(LogRecordResponseDto { recorded })
+    }
+
+    /// Reads one retained local daily log file on behalf of a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization, filename validation, or disk reading fails.
+    pub fn plugin_read_log_file(
+        &self,
+        plugin_id: &str,
+        file_name: &str,
+    ) -> Result<LogFileContentDto, CoreBridgeError> {
+        self.read_core("plugin_read_log_file", |core| {
+            core.plugin_read_log_file(plugin_id, file_name)
+        })
+        .map(LogFileContentDto::from)
+    }
+
+    /// Resets lock contention telemetry on behalf of a verified Core plugin holding `log:manage`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when `plugin_id` is missing, non-Core, or lacks `log:manage`.
+    pub fn plugin_reset_lock_telemetry(
+        &self,
+        plugin_id: &str,
+    ) -> Result<LockTelemetrySnapshotDto, CoreBridgeError> {
+        self.read_core("plugin_reset_lock_telemetry", |core| {
+            core.plugin_require_log_permission(plugin_id, true)
+        })?;
+        Ok(self.reset_lock_telemetry())
+    }
+
+    /// Resolves the configured local diagnostic log directory for a verified Core plugin holding `log:read`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when authorization fails or the log directory is not configured.
+    pub fn plugin_resolve_log_directory(
+        &self,
+        plugin_id: &str,
+    ) -> Result<PathBuf, CoreBridgeError> {
+        self.read_core("plugin_resolve_log_directory", |core| {
+            core.plugin_resolve_log_directory(plugin_id)
+        })
+    }
+
+    /// Reads one key or a full scope on behalf of an active plugin enforcing `settings:read` and ACLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when the plugin lacks permission, ACLs deny access, or input validation fails.
+    pub fn plugin_settings_get(
+        &self,
+        request: PluginSettingsGetRequestDto,
+    ) -> Result<SettingsReadResultDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let view = parse_settings_read_view(request.view.as_deref())?;
+        let result = self.read_core("plugin_settings_get", |core| {
+            core.plugin_settings_get(&request.plugin_id, &scope, request.key.as_deref(), view)
+        })?;
+        Ok(SettingsReadResultDto::from_core(&result))
+    }
+
+    /// Removes one key inside a plugin's writable scope and chosen bucket enforcing `settings:write` and ACLs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on permission, ACL, stale epoch, missing vault, or persistence failure.
+    pub fn plugin_settings_remove(
+        &self,
+        request: PluginSettingsRemoveRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let snapshot = self.mutate_core("plugin_settings_remove", |api| {
+            api.plugin_settings_remove(&request.plugin_id, &scope, &request.key, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Sets one key inside a plugin's writable scope and chosen bucket enforcing `settings:write` and quotas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on permission, ACL, validation, quota, stale epoch, or persistence failure.
+    pub fn plugin_settings_set(
+        &self,
+        request: PluginSettingsSetRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let value = json_to_settings_value(&request.value, options.bucket)?;
+        let snapshot = self.mutate_core("plugin_settings_set", |api| {
+            api.plugin_settings_set(&request.plugin_id, &scope, &request.key, value, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Atomically applies a batch of set and remove entries inside a plugin's writable scope and chosen bucket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on permission, ACL, validation, quota, stale epoch, or persistence failure.
+    pub fn plugin_settings_set_batch(
+        &self,
+        request: PluginSettingsSetBatchRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let entries = convert_settings_batch_entries(request.entries, options.bucket)?;
+        let snapshot = self.mutate_core("plugin_settings_set_batch", |api| {
+            api.plugin_settings_set_batch(&request.plugin_id, &scope, &entries, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Reloads `<vault>/.stratomicon/config.nom` from disk after external edits and returns changed `(scope, keys)` pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when no vault is open or locking fails.
+    pub fn reload_vault_shared_settings(
+        &self,
+    ) -> Result<Vec<(SettingsScopeDto, Vec<String>)>, CoreBridgeError> {
+        let diffs = self.mutate_core(
+            "reload_vault_shared_settings",
+            CoreApi::reload_vault_shared_settings,
+        )?;
+        Ok(diffs
+            .into_iter()
+            .map(|(scope, keys)| (SettingsScopeDto::from_core(&scope), keys))
+            .collect())
+    }
+
+    /// Reads one key or an entire scope from the unified settings store as Host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when scope, key, or view validation fails or state is unavailable.
+    pub fn settings_get(
+        &self,
+        request: SettingsGetRequestDto,
+    ) -> Result<SettingsReadResultDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let view = parse_settings_read_view(request.view.as_deref())?;
+        let result = self.read_core("settings_get", |core| {
+            core.settings_get(&scope, request.key.as_deref(), view)
+        })?;
+        Ok(SettingsReadResultDto::from_core(&result))
+    }
+
+    /// Reads one key or an entire scope from the unified settings store as read-only MCP.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] when scope, key, or view validation fails or state is unavailable.
+    pub fn settings_get_for_mcp(
+        &self,
+        request: SettingsGetRequestDto,
+    ) -> Result<SettingsReadResultDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let view = parse_settings_read_view(request.view.as_deref())?;
+        let result = self.read_core("settings_get_for_mcp", |core| {
+            core.settings_get_for_mcp(&scope, request.key.as_deref(), view)
+        })?;
+        Ok(SettingsReadResultDto::from_core(&result))
+    }
+
+    /// Removes one key from `(scope, bucket)` as Host and returns the refreshed scope snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, forbidden tier/domain, missing vault, or persistence failure.
+    pub fn settings_remove(
+        &self,
+        request: SettingsRemoveRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let snapshot = self.mutate_core("settings_remove", |api| {
+            api.settings_remove(&scope, &request.key, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Clears all keys inside `(scope, bucket)` as Host and returns the refreshed scope snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, forbidden tier/domain, missing vault, or persistence failure.
+    pub fn settings_reset_scope(
+        &self,
+        request: SettingsResetScopeRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let snapshot = self.mutate_core("settings_reset_scope", |api| {
+            api.settings_reset_scope(&scope, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Sets one typed key inside `(scope, bucket)` as Host and returns the refreshed scope snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, forbidden tier/domain, validation, or persistence failure.
+    pub fn settings_set(
+        &self,
+        request: SettingsSetRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let value = json_to_settings_value(&request.value, options.bucket)?;
+        let snapshot = self.mutate_core("settings_set", |api| {
+            api.settings_set(&scope, &request.key, value, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+
+    /// Atomically applies a batch of set and remove entries inside `(scope, bucket)` as Host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBridgeError`] on stale epoch, forbidden tier/domain, validation, or persistence failure.
+    pub fn settings_set_batch(
+        &self,
+        request: SettingsSetBatchRequestDto,
+    ) -> Result<SettingsScopeSnapshotDto, CoreBridgeError> {
+        let scope = request.scope.into_core()?;
+        let options = build_write_options(&request.bucket, request.expected_vault_epoch)?;
+        let entries = convert_settings_batch_entries(request.entries, options.bucket)?;
+        let snapshot = self.mutate_core("settings_set_batch", |api| {
+            api.settings_set_batch(&scope, &entries, options)
+        })?;
+        Ok(SettingsScopeSnapshotDto::from_core(&snapshot))
+    }
+}
+
+/// Parses bucket and optional epoch guard into core [`SettingsWriteOptions`].
+fn build_write_options(
+    bucket_raw: &str,
+    expected_vault_epoch: Option<u64>,
+) -> Result<SettingsWriteOptions, CoreError> {
+    let bucket = parse_settings_bucket(bucket_raw)?;
+    Ok(SettingsWriteOptions {
+        bucket,
+        expected_vault_epoch,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use serde_json::{json, Value as JsonValue};
+    use stratomicon_core::{CoreApi, LogLevel, LogSubsystem, MutationSource, RuntimeMode};
+
+    use crate::bridge::{CoreBridge, CoreBridgeError};
+    use crate::settings::{
+        SettingsBatchEntryDto, SettingsGetRequestDto, SettingsRemoveRequestDto,
+        SettingsResetScopeRequestDto, SettingsScopeDto, SettingsSetBatchRequestDto,
+        SettingsSetRequestDto,
+    };
+
+    fn logging_global_scope() -> SettingsScopeDto {
+        SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "logging".to_owned(),
+        }
+    }
+
+    fn set_device_setting(
+        bridge: &CoreBridge,
+        scope: SettingsScopeDto,
+        key: &str,
+        value: JsonValue,
+    ) {
+        let _ = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: key.to_owned(),
+                scope,
+                value,
+            })
+            .expect("set device setting");
+    }
+
+    #[test]
+    fn log_event_lazy_skips_closure_lock_free_when_disabled_or_below_threshold() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        assert!(!bridge.should_log_core(LogLevel::Info));
+        assert!(!bridge.should_log_core(LogLevel::Crash));
+
+        let mut closure_calls = 0usize;
+        let disabled = bridge
+            .log_event_lazy(
+                LogLevel::Info,
+                LogSubsystem::Transport,
+                "bridge.disabled",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("phase".to_owned(), "disabled".to_owned());
+                },
+            )
+            .expect("disabled lazy log must return Ok(false)");
+        assert!(!disabled);
+        assert_eq!(closure_calls, 0);
+
+        let scope = logging_global_scope();
+        set_device_setting(&bridge, scope.clone(), "enabled", JsonValue::Bool(true));
+        set_device_setting(
+            &bridge,
+            scope,
+            "level",
+            JsonValue::String("info".to_owned()),
+        );
+
+        assert!(!bridge.should_log_core(LogLevel::Debug));
+        assert!(bridge.should_log_core(LogLevel::Info));
+        assert!(bridge.should_log_core(LogLevel::Crash));
+
+        let filtered = bridge
+            .log_event_lazy(
+                LogLevel::Debug,
+                LogSubsystem::Transport,
+                "bridge.debug",
+                None,
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("phase".to_owned(), "debug".to_owned());
+                },
+            )
+            .expect("filtered lazy log must return Ok(false)");
+        assert!(!filtered);
+        assert_eq!(closure_calls, 0);
+    }
+
+    #[test]
+    fn log_event_lazy_records_redacted_entries_and_allows_crash_bypass() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let scope = logging_global_scope();
+        set_device_setting(&bridge, scope.clone(), "enabled", JsonValue::Bool(true));
+        set_device_setting(
+            &bridge,
+            scope.clone(),
+            "level",
+            JsonValue::String("info".to_owned()),
+        );
+        {
+            let mut core = bridge.lock_core().expect("lock core");
+            core.register_log_secret("bridge-secret-value");
+        }
+
+        let mut closure_calls = 0usize;
+        let recorded = bridge
+            .log_event_lazy(
+                LogLevel::Warn,
+                LogSubsystem::Transport,
+                "bridge.warn",
+                Some("token=bridge-secret-value"),
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("secret".to_owned(), "bridge-secret-value".to_owned());
+                    fields.insert("outcome".to_owned(), "warned".to_owned());
+                },
+            )
+            .expect("enabled warn log must succeed");
+        assert!(recorded);
+        assert_eq!(closure_calls, 1);
+
+        set_device_setting(
+            &bridge,
+            scope,
+            "level",
+            JsonValue::String("error".to_owned()),
+        );
+        assert!(!bridge.should_log_core(LogLevel::Warn));
+        assert!(bridge.should_log_core(LogLevel::Crash));
+
+        let crash_recorded = bridge
+            .log_event_lazy(
+                LogLevel::Crash,
+                LogSubsystem::Core,
+                "bridge.crash",
+                Some("fatal"),
+                |fields| {
+                    closure_calls += 1;
+                    fields.insert("code".to_owned(), "panic".to_owned());
+                },
+            )
+            .expect("crash log must bypass error threshold");
+        assert!(crash_recorded);
+        assert_eq!(closure_calls, 2);
+
+        let logs = bridge.get_logs().expect("read logs");
+        assert!(logs
+            .lines
+            .iter()
+            .any(|line| line.text.contains("bridge.warn") && line.text.contains("outcome=warned")));
+        assert!(logs
+            .lines
+            .iter()
+            .any(|line| line.text.contains("bridge.crash") && line.text.contains("code=panic")));
+        assert!(logs
+            .lines
+            .iter()
+            .all(|line| !line.text.contains("bridge-secret-value")));
+    }
+
+    #[test]
+    fn log_event_lazy_returns_state_unavailable_without_running_closure_on_poisoned_mutex() {
+        let shared = Arc::new(Mutex::new(CoreApi::new(RuntimeMode::LocalVault)));
+        let bridge = CoreBridge::from_shared(Arc::clone(&shared), MutationSource::Ui);
+        set_device_setting(
+            &bridge,
+            logging_global_scope(),
+            "enabled",
+            JsonValue::Bool(true),
+        );
+
+        let poison_target = Arc::clone(&shared);
+        let join = thread::spawn(move || {
+            let _guard = poison_target
+                .lock()
+                .expect("lock before intentional unwind");
+            panic::resume_unwind(Box::new("intentional mutex poison test"));
+        });
+        assert!(join.join().is_err());
+
+        assert!(!bridge.should_log_core(LogLevel::Error));
+        let mut closure_calls = 0usize;
+        let outcome = bridge.log_event_lazy(
+            LogLevel::Error,
+            LogSubsystem::Transport,
+            "bridge.poisoned",
+            None,
+            |fields| {
+                closure_calls += 1;
+                fields.insert("state".to_owned(), "poisoned".to_owned());
+            },
+        );
+        assert!(matches!(outcome, Err(CoreBridgeError::StateUnavailable)));
+        assert_eq!(closure_calls, 0);
+    }
+
+    #[test]
+    fn unified_settings_bridge_crud_and_snapshot_round_trip() {
+        let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);
+        let editor_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "editor".to_owned(),
+        };
+
+        let after_set = bridge
+            .settings_set(SettingsSetRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "tab_width".to_owned(),
+                scope: editor_scope.clone(),
+                value: json!(2),
+            })
+            .expect("settings_set editor.tab_width");
+        assert_eq!(after_set.bucket, "device");
+        assert_eq!(after_set.bucket_entries["tab_width"], json!(2));
+        assert_eq!(after_set.effective_entries["tab_width"], json!(2));
+
+        let read_single = bridge
+            .settings_get(SettingsGetRequestDto {
+                key: Some("tab_width".to_owned()),
+                scope: editor_scope.clone(),
+                view: Some("effective".to_owned()),
+            })
+            .expect("settings_get single key");
+        assert_eq!(read_single.value, Some(json!(2)));
+        assert_eq!(read_single.view, "effective");
+
+        let read_mcp = bridge
+            .settings_get_for_mcp(SettingsGetRequestDto {
+                key: Some("tab_width".to_owned()),
+                scope: editor_scope.clone(),
+                view: None,
+            })
+            .expect("settings_get_for_mcp");
+        assert_eq!(read_mcp.value, Some(json!(2)));
+
+        let snapshot = bridge.get_settings().expect("get_settings");
+        assert_eq!(snapshot.device.global["editor"]["tab_width"], json!(2));
+        assert_eq!(snapshot.effective.global["editor"]["tab_width"], json!(2));
+        assert!(snapshot.vault_local.is_none());
+        assert!(snapshot.vault_shared.is_none());
+
+        let after_batch = bridge
+            .settings_set_batch(SettingsSetBatchRequestDto {
+                bucket: "device".to_owned(),
+                entries: vec![
+                    SettingsBatchEntryDto {
+                        key: "word_wrap".to_owned(),
+                        remove: None,
+                        value: Some(json!(true)),
+                    },
+                    SettingsBatchEntryDto {
+                        key: "tab_width".to_owned(),
+                        remove: Some(true),
+                        value: None,
+                    },
+                ],
+                expected_vault_epoch: None,
+                scope: editor_scope.clone(),
+            })
+            .expect("settings_set_batch");
+        assert!(!after_batch.bucket_entries.contains_key("tab_width"));
+        assert_eq!(after_batch.bucket_entries["word_wrap"], json!(true));
+        assert_eq!(after_batch.effective_entries["tab_width"], json!(4));
+
+        let after_remove = bridge
+            .settings_remove(SettingsRemoveRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                key: "word_wrap".to_owned(),
+                scope: editor_scope.clone(),
+            })
+            .expect("settings_remove");
+        assert!(!after_remove.bucket_entries.contains_key("word_wrap"));
+
+        let core_scope = SettingsScopeDto {
+            kind: "global".to_owned(),
+            name: "core".to_owned(),
+        };
+        set_device_setting(
+            &bridge,
+            core_scope.clone(),
+            "excluded_paths",
+            json!(["drafts/**"]),
+        );
+        assert_eq!(
+            bridge
+                .device_vault_excluded_paths()
+                .expect("device_vault_excluded_paths"),
+            vec!["drafts/**".to_owned()]
+        );
+
+        let after_reset = bridge
+            .settings_reset_scope(SettingsResetScopeRequestDto {
+                bucket: "device".to_owned(),
+                expected_vault_epoch: None,
+                scope: core_scope,
+            })
+            .expect("settings_reset_scope");
+        assert!(after_reset.bucket_entries.is_empty());
+        assert_eq!(
+            bridge
+                .device_vault_excluded_paths()
+                .expect("cleared exclusions"),
+            Vec::<String>::new()
+        );
+
+        let gate = bridge.mcp_enabled_gate().expect("mcp_enabled_gate");
+        assert!(gate.is_enabled());
+    }
+}

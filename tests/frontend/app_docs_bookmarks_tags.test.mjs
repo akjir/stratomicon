@@ -133,13 +133,13 @@ test("bookmark dialog saves hierarchical groups to vault_local config, isolates 
     await flushMicrotasks();
 
     assert.equal(headerBookmarkBtn.getAttribute("aria-pressed"), "true");
-    const lastSetCall = transport.calls.pluginSetConfigOption.at(-1);
+    const lastSetCall = transport.calls.pluginSettingsSet.at(-1);
     assert.ok(lastSetCall);
     assert.equal(lastSetCall.key, "bookmarks");
+    assert.equal(lastSetCall.bucket, "vault_local");
     assert.deepEqual(lastSetCall.scope, {
         kind: "plugin",
         name: "app-docs",
-        tier: "vault_local",
     });
 
     // Switch to Bookmarks drawer and confirm Work -> Q4 -> Start here renders.
@@ -243,11 +243,11 @@ test("bookmark dialog saves hierarchical groups to vault_local config, isolates 
     assert.ok(confirmDeleteBtn);
     confirmDeleteBtn.dispatchEvent({ type: "click" });
     await flushMicrotasks();
-    assert.equal(transport.calls.pluginRemoveConfigOption.length, 1);
-    assert.deepEqual(transport.calls.pluginRemoveConfigOption[0].scope, {
+    assert.equal(transport.calls.pluginSettingsRemove.length, 1);
+    assert.equal(transport.calls.pluginSettingsRemove[0].bucket, "vault_local");
+    assert.deepEqual(transport.calls.pluginSettingsRemove[0].scope, {
         kind: "plugin",
         name: "app-docs",
-        tier: "vault_local",
     });
 
     // Folder right-click menu exposes Add folder to bookmarks and Collapse all folders.

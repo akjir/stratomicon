@@ -96,31 +96,38 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         ],
     ]);
     let vaultFolders = [];
-    let configState = {
-        configPath: "/app/config.nom",
-        modules: {
-            app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
-            global: { language: "en", theme: "dark" },
-            logging: { enabled: false, include_plugins: true, level: "info" },
-            server: {
-                allow_remote_vault_switch: false,
-                auto_start: false,
-                bind_address: "127.0.0.1:3847",
-                mcp_enabled: true,
-            },
+    const globalSettings = {
+        app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+        global: { language: "en", theme: "dark" },
+        logging: { enabled: false, include_plugins: true, level: "info" },
+        server: {
+            allow_remote_vault_switch: false,
+            auto_start: false,
+            bind_address: "127.0.0.1:3847",
+            mcp_enabled: true,
         },
-        plugins: {},
-        rawNom: "config {}\n",
     };
+    const buildSettingsSnapshot = () => ({
+        device: { global: structuredClone(globalSettings), plugins: {} },
+        devicePath: "/app/settings.nom",
+        effective: { global: structuredClone(globalSettings), plugins: {} },
+        vaultLocal: null,
+        vaultLocalPath: null,
+        vaultShared: null,
+        vaultSharedPath: null,
+        vaultSharedWarning: null,
+    });
     let activePlugins = [
         createAppBasePluginDescriptor(),
         {
             description: "Log viewer.",
             fileHandlers: [],
+            globalReadDomains: ["logging"],
+            globalWriteDomains: ["logging"],
             id: "app-log",
             name: "Diagnostic logs",
             origin: "core",
-            permissions: ["config:read", "config:write", "log:read", "log:manage"],
+            permissions: ["settings:read", "settings:write", "log:read", "log:manage"],
             required: false,
             riskLevel: "medium",
             status: "active",
@@ -205,8 +212,8 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         async getActiveSchema() {
             return createDefaultActiveSchema();
         },
-        async getConfig() {
-            return structuredClone(configState);
+        async getSettings() {
+            return buildSettingsSnapshot();
         },
         async getEntity(entityId) {
             const detail = entitiesById.get(entityId);
@@ -229,7 +236,7 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
         },
         async getServerStatus() {
             return {
-                allowRemoteVaultSwitch: configState.modules.server.allow_remote_vault_switch,
+                allowRemoteVaultSwitch: globalSettings.server.allow_remote_vault_switch,
                 autoStart: false,
                 bindAddress: "127.0.0.1:3847",
                 listenAddress: null,
@@ -285,33 +292,50 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
                 vaultPath: activeVaultPath,
             };
         },
-        async pluginGetConfig(_pluginId, scope) {
-            if (scope?.kind === "module") {
-                return structuredClone(configState.modules[scope.name] ?? {});
+        async pluginSettingsGet(request) {
+            const scope = request?.scope;
+            const key = request?.key ?? null;
+            const view = request?.view ?? "effective";
+            const entries =
+                scope?.kind === "global"
+                    ? structuredClone(globalSettings[scope.name] ?? {})
+                    : {};
+            if (key !== null) {
+                return { entries: {}, value: Object.hasOwn(entries, key) ? entries[key] : null, view };
             }
-            return {};
+            return { entries, value: null, view };
         },
         async pluginGetLogs() {
             return structuredClone(logSnapshot);
         },
-        async pluginSetConfigOption(pluginId, key, value, scope = null) {
-            const targetName = scope?.name ?? pluginId;
-            configWrites.push({ key, scope: scope ?? { kind: "plugin", name: pluginId }, value });
-            if (configState.modules[targetName]) {
-                configState.modules[targetName][key] = value;
-                return structuredClone(configState.modules[targetName]);
+        async pluginSettingsSet(request) {
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope ?? { kind: "plugin", name: request?.pluginId };
+            const key = request?.key;
+            const value = request?.value;
+            configWrites.push({ bucket, key, scope, value });
+            if (scope?.kind === "global" && globalSettings[scope.name]) {
+                globalSettings[scope.name][key] = value;
+                const entries = structuredClone(globalSettings[scope.name]);
+                return { bucket, bucketEntries: entries, effectiveEntries: entries, scope };
             }
-            return { [key]: value };
+            return { bucket, bucketEntries: { [key]: value }, effectiveEntries: { [key]: value }, scope };
         },
         resolvePluginAssetUrl(pluginId, assetPath) {
             return `mock-plugin://${pluginId}/${assetPath}`;
         },
-        async setConfigOption(scope, key, value) {
-            configWrites.push({ key, scope, value });
-            if (scope?.kind === "module" && configState.modules[scope.name]) {
-                configState.modules[scope.name][key] = value;
+        async settingsSet(request) {
+            const bucket = request?.bucket ?? "device";
+            const scope = request?.scope;
+            const key = request?.key;
+            const value = request?.value;
+            configWrites.push({ bucket, key, scope, value });
+            if (scope?.kind === "global" && globalSettings[scope.name]) {
+                globalSettings[scope.name][key] = value;
             }
-            return structuredClone(configState);
+            const entries =
+                scope?.kind === "global" ? structuredClone(globalSettings[scope.name] ?? {}) : {};
+            return { bucket, bucketEntries: entries, effectiveEntries: entries, scope };
         },
         subscribeEvents(handler) {
             eventSubscribers.add(handler);
@@ -640,19 +664,20 @@ test("reactive core events update app-base file tree, protect dirty drafts, unlo
             "external delete must remove entity from app-base file tree"
         );
 
-        // 4. External config_changed enables logging -> app-log mounts bottom ribbon launcher and updates on logs_updated.
+        // 4. External settings_changed enables logging -> app-log mounts bottom ribbon launcher and updates on logs_updated.
         assert.equal(
             doc.querySelector('.tile-ribbon-btn[data-type-id="app-log:log-viewer"]'),
             null
         );
-        configState.modules.logging.enabled = true;
+        globalSettings.logging.enabled = true;
         logSnapshot.enabled = true;
         eventSeq += 1;
         emitCoreEvent({
             event: {
+                bucket: "device",
                 keys: ["enabled"],
-                scope: { kind: "module", name: "logging" },
-                type: "config_changed",
+                scope: { kind: "global", name: "logging" },
+                type: "settings_changed",
             },
             seq: eventSeq,
             source: "api",
@@ -811,13 +836,20 @@ test("vault_closed mid-hydration cannot resurrect closed vault, throwing event l
         async closeWindow() {
             throw new Error("Window close IPC failed");
         },
-        async getConfig() {
+        async getSettings() {
+            const globalMap = {
+                app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
+                global: { theme: "dark" },
+            };
             return {
-                modules: {
-                    app: { left_panel_open: true, right_panel_open: true, window_frame: "custom" },
-                    global: { theme: "dark" },
-                },
-                plugins: {},
+                device: { global: structuredClone(globalMap), plugins: {} },
+                devicePath: "/app/settings.nom",
+                effective: { global: structuredClone(globalMap), plugins: {} },
+                vaultLocal: null,
+                vaultLocalPath: null,
+                vaultShared: null,
+                vaultSharedPath: null,
+                vaultSharedWarning: null,
             };
         },
         async getRuntimeStatus() {
@@ -1038,7 +1070,7 @@ test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, a
         restoreWorkspaceState: true,
         theme: "dark",
         transport: {
-            getConfig() {
+            getSettings() {
                 return new Promise((resolve) => {
                     configResolvers.push(resolve);
                 });
@@ -1145,7 +1177,10 @@ test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, a
     };
     resolveFirstRuntime();
     await flushMicrotasks();
-    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    configResolvers.shift()?.({
+        device: { global: { global: { theme: "dark" } }, plugins: {} },
+        effective: { global: { global: { theme: "dark" } }, plugins: {} },
+    });
     await flushMicrotasks();
     activeRuntime = {
         eventSeq: 10,
@@ -1160,12 +1195,18 @@ test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, a
         2,
         "resync_required queued during in-flight resync must trigger a follow-up resync pass"
     );
-    // Pass #2 config + plugins + hydration config:
-    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    // Pass #2 settings + plugins + hydration settings:
+    configResolvers.shift()?.({
+        device: { global: { global: { theme: "dark" } }, plugins: {} },
+        effective: { global: { global: { theme: "dark" } }, plugins: {} },
+    });
     await flushMicrotasks();
     pluginResolvers.shift()?.([]);
     await flushMicrotasks();
-    configResolvers.shift()?.({ modules: { global: { theme: "dark" } } });
+    configResolvers.shift()?.({
+        device: { global: { global: { theme: "dark" } }, plugins: {} },
+        effective: { global: { global: { theme: "dark" } }, plugins: {} },
+    });
     await flushMicrotasks();
     await flushMicrotasks();
 
@@ -1181,16 +1222,26 @@ test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, a
         "re-hydrated resync must mark catalogAlreadyHydrated: true"
     );
 
-    // 2. Out-of-order config_changed: older getConfig() resolving AFTER newer getConfig() must NOT overwrite newer theme.
+    // 2. Out-of-order settings_changed: older getSettings() resolving AFTER newer getSettings() must NOT overwrite newer theme.
     appliedThemes.length = 0;
     const cfg1 = controller.handleExternalConfigChanged({
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["theme"],
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
+        },
         seq: 11,
         source: "core",
         vaultEpoch: 2,
     });
     const cfg2 = controller.handleExternalConfigChanged({
-        event: { keys: ["theme"], scope: { kind: "module", name: "global" }, type: "config_changed" },
+        event: {
+            bucket: "device",
+            keys: ["theme"],
+            scope: { kind: "global", name: "global" },
+            type: "settings_changed",
+        },
         seq: 12,
         source: "core",
         vaultEpoch: 2,
@@ -1198,13 +1249,19 @@ test("shell_events queues in-flight resyncs, rehydrates same-path epoch jumps, a
     assert.equal(configResolvers.length, 2);
     const resolveCfg1 = configResolvers.shift();
     const resolveCfg2 = configResolvers.shift();
-    // Newer config resolves first ("light"), older resolves second ("dark").
-    resolveCfg2({ modules: { global: { theme: "light" } } });
+    // Newer settings resolve first ("light"), older resolve second ("dark").
+    resolveCfg2({
+        device: { global: { global: { theme: "light" } }, plugins: {} },
+        effective: { global: { global: { theme: "light" } }, plugins: {} },
+    });
     await cfg2;
     assert.equal(state.theme, "light");
-    resolveCfg1({ modules: { global: { theme: "dark" } } });
+    resolveCfg1({
+        device: { global: { global: { theme: "dark" } }, plugins: {} },
+        effective: { global: { global: { theme: "dark" } }, plugins: {} },
+    });
     await cfg1;
-    assert.equal(state.theme, "light", "stale config_changed fetch must not overwrite newer config");
+    assert.equal(state.theme, "light", "stale settings_changed fetch must not overwrite newer settings");
 
     // 3. plugins_changed in Vault A resolving after vault switch (epoch/transition changed) must NOT leak Vault A plugins!
     reconciledPluginBatches.length = 0;
@@ -1240,7 +1297,10 @@ test("handleVaultClosedEvent ignores stale vault_closed events and reconcileCore
         restoreWorkspaceState: true,
         theme: "dark",
         transport: {
-            getConfig: async () => ({ modules: { global: { theme: "dark" } } }),
+            getSettings: async () => ({
+                device: { global: { global: { theme: "dark" } }, plugins: {} },
+                effective: { global: { global: { theme: "dark" } }, plugins: {} },
+            }),
             getRuntimeStatus: async () => ({
                 eventSeq: 12,
                 vaultEpoch: 4,
@@ -1634,8 +1694,18 @@ test("regression: large vault (>200 entities) index rebuild and resync keep link
             async getActiveSchema() {
                 return createDefaultActiveSchema();
             },
-            async getConfig() {
-                return { modules: { app: { restore_workspace_state: false }, global: { theme: "dark" } }, plugins: {} };
+            async getSettings() {
+                const globalMap = { app: { restore_workspace_state: false }, global: { theme: "dark" } };
+                return {
+                    device: { global: structuredClone(globalMap), plugins: {} },
+                    devicePath: "/app/settings.nom",
+                    effective: { global: structuredClone(globalMap), plugins: {} },
+                    vaultLocal: null,
+                    vaultLocalPath: null,
+                    vaultShared: null,
+                    vaultSharedPath: null,
+                    vaultSharedWarning: null,
+                };
             },
             async getEntity(entityId) {
                 return structuredClone(fixture.details.get(entityId));
@@ -1710,8 +1780,8 @@ test("regression: large vault (>200 entities) index rebuild and resync keep link
             async openVault() {
                 return structuredClone(fixture.snapshot);
             },
-            async pluginGetConfig() {
-                return {};
+            async pluginSettingsGet() {
+                return { entries: {}, value: null, view: "effective" };
             },
             async rebuildIndex() {
                 return structuredClone(fixture.snapshot.stats);
@@ -1903,8 +1973,11 @@ test("regression: shell hydrateVaultSnapshot and triggerRebuildIndex preserve >2
     // 1. External hydration with getVaultSnapshot.
     const emittedPrimary = [];
     const primaryState = buildShellState({
-        async getConfig() {
-            return { modules: {}, plugins: {} };
+        async getSettings() {
+            return {
+                device: { global: {}, plugins: {} },
+                effective: { global: {}, plugins: {} },
+            };
         },
         async getVaultSnapshot() {
             return {
@@ -1934,8 +2007,11 @@ test("regression: shell hydrateVaultSnapshot and triggerRebuildIndex preserve >2
     // 2. External hydration fallback with listEntitiesPage (no getVaultSnapshot).
     const emittedFallback = [];
     const fallbackState = buildShellState({
-        async getConfig() {
-            return { modules: {}, plugins: {} };
+        async getSettings() {
+            return {
+                device: { global: {}, plugins: {} },
+                effective: { global: {}, plugins: {} },
+            };
         },
         async listEntities() {
             return entities.slice(0, 200);
@@ -2036,8 +2112,11 @@ test("regression: shell hydrateVaultSnapshot and triggerRebuildIndex preserve >2
     // 5. Non-advancing cursor in listEntitiesPage fallback breaks immediately without spinning.
     let stalledPageCalls = 0;
     const stalledState = buildShellState({
-        async getConfig() {
-            return { modules: {}, plugins: {} };
+        async getSettings() {
+            return {
+                device: { global: {}, plugins: {} },
+                effective: { global: {}, plugins: {} },
+            };
         },
         async listEntitiesPage() {
             stalledPageCalls += 1;

@@ -141,8 +141,8 @@ test("createSettingsFileHandlingController saves core.excluded_paths and surface
             async listLinkHandlers() {
                 return [];
             },
-            async setConfigOption(scope, key, value) {
-                setOptionCalls.push({ key, scope, value });
+            async settingsSet({ bucket, key, scope, value }) {
+                setOptionCalls.push({ bucket, key, scope, value });
                 if (shouldRejectNext) {
                     const error = new Error(
                         "Modifying vault path exclusions via HTTP is disabled while the desktop app is running."
@@ -151,11 +151,10 @@ test("createSettingsFileHandlingController saves core.excluded_paths and surface
                     throw error;
                 }
                 return {
-                    modules: {
-                        core: {
-                            excluded_paths: value,
-                        },
-                    },
+                    bucket,
+                    bucketEntries: { [key]: value },
+                    effectiveEntries: { [key]: value },
+                    scope,
                 };
             },
         },
@@ -187,8 +186,9 @@ test("createSettingsFileHandlingController saves core.excluded_paths and surface
 
     assert.deepEqual(setOptionCalls, [
         {
+            bucket: "vault_shared",
             key: "excluded_paths",
-            scope: { kind: "module", name: "core" },
+            scope: { kind: "global", name: "core" },
             value: ["Agents/", "AGENTS.md", "Notizen/"],
         },
     ]);
@@ -375,7 +375,7 @@ test("switching directly between vaults resets unsaved exclusion drafts and igno
         hasActiveVault: true,
         linkHandlers: [],
         transport: {
-            setConfigOption() {
+            settingsSet() {
                 return new Promise((resolve) => {
                     resolveInFlightSave = resolve;
                 });
@@ -415,7 +415,10 @@ test("switching directly between vaults resets unsaved exclusion drafts and igno
 
     // Now Vault A's stale save resolves; it must NOT clobber Vault B's rules or emit a stale notice.
     resolveInFlightSave?.({
-        modules: { core: { excluded_paths: ["VaultAOnly/"] } },
+        bucket: "vault_shared",
+        bucketEntries: { excluded_paths: ["VaultAOnly/"] },
+        effectiveEntries: { excluded_paths: ["VaultAOnly/"] },
+        scope: { kind: "global", name: "core" },
     });
     await Promise.resolve();
     await Promise.resolve();

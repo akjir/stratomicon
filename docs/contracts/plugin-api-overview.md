@@ -19,7 +19,7 @@
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
 | `context.ui` namespaces / symbols | `7` / `60` |
-| `plugin-bridge/1` RPC allowlist | `172` methods |
+| `plugin-bridge/1` RPC allowlist | `173` methods |
 | Host-to-sandbox events | `20` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
@@ -31,8 +31,8 @@
 | :--- | :--- | :--- | :--- |
 | `file:read` | `no` | `no` | Read vault entities, files, folders, queries, link graphs, thumbnails, and previews. |
 | `file:write` | `no` | `no` | Create, update, move, copy, and delete vault entities, files, and folders. |
-| `config:read` | `no` | `no` | Read own plugin configuration scope and safe shared module configuration. |
-| `config:write` | `no` | `no` | Write and remove options in own plugin configuration scope. |
+| `settings:read` | `no` | `no` | Read own plugin settings scope and allowed Global Store domains. |
+| `settings:write` | `no` | `no` | Write and remove keys in own plugin settings scope or Core-declared Global Store write domains. |
 | `sync:rules` | `no` | `no` | Declare sync rules and WASM sync conflict hooks. |
 | `sync:manage` | `no` | `yes` | Core-only permission to configure and invoke WebDAV vault synchronization. |
 | `log:read` | `no` | `yes` | Core-only permission to read structured diagnostic logs and bridge diagnostics. |
@@ -51,22 +51,22 @@
 
 ## 3. External Sandbox `context` Surface
 
-Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `secrets`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
+Top-level keys: `bridge`, `documentObject`, `files`, `globalObject`, `log`, `plugin`, `pluginId`, `previews`, `secrets`, `settings`, `shell`, `signal`, `state`, `systemFs`, `thumbnails`, `transport`, `ui`.
 
 | Namespace | Methods and Properties |
 | :--- | :--- |
 | `context.bridge` | `on`, `protocol`, `request` |
-| `context.config` | `get`, `removeOption`, `setOption`, `watch` |
 | `context.files` | `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `moveFolder`, `moveVaultFile`, `renameFolder` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
 | `context.secrets` | `delete`, `get`, `getStorageStatus`, `has`, `set` |
+| `context.settings` | `get`, `remove`, `set`, `setBatch`, `watch` |
 | `context.shell` | `clipboard`, `closeSettings`, `closeWindow`, `copyText`, `createIcon`, `emit`, `focusWindow`, `getFocusedWindowId`, `getOpenWindows`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `getVaultSnapshot`, `isContextMenuOpen`, `isModalOpen`, `mountWindowSlot`, `notify`, `on`, `openContextMenu`, `openEntity`, `openExternalLink`, `openSettings`, `openSystemFile`, `openVaultFile`, `registerAction`, `registerCommand`, `registerRibbonAction`, `registerSettingsSection`, `registerTopBarStatusItem`, `showConfirm`, `showPrompt`, `spawnWindow`, `watchVault` |
 | `context.shell.clipboard` | `clear`, `consumeCut`, `executeAction`, `getCutState`, `getInfo`, `onCutStateChange`, `paste`, `read`, `registerAction`, `resolvePasteMenu`, `syncFromOs`, `write` |
 | `context.state` | `clear`, `isEnabled`, `load`, `markDirty`, `registerProvider`, `runRestore`, `save` |
 | `context.systemFs` | `cancelJob`, `compressEntries`, `copyEntries`, `createDirectory`, `createFile`, `createSymlink`, `deletePermanently`, `ejectDevice`, `emptyTrash`, `extractArchive`, `getCapabilities`, `getDiskSpace`, `listDevices`, `listDirectory`, `listOpenWithApps`, `listPlaces`, `listRecents`, `listTrash`, `measureDirectorySize`, `mountDevice`, `moveEntries`, `onJobProgress`, `openTerminal`, `openWithApp`, `renameEntry`, `restoreTrashEntries`, `searchDirectory`, `setDefaultApp`, `setExecutable`, `setPermissions`, `statPath`, `trashEntries`, `unmountDevice`, `unwatchDevices`, `unwatchDirectory`, `watchDevices`, `watchDirectory` |
 | `context.thumbnails` | `bindImage`, `createPool`, `request`, `trimMemory` |
-| `context.transport` | `appendBlock`, `beginChangeGroup`, `call`, `cancelChangeGroup`, `createBinaryVaultFile`, `createEntity`, `createFolder`, `deleteBlock`, `deleteEntity`, `finishChangeGroup`, `getActiveSchema`, `getChangeGroup`, `getEntity`, `getHistorySnapshot`, `getLinkGraph`, `getSyncRulesFor`, `getVaultSnapshot`, `insertBlockAfter`, `invokePluginCommand`, `kind`, `listDocumentHistory`, `listEntities`, `listEntitiesPage`, `listFolders`, `listVaultFiles`, `listVaultFilesPage`, `moveBlock`, `moveEntity`, `openFileExternally`, `openVaultFile`, `pluginClearWorkspaceState`, `pluginGetConfig`, `pluginGetWorkspaceState`, `pluginLogBatch`, `pluginLogEvent`, `pluginRemoveConfigOption`, `pluginSaveWorkspaceState`, `pluginSetConfigOption`, `queryVault`, `readVaultFileBase64`, `removeEntityField`, `restoreDocumentVersion`, `saveEntity`, `saveRawNom`, `saveRawNomFile`, `saveRawTextFile`, `setEntityField`, `updateBlock`, `validateRawNom` |
+| `context.transport` | `appendBlock`, `beginChangeGroup`, `call`, `cancelChangeGroup`, `createBinaryVaultFile`, `createEntity`, `createFolder`, `deleteBlock`, `deleteEntity`, `finishChangeGroup`, `getActiveSchema`, `getChangeGroup`, `getEntity`, `getHistorySnapshot`, `getLinkGraph`, `getSyncRulesFor`, `getVaultSnapshot`, `insertBlockAfter`, `invokePluginCommand`, `kind`, `listDocumentHistory`, `listEntities`, `listEntitiesPage`, `listFolders`, `listVaultFiles`, `listVaultFilesPage`, `moveBlock`, `moveEntity`, `openFileExternally`, `openVaultFile`, `pluginClearWorkspaceState`, `pluginGetWorkspaceState`, `pluginLogBatch`, `pluginLogEvent`, `pluginSaveWorkspaceState`, `pluginSettingsGet`, `pluginSettingsRemove`, `pluginSettingsSet`, `pluginSettingsSetBatch`, `queryVault`, `readVaultFileBase64`, `removeEntityField`, `restoreDocumentVersion`, `saveEntity`, `saveRawNom`, `saveRawNomFile`, `saveRawTextFile`, `setEntityField`, `updateBlock`, `validateRawNom` |
 
 ## 4. `windowShell` API
 
@@ -88,7 +88,6 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 
 | Prefix | Count | Methods |
 | :--- | :--- | :--- |
-| `config.*` | `3` | `config.get`, `config.removeOption`, `config.setOption` |
 | `file.*` | `1` | `file.openExternally` |
 | `files.*` | `9` | `files.copyFolder`, `files.copyVaultFile`, `files.createBinaryVaultFile`, `files.createRawTextFile`, `files.deleteFolder`, `files.deleteVaultFile`, `files.moveFolder`, `files.moveVaultFile`, `files.renameFolder` |
 | `log.*` | `2` | `log.batch`, `log.event` |
@@ -96,6 +95,7 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 | `plugin.*` | `1` | `plugin.loadModuleGraph` |
 | `previews.*` | `1` | `previews.inspect` |
 | `secrets.*` | `5` | `secrets.delete`, `secrets.get`, `secrets.getStorageStatus`, `secrets.has`, `secrets.set` |
+| `settings.*` | `4` | `settings.get`, `settings.remove`, `settings.set`, `settings.setBatch` |
 | `shell.*` | `37` | `shell.clipboard.clear`, `shell.clipboard.consumeCut`, `shell.clipboard.executeAction`, `shell.clipboard.getCutState`, `shell.clipboard.getInfo`, `shell.clipboard.paste`, `shell.clipboard.read`, `shell.clipboard.registerAction`, `shell.clipboard.resolvePasteMenu`, `shell.clipboard.syncFromOs`, `shell.clipboard.unregisterAction`, `shell.clipboard.write`, `shell.closeSettings`, `shell.closeWindow`, `shell.copyText`, `shell.emit`, `shell.focusWindow`, `shell.getFocusedWindowId`, `shell.getOpenWindows`, `shell.getPlatformCapabilities`, `shell.getTheme`, `shell.getVaultEpoch`, `shell.getVaultSnapshot`, `shell.notify`, `shell.openContextMenu`, `shell.openEntity`, `shell.openExternalLink`, `shell.openSettings`, `shell.openSystemFile`, `shell.openVaultFile`, `shell.registerAction`, `shell.registerCommand`, `shell.showConfirm`, `shell.showPrompt`, `shell.spawnWindow`, `shell.unregisterAction`, `shell.unregisterCommand` |
 | `state.*` | `3` | `state.clear`, `state.load`, `state.save` |
 | `surface.*` | `1` | `surface.reportHeight` |
@@ -106,4 +106,4 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 
 ## 7. Host Events
 
-`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:config:changed`, `core:devices:changed`, `core:event`, `core:fs:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`
+`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:devices:changed`, `core:event`, `core:fs:changed`, `core:settings:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`

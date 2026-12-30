@@ -85,7 +85,7 @@ export async function activate(context) {
             runtime.handleUpdateLoggingOption(
                 "level",
                 level,
-                "Updated diagnostic log capture level in config.nom."
+                "Updated diagnostic log capture level."
             ),
         onVisibilityChanged: (visible, visibilityOptions) =>
             runtime.handleViewerVisibilityChanged(visible, visibilityOptions),

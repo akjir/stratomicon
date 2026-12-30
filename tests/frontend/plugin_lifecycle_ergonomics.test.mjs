@@ -444,10 +444,16 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
                         rulesets: [],
                     }),
                     kind: "test",
-                    pluginGetConfig: async () => ({ layout: "cards" }),
-                    pluginSetConfigOption: async (_id, key, val) => {
-                        savedOptions.push({ key, val });
-                        return { [key]: val };
+                    pluginSettingsGet: async () => ({ entries: { layout: "cards" }, value: null, view: "effective" }),
+                    pluginSettingsSet: async (request) => {
+                        const { bucket, key, scope, value } = request;
+                        savedOptions.push({ bucket, key, val: value });
+                        return {
+                            bucket,
+                            bucketEntries: { [key]: value },
+                            effectiveEntries: { [key]: value },
+                            scope,
+                        };
                     },
                 },
             },
@@ -463,14 +469,14 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
                 section: "config",
                 settingsOrder: 33,
                 settingsTitle: "Auto demo",
-                tierPolicy: "device_only",
+                storageBucket: "device",
             },
         ],
         enabled: true,
         id: "auto-demo",
         name: "Auto Demo",
         origin: "external",
-        permissions: ["config:read", "config:write"],
+        permissions: ["settings:read", "settings:write"],
         status: "active",
         uiSlots: [],
         version: "0.1.0",
@@ -499,7 +505,7 @@ test("createShellAutoSettingsManager mounts zero-code createConfigForm sections 
     selectControl.value = "list";
     selectControl.dispatchEvent({ type: "change" });
     await flushMicrotasks();
-    assert.deepEqual(savedOptions, [{ key: "layout", val: "list" }]);
+    assert.deepEqual(savedOptions, [{ bucket: "device", key: "layout", val: "list" }]);
 
     unmount();
     manager.unloadPluginById("auto-demo");
@@ -635,8 +641,13 @@ test("Pass 5 hardening: media URL scheme/MIME safety, vault watch overflow cap, 
                 };
             },
             kind: "test",
-            pluginGetConfig: async () => ({}),
-            pluginSetConfigOption: async () => ({}),
+            pluginSettingsGet: async () => ({ entries: {}, value: null, view: "effective" }),
+            pluginSettingsSet: async (request) => ({
+                bucket: request.bucket,
+                bucketEntries: { [request.key]: request.value },
+                effectiveEntries: { [request.key]: request.value },
+                scope: request.scope,
+            }),
         },
     };
     const autoMgr = createShellAutoSettingsManager(
@@ -660,12 +671,12 @@ test("Pass 5 hardening: media URL scheme/MIME safety, vault watch overflow cap, 
     autoMgr.reconcile([
         /** @type {any} */ ({
             active: true,
-            configSections: [{ autoForm: true, section: "config", tierPolicy: "portable" }],
+            configSections: [{ autoForm: true, section: "config", storageBucket: "vault_shared" }],
             enabled: true,
             id: "epoch-demo",
             name: "Epoch Demo",
             origin: "core",
-            permissions: ["config:read", "config:write"],
+            permissions: ["settings:read", "settings:write"],
             status: "active",
             uiSlots: [],
             version: "0.1.0",

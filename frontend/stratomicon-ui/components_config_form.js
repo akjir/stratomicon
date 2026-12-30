@@ -5,7 +5,7 @@
  * Schema-driven safe-DOM configuration form builder (`createConfigForm`) projecting a
  * `STRAT-RULESET 0.5.0` `BlockRule` (direct or looked up inside `ActiveSchema`) into typed
  * `.skit-*` controls with client-side validation, defaults, optional reset buttons, debounced
- * edits, and optional `bindConfig` hydration/persistence/watch binding.
+ * edits, and optional `bindSettings` hydration/persistence/watch binding.
  */
 
 import {
@@ -46,7 +46,7 @@ const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z
 
 /**
  * Builds a schema-driven configuration form from a `STRAT-RULESET` rule with live client-side
- * validation, default resets, and optional `PluginConfigApi` binding.
+ * validation, default resets, and optional `PluginSettingsApi` binding.
  * @param {Document} documentObject DOM document factory.
  * @param {UiConfigFormOptions} [options] Form schema, values, callbacks, and binding options.
  * @returns {UiConfigFormHandle}
@@ -58,7 +58,9 @@ export function createConfigForm(documentObject, options = {}) {
     const isDisabled = safeOptions.disabled === true;
     const isReadOnly = safeOptions.readOnly === true;
     const showResetButton = safeOptions.showResetButton === true && !isDisabled && !isReadOnly;
-    const debounceMs = resolveDebounceMs(safeOptions.debounceMs ?? safeOptions.bindConfig?.debounceMs);
+    const debounceMs = resolveDebounceMs(
+        safeOptions.debounceMs ?? safeOptions.bindSettings?.debounceMs
+    );
 
     const root = createElement(documentObject, "div", {
         attrs: filterStringAttrs(safeOptions.attrs),
@@ -121,17 +123,28 @@ export function createConfigForm(documentObject, options = {}) {
         return snapshot;
     };
 
+    const buildWriteOptions = (binding) => {
+        /** @type {PluginSettingsWriteOptions} */
+        const writeOptions = {
+            bucket: binding.bucket ?? "device",
+        };
+        if (typeof binding.global === "string" && binding.global.trim().length > 0) {
+            writeOptions.global = binding.global.trim();
+        }
+        return writeOptions;
+    };
+
     const persistBoundOption = (fieldName, value) => {
-        const binding = safeOptions.bindConfig;
-        if (!binding || typeof binding.config?.setOption !== "function" || value === undefined) {
+        const binding = safeOptions.bindSettings;
+        if (!binding || typeof binding.settings?.set !== "function" || value === undefined) {
             return;
         }
         try {
             Promise.resolve(
-                binding.config.setOption(
+                binding.settings.set(
                     fieldName,
-                    /** @type {ConfigValue} */ (value),
-                    binding.scope ?? null
+                    /** @type {SettingsValue} */ (value),
+                    buildWriteOptions(binding)
                 )
             ).catch(() => {});
         } catch {
@@ -249,11 +262,32 @@ export function createConfigForm(documentObject, options = {}) {
             return;
         }
         clearAllDebounces();
+        /** @type {Array<SettingsBatchEntry>} */
+        const batchEntries = [];
         for (const entry of fieldRuntimes) {
             dirtyFields.add(entry.name);
             applyFieldValue(entry, entry.defaultValue, currentValues, true);
             if (entry.lastValidation.valid && currentValues[entry.name] !== undefined) {
-                persistBoundOption(entry.name, currentValues[entry.name]);
+                batchEntries.push({
+                    key: entry.name,
+                    value: /** @type {SettingsValue} */ (currentValues[entry.name]),
+                });
+            }
+        }
+        const binding = safeOptions.bindSettings;
+        if (batchEntries.length > 0 && binding && binding.settings) {
+            if (typeof binding.settings.setBatch === "function") {
+                try {
+                    Promise.resolve(
+                        binding.settings.setBatch(batchEntries, buildWriteOptions(binding))
+                    ).catch(() => {});
+                } catch {
+                    // Swallow synchronous mock errors to keep UI form state stable.
+                }
+            } else {
+                for (const batchEntry of batchEntries) {
+                    persistBoundOption(batchEntry.key, batchEntry.value);
+                }
             }
         }
         const snapshot = readValuesSnapshot();
@@ -360,12 +394,24 @@ export function createConfigForm(documentObject, options = {}) {
         if (externalSignal !== null) {
             externalSignal.addEventListener("abort", onExternalAbort, { once: true });
         }
-        const binding = safeOptions.bindConfig;
-        if (binding && binding.config && typeof binding.config === "object") {
-            const scope = binding.scope ?? null;
-            if (typeof binding.config.get === "function") {
+        const binding = safeOptions.bindSettings;
+        if (binding && binding.settings && typeof binding.settings === "object") {
+            /** @type {PluginSettingsReadOptions} */
+            const readOptions = {
+                view: binding.view ?? binding.bucket ?? "effective",
+            };
+            if (typeof binding.global === "string" && binding.global.trim().length > 0) {
+                readOptions.global = binding.global.trim();
+            }
+            const readAll =
+                typeof binding.settings.getAll === "function"
+                    ? () => binding.settings.getAll?.(readOptions)
+                    : typeof binding.settings.get === "function"
+                      ? () => binding.settings.get?.(null, readOptions)
+                      : null;
+            if (readAll !== null) {
                 try {
-                    Promise.resolve(binding.config.get(scope))
+                    Promise.resolve(readAll())
                         .then((hydrated) => {
                             if (!disposed && hydrated && typeof hydrated === "object") {
                                 applyIncomingValues(
@@ -379,18 +425,29 @@ export function createConfigForm(documentObject, options = {}) {
                     // Ignore synchronous mock rejections during initial hydration.
                 }
             }
-            if (typeof binding.config.watch === "function") {
+            if (typeof binding.settings.watch === "function") {
                 try {
-                    const watchHandle = binding.config.watch(scope, (nextValues) => {
+                    /** @type {PluginSettingsWatchOptions} */
+                    const watchOptions = {
+                        signal: localController.signal,
+                        view: readOptions.view,
+                    };
+                    if (binding.bucket) {
+                        watchOptions.bucket = binding.bucket;
+                    }
+                    if (readOptions.global) {
+                        watchOptions.global = readOptions.global;
+                    }
+                    const watchHandle = binding.settings.watch((nextValues) => {
                         if (!disposed) {
                             setValues(nextValues);
                         }
-                    });
+                    }, watchOptions);
                     attachWatchCleanup(watchHandle, () => disposed, (cleanupFn) => {
                         unsubscribeConfigWatch = cleanupFn;
                     });
                 } catch {
-                    // Ignore watch setup failures when host config watch is unavailable.
+                    // Ignore watch setup failures when host settings watch is unavailable.
                 }
             }
         }
