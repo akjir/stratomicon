@@ -46,6 +46,7 @@ mod revision;
 mod runtime;
 mod secret_store;
 mod services;
+mod settings;
 mod storage;
 mod sync;
 mod thumbnails;
@@ -176,6 +177,18 @@ pub use crate::services::{
     PreparedCorePluginCommand, ResolvedVaultFileHandle, MAX_CACHED_PLUGIN_SECRETS,
     MAX_DEV_PLUGIN_DIRS, MAX_PLUGIN_SECRET_KEY_BYTES, MAX_PLUGIN_SECRET_VALUE_BYTES,
     MAX_SESSION_SECRETS_PER_PLUGIN, MAX_TOTAL_SESSION_SECRETS, PLUGIN_SECRET_NAMESPACE,
+};
+pub use crate::settings::{
+    FiniteFloat, SettingsBlockMerger, SettingsBucket, SettingsCaller, SettingsDocument,
+    SettingsReadResult, SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsSnapshot,
+    SettingsValue, SettingsWriteOptions, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
+    LOCAL_SETTINGS_FILE_NAME, MAX_CORE_SYNCED_SCOPE_BYTES, MAX_EXTERNAL_LOCAL_PLUGIN_BYTES,
+    MAX_EXTERNAL_SYNCED_PLUGIN_BYTES, MAX_LOCAL_JSON_DEPTH, MAX_LOCAL_SETTINGS_FILE_BYTES,
+    MAX_SETTINGS_ARRAY_ITEMS, MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SETTINGS_LIST_ITEMS,
+    MAX_SETTINGS_SCOPES, MAX_SETTINGS_STRING_BYTES, MAX_SYNCED_DELETED_RECORDS,
+    MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_RECORD_DEPTH, MAX_SYNCED_SETTINGS_FILE_BYTES,
+    MAX_SYNCED_TOTAL_BLOCKS, SETTINGS_JSON_SCHEMA_VERSION, SETTINGS_NOM_SPEC_VERSION,
+    VAULT_SHARED_ROOT_ENTITY_ID, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
 pub use crate::storage::files::{
     CopiedFolder, DeletedFolder, FileHandlerPluginOption, FileHandlerPreferenceEntry,

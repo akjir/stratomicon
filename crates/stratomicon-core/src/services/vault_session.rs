@@ -26,6 +26,7 @@ use crate::runtime::{
     CoreSession, CoreVaultPhase, RuntimeMode, VaultPath, EXTERNAL_PLUGINS_SUBDIRECTORY,
     INTERNAL_METADATA_DIRECTORY,
 };
+use crate::settings::{delete_regular_file_checked, SettingsService, LOCAL_SETTINGS_FILE_NAME};
 use crate::storage::files::ensure_vault_directories;
 use crate::storage::index::{
     cleanup_index_runtime_files, sanitize_index_error, BuiltIndexRebuild, IndexRepairReport,
@@ -70,6 +71,7 @@ pub(crate) struct VaultLifecycleDeps<'a> {
     pub(crate) events: &'a mut EventBus,
     pub(crate) logging: &'a mut LogService,
     pub(crate) plugins: &'a mut PluginService,
+    pub(crate) settings: &'a mut SettingsService,
     pub(crate) workspace: &'a mut WorkspaceService,
 }
 
@@ -206,6 +208,7 @@ impl VaultSession {
         self.rebuild_started_at.clear();
         self.committed_rebuild_watermark = 0;
         deps.config.detach_vault_local();
+        deps.settings.detach_vault();
         let policy_changed = deps.plugins.sync_policy_from_config(deps.config);
         if had_external_plugins || policy_changed {
             let mut sink = EventLogSink::new(
@@ -935,6 +938,13 @@ impl VaultSession {
             vault_local_detached = true;
             plugin_policy_changed = deps.plugins.sync_policy_from_config(deps.config);
         }
+        if deps.settings.vault_local_id() == Some(vault_id) {
+            deps.settings.detach_vault();
+        }
+        if let Some(settings_local_path) = deps.settings.resolve_vault_local_settings_path(vault_id)
+        {
+            let _ = delete_regular_file_checked(&settings_local_path);
+        }
         if vault_local_detached {
             let _ = self.sync_exclusions_from_config(
                 deps.config,
@@ -1321,6 +1331,7 @@ impl VaultSession {
 
         deps.config
             .remap_config_path_prefix(&source_dir, &target_dir);
+        deps.settings.remap_path_prefix(&source_dir, &target_dir);
         deps.logging
             .remap_log_directory_prefix(&source_dir, &target_dir);
         let open_path_after = match &active_relocation {
@@ -1424,6 +1435,39 @@ impl VaultSession {
             );
             deps.config
                 .attach_vault_local(id, local_config_path, &mut sink);
+        }
+        let (settings_local_warn, settings_shared_warn) = deps
+            .settings
+            .attach_vault(vault_id, Some(Path::new(validated.as_str())));
+        if settings_local_warn.is_some() || settings_shared_warn.is_some() {
+            let mut sink = EventLogSink::new(
+                deps.events,
+                deps.logging.store_mut(),
+                pre_open_epoch,
+                deps.active_source,
+            );
+            if let Some(reason) = settings_local_warn {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "settings.vault_local.load_failed",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), reason.to_owned());
+                    },
+                );
+            }
+            if let Some(reason) = settings_shared_warn {
+                sink.record_log_lazy(
+                    LogLevel::Warn,
+                    &LogSource::CoreSubsystem(LogSubsystem::Core),
+                    "settings.vault_shared.load_failed",
+                    None,
+                    |fields| {
+                        fields.insert("reason".to_owned(), reason.to_owned());
+                    },
+                );
+            }
         }
 
         let external_count = {
@@ -1731,6 +1775,7 @@ fn cleanup_removed_vault_config_and_workspace_files(
             },
         );
     }
+    let _ = delete_regular_file_checked(&local_dir.join(LOCAL_SETTINGS_FILE_NAME));
 }
 
 /// Best-effort deletes per-vault `SQLite` index, recovery ledger, history, and sync runtime files
@@ -1892,6 +1937,7 @@ fn vault_basename_label(vault_path: &str) -> String {
 fn rollback_failed_vault_open(deps: &mut VaultLifecycleDeps<'_>, vault_epoch: u64) {
     let _ = deps.plugins.clear_external_plugins();
     deps.config.detach_vault_local();
+    deps.settings.detach_vault();
     let _ = deps.plugins.sync_policy_from_config(deps.config);
     let mut sink = EventLogSink::new(
         deps.events,

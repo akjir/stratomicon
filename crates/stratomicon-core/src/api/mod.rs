@@ -19,6 +19,7 @@ mod plugin_secrets;
 mod plugin_wasm;
 mod plugins;
 mod ruleset;
+mod settings;
 mod sync;
 mod thumbnails;
 mod vault;
@@ -45,6 +46,7 @@ use crate::services::{
     ChangeGroupService, ConfigService, CoreReadHandle, LogService, PluginSecretService,
     PluginService, VaultLifecycleDeps, VaultSession, WorkspaceAccessContext, WorkspaceService,
 };
+use crate::settings::SettingsService;
 use crate::sync::credentials::{
     DefaultSyncCredentialProvider, HostSecretStore, OsKeyringCredentialProvider,
     SyncCredentialProvider,
@@ -71,6 +73,7 @@ pub struct CoreApi {
     plugin_secrets: PluginSecretService,
     plugins: PluginService,
     read_handle: CoreReadHandle,
+    settings: SettingsService,
     sync_credentials: Arc<dyn SyncCredentialProvider>,
     sync_in_progress: bool,
     sync_last_error: Option<String>,
@@ -91,6 +94,7 @@ impl CoreApi {
     #[must_use]
     pub fn with_clock(mode: RuntimeMode, clock: Arc<dyn SyncClock>) -> Self {
         let read_handle = CoreReadHandle::new();
+        let now_utc = clock.now_utc();
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -107,6 +111,7 @@ impl CoreApi {
             plugins: PluginService::new(read_handle.clone()),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
+            settings: SettingsService::new(now_utc),
             sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
             sync_in_progress: false,
             sync_last_error: None,
@@ -124,6 +129,7 @@ impl CoreApi {
         wasm_engine: Arc<dyn WasmEngine>,
     ) -> Self {
         let read_handle = CoreReadHandle::new();
+        let now_utc = clock.now_utc();
         Self {
             active_source: MutationSource::Core,
             active_sync_run_id: None,
@@ -140,6 +146,7 @@ impl CoreApi {
             plugins: PluginService::with_wasm_engine(read_handle.clone(), wasm_engine),
             vault_session: VaultSession::new(mode, read_handle.clone()),
             read_handle,
+            settings: SettingsService::new(now_utc),
             sync_credentials: Arc::new(DefaultSyncCredentialProvider::new()),
             sync_in_progress: false,
             sync_last_error: None,
@@ -231,6 +238,7 @@ impl CoreApi {
             events: &mut self.events,
             logging: &mut self.logging,
             plugins: &mut self.plugins,
+            settings: &mut self.settings,
             workspace: &mut self.workspace,
         };
         let result = operation(&mut self.vault_session, &mut deps);

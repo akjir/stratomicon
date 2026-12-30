@@ -44,13 +44,24 @@ impl McpEnabledGate {
 
     /// Creates a new gate initialized with `enabled`.
     #[must_use]
-    fn new(enabled: bool) -> Self {
+    pub(crate) fn from_initial(enabled: bool) -> Self {
         Self(Arc::new(AtomicBool::new(enabled)))
+    }
+
+    /// Creates a new gate initialized with `enabled`.
+    #[must_use]
+    fn new(enabled: bool) -> Self {
+        Self::from_initial(enabled)
+    }
+
+    /// Publishes an updated `server.mcp_enabled` state for lock-free readers.
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Relaxed);
     }
 
     /// Publishes an updated `server.mcp_enabled` state for lock-free readers.
     fn store(&self, enabled: bool) {
-        self.0.store(enabled, Ordering::Relaxed);
+        self.set_enabled(enabled);
     }
 }
 
