@@ -30,7 +30,7 @@ pub(crate) mod types;
 pub use self::discovery::EXCLUDE_REQUIRED_CORE_PLUGINS;
 pub use self::store::PluginRegistry;
 pub use self::types::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
-    PreparedWasmInvocation, ResolvedPluginAsset, SkippedPluginCandidate, StagedExternalPlugins,
-    MAX_REGISTERED_PLUGINS,
+    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport,
+    IgnoredOlderPluginCandidate, PluginDescriptor, PreparedWasmInvocation, ResolvedPluginAsset,
+    SkippedPluginCandidate, StagedExternalPlugins, MAX_REGISTERED_PLUGINS,
 };

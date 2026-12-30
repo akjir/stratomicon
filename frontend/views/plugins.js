@@ -23,6 +23,50 @@ import {
 const MOUNT_STATE_BY_CONTAINER = new WeakMap();
 
 /**
+ * Normalizes optional external plugin load failure arrays into clean validated entries.
+ * @param {ReadonlyArray<ExternalPluginLoadError> | null | undefined} rawErrors Failed external package diagnostics.
+ * @returns {Array<ExternalPluginLoadError>}
+ */
+export function normalizeExternalPluginErrors(rawErrors) {
+    if (!Array.isArray(rawErrors)) {
+        return [];
+    }
+    /** @type {Array<ExternalPluginLoadError>} */
+    const normalized = [];
+    for (const item of rawErrors) {
+        if (!item || typeof item !== "object") {
+            continue;
+        }
+        const candidateName =
+            typeof item.candidateName === "string" ? item.candidateName.trim() : "";
+        const reason = typeof item.reason === "string" ? item.reason.trim() : "";
+        if (candidateName.length === 0 || reason.length === 0) {
+            continue;
+        }
+        const errorCode =
+            typeof item.errorCode === "string" && item.errorCode.trim().length > 0
+                ? item.errorCode.trim()
+                : "plugin_error";
+        const pluginId =
+            typeof item.pluginId === "string" && item.pluginId.trim().length > 0
+                ? item.pluginId.trim()
+                : null;
+        const version =
+            typeof item.version === "string" && item.version.trim().length > 0
+                ? item.version.trim()
+                : null;
+        normalized.push({
+            candidateName,
+            errorCode,
+            pluginId,
+            reason,
+            version,
+        });
+    }
+    return normalized;
+}
+
+/**
  * Normalizes optional runtime error inputs (`Map` or plain object) into a clean `Map<string, string>`.
  * @param {Map<string, string> | Record<string, string> | null | undefined} rawErrors Per-plugin runtime error messages.
  * @returns {Map<string, string>}
@@ -58,11 +102,12 @@ export function normalizeRuntimeErrorsMap(rawErrors) {
  * Renders the unified Plugins settings pane with top policy switches, search bar, and expandable rows.
  * @param {HTMLElement} container Target panel container.
  * @param {Array<PluginDescriptor>} plugins Plugin descriptor DTOs returned by `listPlugins`.
- * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onReloadPlugins?: (() => void) | null, onSearchChange?: (query: string) => void, onSetHostPermissions?: (pluginId: string, permissions: Array<string>) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, runtimeErrors?: Map<string, string> | Record<string, string> | null, searchQuery?: string }} options Interaction callbacks and policy state.
+ * @param {{ allowExternalPlugins?: boolean, expandedPluginIds?: Set<string>, externalPluginErrors?: ReadonlyArray<ExternalPluginLoadError> | null, externalPluginsPath?: string | null, globalWasmEnabled: boolean, onOpenPluginSettings?: (tabId: string) => void, onReloadPlugins?: (() => void) | null, onSearchChange?: (query: string) => void, onSetHostPermissions?: (pluginId: string, permissions: Array<string>) => void, onToggleAllowExternal?: (allowed: boolean) => void, onToggleExpanded?: (pluginId: string, expanded: boolean) => void, onToggleExternalApproval: (pluginId: string, approved: boolean) => void, onToggleGlobalWasm: (enabled: boolean) => void, onTogglePluginEnabled?: (pluginId: string, enabled: boolean) => void, pluginSettingsTabIds?: Map<string, string>, runtimeErrors?: Map<string, string> | Record<string, string> | null, searchQuery?: string }} options Interaction callbacks and policy state.
  */
 export function renderPluginsOverview(container, plugins, options) {
     const documentObject = container.ownerDocument;
     const allowExternalPlugins = Boolean(options.allowExternalPlugins);
+    const externalPluginErrors = normalizeExternalPluginErrors(options.externalPluginErrors);
     const externalPluginsPath =
         typeof options.externalPluginsPath === "string" &&
         options.externalPluginsPath.trim().length > 0
@@ -106,6 +151,7 @@ export function renderPluginsOverview(container, plugins, options) {
     if (
         existing !== null &&
         existing.policyList.parentNode === container &&
+        existing.loadErrorsPanel.parentNode === container &&
         existing.panel.parentNode === container
     ) {
         existing.currentPlugins = sortedPlugins;
@@ -117,6 +163,11 @@ export function renderPluginsOverview(container, plugins, options) {
             existing.reloadButton.disabled = existing.onReloadPlugins === null;
         }
         renderPolicyRows(documentObject, existing.policyList, policyState);
+        renderExternalPluginErrorsPanel(
+            documentObject,
+            existing.loadErrorsPanel,
+            externalPluginErrors
+        );
         if (documentObject.activeElement === existing.searchInput) {
             existing.currentQuery = String(existing.searchInput.value ?? "");
         } else {
@@ -139,6 +190,13 @@ export function renderPluginsOverview(container, plugins, options) {
     policyList.className = "plugins-policy-list";
     renderPolicyRows(documentObject, policyList, policyState);
     fragment.appendChild(policyList);
+
+    const loadErrorsPanel = documentObject.createElement("div");
+    loadErrorsPanel.className = "plugins-load-errors";
+    loadErrorsPanel.setAttribute("role", "alert");
+    loadErrorsPanel.setAttribute("data-role", "external-plugin-load-errors");
+    renderExternalPluginErrorsPanel(documentObject, loadErrorsPanel, externalPluginErrors);
+    fragment.appendChild(loadErrorsPanel);
 
     const panel = documentObject.createElement("div");
     panel.className = "plugins-panel";
@@ -177,6 +235,7 @@ export function renderPluginsOverview(container, plugins, options) {
         currentPlugins: sortedPlugins,
         currentQuery: initialQuery,
         currentRowOptions: rowOptions,
+        loadErrorsPanel,
         onReloadPlugins:
             typeof options.onReloadPlugins === "function" ? options.onReloadPlugins : null,
         onSearchChange: options.onSearchChange ?? null,
@@ -330,6 +389,63 @@ function matchesPluginSearch(plugin, normalizedQuery) {
         .join(" ")
         .toLowerCase();
     return haystack.includes(normalizedQuery);
+}
+
+/**
+ * Renders non-superseded external plugin package load failures inside `panel`, hiding it when empty.
+ * @param {Document} documentObject DOM document factory.
+ * @param {HTMLElement} panel Target alert container.
+ * @param {Array<ExternalPluginLoadError>} loadErrors Normalized failed external packages.
+ */
+function renderExternalPluginErrorsPanel(documentObject, panel, loadErrors) {
+    if (!Array.isArray(loadErrors) || loadErrors.length === 0) {
+        panel.hidden = true;
+        panel.replaceChildren();
+        return;
+    }
+    panel.hidden = false;
+    const fragment = documentObject.createDocumentFragment();
+
+    const title = documentObject.createElement("div");
+    title.className = "plugins-load-errors-title";
+    title.textContent =
+        loadErrors.length === 1
+            ? "1 external plugin package failed to load"
+            : `${loadErrors.length} external plugin packages failed to load`;
+    fragment.appendChild(title);
+
+    const list = documentObject.createElement("ul");
+    list.className = "plugins-load-errors-list";
+    for (const entry of loadErrors) {
+        const item = documentObject.createElement("li");
+        item.className = "plugins-load-error-item";
+
+        const header = documentObject.createElement("div");
+        header.className = "plugins-load-error-header";
+
+        const candidate = documentObject.createElement("code");
+        candidate.className = "plugins-load-error-candidate";
+        candidate.textContent = entry.candidateName;
+        header.appendChild(candidate);
+
+        if (entry.pluginId !== null) {
+            const meta = documentObject.createElement("span");
+            meta.className = "plugins-load-error-meta";
+            meta.textContent =
+                entry.version !== null ? `${entry.pluginId} ${entry.version}` : entry.pluginId;
+            header.appendChild(meta);
+        }
+        item.appendChild(header);
+
+        const reason = documentObject.createElement("div");
+        reason.className = "plugins-load-error-reason";
+        reason.textContent = entry.reason;
+        item.appendChild(reason);
+
+        list.appendChild(item);
+    }
+    fragment.appendChild(list);
+    panel.replaceChildren(fragment);
 }
 
 /**

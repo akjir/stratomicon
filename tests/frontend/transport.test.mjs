@@ -2885,6 +2885,15 @@ test("transport adapters normalize externalPluginsPath on runtime status across 
         applicationName: "Stratomicon",
         coreVersion: "0.1.0",
         eventSeq: 4,
+        externalPluginErrors: [
+            {
+                candidateName: "stratomicon-files-0.19.0.nomp",
+                errorCode: "unsupported_plugin_spec",
+                pluginId: "stratomicon-files",
+                reason: "External plugin package 'stratomicon-files-0.19.0.nomp' (stratomicon-files 0.19.0) failed to load: Plugin manifest must declare supported plugin_spec 0.5.0. (found '0.4.0', line 4)",
+                version: "0.19.0",
+            },
+        ],
         externalPluginsPath: "/vault/demo/.stratomicon/plugins",
         health: "ready",
         mode: "local_vault",
@@ -2939,9 +2948,26 @@ test("transport adapters normalize externalPluginsPath on runtime status across 
     for (const adapter of [tauriAdapter, httpAdapter]) {
         const openStatus = await adapter.getRuntimeStatus();
         assert.equal(openStatus.externalPluginsPath, "/vault/demo/.stratomicon/plugins");
+        assert.deepEqual(openStatus.externalPluginErrors, openPayload.externalPluginErrors);
         const closedStatus = await adapter.closeVault();
         assert.equal(closedStatus.externalPluginsPath, null);
+        assert.deepEqual(closedStatus.externalPluginErrors, []);
     }
+
+    const malformedAdapter = createTauriTransport({
+        core: {
+            async invoke() {
+                return {
+                    ...openPayload,
+                    externalPluginErrors: [{ candidateName: 123 }],
+                };
+            },
+        },
+    });
+    await assert.rejects(
+        () => malformedAdapter.getRuntimeStatus(),
+        (error) => error instanceof TransportError && error.code === "invalid_response"
+    );
 });
 
 test("transport adapters maintain exact parity for moveVaultFile, pluginMoveVaultFile, and revealFileInExplorer", async () => {

@@ -80,6 +80,7 @@ fn error_envelope_and_runtime_status_serialize_camel_case_contracts() {
     assert_eq!(status_json["applicationName"], "Stratomicon");
     assert_eq!(status_json["vaultState"], "closed");
     assert_eq!(status_json["eventSeq"], 0);
+    assert_eq!(status_json["externalPluginErrors"], serde_json::json!([]));
 }
 
 #[test]

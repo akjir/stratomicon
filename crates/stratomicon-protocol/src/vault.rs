@@ -7,8 +7,9 @@ use std::net::SocketAddr;
 
 use serde::Serialize;
 use stratomicon_core::{
-    MemoryTrimReport, RuntimeStatus, SettingsDocument, VaultEntry, VaultMutationResult,
-    VaultRegistrySnapshot, VaultSnapshot, DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
+    MemoryTrimReport, RuntimeStatus, SettingsDocument, SkippedPluginCandidate, VaultEntry,
+    VaultMutationResult, VaultRegistrySnapshot, VaultSnapshot,
+    DEFAULT_SETTINGS_SERVER_BIND_ADDRESS,
 };
 
 use crate::entities::{EntitySummaryDto, IndexHealthSnapshotDto, IndexStatsDto};
@@ -33,6 +34,34 @@ impl From<MemoryTrimReport> for MemoryTrimReportDto {
     }
 }
 
+/// Serializable non-superseded external plugin package load failure surfaced in runtime status.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPluginLoadErrorDto {
+    /// Archive filename or directory basename of the failed candidate package.
+    pub candidate_name: String,
+    /// Stable machine-readable `PluginError::code()` describing the failure class.
+    pub error_code: &'static str,
+    /// Optional validated plugin identifier parsed from `plugin.nom` when available.
+    pub plugin_id: Option<String>,
+    /// Explicit sanitized diagnostic naming the candidate and explaining why it failed.
+    pub reason: String,
+    /// Optional validated `SemVer` 2.0.0 version parsed from `plugin.nom` when available.
+    pub version: Option<String>,
+}
+
+impl From<SkippedPluginCandidate> for ExternalPluginLoadErrorDto {
+    fn from(candidate: SkippedPluginCandidate) -> Self {
+        Self {
+            candidate_name: candidate.candidate_name,
+            error_code: candidate.error_code,
+            plugin_id: candidate.plugin_id,
+            reason: candidate.reason,
+            version: candidate.version,
+        }
+    }
+}
+
 /// Serializable runtime status snapshot returned across IPC and HTTP boundaries.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,6 +72,8 @@ pub struct RuntimeStatusDto {
     pub core_version: &'static str,
     /// Sequence number of the latest committed domain event (`0` if none emitted yet).
     pub event_seq: u64,
+    /// Non-superseded external plugin package load failures from the latest vault scan.
+    pub external_plugin_errors: Vec<ExternalPluginLoadErrorDto>,
     /// Normalized `<vault_path>/.stratomicon/plugins` directory path when a vault path is set.
     pub external_plugins_path: Option<String>,
     /// Canonical lowercase health identifier.
@@ -65,6 +96,11 @@ impl From<RuntimeStatus> for RuntimeStatusDto {
             application_name: status.application_name,
             core_version: status.core_version,
             event_seq: status.event_seq,
+            external_plugin_errors: status
+                .external_plugin_errors
+                .into_iter()
+                .map(ExternalPluginLoadErrorDto::from)
+                .collect(),
             external_plugins_path: status.external_plugins_path,
             health: status.health.as_str(),
             index_health: status.index_health.map(IndexHealthSnapshotDto::from),

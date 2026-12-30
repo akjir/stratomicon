@@ -182,6 +182,7 @@ export function createShellEventController(options) {
         }
         vaultController.setVaultPath(null);
         settingsController.setExternalPluginsPath(null);
+        settingsController.setExternalPluginErrors?.([]);
         settingsController.setRestoreWorkspaceState?.(state.restoreWorkspaceState, false);
         settingsController.setImageTagStorage?.("sidecar", false, null);
         settingsController.setVaultExcludedPaths?.([], false, null);
@@ -1288,6 +1289,7 @@ async function reconcileCoreResync(context, envelope) {
             settingsController.setExternalPluginsPath(
                 runtime.externalPluginsPath ?? deriveExternalPluginsPath(runtime.vaultPath)
             );
+            settingsController.setExternalPluginErrors?.(runtime.externalPluginErrors ?? []);
             if (!sameOpenVault) {
                 const preserveStats =
                     isSameVaultPath(state.vaultSnapshot?.vaultPath, runtime.vaultPath) &&
@@ -1536,6 +1538,21 @@ async function reconcileExternalPluginsChanged(context, envelope) {
         context.markPluginsReconciledForEpoch?.(capturedVaultEpoch);
         emit("plugins:changed", { plugins });
         emit("core:plugins:changed", envelope);
+        if (
+            typeof settingsController.setExternalPluginErrors === "function" &&
+            typeof context.transport?.getRuntimeStatus === "function"
+        ) {
+            void context.transport
+                .getRuntimeStatus()
+                .then((runtime) => {
+                    if (!isStale()) {
+                        settingsController.setExternalPluginErrors?.(
+                            runtime?.externalPluginErrors ?? []
+                        );
+                    }
+                })
+                .catch(() => {});
+        }
     };
     await (typeof context.trackPluginsReconcile === "function"
         ? context.trackPluginsReconcile(runPluginsReconcile())
@@ -1602,6 +1619,7 @@ async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoc
         (isHigherEpochReopen || !isSameVaultPath(state.vaultSnapshot.vaultPath, openedPath))
     ) {
         pluginManager.unloadExternalUiPlugins();
+        settingsController.setExternalPluginErrors?.([]);
     }
 
     const reconcileOpenedPlugins = async () => {
@@ -1665,6 +1683,21 @@ async function reconcileExternalVaultOpened(context, envelope, previousVaultEpoc
         }
         if (hydrated !== null) {
             vaultController.closeVaultManager();
+            if (
+                typeof settingsController.setExternalPluginErrors === "function" &&
+                typeof context.transport?.getRuntimeStatus === "function"
+            ) {
+                void context.transport
+                    .getRuntimeStatus()
+                    .then((runtime) => {
+                        if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {
+                            settingsController.setExternalPluginErrors?.(
+                                runtime?.externalPluginErrors ?? []
+                            );
+                        }
+                    })
+                    .catch(() => {});
+            }
         }
     } catch (error) {
         if (!isStaleVaultTransition(runtimeState, transitionGeneration)) {

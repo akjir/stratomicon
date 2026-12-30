@@ -542,6 +542,31 @@ impl PluginRegistry {
         )
     }
 
+    /// Scans an optional vault external plugins directory resiliently together with explicit
+    /// desktop `--dev-plugin` directories without mutating this registry.
+    ///
+    /// Vault external candidate errors are isolated in [`ExternalPluginLoadReport::skipped`] and
+    /// strictly older versions superseded by an active newer version are recorded in
+    /// [`ExternalPluginLoadReport::ignored_older_versions`], while explicit `--dev-plugin`
+    /// checkouts remain atomic fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError`] when any `--dev-plugin` directory fails validation or reading the
+    /// vault external plugins directory itself fails.
+    pub fn prepare_external_and_dev_plugins_reload_resilient(
+        &self,
+        external_dir: Option<&Path>,
+        dev_dirs: &[PathBuf],
+    ) -> Result<(StagedExternalPlugins, ExternalPluginLoadReport), PluginError> {
+        discovery::prepare_external_and_dev_plugins_reload_resilient(
+            &self.plugins,
+            &self.excluded_core_ids,
+            external_dir,
+            dev_dirs,
+        )
+    }
+
     /// Scans `directory` and stages validated external plugins without mutating this registry,
     /// allowing callers to commit or roll back atomically alongside policy persistence.
     ///

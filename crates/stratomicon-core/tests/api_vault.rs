@@ -144,6 +144,7 @@ fn core_api_rejects_vault_operations_until_vault_is_open() {
             application_name: "Stratomicon",
             core_version: env!("CARGO_PKG_VERSION"),
             event_seq: 0,
+            external_plugin_errors: Vec::new(),
             external_plugins_path: None,
             health: RuntimeHealth::Ready,
             index_health: None,

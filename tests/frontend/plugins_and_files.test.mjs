@@ -1994,3 +1994,80 @@ test("renderFileHandlingOverview renders External links and local paths above ex
         { selection: "external", targetKind: "local_path" },
     ]);
 });
+
+test("renderPluginsOverview displays external plugin load errors safely and preserves search focus on updates", () => {
+    const doc = createMockDocument();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const hostileCandidate = "<img src=x onerror=alert(1)>-0.19.0.nomp";
+    const plugins = [
+        {
+            active: true,
+            description: "Valid plugin",
+            enabled: true,
+            id: "stratomicon-files",
+            name: "Files",
+            origin: "external",
+            required: false,
+            riskLevel: "medium",
+            status: "active",
+            uiSlots: [],
+            wasmMode: "none",
+        },
+    ];
+
+    renderPluginsOverview(container, plugins, {
+        allowExternalPlugins: true,
+        externalPluginErrors: [
+            {
+                candidateName: hostileCandidate,
+                errorCode: "unsupported_plugin_spec",
+                pluginId: "legacy-files",
+                reason: `External plugin package '${hostileCandidate}' failed to load: Plugin manifest must declare supported plugin_spec 0.5.0. (found '0.4.0', line 4)`,
+                version: "0.19.0",
+            },
+        ],
+        externalPluginsPath: "/tmp/vault/.stratomicon/plugins",
+        globalWasmEnabled: true,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+
+    const errorPanel = container.querySelector('[data-role="external-plugin-load-errors"]');
+    assert.ok(errorPanel, "load errors panel must exist");
+    assert.equal(errorPanel.hidden, false, "load errors panel must be visible when errors exist");
+    assert.equal(
+        errorPanel.querySelector(".plugins-load-errors-title")?.textContent,
+        "1 external plugin package failed to load"
+    );
+    assert.equal(
+        errorPanel.querySelector(".plugins-load-error-candidate")?.textContent,
+        hostileCandidate
+    );
+    assert.equal(
+        errorPanel.querySelector(".plugins-load-error-meta")?.textContent,
+        "legacy-files 0.19.0"
+    );
+    assert.equal(
+        errorPanel.querySelectorAll("img").length,
+        0,
+        "hostile candidate text must never parse as HTML"
+    );
+
+    const searchInput = container.querySelector('[data-action="search-plugins"]');
+    searchInput.focus();
+    renderPluginsOverview(container, plugins, {
+        allowExternalPlugins: true,
+        externalPluginErrors: [],
+        externalPluginsPath: "/tmp/vault/.stratomicon/plugins",
+        globalWasmEnabled: true,
+        onToggleExternalApproval() {},
+        onToggleGlobalWasm() {},
+    });
+    assert.equal(
+        doc.activeElement === searchInput,
+        true,
+        "clearing external plugin load errors must preserve search input focus"
+    );
+    assert.equal(errorPanel.hidden, true, "load errors panel must hide when cleared");
+});

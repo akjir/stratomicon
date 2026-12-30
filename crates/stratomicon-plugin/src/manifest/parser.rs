@@ -6,9 +6,9 @@
 use std::collections::HashSet;
 
 use stratomicon_library::semver::SemVer;
-use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockNode, FieldNode};
+use stratomicon_library::{parse_nom_base_str, ArgumentToken, BlockMember, BlockNode, FieldNode};
 
-use crate::error::PluginError;
+use crate::error::{self, PluginError};
 use crate::manifest::blocks;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
@@ -38,6 +38,23 @@ const SEEN_VERSION: u16 = 1 << 7;
 
 const _: () =
     assert!(SEEN_GLOBAL_READ_DOMAINS != 0 && SEEN_GLOBAL_WRITE_DOMAINS != 0 && SEEN_REQUIRES != 0);
+
+/// Lightweight validated identity metadata extracted from Layer 1 `NOM Base 1.0.0` `plugin.nom`
+/// text when full `plugin_spec 0.5.0` manifest decoding fails, used exclusively to classify
+/// strictly older superseded packages during resilient external discovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ManifestIdentityHint {
+    /// Validated lowercase plugin identifier (`id`).
+    pub(crate) id: String,
+    /// Optional declared `origin` token (`core` or `external`) when parseable.
+    pub(crate) origin: Option<PluginOrigin>,
+    /// True when the manifest declares any Core-only directive (`required true`, `vault_seed`, etc.).
+    pub(crate) uses_core_only: bool,
+    /// Parsed `SemVer` 2.0.0 version (`version`).
+    pub(crate) version: SemVer,
+    /// Raw validated `SemVer` 2.0.0 version string (`version`).
+    pub(crate) version_raw: String,
+}
 
 /// Internal accumulator populated while decoding a `NOM Base 1.0.0` `plugin` Entity.
 struct ManifestBuilder {
@@ -190,10 +207,17 @@ impl ManifestBuilder {
                     "plugin_spec",
                     line,
                 )?;
-                let raw = blocks::single_bare_argument(field)
-                    .map_err(|_| PluginError::UnsupportedPluginSpec { line })?;
+                let raw = blocks::single_bare_argument(field).map_err(|_| {
+                    PluginError::UnsupportedPluginSpec {
+                        found: summarize_spec_field_arguments(field),
+                        line,
+                    }
+                })?;
                 if raw != PLUGIN_SPEC_VERSION {
-                    return Err(PluginError::UnsupportedPluginSpec { line });
+                    return Err(PluginError::UnsupportedPluginSpec {
+                        found: error::sanitize_spec_token(raw),
+                        line,
+                    });
                 }
                 self.plugin_spec = Some(raw.to_owned());
             }
@@ -294,9 +318,10 @@ impl ManifestBuilder {
 
     /// Finalizes and validates the constructed [`PluginManifest`] and returns its parsed version.
     fn build(self, entity_line: usize) -> Result<(PluginManifest, SemVer), PluginError> {
-        let plugin_spec = self
-            .plugin_spec
-            .ok_or(PluginError::UnsupportedPluginSpec { line: entity_line })?;
+        let plugin_spec = self.plugin_spec.ok_or(PluginError::UnsupportedPluginSpec {
+            found: None,
+            line: entity_line,
+        })?;
         let id = self
             .id
             .ok_or(PluginError::ManifestMissingField { field: "id" })?;
@@ -390,6 +415,112 @@ pub(crate) fn parse_plugin_manifest_with_version(
         builder.apply_top_level_block(block)?;
     }
     builder.build(entity_line)
+}
+
+/// Performs a pure Layer 1 `NOM Base 1.0.0` metadata peek on raw `plugin.nom` text already loaded
+/// within [`MAX_MANIFEST_BYTES`], extracting validated `(id, version)` and Core-only flags when
+/// unambiguously present.
+///
+/// Returns `None` when the text exceeds size bounds, fails Layer 1 parsing, is not a `plugin`
+/// entity, omits or duplicates `id`/`version`, or declares an invalid identifier or `SemVer`.
+pub(crate) fn peek_manifest_identity(source: &str) -> Option<ManifestIdentityHint> {
+    if source.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    let file_node = parse_nom_base_str(source).ok()?;
+    let entity = &file_node.entity;
+    if entity.directive != "plugin" {
+        return None;
+    }
+
+    let mut id: Option<String> = None;
+    let mut origin: Option<PluginOrigin> = None;
+    let mut uses_core_only = entity.blocks.iter().any(|block| {
+        block.directive == "vault_seed"
+            || (block.directive == "ui_slot"
+                && block.children.iter().any(|member| {
+                    matches!(
+                        member,
+                        BlockMember::Field(field)
+                            if field.name == "placement"
+                                && matches!(
+                                    field.arguments.as_slice(),
+                                    [ArgumentToken::BareWord(word)] if word == "bottom"
+                                )
+                    )
+                }))
+    });
+    let mut version: Option<(SemVer, String)> = None;
+
+    for field in &entity.fields {
+        match field.name.as_str() {
+            "id" => {
+                if id.is_some() {
+                    return None;
+                }
+                let raw = blocks::single_bare_argument(field).ok()?;
+                if !validate::is_valid_plugin_identifier(raw) {
+                    return None;
+                }
+                id = Some(raw.to_owned());
+            }
+            "version" => {
+                if version.is_some() {
+                    return None;
+                }
+                let raw = blocks::single_bare_argument(field).ok()?;
+                let parsed = SemVer::parse(raw).ok()?;
+                version = Some((parsed, raw.to_owned()));
+            }
+            "origin" => {
+                if origin.is_some() {
+                    uses_core_only = true;
+                } else if let Ok(raw) = blocks::single_bare_argument(field) {
+                    let parsed_origin = PluginOrigin::from_str_name(raw);
+                    if parsed_origin == Some(PluginOrigin::Core) {
+                        uses_core_only = true;
+                    }
+                    origin = parsed_origin;
+                }
+            }
+            "required" => {
+                if blocks::parse_bool_argument(field).unwrap_or(false) {
+                    uses_core_only = true;
+                }
+            }
+            "global_read_domains" | "global_write_domains" => {
+                uses_core_only = true;
+            }
+            "permissions"
+                if field.arguments.iter().any(|token| {
+                    matches!(
+                        token,
+                        ArgumentToken::BareWord(name)
+                            if matches!(name.as_str(), "log:read" | "log:manage")
+                    )
+                }) =>
+            {
+                uses_core_only = true;
+            }
+            _ => {}
+        }
+    }
+
+    let id = id?;
+    let (parsed_version, version_raw) = version?;
+    Some(ManifestIdentityHint {
+        id,
+        origin,
+        uses_core_only,
+        version: parsed_version,
+        version_raw,
+    })
+}
+
+/// Formats a bounded sanitized summary of malformed `plugin_spec` arguments for error reporting.
+fn summarize_spec_field_arguments(field: &FieldNode) -> Option<String> {
+    let first = field.arguments.first()?;
+    error::sanitize_spec_token(first.as_str())
 }
 
 /// Parses a Core-only `global_read_domains` or `global_write_domains` multi-argument `BareWord`
@@ -1424,9 +1555,35 @@ plugin 6lNkTeSt01 2026-12-27T00:00:00Z {
         assert!(
             matches!(
                 parse_plugin_manifest(legacy_040),
-                Err(PluginError::UnsupportedPluginSpec { line: 4 })
+                Err(PluginError::UnsupportedPluginSpec {
+                    found: Some(ref observed),
+                    line: 4,
+                }) if observed == "0.4.0"
             ),
-            "plugin_spec 0.4.0 must be rejected with UnsupportedPluginSpec"
+            "plugin_spec 0.4.0 must be rejected with UnsupportedPluginSpec including found value"
+        );
+        let hint = peek_manifest_identity(legacy_040).expect("identity hint for legacy 0.4.0");
+        assert_eq!(hint.id, "legacy-040");
+        assert_eq!(hint.version_raw, "0.1.0");
+        assert_eq!(hint.origin, Some(PluginOrigin::External));
+        assert!(!hint.uses_core_only);
+
+        let masked_core_origin = concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 7mAsKeD001 2026-12-30T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id masked-core\n",
+            "    name \"Masked Core\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n",
+            "    origin external\n",
+            "}\n",
+        );
+        let masked_hint =
+            peek_manifest_identity(masked_core_origin).expect("identity hint for masked origin");
+        assert!(
+            masked_hint.uses_core_only,
+            "duplicate origin after origin core must stay latched as uses_core_only"
         );
 
         let mut valid_manifest = parse_plugin_manifest(concat!(

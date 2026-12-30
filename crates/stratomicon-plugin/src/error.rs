@@ -9,6 +9,9 @@ use std::io::Error as IoError;
 
 use stratomicon_library::NomBaseError;
 
+/// Maximum UTF-8 scalar characters preserved when formatting an unsupported spec token.
+const MAX_DIAGNOSTIC_SPEC_SCALARS: usize = 64;
+
 /// Represents a manifest parsing, package, security policy, ruleset, asset, or WASM runtime failure.
 #[derive(Debug)]
 pub enum PluginError {
@@ -165,11 +168,15 @@ pub enum PluginError {
     },
     /// Missing, wrong-form, or non-`0.5.0` `plugin_spec` Field in `plugin.nom`.
     UnsupportedPluginSpec {
+        /// Sanitized observed `plugin_spec` token when declared in `plugin.nom`.
+        found: Option<String>,
         /// One-based line number of the manifest entity or `plugin_spec` statement.
         line: usize,
     },
     /// Missing, wrong-form, or unsupported `view_spec` Field in a declarative `.nom` view file.
     UnsupportedViewSpec {
+        /// Sanitized observed `view_spec` token when declared in the view file.
+        found: Option<String>,
         /// One-based line number of the view entity or `view_spec` statement.
         line: usize,
     },
@@ -479,8 +486,8 @@ impl PluginError {
             | Self::ManifestInvalidEntity { line }
             | Self::ManifestInvalidValue { line }
             | Self::ManifestUnexpectedDirective { line, .. }
-            | Self::UnsupportedPluginSpec { line }
-            | Self::UnsupportedViewSpec { line }
+            | Self::UnsupportedPluginSpec { line, .. }
+            | Self::UnsupportedViewSpec { line, .. }
             | Self::ViewDuplicateBlock { line, .. }
             | Self::ViewDuplicateField { line, .. }
             | Self::ViewInvalidEntity { line }
@@ -598,12 +605,34 @@ impl Display for PluginError {
             }
             Self::ManifestInvalidEntity { line }
             | Self::ManifestInvalidValue { line }
-            | Self::UnsupportedPluginSpec { line }
-            | Self::UnsupportedViewSpec { line }
             | Self::ViewInvalidEntity { line }
             | Self::ViewInvalidValue { line } => {
                 write!(formatter, "{} (line {line})", self.public_message())
             }
+            Self::UnsupportedPluginSpec { found, line } => match found.as_deref() {
+                Some(observed) => write!(
+                    formatter,
+                    "{} (found '{observed}', line {line})",
+                    self.public_message()
+                ),
+                None => write!(
+                    formatter,
+                    "{} (missing field 'plugin_spec', line {line})",
+                    self.public_message()
+                ),
+            },
+            Self::UnsupportedViewSpec { found, line } => match found.as_deref() {
+                Some(observed) => write!(
+                    formatter,
+                    "{} (found '{observed}', line {line})",
+                    self.public_message()
+                ),
+                None => write!(
+                    formatter,
+                    "{} (missing field 'view_spec', line {line})",
+                    self.public_message()
+                ),
+            },
             Self::ManifestLimitExceeded { limit } | Self::ViewLimitExceeded { limit } => {
                 write!(formatter, "{} (max {limit})", self.public_message())
             }
@@ -706,6 +735,32 @@ impl From<NomBaseError> for PluginError {
     fn from(error: NomBaseError) -> Self {
         Self::ManifestNomBase(error)
     }
+}
+
+/// Sanitizes and bounds an observed `plugin_spec` or `view_spec` value for safe diagnostic display.
+pub(crate) fn sanitize_spec_token(raw: &str) -> Option<String> {
+    let mut sanitized = String::new();
+    let mut count = 0usize;
+    for ch in raw.trim().chars() {
+        if count >= MAX_DIAGNOSTIC_SPEC_SCALARS {
+            break;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\'' | '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        sanitized.push(ch);
+        count += 1;
+    }
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 #[cfg(test)]
@@ -825,10 +880,48 @@ mod tests {
                 "plugin_seed_invalid_utf8",
             ),
             (
-                PluginError::UnsupportedPluginSpec { line: 4 },
+                PluginError::UnsupportedPluginSpec {
+                    found: Some("0.4.0".into()),
+                    line: 4,
+                },
                 "unsupported_plugin_spec",
             ),
+            (
+                PluginError::UnsupportedPluginSpec {
+                    found: None,
+                    line: 3,
+                },
+                "unsupported_plugin_spec",
+            ),
+            (
+                PluginError::UnsupportedViewSpec {
+                    found: Some("0.2.0".into()),
+                    line: 4,
+                },
+                "unsupported_view_spec",
+            ),
         ]);
+
+        let spec_with_found = PluginError::UnsupportedPluginSpec {
+            found: Some("0.4.0".into()),
+            line: 4,
+        };
+        assert_eq!(
+            spec_with_found.to_string(),
+            "Plugin manifest must declare supported plugin_spec 0.5.0. (found '0.4.0', line 4)"
+        );
+        let spec_missing = PluginError::UnsupportedPluginSpec {
+            found: None,
+            line: 3,
+        };
+        assert_eq!(
+            spec_missing.to_string(),
+            "Plugin manifest must declare supported plugin_spec 0.5.0. (missing field 'plugin_spec', line 3)"
+        );
+        assert_eq!(
+            sanitize_spec_token(" 0.4.0\n\u{202E}' "),
+            Some("0.4.0".to_owned())
+        );
 
         let wrapped_nom = PluginError::ManifestNomBase(nom_error);
         assert!(wrapped_nom.source().is_some());

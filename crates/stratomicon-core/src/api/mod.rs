@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use stratomicon_library::NomUtcTimestamp;
-use stratomicon_plugin::WasmEngine;
+use stratomicon_plugin::{SkippedPluginCandidate, WasmEngine};
 
 use crate::clock::{SyncClock, SystemClock};
 use crate::error::CoreError;
@@ -263,6 +263,8 @@ pub struct RuntimeStatus {
     pub core_version: &'static str,
     /// Sequence number of the latest committed domain event (`0` if none emitted yet).
     pub event_seq: u64,
+    /// Non-superseded external plugin package load failures from the latest vault scan.
+    pub external_plugin_errors: Vec<SkippedPluginCandidate>,
     /// Normalized `<vault_path>/.stratomicon/plugins` directory path when a vault is open.
     pub external_plugins_path: Option<String>,
     /// Current health state of the core runtime.
@@ -280,16 +282,19 @@ pub struct RuntimeStatus {
 }
 
 impl RuntimeStatus {
-    /// Constructs a runtime status snapshot from an internal [`CoreSession`], event sequence, and optional index health.
+    /// Constructs a runtime status snapshot from an internal [`CoreSession`], event sequence,
+    /// optional index health, and latest vault external plugin load failures.
     #[must_use]
     pub(crate) fn from_session(
         session: &CoreSession,
         event_seq: u64,
         index_health: Option<IndexHealthSnapshot>,
+        external_plugin_errors: Vec<SkippedPluginCandidate>,
     ) -> Self {
         let descriptor = session.descriptor();
         let vault_path = session.vault_path().map(|path| path.as_str().to_owned());
-        let external_plugins_path = if session.vault_phase() == CoreVaultPhase::Open {
+        let is_open = session.vault_phase() == CoreVaultPhase::Open;
+        let external_plugins_path = if is_open {
             vault_path.as_deref().map(|path| {
                 let trimmed = path.trim_end_matches('/');
                 format!("{trimmed}/{INTERNAL_METADATA_DIRECTORY}/{EXTERNAL_PLUGINS_SUBDIRECTORY}")
@@ -297,10 +302,16 @@ impl RuntimeStatus {
         } else {
             None
         };
+        let external_plugin_errors = if is_open {
+            external_plugin_errors
+        } else {
+            Vec::new()
+        };
         Self {
             application_name: descriptor.application_name(),
             core_version: descriptor.core_version(),
             event_seq,
+            external_plugin_errors,
             external_plugins_path,
             health: CoreSession::health(),
             index_health,
@@ -325,7 +336,7 @@ mod tests {
         assert_eq!(drive_root.as_str(), "C:/");
         session.mark_vault_open(drive_root);
 
-        let status = RuntimeStatus::from_session(&session, 0, None);
+        let status = RuntimeStatus::from_session(&session, 0, None, Vec::new());
         assert_eq!(status.vault_path.as_deref(), Some("C:/"));
         assert_eq!(
             status.external_plugins_path.as_deref(),
@@ -335,7 +346,7 @@ mod tests {
 
         let slash_drive_root = VaultPath::parse("D:/").expect("valid Windows slash drive root");
         session.mark_vault_open(slash_drive_root);
-        let slash_status = RuntimeStatus::from_session(&session, 1, None);
+        let slash_status = RuntimeStatus::from_session(&session, 1, None, Vec::new());
         assert_eq!(
             slash_status.external_plugins_path.as_deref(),
             Some("D:/.stratomicon/plugins")
@@ -343,7 +354,7 @@ mod tests {
 
         let posix_path = VaultPath::parse("/home/alice/vault").expect("valid POSIX vault path");
         session.mark_vault_open(posix_path);
-        let posix_status = RuntimeStatus::from_session(&session, 2, None);
+        let posix_status = RuntimeStatus::from_session(&session, 2, None, Vec::new());
         assert_eq!(
             posix_status.external_plugins_path.as_deref(),
             Some("/home/alice/vault/.stratomicon/plugins")
@@ -352,14 +363,15 @@ mod tests {
         let unc_path =
             VaultPath::parse("\\\\fileserver\\share\\vault").expect("valid UNC vault path");
         session.mark_vault_open(unc_path);
-        let unc_status = RuntimeStatus::from_session(&session, 3, None);
+        let unc_status = RuntimeStatus::from_session(&session, 3, None, Vec::new());
         assert_eq!(
             unc_status.external_plugins_path.as_deref(),
             Some("//fileserver/share/vault/.stratomicon/plugins")
         );
 
         session.mark_vault_closed();
-        let closed_status = RuntimeStatus::from_session(&session, 4, None);
+        let closed_status = RuntimeStatus::from_session(&session, 4, None, Vec::new());
         assert_eq!(closed_status.external_plugins_path, None);
+        assert_eq!(closed_status.external_plugin_errors, Vec::new());
     }
 }

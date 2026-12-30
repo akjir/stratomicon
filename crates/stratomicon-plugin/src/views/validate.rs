@@ -11,7 +11,7 @@ use stratomicon_library::{
     is_valid_folder_name, is_valid_lowercase_identifier,
 };
 
-use crate::error::PluginError;
+use crate::error::{self, PluginError};
 use crate::manifest::paths;
 use crate::views::types::{
     DeclarativeActionKind, DeclarativeFieldToken, DeclarativeFilterOp, DeclarativeFilterValue,
@@ -46,7 +46,10 @@ impl DeclarativeViewSpec {
     /// action, filter, sort, path, or bound check fails.
     pub fn validate(&self) -> Result<(), PluginError> {
         if self.view_spec != VIEW_SPEC_VERSION {
-            return Err(PluginError::UnsupportedViewSpec { line: 1 });
+            return Err(PluginError::UnsupportedViewSpec {
+                found: error::sanitize_spec_token(&self.view_spec),
+                line: 1,
+            });
         }
         if !is_valid_entity_id(&self.entity_id) || !is_valid_lowercase_identifier(&self.id) {
             return Err(PluginError::ViewInvalidValue { line: 1 });

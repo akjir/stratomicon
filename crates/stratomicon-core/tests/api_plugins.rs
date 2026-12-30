@@ -121,21 +121,28 @@ fn verify_mock_external_config_rollback_and_whitelist(
     let broken_dir = vault_plugins_dir.join("broken-external");
     fs::create_dir_all(&broken_dir)?;
     fs::write(broken_dir.join("plugin.nom"), "not_a_plugin { invalid")?;
-    assert!(core.set_allow_external_plugins(true).is_err());
-    let after_failed_enable = core.list_plugins();
-    let mock_after_rollback = after_failed_enable
+    let enabled_with_broken = core.set_allow_external_plugins(true)?;
+    let mock_after_resilient_enable = enabled_with_broken
         .iter()
         .find(|descriptor| descriptor.id == "mock-external")
-        .ok_or("rollback missing previously discovered external plugin")?;
+        .ok_or("valid external plugin missing when broken sibling exists")?;
+    assert_eq!(mock_after_resilient_enable.status, PluginStatus::Active);
+    assert!(mock_after_resilient_enable.active);
+    let runtime_with_broken = core.get_runtime_status();
+    assert_eq!(runtime_with_broken.external_plugin_errors.len(), 1);
     assert_eq!(
-        mock_after_rollback.status,
-        PluginStatus::DisabledByExternalPolicy
+        runtime_with_broken.external_plugin_errors[0].candidate_name,
+        "broken-external"
     );
-    assert!(!mock_after_rollback.active);
+    assert!(runtime_with_broken.external_plugin_errors[0]
+        .reason
+        .contains("broken-external"));
     let _ = fs::remove_dir_all(&broken_dir);
+    let _ = core.set_allow_external_plugins(false)?;
 
     assert!(core.close_vault());
     assert_eq!(core.get_runtime_status().external_plugins_path, None);
+    assert_eq!(core.get_runtime_status().external_plugin_errors, Vec::new());
 
     let spoofed_core_dir = workspace.join("spoofed-core");
     copy_directory_tree(mock_source, &spoofed_core_dir.join("mock-external"))?;
@@ -2076,19 +2083,31 @@ fn open_vault_isolates_malformed_external_plugin_and_corrupt_nomp_while_loading_
     );
 
     let log_snapshot = core.get_log_snapshot();
-    let skipped_warnings: Vec<_> = log_snapshot
+    let skipped_errors: Vec<_> = log_snapshot
         .lines
         .iter()
         .filter(|entry| {
-            entry.level == Some(LogLevel::Warn)
-                && entry.text.contains("plugins.external.candidate_skipped")
+            entry.level == Some(LogLevel::Error)
+                && entry.text.contains("plugins.external.candidate_failed")
         })
         .collect();
     assert_eq!(
-        skipped_warnings.len(),
+        skipped_errors.len(),
         2,
-        "expected warning diagnostics for both broken dir and corrupt .nomp: {skipped_warnings:?}"
+        "expected Error diagnostics for both broken dir and corrupt .nomp: {skipped_errors:?}"
     );
+    let runtime = core.get_runtime_status();
+    assert_eq!(runtime.external_plugin_errors.len(), 2);
+    assert!(runtime
+        .external_plugin_errors
+        .iter()
+        .any(|item| item.candidate_name == "aaa-broken-plugin"
+            && item.reason.contains("aaa-broken-plugin")));
+    assert!(runtime
+        .external_plugin_errors
+        .iter()
+        .any(|item| item.candidate_name == "bbb-corrupt.nomp"
+            && item.reason.contains("bbb-corrupt.nomp")));
 
     let _ = fs::remove_dir_all(&workspace);
 }
@@ -3890,6 +3909,207 @@ fn dev_plugin_auto_trust_host_permissions_survives_reload_and_respects_revocatio
         .expect("dev-auto after revoke reload");
     assert!(!dev_after_revoke.dev_trust_active);
     assert_eq!(dev_after_revoke.approved_host_permissions, Vec::new());
+
+    let _ = fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn enabling_external_plugins_ignores_superseded_legacy_version_and_logs_real_errors() {
+    let workspace = common::unique_temp_vault("external-resilient-enable-logs");
+    let vault_dir = workspace.join("vault");
+    let plugins_dir = vault_dir.join(".stratomicon").join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("create vault plugins dir");
+
+    // 1. Legacy plugin_spec 0.4.0 older version alongside current valid 0.21.0 version.
+    let legacy_old = plugins_dir.join("files-0.19.0");
+    fs::create_dir_all(&legacy_old).expect("mkdir files 0.19.0");
+    fs::write(
+        legacy_old.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9fIlEs0190 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id demo-files\n",
+            "    name \"Demo Files\"\n",
+            "    version 0.19.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write legacy 0.19.0");
+
+    let valid_new = plugins_dir.join("files-0.21.0");
+    fs::create_dir_all(&valid_new).expect("mkdir files 0.21.0");
+    fs::write(
+        valid_new.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9fIlEs0210 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id demo-files\n",
+            "    name \"Demo Files\"\n",
+            "    version 0.21.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write valid 0.21.0");
+
+    let mut core = common::core_with_app_plugins();
+    core.configure_settings_path(&workspace.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("configure settings");
+    let _ = core
+        .settings_set(
+            &SettingsScope::global("logging").expect("logging scope"),
+            "enabled",
+            SettingsValue::Bool(true),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
+        .expect("enable logging");
+    let _ = core
+        .settings_set(
+            &SettingsScope::global("logging").expect("logging scope"),
+            "level",
+            SettingsValue::String("debug".into()),
+            SettingsWriteOptions::new(SettingsBucket::Device),
+        )
+        .expect("set debug level");
+
+    let _ = core
+        .open_vault(vault_dir.to_str().expect("utf8 path"), false)
+        .expect("open vault");
+    let _ = core.clear_logs().expect("clear startup logs");
+
+    // Enabling external plugins succeeds with zero Error logs and logs Debug ignored older version.
+    let enabled = core
+        .set_allow_external_plugins(true)
+        .expect("superseded legacy 0.19.0 must not block enabling external plugins");
+    let demo_files = enabled
+        .iter()
+        .find(|entry| entry.id == "demo-files")
+        .expect("valid 0.21.0 must be active");
+    assert_eq!(demo_files.version, "0.21.0");
+    assert!(demo_files.active);
+    assert_eq!(core.get_runtime_status().external_plugin_errors, Vec::new());
+
+    let log_after_enable = core.get_log_snapshot();
+    assert!(
+        !log_after_enable
+            .lines
+            .iter()
+            .any(|line| line.level == Some(LogLevel::Error)),
+        "superseded older version must not emit Error logs: {:?}",
+        log_after_enable.lines
+    );
+    assert!(
+        log_after_enable.lines.iter().any(|line| {
+            line.level == Some(LogLevel::Debug)
+                && line.text.contains("plugins.external.version_ignored")
+                && line.text.contains("files-0.19.0")
+        }),
+        "expected Debug log noting ignored older version: {:?}",
+        log_after_enable.lines
+    );
+
+    // 2. Add a standalone outdated plugin (no newer version) and reload: succeeds and logs Error.
+    let standalone_old = plugins_dir.join("legacy-only-0.4.0");
+    fs::create_dir_all(&standalone_old).expect("mkdir standalone old");
+    fs::write(
+        standalone_old.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9lEgAcY001 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id legacy-only\n",
+            "    name \"Legacy Only\"\n",
+            "    version 0.4.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write standalone legacy");
+
+    let _ = core.clear_logs().expect("clear logs before reload");
+    let reloaded = core
+        .reload_external_plugins()
+        .expect("reload must succeed while skipping standalone outdated plugin");
+    assert!(reloaded
+        .iter()
+        .any(|entry| entry.id == "demo-files" && entry.active));
+    let runtime = core.get_runtime_status();
+    assert_eq!(runtime.external_plugin_errors.len(), 1);
+    assert_eq!(
+        runtime.external_plugin_errors[0].candidate_name,
+        "legacy-only-0.4.0"
+    );
+    assert_eq!(
+        runtime.external_plugin_errors[0].error_code,
+        "unsupported_plugin_spec"
+    );
+    assert!(runtime.external_plugin_errors[0]
+        .reason
+        .contains("found '0.4.0'"));
+
+    let log_after_reload = core.get_log_snapshot();
+    assert!(
+        log_after_reload.lines.iter().any(|line| {
+            line.level == Some(LogLevel::Error)
+                && line.text.contains("plugins.external.candidate_failed")
+                && line.text.contains("legacy-only-0.4.0")
+                && line.text.contains("found '0.4.0'")
+        }),
+        "expected Error log naming candidate and found spec: {:?}",
+        log_after_reload.lines
+    );
+
+    // 3. Fatal dev-plugin syntax error during reload preserves state and logs Error in LogStore.
+    let dev_root = workspace.join("dev-broken");
+    fs::create_dir_all(&dev_root).expect("mkdir dev root");
+    fs::write(
+        dev_root.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9dEvBrK001 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id dev-broken\n",
+            "    name \"Dev Broken\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write initial dev manifest");
+    let _ = core
+        .configure_dev_plugin_dirs(std::slice::from_ref(&dev_root), false)
+        .expect("configure initial dev plugin");
+    fs::write(
+        dev_root.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 9dEvBrK001 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id dev-broken\n",
+            "    name \"Dev Broken\"\n",
+            "    version 0.1.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("break dev plugin spec");
+    let _ = core
+        .clear_logs()
+        .expect("clear logs before broken dev reload");
+    assert!(core.reload_external_plugins().is_err());
+    let dev_fail_logs = core.get_log_snapshot();
+    assert!(
+        dev_fail_logs.lines.iter().any(|line| {
+            line.level == Some(LogLevel::Error)
+                && line.text.contains("plugins.external.reload_failed")
+                && line.text.contains("found '0.4.0'")
+        }),
+        "expected Error log for fatal dev reload failure: {:?}",
+        dev_fail_logs.lines
+    );
 
     let _ = fs::remove_dir_all(&workspace);
 }

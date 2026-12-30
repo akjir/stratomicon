@@ -4798,10 +4798,67 @@ mod tests {
         )
         .expect("write entry v1");
 
+        let sibling_dir = vault_dir
+            .join(".stratomicon")
+            .join("plugins")
+            .join("sibling-ext");
+        fs::create_dir_all(sibling_dir.join("ui")).expect("create sibling-ext ui");
+        fs::write(
+            sibling_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 9hTtPrLd02 2026-12-30T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id sibling-ext\n",
+                "    name \"Sibling HTTP ext\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    ui ui-main 2026-12-30T00:00:00Z {\n",
+                "        entry \"ui/entry.js\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write sibling manifest");
+        fs::write(
+            sibling_dir.join("ui").join("entry.js"),
+            b"export const sibling = true;\n",
+        )
+        .expect("write sibling entry");
+
+        let dev_dir = workspace.join("dev-live");
+        fs::create_dir_all(dev_dir.join("ui")).expect("create dev-live ui");
+        fs::write(
+            dev_dir.join("plugin.nom"),
+            concat!(
+                "NOM 1.0.0\n\n",
+                "plugin 9hTtPrLd03 2026-12-30T00:00:00Z {\n",
+                "    plugin_spec 0.5.0\n",
+                "    id dev-live\n",
+                "    name \"Dev live ext\"\n",
+                "    version 0.1.0\n",
+                "    origin external\n",
+                "    ui ui-main 2026-12-30T00:00:00Z {\n",
+                "        entry \"ui/entry.js\"\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write dev-live manifest");
+        fs::write(
+            dev_dir.join("ui").join("entry.js"),
+            b"export const devRev = 1;\n",
+        )
+        .expect("write dev-live entry");
+
         let state = ServerState::new(RuntimeMode::LocalVault);
         state
             .configure_core_plugins_dir(&core_plugins_dir())
             .expect("load core plugins");
+        let _ = state
+            .core()
+            .configure_dev_plugin_dirs(std::slice::from_ref(&dev_dir), false)
+            .expect("configure dev plugin");
         let _ = state
             .open_vault(Some(vault_dir.to_str().expect("utf8 vault")), false)
             .expect("open vault");
@@ -4874,9 +4931,52 @@ mod tests {
         assert_eq!(v2_asset_status, StatusCode::OK);
         assert_eq!(v2_asset_body, b"export const rev = 2;\n");
 
-        // Corrupt plugin.nom -> POST /api/plugins/reload rejects and preserves prior v2 state.
+        // Corrupt vault plugin.nom -> resilient POST /api/plugins/reload succeeds, keeps valid
+        // sibling active, and reports the failed candidate on GET /api/runtime/status.
         fs::write(ext_dir.join("plugin.nom"), "NOM 1.0.0\nbroken {")
-            .expect("write broken manifest");
+            .expect("write broken vault manifest");
+        let (resilient_reload_status, resilient_reload_body) = send_json(
+            &router,
+            Method::POST,
+            "/api/plugins/reload",
+            Some(json!({})),
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(resilient_reload_status, StatusCode::OK);
+        let reloaded_items = resilient_reload_body
+            .as_array()
+            .expect("reload response must be array");
+        assert!(
+            reloaded_items
+                .iter()
+                .any(|item| item["id"] == json!("sibling-ext") && item["active"] == json!(true)),
+            "valid vault sibling must stay active when another vault plugin breaks"
+        );
+        assert!(
+            !reloaded_items
+                .iter()
+                .any(|item| item["id"] == json!("live-ext")),
+            "broken vault plugin must be skipped on resilient reload"
+        );
+        let (runtime_status, runtime_body) = send_json(
+            &router,
+            Method::GET,
+            "/api/runtime/status",
+            None,
+            &[("host", "127.0.0.1:3847")],
+        )
+        .await;
+        assert_eq!(runtime_status, StatusCode::OK);
+        let ext_errors = runtime_body["externalPluginErrors"]
+            .as_array()
+            .expect("runtime status must include externalPluginErrors array");
+        assert_eq!(ext_errors.len(), 1);
+        assert_eq!(ext_errors[0]["candidateName"], json!("live-ext"));
+
+        // Corrupt explicit --dev-plugin manifest -> atomic fail-closed 400 preserving dev-live state.
+        fs::write(dev_dir.join("plugin.nom"), "NOM 1.0.0\nbroken {")
+            .expect("write broken dev manifest");
         let (bad_reload_status, _) = send_json(
             &router,
             Method::POST,
@@ -4890,12 +4990,12 @@ mod tests {
         let (preserved_status, _, preserved_body) = send_raw(
             &router,
             Method::GET,
-            "/api/plugins/live-ext/assets/ui/entry.js",
+            "/api/plugins/dev-live/assets/ui/entry.js",
             &[("host", "127.0.0.1:3847")],
         )
         .await;
         assert_eq!(preserved_status, StatusCode::OK);
-        assert_eq!(preserved_body, b"export const rev = 2;\n");
+        assert_eq!(preserved_body, b"export const devRev = 1;\n");
 
         let _ = fs::remove_dir_all(&workspace);
     }

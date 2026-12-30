@@ -120,8 +120,9 @@ pub use crate::thumbnails::{
     ThumbnailResolutionDto,
 };
 pub use crate::vault::{
-    build_server_status, MemoryTrimReportDto, RuntimeStatusDto, ServerStatusDto, VaultEntryDto,
-    VaultMutationResultDto, VaultRegistrySnapshotDto, VaultSnapshotDto,
+    build_server_status, ExternalPluginLoadErrorDto, MemoryTrimReportDto, RuntimeStatusDto,
+    ServerStatusDto, VaultEntryDto, VaultMutationResultDto, VaultRegistrySnapshotDto,
+    VaultSnapshotDto,
 };
 pub use crate::workspace_state::{
     WorkspaceStateBatchUpdateDto, WorkspaceStateEntryDto, WorkspaceStateMutationDto,

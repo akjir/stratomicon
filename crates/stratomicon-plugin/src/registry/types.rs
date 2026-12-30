@@ -67,22 +67,45 @@ pub struct ActivePluginRuleset {
     pub required: bool,
 }
 
-/// Summary produced by resilient external plugin discovery (`load_external_plugins_dir_resilient`).
+/// Summary produced by resilient external plugin discovery and reload staging.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExternalPluginLoadReport {
-    /// Number of valid external plugins registered from the scanned directory.
+    /// Older package versions cleanly ignored because a strictly newer valid version is active.
+    pub ignored_older_versions: Vec<IgnoredOlderPluginCandidate>,
+    /// Number of valid external plugins registered or staged from the scanned directory.
     pub loaded_count: usize,
-    /// Per-candidate discovery errors skipped without aborting vault open.
+    /// Non-superseded per-candidate discovery failures skipped without aborting load or policy updates.
     pub skipped: Vec<SkippedPluginCandidate>,
+}
+
+/// Older external plugin package ignored cleanly in favor of a strictly newer valid version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IgnoredOlderPluginCandidate {
+    /// Active winning `SemVer` 2.0.0 version loaded for [`Self::plugin_id`].
+    pub active_version: String,
+    /// Archive filename or directory basename of the ignored older package.
+    pub candidate_name: String,
+    /// Validated plugin identifier shared with the winning package.
+    pub plugin_id: String,
+    /// Optional machine error code when the ignored older package also failed current-spec validation.
+    pub superseded_error_code: Option<&'static str>,
+    /// Older `SemVer` 2.0.0 version declared by the ignored package.
+    pub version: String,
 }
 
 /// Non-fatal per-candidate discovery failure recorded while scanning an external plugins directory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkippedPluginCandidate {
-    /// File name, folder name, or plugin identifier of the skipped candidate.
+    /// Archive file name, folder name, or plugin identifier of the skipped candidate.
     pub candidate_name: String,
-    /// Sanitized diagnostic explaining why the candidate could not be loaded.
+    /// Stable machine-readable `PluginError::code()` describing the failure class.
+    pub error_code: &'static str,
+    /// Optional validated plugin identifier parsed from `plugin.nom` when available.
+    pub plugin_id: Option<String>,
+    /// Explicit sanitized diagnostic naming the candidate and explaining why it could not be loaded.
     pub reason: String,
+    /// Optional validated `SemVer` 2.0.0 version parsed from `plugin.nom` when available.
+    pub version: Option<String>,
 }
 
 /// Serializable metadata snapshot describing one loaded plugin and its current policy status.
@@ -418,6 +441,8 @@ pub struct StagedExternalPlugins {
 
 /// Candidate package discovered during a single directory scan prior to version resolution.
 pub(crate) struct DiscoveredPlugin {
+    /// Archive filename or direct child directory basename for diagnostics and tie reporting.
+    pub(crate) candidate_name: String,
     /// Non-crashing validation diagnostics for any malformed `view_file` definitions.
     pub(crate) declarative_view_diagnostics: Vec<DeclarativeViewDiagnostic>,
     /// Validated declarative `.nom` views loaded from the candidate package.

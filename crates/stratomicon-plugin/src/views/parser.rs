@@ -8,7 +8,7 @@ use stratomicon_library::{
     BlockMember, BlockNode, FieldNode,
 };
 
-use crate::error::PluginError;
+use crate::error::{self, PluginError};
 use crate::views::types::{
     DeclarativeActionKind, DeclarativeFieldRenderer, DeclarativeFieldToken, DeclarativeFilterOp,
     DeclarativeFilterValue, DeclarativeFloat, DeclarativeSortBy, DeclarativeSortDirection,
@@ -86,10 +86,18 @@ impl ViewBuilder {
         match field.name.as_str() {
             "view_spec" => {
                 mark_unique_field(&mut self.seen_fields, BIT_0, "view_spec", line)?;
-                let raw = single_bare_arg(field)
-                    .map_err(|_| PluginError::UnsupportedViewSpec { line })?;
+                let raw = single_bare_arg(field).map_err(|_| PluginError::UnsupportedViewSpec {
+                    found: field
+                        .arguments
+                        .first()
+                        .and_then(|token| error::sanitize_spec_token(token.as_str())),
+                    line,
+                })?;
                 if raw != VIEW_SPEC_VERSION {
-                    return Err(PluginError::UnsupportedViewSpec { line });
+                    return Err(PluginError::UnsupportedViewSpec {
+                        found: error::sanitize_spec_token(raw),
+                        line,
+                    });
                 }
                 self.view_spec = Some(raw.to_owned());
             }
@@ -204,9 +212,10 @@ impl ViewBuilder {
 
     /// Finalizes and validates the constructed [`DeclarativeViewSpec`].
     fn build(self, entity_line: usize) -> Result<DeclarativeViewSpec, PluginError> {
-        let view_spec = self
-            .view_spec
-            .ok_or(PluginError::UnsupportedViewSpec { line: entity_line })?;
+        let view_spec = self.view_spec.ok_or(PluginError::UnsupportedViewSpec {
+            found: None,
+            line: entity_line,
+        })?;
         let id = self
             .id
             .ok_or(PluginError::ViewMissingField { field: "id" })?;

@@ -5,6 +5,7 @@
 //! active `STRAT-RULESET 0.5.0` compilation, trust-policy persistence, and pure ruleset operations.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,9 +13,9 @@ use stratomicon_library::nom_base::{parse_nom_base_str, FileNode, NomBaseError};
 use stratomicon_library::NomUtcTimestamp;
 use stratomicon_plugin::{
     verify_dev_plugin_root, ActiveCoreVaultSeed, ActivePluginRuleset, CorePluginLoadReport,
-    CorePluginWhitelist, PluginDescriptor, PluginError, PluginOrigin, PluginPermission,
-    PluginRegistry, PluginSyncReconcileRequest, PluginTrustPolicy, ResolvedSyncRules,
-    RulesetDeclSpec, SyncDecision, WasmEngine,
+    CorePluginWhitelist, ExternalPluginLoadReport, PluginDescriptor, PluginError, PluginOrigin,
+    PluginPermission, PluginRegistry, PluginSyncReconcileRequest, PluginTrustPolicy,
+    ResolvedSyncRules, RulesetDeclSpec, SkippedPluginCandidate, SyncDecision, WasmEngine,
 };
 use stratomicon_ruleset::{
     check_ruleset, compile, validate, CompileError, CompileErrorCode, CompiledRegistry,
@@ -63,6 +64,7 @@ pub(crate) struct PluginService {
     dev_auto_trust_host_permissions: bool,
     dev_plugin_dirs: Vec<PathBuf>,
     dev_session_trust: BTreeMap<String, DevSessionTrustEntry>,
+    external_plugin_errors: Vec<SkippedPluginCandidate>,
     read_handle: CoreReadHandle,
     registry: PluginRegistry,
     rulesets: Arc<CompiledRegistry>,
@@ -78,6 +80,7 @@ impl PluginService {
             dev_auto_trust_host_permissions: false,
             dev_plugin_dirs: Vec::new(),
             dev_session_trust: BTreeMap::new(),
+            external_plugin_errors: Vec::new(),
             read_handle,
             registry: PluginRegistry::new(PluginTrustPolicy::new()),
             rulesets,
@@ -96,6 +99,7 @@ impl PluginService {
             dev_auto_trust_host_permissions: false,
             dev_plugin_dirs: Vec::new(),
             dev_session_trust: BTreeMap::new(),
+            external_plugin_errors: Vec::new(),
             read_handle,
             registry: PluginRegistry::with_engine(PluginTrustPolicy::new(), wasm_engine),
             rulesets,
@@ -168,7 +172,14 @@ impl PluginService {
     /// Clears all non-dev external vault plugins from the active registry (preserving session-level
     /// `--dev-plugin` entries across vault close/open transitions), returning true when any existed.
     pub(crate) fn clear_external_plugins(&mut self) -> bool {
+        self.external_plugin_errors.clear();
         self.registry.clear_non_dev_external_plugins()
+    }
+
+    /// Returns the non-superseded external plugin package failures from the latest vault scan.
+    #[must_use]
+    pub(crate) fn external_plugin_errors(&self) -> &[SkippedPluginCandidate] {
+        &self.external_plugin_errors
     }
 
     /// Evicts all compiled WASM modules from the runtime LRU cache.
@@ -274,6 +285,7 @@ impl PluginService {
         }
 
         let rescan_vault = open_vault.is_some() && self.registry.policy().allow_external_plugins();
+        let mut external_report: Option<ExternalPluginLoadReport> = None;
         if rescan_vault {
             let external_dir = open_vault.as_deref().map(|vault| {
                 vault
@@ -282,15 +294,42 @@ impl PluginService {
                     .join(INTERNAL_METADATA_DIRECTORY)
                     .join(EXTERNAL_PLUGINS_SUBDIRECTORY)
             });
-            let staged = self.registry.prepare_external_and_dev_plugins_reload(
-                external_dir.as_deref(),
-                &canonical_dirs,
-            )?;
+            let (staged, report) = self
+                .registry
+                .prepare_external_and_dev_plugins_reload_resilient(
+                    external_dir.as_deref(),
+                    &canonical_dirs,
+                )
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.dev.configure_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
             self.registry
-                .try_apply_staged_external_and_dev_plugins(staged)?;
+                .try_apply_staged_external_and_dev_plugins(staged)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.dev.configure_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+            external_report = Some(report);
         } else {
-            let staged = self.registry.prepare_dev_plugins_reload(&canonical_dirs)?;
-            self.registry.try_apply_staged_dev_plugins(staged)?;
+            let staged = self
+                .registry
+                .prepare_dev_plugins_reload(&canonical_dirs)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.dev.configure_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+            self.registry
+                .try_apply_staged_dev_plugins(staged)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.dev.configure_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+        }
+
+        if let Some(report) = external_report {
+            record_external_plugin_load_report(sink, &report);
+            self.external_plugin_errors = report.skipped;
         }
 
         self.dev_plugin_dirs = canonical_dirs;
@@ -352,11 +391,12 @@ impl PluginService {
                     }
                 }
                 Err(error) => {
+                    let detail = error.to_string();
                     sink.record_log_lazy(
-                        LogLevel::Warn,
+                        LogLevel::Error,
                         &LogSource::CoreSubsystem(LogSubsystem::Plugin),
                         "plugins.dev.reload_failed_on_vault_open",
-                        Some(error.public_message()),
+                        Some(&detail),
                         |fields| {
                             fields.insert("error_code".to_owned(), error.code().to_owned());
                         },
@@ -366,19 +406,17 @@ impl PluginService {
         }
         let report = self
             .registry
-            .load_external_plugins_dir_resilient(external_plugins_dir)?;
-        for skipped in &report.skipped {
-            sink.record_log_lazy(
-                LogLevel::Warn,
-                &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-                "plugins.external.candidate_skipped",
-                Some(&skipped.reason),
-                |fields| {
-                    fields.insert("candidate".to_owned(), skipped.candidate_name.clone());
-                },
-            );
-        }
-        let summary_level = if report.loaded_count > 0 || !report.skipped.is_empty() {
+            .load_external_plugins_dir_resilient(external_plugins_dir)
+            .map_err(|error| {
+                record_plugin_lifecycle_error(sink, "plugins.external.load_failed", &error);
+                CoreError::Plugin(error)
+            })?;
+        record_external_plugin_load_report(sink, &report);
+        let skipped_count = report.skipped.len();
+        let ignored_older_count = report.ignored_older_versions.len();
+        let loaded_count = report.loaded_count;
+        self.external_plugin_errors = report.skipped;
+        let summary_level = if loaded_count > 0 || skipped_count > 0 {
             LogLevel::Info
         } else {
             LogLevel::Debug
@@ -389,11 +427,15 @@ impl PluginService {
             "plugins.external.loaded",
             None,
             |fields| {
-                fields.insert("count".to_owned(), report.loaded_count.to_string());
-                fields.insert("skipped_count".to_owned(), report.skipped.len().to_string());
+                fields.insert("count".to_owned(), loaded_count.to_string());
+                fields.insert("skipped_count".to_owned(), skipped_count.to_string());
+                fields.insert(
+                    "ignored_older_count".to_owned(),
+                    ignored_older_count.to_string(),
+                );
             },
         );
-        Ok(report.loaded_count)
+        Ok(loaded_count)
     }
 
     /// Collects all active verified Core plugin `vault_seed` templates.
@@ -442,6 +484,7 @@ impl PluginService {
         sink: &mut EventLogSink<'_>,
     ) -> Result<Vec<PluginDescriptor>, CoreError> {
         let rescan_vault = open_vault.is_some() && self.registry.policy().allow_external_plugins();
+        let mut external_report: Option<ExternalPluginLoadReport> = None;
         if rescan_vault {
             let external_dir = open_vault.as_deref().map(|vault| {
                 vault
@@ -450,17 +493,42 @@ impl PluginService {
                     .join(INTERNAL_METADATA_DIRECTORY)
                     .join(EXTERNAL_PLUGINS_SUBDIRECTORY)
             });
-            let staged = self.registry.prepare_external_and_dev_plugins_reload(
-                external_dir.as_deref(),
-                &self.dev_plugin_dirs,
-            )?;
+            let (staged, report) = self
+                .registry
+                .prepare_external_and_dev_plugins_reload_resilient(
+                    external_dir.as_deref(),
+                    &self.dev_plugin_dirs,
+                )
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.external.reload_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
             self.registry
-                .try_apply_staged_external_and_dev_plugins(staged)?;
+                .try_apply_staged_external_and_dev_plugins(staged)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.external.reload_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+            external_report = Some(report);
         } else if !self.dev_plugin_dirs.is_empty() {
             let staged = self
                 .registry
-                .prepare_dev_plugins_reload(&self.dev_plugin_dirs)?;
-            self.registry.try_apply_staged_dev_plugins(staged)?;
+                .prepare_dev_plugins_reload(&self.dev_plugin_dirs)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.external.reload_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+            self.registry
+                .try_apply_staged_dev_plugins(staged)
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(sink, "plugins.external.reload_failed", &error);
+                    CoreError::Plugin(error)
+                })?;
+        }
+
+        if let Some(report) = external_report {
+            record_external_plugin_load_report(sink, &report);
+            self.external_plugin_errors = report.skipped;
         }
 
         if self.dev_auto_trust_host_permissions {
@@ -522,11 +590,13 @@ impl PluginService {
     }
 
     /// Enables or disables external plugin activation globally, rescanning open-vault external
-    /// plugins only when enabling so malformed packages on disk never block disabling.
+    /// plugins resiliently when enabling so malformed or legacy packages on disk are logged and
+    /// skipped without blocking valid external plugins or policy toggles.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when staging plugins or persisting `config.nom` fails.
+    /// Returns [`CoreError`] when reading the plugins directory itself, staging explicit
+    /// `--dev-plugin` directories, or persisting `settings.json` fails.
     pub(crate) fn set_allow_external_plugins(
         &mut self,
         allowed: bool,
@@ -544,12 +614,21 @@ impl PluginService {
                         .root_directory()
                         .join(INTERNAL_METADATA_DIRECTORY)
                         .join(EXTERNAL_PLUGINS_SUBDIRECTORY);
-                    self.registry.prepare_external_and_dev_plugins_reload(
-                        Some(&external_plugins_dir),
-                        &self.dev_plugin_dirs,
-                    )
+                    self.registry
+                        .prepare_external_and_dev_plugins_reload_resilient(
+                            Some(&external_plugins_dir),
+                            &self.dev_plugin_dirs,
+                        )
                 })
-                .transpose()?
+                .transpose()
+                .map_err(|error| {
+                    record_plugin_lifecycle_error(
+                        sink,
+                        "plugins.external.policy_update_failed",
+                        &error,
+                    );
+                    CoreError::Plugin(error)
+                })?
         } else {
             None
         };
@@ -580,6 +659,16 @@ impl PluginService {
             now,
             sink,
         ) {
+            let detail = error.to_string();
+            sink.record_log_lazy(
+                LogLevel::Error,
+                &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+                "plugins.external.policy_update_failed",
+                Some(&detail),
+                |fields| {
+                    fields.insert("error_code".to_owned(), error.code().to_owned());
+                },
+            );
             self.rollback_failed_policy_persist(
                 previous_policy,
                 None,
@@ -590,25 +679,19 @@ impl PluginService {
             );
             return Err(error);
         }
-        if let Some(staged) = staged_external {
+        if let Some((staged, report)) = staged_external {
             if let Err(plugin_error) = self
                 .registry
                 .try_apply_staged_external_and_dev_plugins(staged)
             {
                 let _ = self.sync_policy_from_settings(settings);
                 self.sync_active_rulesets(open_vault, sink);
-                sink.record_log_lazy(
-                    LogLevel::Error,
-                    &LogSource::CoreSubsystem(LogSubsystem::Plugin),
-                    "plugins.external.apply_failed",
-                    Some(plugin_error.public_message()),
-                    |fields| {
-                        fields.insert("error_code".to_owned(), plugin_error.code().to_owned());
-                    },
-                );
+                record_plugin_lifecycle_error(sink, "plugins.external.apply_failed", &plugin_error);
                 sink.emit(CoreEvent::PluginsChanged);
                 return Err(CoreError::Plugin(plugin_error));
             }
+            record_external_plugin_load_report(sink, &report);
+            self.external_plugin_errors = report.skipped;
         }
         let _ = self.sync_policy_from_settings(settings);
         let effective_allowed = self.registry.policy().allow_external_plugins();
@@ -1466,6 +1549,80 @@ fn record_core_verification_logs(sink: &mut EventLogSink<'_>, report: &CorePlugi
         }
     }
     sink.emit_log_update_if_recorded(recorded_any);
+}
+
+/// Records per-candidate external plugin errors (`LogLevel::Error`) and superseded older-version
+/// skips (`LogLevel::Debug`) with zero allocations when diagnostic logging filters them out.
+fn record_external_plugin_load_report(
+    sink: &mut EventLogSink<'_>,
+    report: &ExternalPluginLoadReport,
+) {
+    let source = LogSource::CoreSubsystem(LogSubsystem::Plugin);
+    let mut recorded_any = false;
+    {
+        let logger = sink.logger_mut();
+        if logger.should_record(LogLevel::Error, &source) {
+            for skipped in &report.skipped {
+                let mut fields = BTreeMap::new();
+                fields.insert("candidate".to_owned(), skipped.candidate_name.clone());
+                fields.insert("error_code".to_owned(), skipped.error_code.to_owned());
+                if let Some(plugin_id) = &skipped.plugin_id {
+                    fields.insert("plugin_id".to_owned(), plugin_id.clone());
+                }
+                if let Some(version) = &skipped.version {
+                    fields.insert("version".to_owned(), version.clone());
+                }
+                recorded_any |= logger.record(
+                    LogLevel::Error,
+                    &source,
+                    "plugins.external.candidate_failed",
+                    &fields,
+                    Some(&skipped.reason),
+                );
+            }
+        }
+        if logger.should_record(LogLevel::Debug, &source) {
+            let mut message = String::new();
+            for ignored in &report.ignored_older_versions {
+                let mut fields = BTreeMap::new();
+                fields.insert("active_version".to_owned(), ignored.active_version.clone());
+                fields.insert("candidate".to_owned(), ignored.candidate_name.clone());
+                fields.insert("plugin_id".to_owned(), ignored.plugin_id.clone());
+                fields.insert("version".to_owned(), ignored.version.clone());
+                if let Some(code) = ignored.superseded_error_code {
+                    fields.insert("superseded_error_code".to_owned(), code.to_owned());
+                }
+                message.clear();
+                let _ = write!(
+                    &mut message,
+                    "Ignored older external plugin package '{}' ({} {}) because newer version {} is active.",
+                    ignored.candidate_name, ignored.plugin_id, ignored.version, ignored.active_version
+                );
+                recorded_any |= logger.record(
+                    LogLevel::Debug,
+                    &source,
+                    "plugins.external.version_ignored",
+                    &fields,
+                    Some(&message),
+                );
+            }
+        }
+    }
+    sink.emit_log_update_if_recorded(recorded_any);
+}
+
+/// Records a fatal plugin lifecycle error at `LogLevel::Error` with its full display detail.
+fn record_plugin_lifecycle_error(sink: &mut EventLogSink<'_>, event: &str, error: &PluginError) {
+    let detail = error.to_string();
+    sink.record_log_lazy(
+        LogLevel::Error,
+        &LogSource::CoreSubsystem(LogSubsystem::Plugin),
+        event,
+        Some(&detail),
+        |fields| {
+            fields.insert("error_code".to_owned(), error.code().to_owned());
+        },
+    );
 }
 
 /// Records a structured diagnostic entry for a plugin policy or enablement change.

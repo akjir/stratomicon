@@ -729,10 +729,36 @@ export function createShellHostActions(context) {
             return [];
         }
         emit("plugins:changed", { plugins: pluginList });
-        notify(
-            translateUi(state.language, "notify.pluginsReloaded", { count: pluginList.length }),
-            "info"
-        );
+        let loadErrorCount = 0;
+        if (typeof state.transport.getRuntimeStatus === "function") {
+            try {
+                const runtime = await state.transport.getRuntimeStatus();
+                if (!isStale()) {
+                    const loadErrors = Array.isArray(runtime?.externalPluginErrors)
+                        ? runtime.externalPluginErrors
+                        : [];
+                    settingsController?.setExternalPluginErrors?.(loadErrors);
+                    loadErrorCount = loadErrors.length;
+                }
+            } catch {
+                // Keep reloaded plugin list when best-effort runtime diagnostics refresh fails.
+            }
+        }
+        if (isStale()) {
+            return pluginList;
+        }
+        if (loadErrorCount > 0) {
+            const noun = loadErrorCount === 1 ? "package" : "packages";
+            notify(
+                `${translateUi(state.language, "notify.pluginsReloaded", { count: pluginList.length })} ${loadErrorCount} ${noun} failed to load. Check Plugins or Diagnostic logs.`,
+                "error"
+            );
+        } else {
+            notify(
+                translateUi(state.language, "notify.pluginsReloaded", { count: pluginList.length }),
+                "info"
+            );
+        }
         return pluginList;
     };
 

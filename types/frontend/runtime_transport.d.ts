@@ -144,11 +144,21 @@ interface LockTelemetrySnapshot {
     writes: LockStats;
 }
 
+/** Non-superseded external plugin package load failure surfaced in runtime status. */
+interface ExternalPluginLoadError {
+    candidateName: string;
+    errorCode: string;
+    pluginId: string | null;
+    reason: string;
+    version: string | null;
+}
+
 /** Runtime status snapshot DTO returned across Tauri IPC and HTTP. */
 interface RuntimeStatus {
     applicationName: string;
     coreVersion: string;
     eventSeq: number;
+    externalPluginErrors?: ExternalPluginLoadError[];
     externalPluginsPath: string | null;
     health: string;
     indexHealth?: IndexHealthSnapshot | null;

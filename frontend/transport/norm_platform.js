@@ -484,11 +484,16 @@ export function normalizeRuntimeStatus(payload, transportKind) {
         record.indexHealth === undefined || record.indexHealth === null
             ? null
             : normalizeIndexHealthSnapshot(record.indexHealth, transportKind);
+    const resolvedExternalPluginErrors = normalizeExternalPluginLoadErrors(
+        record.externalPluginErrors,
+        transportKind
+    );
 
     return {
         applicationName: /** @type {string} */ (record.applicationName),
         coreVersion: /** @type {string} */ (record.coreVersion),
         eventSeq: Number.isFinite(record.eventSeq) ? /** @type {number} */ (record.eventSeq) : 0,
+        externalPluginErrors: resolvedExternalPluginErrors,
         externalPluginsPath: resolvedExternalPluginsPath,
         health: /** @type {string} */ (record.health),
         indexHealth: resolvedIndexHealth,
@@ -499,6 +504,52 @@ export function normalizeRuntimeStatus(payload, transportKind) {
         vaultPath: resolvedVaultPath,
         vaultState: resolvedVaultState,
     };
+}
+
+/**
+ * Validates optional external plugin package load failures attached to a runtime status payload.
+ * @param {unknown} rawErrors Optional raw error list.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {Array<ExternalPluginLoadError>}
+ */
+function normalizeExternalPluginLoadErrors(rawErrors, transportKind) {
+    if (rawErrors === undefined || rawErrors === null) {
+        return [];
+    }
+    const message = "Backend returned an invalid external plugin error payload.";
+    if (!Array.isArray(rawErrors)) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    /** @type {Array<ExternalPluginLoadError>} */
+    const normalized = [];
+    for (const item of rawErrors) {
+        const entry = requireRecord(item, message, transportKind);
+        const validPluginId =
+            entry.pluginId === undefined ||
+            entry.pluginId === null ||
+            typeof entry.pluginId === "string";
+        const validVersion =
+            entry.version === undefined ||
+            entry.version === null ||
+            typeof entry.version === "string";
+        if (
+            typeof entry.candidateName !== "string" ||
+            typeof entry.errorCode !== "string" ||
+            typeof entry.reason !== "string" ||
+            !validPluginId ||
+            !validVersion
+        ) {
+            throw new TransportError("invalid_response", message, transportKind);
+        }
+        normalized.push({
+            candidateName: entry.candidateName,
+            errorCode: entry.errorCode,
+            pluginId: /** @type {string | null} */ (entry.pluginId ?? null),
+            reason: entry.reason,
+            version: /** @type {string | null} */ (entry.version ?? null),
+        });
+    }
+    return normalized;
 }
 
 /**

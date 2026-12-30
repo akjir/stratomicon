@@ -10,7 +10,7 @@
 
 import { attachModalFocusTrap } from "../shared/dom.js";
 import { createSettingsFileHandlingController } from "./file_handling.js";
-import { normalizeRuntimeErrorsMap } from "./plugins.js";
+import { normalizeExternalPluginErrors, normalizeRuntimeErrorsMap } from "./plugins.js";
 import { createRadialMenuEditorController } from "./radial_menu_editor.js";
 import {
     SETTINGS_TAB_TITLES,
@@ -81,6 +81,8 @@ export function createShellSettingsController(options) {
         disposed: false,
         /** @type {Set<string>} */
         expandedPluginIds: new Set(),
+        /** @type {Array<ExternalPluginLoadError>} */
+        externalPluginErrors: [],
         /** @type {string | null} */
         externalPluginsPath: null,
         /** @type {Array<FileHandlerPreference>} */
@@ -394,6 +396,16 @@ export function createShellSettingsController(options) {
         refreshPluginsList: pluginsActions.refreshPluginsList,
         refreshServerStatus: serverPane.refreshServerStatus,
         registerPluginSection,
+        setExternalPluginErrors(entries) {
+            if (state.disposed) {
+                return;
+            }
+            const nextErrors = normalizeExternalPluginErrors(entries);
+            if (!areExternalPluginErrorsEqual(state.externalPluginErrors, nextErrors)) {
+                state.externalPluginErrors = nextErrors;
+                pluginsActions.renderPlugins();
+            }
+        },
         setExternalPluginsPath(nextPath) {
             if (state.disposed) {
                 return;
@@ -818,6 +830,32 @@ function bindSettingsModalListeners(context) {
             closeSettings();
         }
     });
+}
+
+/**
+ * Compares two normalized external plugin load-error lists for value equality.
+ * @param {ReadonlyArray<ExternalPluginLoadError>} left Existing errors.
+ * @param {ReadonlyArray<ExternalPluginLoadError>} right Incoming errors.
+ * @returns {boolean}
+ */
+function areExternalPluginErrorsEqual(left, right) {
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let i = 0; i < left.length; i += 1) {
+        const current = left[i];
+        const next = right[i];
+        if (
+            current.candidateName !== next.candidateName ||
+            current.errorCode !== next.errorCode ||
+            current.pluginId !== next.pluginId ||
+            current.reason !== next.reason ||
+            current.version !== next.version
+        ) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function formatSettingsError(error) {

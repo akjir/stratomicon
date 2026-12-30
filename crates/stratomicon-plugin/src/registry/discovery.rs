@@ -17,7 +17,7 @@ use std::thread;
 use stratomicon_library::semver::SemVer;
 
 use crate::error::PluginError;
-use crate::manifest::parser;
+use crate::manifest::parser::{self, ManifestIdentityHint};
 use crate::manifest::types::{
     PluginManifest, PluginOrigin, MAX_MANIFEST_BYTES, PLUGIN_MANIFEST_FILE_NAME,
 };
@@ -32,9 +32,9 @@ use crate::package::whitelist::{
 use crate::package::zip_writer::{self, ManifestRuntimeAllowlist};
 use crate::registry::assets;
 use crate::registry::types::{
-    DiscoveredPlugin, ExternalPluginLoadReport, RegisteredPlugin, RegisteredPluginInit,
-    SkippedPluginCandidate, StagedCorePlugins, StagedExternalPlugins, MAX_DISCOVERED_PACKAGES,
-    MAX_REGISTERED_PLUGINS,
+    DiscoveredPlugin, ExternalPluginLoadReport, IgnoredOlderPluginCandidate, RegisteredPlugin,
+    RegisteredPluginInit, SkippedPluginCandidate, StagedCorePlugins, StagedExternalPlugins,
+    MAX_DISCOVERED_PACKAGES, MAX_REGISTERED_PLUGINS,
 };
 
 /// Exclusion sentinel matching every mandatory (`origin core`, `required true`) Core plugin
@@ -43,6 +43,9 @@ pub const EXCLUDE_REQUIRED_CORE_PLUGINS: &str = "@required";
 
 /// Maximum scoped worker threads used to verify and hash bundled Core plugins concurrently.
 const MAX_CORE_VERIFICATION_WORKERS: usize = 4;
+
+/// Maximum UTF-8 scalar characters retained in sanitized candidate display names.
+const MAX_DIAGNOSTIC_NAME_SCALARS: usize = 128;
 
 /// Per-candidate outcome produced while verifying a Core plugin directory or `.nomp` archive.
 enum CoreCandidateOutcome {
@@ -70,10 +73,31 @@ struct DiscoveryContext<'a> {
 
 /// Candidate package whose root `plugin.nom` parsed cleanly prior to whitelist or asset checks.
 struct RawDiscoveredManifest {
+    candidate_name: String,
     manifest: PluginManifest,
     manifest_file: VerifiedPackageFile,
     package_source: PluginPackageSource,
     version: SemVer,
+}
+
+/// Deferred per-candidate failure captured during resilient external discovery prior to
+/// superseded-version reconciliation against active loaded winners.
+struct ExternalCandidateFailure {
+    candidate_name: String,
+    error: PluginError,
+    identity_hint: Option<ManifestIdentityHint>,
+}
+
+/// Candidate error paired with optional Layer 1 manifest identity extracted from the already-read
+/// `plugin.nom` buffer without additional disk or archive I/O (boxed to keep `Result` small).
+type CandidateDiscoveryError = Box<(PluginError, Option<ManifestIdentityHint>)>;
+
+/// Boxes a candidate discovery failure alongside an optional manifest identity hint.
+fn discovery_error(
+    error: PluginError,
+    hint: Option<ManifestIdentityHint>,
+) -> CandidateDiscoveryError {
+    Box::new((error, hint))
 }
 
 /// Whitelist-verified Core candidate ready for `SemVer` winner selection and registration.
@@ -105,127 +129,26 @@ pub(crate) fn load_core_plugins_dir_verified(
 }
 
 /// Scans `directory` for external plugins while isolating per-candidate discovery errors so one
-/// malformed `plugin.nom`, corrupt `.nomp`, hijacked Core ID, or ambiguous version tie logs a
-/// diagnostic and is skipped instead of aborting vault open.
+/// malformed `plugin.nom`, legacy `plugin_spec`, corrupt `.nomp`, hijacked Core ID, or ambiguous
+/// version tie is recorded in [`ExternalPluginLoadReport`] instead of aborting vault open.
 pub(crate) fn load_external_plugins_dir_resilient(
     plugins: &mut BTreeMap<String, RegisteredPlugin>,
     excluded_core_ids: &BTreeSet<String>,
     directory: &Path,
 ) -> Result<ExternalPluginLoadReport, PluginError> {
-    let Some(canonical_plugins_dir) = canonicalize_plugins_directory_if_present(directory)? else {
-        return Ok(ExternalPluginLoadReport::default());
-    };
-
-    let child_paths = collect_sorted_child_paths(&canonical_plugins_dir)?;
-    let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
-    let mut skipped: Vec<SkippedPluginCandidate> = Vec::new();
-
-    for path in child_paths {
-        let candidate_name = path_display_name(&path);
-        match discover_plugin_candidate(
-            &canonical_plugins_dir,
-            &path,
-            PluginOrigin::External,
-            &[],
-            None,
-            true,
-        ) {
-            Ok(Some(candidate)) => {
-                if let Some(existing) = plugins.get(&candidate.manifest.id) {
-                    if existing.dev_mode {
-                        continue;
-                    }
-                    skipped.push(SkippedPluginCandidate {
-                        candidate_name,
-                        reason: PluginError::DuplicatePluginId.to_string(),
-                    });
-                    continue;
-                }
-                if excluded_core_ids.contains(&candidate.manifest.id) {
-                    skipped.push(SkippedPluginCandidate {
-                        candidate_name,
-                        reason: PluginError::DuplicatePluginId.to_string(),
-                    });
-                    continue;
-                }
-                grouped
-                    .entry(candidate.manifest.id.clone())
-                    .or_default()
-                    .push(candidate);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                skipped.push(SkippedPluginCandidate {
-                    candidate_name,
-                    reason: error.to_string(),
-                });
-            }
-        }
+    let dev_override_versions = collect_loaded_dev_versions(plugins);
+    let (staged_entries, report) = stage_external_plugins_resilient(
+        plugins,
+        excluded_core_ids,
+        &dev_override_versions,
+        directory,
+        false,
+        plugins.len(),
+    )?;
+    for entry in staged_entries {
+        plugins.insert(entry.manifest.id.clone(), entry);
     }
-
-    let mut loaded_count = 0;
-    for (plugin_id, candidates) in grouped {
-        let winner = match select_winning_package(candidates) {
-            Ok(selected) => selected,
-            Err(error) => {
-                skipped.push(SkippedPluginCandidate {
-                    candidate_name: plugin_id,
-                    reason: error.to_string(),
-                });
-                continue;
-            }
-        };
-        if plugins.len() >= MAX_REGISTERED_PLUGINS {
-            skipped.push(SkippedPluginCandidate {
-                candidate_name: plugin_id,
-                reason: PluginError::RegistryLimitExceeded {
-                    max_plugins: MAX_REGISTERED_PLUGINS,
-                }
-                .to_string(),
-            });
-            continue;
-        }
-        let hash_summary = match winner.package_source.compute_sha256_summary() {
-            Ok(summary) => summary,
-            Err(error) => {
-                skipped.push(SkippedPluginCandidate {
-                    candidate_name: plugin_id,
-                    reason: error.to_string(),
-                });
-                continue;
-            }
-        };
-        if let Err(error) = verify_parsed_files_match_summary(
-            hash_summary.as_ref(),
-            &winner.parsed_file_digests,
-            PluginOrigin::External,
-        ) {
-            skipped.push(SkippedPluginCandidate {
-                candidate_name: plugin_id,
-                reason: error.to_string(),
-            });
-            continue;
-        }
-        plugins.insert(
-            plugin_id,
-            RegisteredPlugin::new(RegisteredPluginInit {
-                declarative_view_diagnostics: winner.declarative_view_diagnostics,
-                declarative_views: winner.declarative_views,
-                hash_summary,
-                inline_wasm_bytes: None,
-                manifest: winner.manifest,
-                origin: PluginOrigin::External,
-                package_source: winner.package_source,
-                whitelist_verified: false,
-            }),
-        );
-        loaded_count += 1;
-    }
-
-    Ok(ExternalPluginLoadReport {
-        loaded_count,
-        skipped,
-    })
+    Ok(report)
 }
 
 /// Scans direct child folders and `.nomp` archives in `directory`, resolves versions, hashes all
@@ -425,6 +348,38 @@ pub(crate) fn prepare_external_and_dev_plugins_reload(
     Ok(StagedExternalPlugins { entries: merged })
 }
 
+/// Scans an optional vault external plugins directory resiliently together with strict desktop
+/// `--dev-plugin` checkouts without mutating `plugins`, isolating broken vault external packages
+/// into [`ExternalPluginLoadReport`] while keeping `--dev-plugin` staging atomic fail-closed.
+pub(crate) fn prepare_external_and_dev_plugins_reload_resilient(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: &BTreeSet<String>,
+    external_dir: Option<&Path>,
+    dev_dirs: &[PathBuf],
+) -> Result<(StagedExternalPlugins, ExternalPluginLoadReport), PluginError> {
+    let staged_dev = prepare_dev_plugins_reload(plugins, excluded_core_ids, dev_dirs)?;
+    let dev_override_versions = collect_staged_dev_versions(&staged_dev.entries);
+    let retained_count = plugins
+        .values()
+        .filter(|plugin| plugin.origin != PluginOrigin::External)
+        .count()
+        .saturating_add(staged_dev.entries.len());
+
+    let (mut merged, report) = match external_dir {
+        Some(directory) => stage_external_plugins_resilient(
+            plugins,
+            excluded_core_ids,
+            &dev_override_versions,
+            directory,
+            true,
+            retained_count,
+        )?,
+        None => (Vec::new(), ExternalPluginLoadReport::default()),
+    };
+    merged.extend(staged_dev.entries);
+    Ok((StagedExternalPlugins { entries: merged }, report))
+}
+
 /// Scans `directory` and stages validated external plugins without mutating `plugins`.
 pub(crate) fn prepare_external_plugins_reload(
     plugins: &BTreeMap<String, RegisteredPlugin>,
@@ -612,6 +567,7 @@ fn discover_dev_plugin_directory(dev_dir: &Path) -> Result<RegisteredPlugin, Plu
     };
     let discovered = finalize_candidate_assets(
         RawDiscoveredManifest {
+            candidate_name: path_display_name(dev_dir),
             manifest,
             manifest_file,
             package_source,
@@ -754,6 +710,7 @@ fn finalize_candidate_assets(
         &mut parsed_file_digests,
     )?;
     Ok(DiscoveredPlugin {
+        candidate_name: raw.candidate_name,
         declarative_view_diagnostics,
         declarative_views,
         manifest: raw.manifest,
@@ -776,34 +733,43 @@ fn is_excluded_manifest(manifest: &PluginManifest, excluded_ids: &[&str]) -> boo
     })
 }
 
-/// Opens a `.nomp` archive contained directly under `canonical_plugins_dir` and parses `plugin.nom`.
-fn load_archive_raw_manifest(
+/// Opens a `.nomp` archive contained directly under `canonical_plugins_dir` and parses `plugin.nom`,
+/// preserving a lightweight Layer 1 identity hint when manifest validation fails.
+fn load_archive_raw_manifest_with_hint(
     canonical_plugins_dir: &Path,
     archive_path: &Path,
-) -> Result<RawDiscoveredManifest, PluginError> {
-    let archive = NompArchive::open(archive_path)?;
+) -> Result<RawDiscoveredManifest, CandidateDiscoveryError> {
+    let archive = NompArchive::open(archive_path).map_err(|error| discovery_error(error, None))?;
     if archive.canonical_path().parent() != Some(canonical_plugins_dir)
         || !child_names_match(
             archive_path.file_name(),
             archive.canonical_path().file_name(),
         )
     {
-        return Err(PluginError::InvalidRelativePath);
+        return Err(discovery_error(PluginError::InvalidRelativePath, None));
     }
     let raw_manifest = archive
         .read_entry(PLUGIN_MANIFEST_FILE_NAME, MAX_MANIFEST_BYTES)
         .map_err(|error| match error {
-            PluginError::AssetTooLarge { length, max_length } => {
-                PluginError::ManifestFileTooLarge { length, max_length }
-            }
-            other => other,
+            PluginError::AssetTooLarge { length, max_length } => discovery_error(
+                PluginError::ManifestFileTooLarge { length, max_length },
+                None,
+            ),
+            other => discovery_error(other, None),
         })?;
     let manifest_file = VerifiedPackageFile::from_bytes(&raw_manifest);
-    let source = String::from_utf8(raw_manifest).map_err(|_| PluginError::InvalidArchive {
-        reason: "plugin.nom inside archive must be valid UTF-8".into(),
+    let source = String::from_utf8(raw_manifest).map_err(|_| {
+        discovery_error(
+            PluginError::InvalidArchive {
+                reason: "plugin.nom inside archive must be valid UTF-8".into(),
+            },
+            None,
+        )
     })?;
-    let (manifest, version) = parser::parse_plugin_manifest_with_version(&source)?;
+    let (manifest, version) = parser::parse_plugin_manifest_with_version(&source)
+        .map_err(|error| discovery_error(error, parser::peek_manifest_identity(&source)))?;
     Ok(RawDiscoveredManifest {
+        candidate_name: path_display_name(archive_path),
         manifest,
         manifest_file,
         package_source: PluginPackageSource::Archive(Arc::new(archive)),
@@ -812,22 +778,24 @@ fn load_archive_raw_manifest(
 }
 
 /// Reads and parses `plugin.nom` from an unpacked child directory verified to stay strictly inside
-/// `canonical_plugins_dir` across pre-open, kernel fd containment, and post-open identity checks.
-fn load_directory_raw_manifest(
+/// `canonical_plugins_dir` across pre-open, kernel fd containment, and post-open identity checks,
+/// preserving a lightweight Layer 1 identity hint when manifest validation fails.
+fn load_directory_raw_manifest_with_hint(
     canonical_plugins_dir: &Path,
     plugin_directory: &Path,
     expected_directory_identity: FileIdentity,
-) -> Result<Option<RawDiscoveredManifest>, PluginError> {
+) -> Result<Option<RawDiscoveredManifest>, CandidateDiscoveryError> {
     let canonical_root = verify_child_directory_contained(
         canonical_plugins_dir,
         plugin_directory,
         expected_directory_identity,
-    )?;
+    )
+    .map_err(|error| discovery_error(error, None))?;
     let manifest_path = canonical_root.join(PLUGIN_MANIFEST_FILE_NAME);
     let link_metadata = match fs::symlink_metadata(&manifest_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(PluginError::Io(error)),
+        Err(error) => return Err(discovery_error(PluginError::Io(error), None)),
     };
     if safe_fs::is_symlink_or_reparse_point(&link_metadata) || !link_metadata.is_file() {
         return Ok(None);
@@ -835,10 +803,13 @@ fn load_directory_raw_manifest(
 
     let declared_length = usize::try_from(link_metadata.len()).unwrap_or(usize::MAX);
     if declared_length > MAX_MANIFEST_BYTES {
-        return Err(PluginError::ManifestFileTooLarge {
-            length: declared_length,
-            max_length: MAX_MANIFEST_BYTES,
-        });
+        return Err(discovery_error(
+            PluginError::ManifestFileTooLarge {
+                length: declared_length,
+                max_length: MAX_MANIFEST_BYTES,
+            },
+            None,
+        ));
     }
 
     let expected_identity = FileIdentity::from_metadata(&link_metadata);
@@ -846,52 +817,69 @@ fn load_directory_raw_manifest(
         &manifest_path,
         Some(expected_identity),
         RegularFileOpenPolicy::DirectoryAsset,
-    )?;
-    safe_fs::verify_opened_fd_contained(&file, &canonical_root, PLUGIN_MANIFEST_FILE_NAME)?;
+    )
+    .map_err(|error| discovery_error(error, None))?;
+    safe_fs::verify_opened_fd_contained(&file, &canonical_root, PLUGIN_MANIFEST_FILE_NAME)
+        .map_err(|error| discovery_error(error, None))?;
     let post_canonical_root = verify_child_directory_contained(
         canonical_plugins_dir,
         plugin_directory,
         expected_directory_identity,
-    )?;
+    )
+    .map_err(|error| discovery_error(error, None))?;
     if post_canonical_root != canonical_root {
-        return Err(PluginError::InvalidRelativePath);
+        return Err(discovery_error(PluginError::InvalidRelativePath, None));
     }
-    let post_manifest_metadata = fs::symlink_metadata(&manifest_path)?;
+    let post_manifest_metadata = fs::symlink_metadata(&manifest_path)
+        .map_err(|error| discovery_error(PluginError::Io(error), None))?;
     if safe_fs::is_symlink_or_reparse_point(&post_manifest_metadata)
         || !post_manifest_metadata.is_file()
         || FileIdentity::from_metadata(&post_manifest_metadata) != open_identity
     {
-        return Err(PluginError::InvalidRelativePath);
+        return Err(discovery_error(PluginError::InvalidRelativePath, None));
     }
 
     let open_length = usize::try_from(open_metadata.len()).unwrap_or(usize::MAX);
     if open_length > MAX_MANIFEST_BYTES {
-        return Err(PluginError::ManifestFileTooLarge {
-            length: open_length,
-            max_length: MAX_MANIFEST_BYTES,
-        });
+        return Err(discovery_error(
+            PluginError::ManifestFileTooLarge {
+                length: open_length,
+                max_length: MAX_MANIFEST_BYTES,
+            },
+            None,
+        ));
     }
 
     let mut raw_bytes = Vec::with_capacity(open_length);
     let limit = u64::try_from(MAX_MANIFEST_BYTES)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
-    file.take(limit).read_to_end(&mut raw_bytes)?;
+    file.take(limit)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| discovery_error(PluginError::Io(error), None))?;
     if raw_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(PluginError::ManifestFileTooLarge {
-            length: raw_bytes.len(),
-            max_length: MAX_MANIFEST_BYTES,
-        });
+        return Err(discovery_error(
+            PluginError::ManifestFileTooLarge {
+                length: raw_bytes.len(),
+                max_length: MAX_MANIFEST_BYTES,
+            },
+            None,
+        ));
     }
     let manifest_file = VerifiedPackageFile::from_bytes(&raw_bytes);
     let source = String::from_utf8(raw_bytes).map_err(|_| {
-        PluginError::Io(IoError::new(
-            ErrorKind::InvalidData,
-            "plugin.nom must be valid UTF-8",
-        ))
+        discovery_error(
+            PluginError::Io(IoError::new(
+                ErrorKind::InvalidData,
+                "plugin.nom must be valid UTF-8",
+            )),
+            None,
+        )
     })?;
-    let (manifest, version) = parser::parse_plugin_manifest_with_version(&source)?;
+    let (manifest, version) = parser::parse_plugin_manifest_with_version(&source)
+        .map_err(|error| discovery_error(error, parser::peek_manifest_identity(&source)))?;
     Ok(Some(RawDiscoveredManifest {
+        candidate_name: path_display_name(plugin_directory),
         manifest,
         manifest_file,
         package_source: PluginPackageSource::Directory(canonical_root),
@@ -899,12 +887,39 @@ fn load_directory_raw_manifest(
     }))
 }
 
-/// Extracts a safe fallback display label from a candidate file or directory path.
+/// Extracts a sanitized, bounded fallback display label from a candidate file or directory path,
+/// stripping C0/C1 control characters and Unicode `BiDi` overrides to prevent UI/log spoofing.
 fn path_display_name(path: &Path) -> String {
-    path.file_name().map_or_else(
-        || "<unknown>".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    )
+    let Some(raw_name) = path.file_name() else {
+        return "<unknown>".to_owned();
+    };
+    let lossy = raw_name.to_string_lossy();
+    let mut sanitized = String::with_capacity(lossy.len().min(MAX_DIAGNOSTIC_NAME_SCALARS));
+    let mut count = 0usize;
+    for ch in lossy.chars() {
+        if count >= MAX_DIAGNOSTIC_NAME_SCALARS {
+            break;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+        {
+            continue;
+        }
+        sanitized.push(ch);
+        count += 1;
+    }
+    if sanitized.trim().is_empty() {
+        "<unknown>".to_owned()
+    } else {
+        sanitized
+    }
 }
 
 /// Inspects `candidate_path` under `canonical_plugins_dir` and parses its raw `plugin.nom`
@@ -914,14 +929,25 @@ fn read_raw_candidate_manifest(
     canonical_plugins_dir: &Path,
     candidate_path: &Path,
 ) -> Result<Option<RawDiscoveredManifest>, PluginError> {
-    let link_metadata = fs::symlink_metadata(candidate_path)?;
+    read_raw_candidate_manifest_with_hint(canonical_plugins_dir, candidate_path)
+        .map_err(|boxed| boxed.0)
+}
+
+/// Inspects `candidate_path` under `canonical_plugins_dir` while retaining an optional Layer 1
+/// manifest identity hint on parse failures for superseded-version reconciliation.
+fn read_raw_candidate_manifest_with_hint(
+    canonical_plugins_dir: &Path,
+    candidate_path: &Path,
+) -> Result<Option<RawDiscoveredManifest>, CandidateDiscoveryError> {
+    let link_metadata = fs::symlink_metadata(candidate_path)
+        .map_err(|error| discovery_error(PluginError::Io(error), None))?;
     if safe_fs::is_symlink_or_reparse_point(&link_metadata) {
         return Ok(None);
     }
 
     if link_metadata.is_dir() {
         let expected_directory_identity = FileIdentity::from_metadata(&link_metadata);
-        return load_directory_raw_manifest(
+        return load_directory_raw_manifest_with_hint(
             canonical_plugins_dir,
             candidate_path,
             expected_directory_identity,
@@ -933,11 +959,385 @@ fn read_raw_candidate_manifest(
             return Ok(None);
         };
         if archive::has_nomp_extension(file_name) {
-            return load_archive_raw_manifest(canonical_plugins_dir, candidate_path).map(Some);
+            return load_archive_raw_manifest_with_hint(canonical_plugins_dir, candidate_path)
+                .map(Some);
         }
     }
 
     Ok(None)
+}
+
+/// Collects active `--dev-plugin` versions from currently loaded registry entries.
+fn collect_loaded_dev_versions(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+) -> BTreeMap<String, (SemVer, String)> {
+    plugins
+        .values()
+        .filter(|entry| entry.dev_mode)
+        .filter_map(|entry| {
+            SemVer::parse(&entry.manifest.version).ok().map(|parsed| {
+                (
+                    entry.manifest.id.clone(),
+                    (parsed, entry.manifest.version.clone()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Collects active `--dev-plugin` versions from newly staged dev entries.
+fn collect_staged_dev_versions(entries: &[RegisteredPlugin]) -> BTreeMap<String, (SemVer, String)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            SemVer::parse(&entry.manifest.version).ok().map(|parsed| {
+                (
+                    entry.manifest.id.clone(),
+                    (parsed, entry.manifest.version.clone()),
+                )
+            })
+        })
+        .collect()
+}
+
+/// Builds a [`ManifestIdentityHint`] from an already-parsed [`PluginManifest`].
+fn hint_from_manifest(manifest: &PluginManifest, version: &SemVer) -> ManifestIdentityHint {
+    ManifestIdentityHint {
+        id: manifest.id.clone(),
+        origin: Some(manifest.origin),
+        uses_core_only: manifest.uses_core_only_features(),
+        version: version.clone(),
+        version_raw: manifest.version.clone(),
+    }
+}
+
+/// Inspects one external plugin candidate while retaining its [`ManifestIdentityHint`] on failure.
+fn discover_external_candidate_with_hint(
+    canonical_plugins_dir: &Path,
+    candidate_path: &Path,
+) -> Result<Option<DiscoveredPlugin>, CandidateDiscoveryError> {
+    let Some(raw) = read_raw_candidate_manifest_with_hint(canonical_plugins_dir, candidate_path)?
+    else {
+        return Ok(None);
+    };
+    let hint = hint_from_manifest(&raw.manifest, &raw.version);
+    if raw.manifest.origin != PluginOrigin::External || raw.manifest.uses_core_only_features() {
+        return Err(discovery_error(PluginError::OriginMismatch, Some(hint)));
+    }
+    finalize_candidate_assets(raw, None)
+        .map(Some)
+        .map_err(|error| discovery_error(error, Some(hint)))
+}
+
+/// Formats an explicit, candidate-attributed diagnostic message for a skipped external plugin.
+fn format_external_failure_reason(
+    candidate_name: &str,
+    hint: Option<&ManifestIdentityHint>,
+    error: &PluginError,
+) -> String {
+    match hint {
+        Some(identity) => format!(
+            "External plugin package '{candidate_name}' ({} {}) failed to load: {error}",
+            identity.id, identity.version_raw
+        ),
+        None => format!("External plugin package '{candidate_name}' failed to load: {error}"),
+    }
+}
+
+/// Selects the unique winning package for one `plugin_id` while collecting superseded lower-ranked
+/// valid candidates, or returns `(version, tied_candidate_names)` when two or more candidates tie.
+fn select_winning_package_with_losers(
+    candidates: Vec<DiscoveredPlugin>,
+) -> Result<(DiscoveredPlugin, Vec<DiscoveredPlugin>), (String, Vec<String>)> {
+    let mut best: Option<DiscoveredPlugin> = None;
+    let mut losers: Vec<DiscoveredPlugin> = Vec::new();
+    let mut tied_at_best: Vec<DiscoveredPlugin> = Vec::new();
+
+    for candidate in candidates {
+        let Some(current) = best.take() else {
+            best = Some(candidate);
+            continue;
+        };
+        match compare_package_precedence(&candidate, &current) {
+            Ordering::Greater => {
+                losers.push(current);
+                losers.append(&mut tied_at_best);
+                best = Some(candidate);
+            }
+            Ordering::Less => {
+                losers.push(candidate);
+                best = Some(current);
+            }
+            Ordering::Equal => {
+                tied_at_best.push(candidate);
+                best = Some(current);
+            }
+        }
+    }
+
+    let Some(winner) = best else {
+        return Err((String::new(), Vec::new()));
+    };
+    if !tied_at_best.is_empty() {
+        let mut tied_names = Vec::with_capacity(tied_at_best.len() + 1);
+        tied_names.push(winner.candidate_name);
+        tied_names.extend(tied_at_best.into_iter().map(|item| item.candidate_name));
+        tied_names.sort_unstable();
+        return Err((winner.manifest.version, tied_names));
+    }
+    Ok((winner, losers))
+}
+
+/// Unified resilient external plugin staging routine shared by vault startup, external-policy
+/// opt-in, explicit reload, and dev-plugin reload paths.
+///
+/// Isolates per-candidate manifest, archive, origin, collision, tie, and capacity errors into
+/// [`ExternalPluginLoadReport::skipped`] while classifying strictly older versions superseded by
+/// an active valid winner into [`ExternalPluginLoadReport::ignored_older_versions`].
+fn stage_external_plugins_resilient(
+    plugins: &BTreeMap<String, RegisteredPlugin>,
+    excluded_core_ids: &BTreeSet<String>,
+    dev_override_versions: &BTreeMap<String, (SemVer, String)>,
+    directory: &Path,
+    replacing_external: bool,
+    retained_count: usize,
+) -> Result<(Vec<RegisteredPlugin>, ExternalPluginLoadReport), PluginError> {
+    let Some(canonical_plugins_dir) = canonicalize_plugins_directory_if_present(directory)? else {
+        return Ok((Vec::new(), ExternalPluginLoadReport::default()));
+    };
+
+    let child_paths = collect_sorted_child_paths(&canonical_plugins_dir)?;
+    let mut grouped: BTreeMap<String, Vec<DiscoveredPlugin>> = BTreeMap::new();
+    let mut deferred_failures: Vec<ExternalCandidateFailure> = Vec::new();
+    let mut ignored_older_versions: Vec<IgnoredOlderPluginCandidate> = Vec::new();
+    let mut skipped: Vec<SkippedPluginCandidate> = Vec::new();
+
+    for path in child_paths {
+        let candidate_name = path_display_name(&path);
+        match discover_external_candidate_with_hint(&canonical_plugins_dir, &path) {
+            Ok(Some(candidate)) => {
+                let plugin_id = candidate.manifest.id.clone();
+                if let Some((dev_semver, dev_version_raw)) = dev_override_versions.get(&plugin_id) {
+                    if *dev_semver > candidate.version {
+                        ignored_older_versions.push(IgnoredOlderPluginCandidate {
+                            active_version: dev_version_raw.clone(),
+                            candidate_name,
+                            plugin_id,
+                            superseded_error_code: None,
+                            version: candidate.manifest.version,
+                        });
+                    }
+                    continue;
+                }
+                let collides_with_existing = plugins.get(&plugin_id).is_some_and(|existing| {
+                    if replacing_external {
+                        existing.origin != PluginOrigin::External
+                    } else {
+                        !existing.dev_mode
+                    }
+                });
+                let is_core_collision = excluded_core_ids.contains(&plugin_id)
+                    || plugins
+                        .get(&plugin_id)
+                        .is_some_and(|existing| existing.origin == PluginOrigin::Core);
+                if collides_with_existing || excluded_core_ids.contains(&plugin_id) {
+                    let reason = if is_core_collision {
+                        format!(
+                            "External plugin package '{candidate_name}' cannot register built-in Core plugin ID '{plugin_id}'."
+                        )
+                    } else {
+                        format!(
+                            "External plugin package '{candidate_name}' duplicates already-registered plugin ID '{plugin_id}'."
+                        )
+                    };
+                    skipped.push(SkippedPluginCandidate {
+                        candidate_name: candidate_name.clone(),
+                        error_code: PluginError::DuplicatePluginId.code(),
+                        plugin_id: Some(plugin_id.clone()),
+                        reason,
+                        version: Some(candidate.manifest.version),
+                    });
+                    continue;
+                }
+                grouped.entry(plugin_id).or_default().push(candidate);
+            }
+            Ok(None) => {}
+            Err(boxed) => {
+                let (error, identity_hint) = *boxed;
+                deferred_failures.push(ExternalCandidateFailure {
+                    candidate_name,
+                    error,
+                    identity_hint,
+                });
+            }
+        }
+    }
+
+    let mut entries: Vec<RegisteredPlugin> = Vec::with_capacity(grouped.len());
+    let mut active_winners: BTreeMap<String, (SemVer, String)> = BTreeMap::new();
+
+    for (plugin_id, candidates) in grouped {
+        let (winner, losers) = match select_winning_package_with_losers(candidates) {
+            Ok(pair) => pair,
+            Err((tied_version, tied_names)) => {
+                let joined_names = tied_names.join(", ");
+                skipped.push(SkippedPluginCandidate {
+                    candidate_name: joined_names.clone(),
+                    error_code: PluginError::DuplicatePluginId.code(),
+                    plugin_id: Some(plugin_id.clone()),
+                    reason: format!(
+                        "External plugin '{plugin_id}' has ambiguous duplicate packages at version {tied_version} ({joined_names}). Remove duplicate packages so only one remains."
+                    ),
+                    version: Some(tied_version),
+                });
+                continue;
+            }
+        };
+        if retained_count.saturating_add(entries.len()) >= MAX_REGISTERED_PLUGINS {
+            let limit_error = PluginError::RegistryLimitExceeded {
+                max_plugins: MAX_REGISTERED_PLUGINS,
+            };
+            skipped.push(SkippedPluginCandidate {
+                candidate_name: winner.candidate_name.clone(),
+                error_code: limit_error.code(),
+                plugin_id: Some(plugin_id.clone()),
+                reason: format!(
+                    "External plugin package '{}' ({plugin_id} {}) could not be loaded: {limit_error}",
+                    winner.candidate_name, winner.manifest.version
+                ),
+                version: Some(winner.manifest.version),
+            });
+            continue;
+        }
+        let hash_summary = match winner.package_source.compute_sha256_summary() {
+            Ok(summary) => summary,
+            Err(error) => {
+                skipped.push(SkippedPluginCandidate {
+                    candidate_name: winner.candidate_name.clone(),
+                    error_code: error.code(),
+                    plugin_id: Some(plugin_id.clone()),
+                    reason: format!(
+                        "External plugin package '{}' ({plugin_id} {}) failed integrity hashing: {error}",
+                        winner.candidate_name, winner.manifest.version
+                    ),
+                    version: Some(winner.manifest.version),
+                });
+                continue;
+            }
+        };
+        if let Err(error) = verify_parsed_files_match_summary(
+            hash_summary.as_ref(),
+            &winner.parsed_file_digests,
+            PluginOrigin::External,
+        ) {
+            skipped.push(SkippedPluginCandidate {
+                candidate_name: winner.candidate_name.clone(),
+                error_code: error.code(),
+                plugin_id: Some(plugin_id.clone()),
+                reason: format!(
+                    "External plugin package '{}' ({plugin_id} {}) changed during verification: {error}",
+                    winner.candidate_name, winner.manifest.version
+                ),
+                version: Some(winner.manifest.version),
+            });
+            continue;
+        }
+        let active_version = winner.manifest.version.clone();
+        active_winners.insert(plugin_id.clone(), (winner.version, active_version.clone()));
+        for loser in losers {
+            ignored_older_versions.push(IgnoredOlderPluginCandidate {
+                active_version: active_version.clone(),
+                candidate_name: loser.candidate_name,
+                plugin_id: plugin_id.clone(),
+                superseded_error_code: None,
+                version: loser.manifest.version,
+            });
+        }
+        entries.push(RegisteredPlugin::new(RegisteredPluginInit {
+            declarative_view_diagnostics: winner.declarative_view_diagnostics,
+            declarative_views: winner.declarative_views,
+            hash_summary,
+            inline_wasm_bytes: None,
+            manifest: winner.manifest,
+            origin: PluginOrigin::External,
+            package_source: winner.package_source,
+            whitelist_verified: false,
+        }));
+    }
+
+    for failure in deferred_failures {
+        let collides_with_core = failure.identity_hint.as_ref().is_some_and(|hint| {
+            excluded_core_ids.contains(&hint.id)
+                || plugins
+                    .get(&hint.id)
+                    .is_some_and(|existing| existing.origin == PluginOrigin::Core)
+        });
+        let is_security_violation = collides_with_core
+            || matches!(
+                failure.error,
+                PluginError::OriginMismatch
+                    | PluginError::DuplicatePluginId
+                    | PluginError::CorePluginHashMismatch
+                    | PluginError::CorePluginNotWhitelisted
+            )
+            || failure
+                .identity_hint
+                .as_ref()
+                .is_some_and(|hint| hint.origin == Some(PluginOrigin::Core) || hint.uses_core_only);
+
+        if !is_security_violation {
+            if let Some(hint) = &failure.identity_hint {
+                let active_winner = active_winners
+                    .get(&hint.id)
+                    .or_else(|| dev_override_versions.get(&hint.id));
+                if let Some((winner_semver, winner_raw)) = active_winner {
+                    if *winner_semver > hint.version {
+                        ignored_older_versions.push(IgnoredOlderPluginCandidate {
+                            active_version: winner_raw.clone(),
+                            candidate_name: failure.candidate_name,
+                            plugin_id: hint.id.clone(),
+                            superseded_error_code: Some(failure.error.code()),
+                            version: hint.version_raw.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let reason = format_external_failure_reason(
+            &failure.candidate_name,
+            failure.identity_hint.as_ref(),
+            &failure.error,
+        );
+        skipped.push(SkippedPluginCandidate {
+            candidate_name: failure.candidate_name,
+            error_code: failure.error.code(),
+            plugin_id: failure.identity_hint.as_ref().map(|hint| hint.id.clone()),
+            reason,
+            version: failure
+                .identity_hint
+                .as_ref()
+                .map(|hint| hint.version_raw.clone()),
+        });
+    }
+
+    skipped.sort_unstable_by(|left, right| {
+        (&left.candidate_name, left.error_code).cmp(&(&right.candidate_name, right.error_code))
+    });
+    ignored_older_versions.sort_unstable_by(|left, right| {
+        (&left.plugin_id, &left.candidate_name).cmp(&(&right.plugin_id, &right.candidate_name))
+    });
+
+    let loaded_count = entries.len();
+    Ok((
+        entries,
+        ExternalPluginLoadReport {
+            ignored_older_versions,
+            loaded_count,
+            skipped,
+        },
+    ))
 }
 
 /// Selects the unique winning package for one `plugin_id`: highest `SemVer` wins regardless of
@@ -1658,5 +2058,55 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_display_name_strips_control_and_bidi_characters_and_preserves_tied_losers() {
+        use super::*;
+
+        assert_eq!(
+            path_display_name(Path::new("/vault/plugins/evil\n\u{202E}plugin.nomp")),
+            "evilplugin.nomp"
+        );
+        assert_eq!(
+            path_display_name(Path::new("/vault/plugins/\n\r")),
+            "<unknown>"
+        );
+
+        let build_candidate = |name: &str, version: &str| {
+            let source = format!(
+                "NOM 1.0.0\n\nplugin 9tIeLoS001 2026-12-30T00:00:00Z {{\n    plugin_spec 0.5.0\n    id demo-tie\n    name \"Demo\"\n    version {version}\n    origin external\n}}\n"
+            );
+            let (manifest, parsed_version) =
+                parser::parse_plugin_manifest_with_version(&source).expect("parse manifest");
+            DiscoveredPlugin {
+                candidate_name: name.to_owned(),
+                declarative_view_diagnostics: Vec::new(),
+                declarative_views: Vec::new(),
+                manifest,
+                package_source: PluginPackageSource::Inline,
+                parsed_file_digests: BTreeMap::new(),
+                version: parsed_version,
+            }
+        };
+
+        // Two tied lower candidates followed by a strictly higher winner must preserve BOTH losers.
+        let (winner, losers) = select_winning_package_with_losers(vec![
+            build_candidate("demo-0.21.0-a.nomp", "0.21.0"),
+            build_candidate("demo-0.21.0-b.nomp", "0.21.0"),
+            build_candidate("demo-0.22.0.nomp", "0.22.0"),
+        ])
+        .expect("higher 0.22.0 must resolve lower 0.21.0 tie");
+        assert_eq!(winner.candidate_name, "demo-0.22.0.nomp");
+        let mut loser_names: Vec<String> =
+            losers.into_iter().map(|item| item.candidate_name).collect();
+        loser_names.sort_unstable();
+        assert_eq!(
+            loser_names,
+            vec![
+                "demo-0.21.0-a.nomp".to_owned(),
+                "demo-0.21.0-b.nomp".to_owned(),
+            ]
+        );
     }
 }

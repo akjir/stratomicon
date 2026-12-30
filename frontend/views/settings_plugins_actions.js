@@ -6,7 +6,7 @@
  * external plugin warning modal handlers for the Shell Settings modal.
  */
 
-import { renderPluginsOverview } from "./plugins.js";
+import { normalizeExternalPluginErrors, renderPluginsOverview } from "./plugins.js";
 import { resolvePluginTrustProfile } from "./plugins_card.js";
 
 const ALLOW_EXTERNAL_POLICY_CONFIG = Object.freeze({
@@ -137,6 +137,7 @@ export function createSettingsPluginsActionsController(context) {
         renderPluginsOverview(elements.pluginsListContainer, state.plugins, {
             allowExternalPlugins: state.allowExternalPlugins,
             expandedPluginIds: state.expandedPluginIds,
+            externalPluginErrors: state.externalPluginErrors ?? [],
             externalPluginsPath: state.externalPluginsPath,
             globalWasmEnabled: state.globalWasmEnabled,
             onOpenPluginSettings: (tabId) => setActiveSettingsTab(tabId),
@@ -543,8 +544,47 @@ async function runSerializedPolicyToggle(deps, policySpec, desired, requestSeque
             return;
         }
         state[stateKey] = desired;
+        let loadErrorCount = 0;
+        if (
+            stateKey === "allowExternalPlugins" &&
+            desired &&
+            typeof state.transport.getRuntimeStatus === "function"
+        ) {
+            try {
+                const runtime = await state.transport.getRuntimeStatus();
+                if (state.disposed) {
+                    return;
+                }
+                const normalizedErrors = normalizeExternalPluginErrors(
+                    runtime?.externalPluginErrors
+                );
+                state.externalPluginErrors = normalizedErrors;
+                if (requestSequence !== toggleState.sequence) {
+                    sharedPolicyChainState.confirmedPlugins = nextPlugins;
+                    return;
+                }
+                loadErrorCount = normalizedErrors.length;
+            } catch {
+                if (state.disposed) {
+                    return;
+                }
+                if (requestSequence !== toggleState.sequence) {
+                    sharedPolicyChainState.confirmedPlugins = nextPlugins;
+                    return;
+                }
+                // Preserve enabled policy state when best-effort runtime diagnostics refresh fails.
+            }
+        }
         commitPluginsList(nextPlugins);
-        onNotify(desired ? enabledMessage : disabledMessage, "info");
+        if (stateKey === "allowExternalPlugins" && desired && loadErrorCount > 0) {
+            const noun = loadErrorCount === 1 ? "package" : "packages";
+            onNotify(
+                `Enabled external plugins, but ${loadErrorCount} ${noun} failed to load. Check Plugins or Diagnostic logs.`,
+                "error"
+            );
+        } else {
+            onNotify(desired ? enabledMessage : disabledMessage, "info");
+        }
         if (!state.disposed) {
             await onPluginsChanged(nextPlugins);
         }

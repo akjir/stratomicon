@@ -2931,6 +2931,9 @@ interface ShellSettingsController {
     ) => () => void;
     setContextMenuMode?: (mode: "classic" | "radial_default" | "radial_trigger") => void;
     setCustomContextMenus?: (config: ContextMenusConfig | null) => void;
+    setExternalPluginErrors?: (
+        errors: ReadonlyArray<ExternalPluginLoadError> | null | undefined
+    ) => void;
     setExternalPluginsPath: (nextPath: string | null) => void;
     setFileHandlers: (entries: FileHandlerPreference[]) => void;
     setLinkHandlers?: (entries: LinkHandlerPreference[]) => void;

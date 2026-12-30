@@ -4416,3 +4416,202 @@ fn dev_directory_plugin_enforces_security_origin_symlink_and_size_bounds() {
 
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn resilient_external_reload_ignores_superseded_legacy_versions_and_reports_explicit_errors() {
+    let temp = unique_temp_dir("resilient-reload-versions").expect("create temp dir");
+    let ext_dir = temp.join("plugins");
+    fs::create_dir_all(&ext_dir).expect("create plugins dir");
+
+    // 1. Strictly older legacy plugin_spec 0.4.0 package superseded by valid 0.21.0 package.
+    let legacy_superseded_dir = ext_dir.join("alpha-0.19.0");
+    fs::create_dir_all(&legacy_superseded_dir).expect("mkdir alpha 0.19.0");
+    fs::write(
+        legacy_superseded_dir.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 8aLpHa0190 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id alpha-files\n",
+            "    name \"Alpha Files\"\n",
+            "    version 0.19.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write legacy 0.19.0");
+    write_unpacked_plugin(
+        &ext_dir,
+        "alpha-0.21.0",
+        &simple_ui_manifest("alpha-files", "0.21.0", "external"),
+        "export const rev = '0.21.0';\n",
+    )
+    .expect("write valid 0.21.0");
+
+    // 2. Valid older 0.20.0 alongside 0.21.0 is also classified in ignored_older_versions.
+    write_unpacked_plugin(
+        &ext_dir,
+        "alpha-0.20.0",
+        &simple_ui_manifest("alpha-files", "0.20.0", "external"),
+        "export const rev = '0.20.0';\n",
+    )
+    .expect("write valid 0.20.0");
+
+    // 3. Standalone legacy plugin_spec 0.4.0 (no newer winner) must stay in skipped errors.
+    let standalone_legacy = ext_dir.join("standalone-legacy");
+    fs::create_dir_all(&standalone_legacy).expect("mkdir standalone legacy");
+    fs::write(
+        standalone_legacy.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 8sTaNd0400 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id solo-old\n",
+            "    name \"Solo Old\"\n",
+            "    version 0.5.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write standalone legacy");
+
+    // 4. Broken newer version (0.22.0) alongside valid 0.21.0 must not be downgraded to ignored.
+    let broken_newer = ext_dir.join("alpha-0.22.0-broken");
+    fs::create_dir_all(&broken_newer).expect("mkdir broken newer");
+    fs::write(
+        broken_newer.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 8aLpHa0220 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.4.0\n",
+            "    id alpha-files\n",
+            "    name \"Alpha Broken Newer\"\n",
+            "    version 0.22.0\n",
+            "    origin external\n",
+            "}\n",
+        ),
+    )
+    .expect("write broken newer");
+
+    // 5. Core-origin spoof with older version (0.1.0) alongside valid 0.21.0 must stay an error.
+    let spoof_core = ext_dir.join("alpha-core-spoof");
+    fs::create_dir_all(&spoof_core).expect("mkdir core spoof");
+    fs::write(
+        spoof_core.join("plugin.nom"),
+        concat!(
+            "NOM 1.0.0\n\n",
+            "plugin 8sPoOf0100 2026-12-06T00:00:00Z {\n",
+            "    plugin_spec 0.5.0\n",
+            "    id alpha-files\n",
+            "    name \"Core Spoof\"\n",
+            "    version 0.1.0\n",
+            "    origin core\n",
+            "}\n",
+        ),
+    )
+    .expect("write core spoof");
+
+    // 6. Ambiguous winning version tie must name both candidates while valid siblings still stage.
+    write_unpacked_plugin(
+        &ext_dir,
+        "tie-a",
+        &simple_ui_manifest("tied-plugin", "0.3.0", "external"),
+        "export const a = 1;\n",
+    )
+    .expect("write tie-a");
+    write_unpacked_plugin(
+        &ext_dir,
+        "tie-b",
+        &simple_ui_manifest("tied-plugin", "0.3.0", "external"),
+        "export const b = 2;\n",
+    )
+    .expect("write tie-b");
+
+    let mut registry = PluginRegistry::new(PluginTrustPolicy::new());
+    registry.set_allow_external_plugins(true);
+    let (staged, report) = registry
+        .prepare_external_and_dev_plugins_reload_resilient(Some(&ext_dir), &[])
+        .expect("resilient reload staging must succeed despite broken siblings");
+    registry
+        .try_apply_staged_external_and_dev_plugins(staged)
+        .expect("staged valid plugins must apply cleanly");
+
+    assert_eq!(report.loaded_count, 1);
+    let loaded = registry.list_plugins();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "alpha-files");
+    assert_eq!(loaded[0].version, "0.21.0");
+
+    assert_eq!(report.ignored_older_versions.len(), 2);
+    let ignored_legacy = report
+        .ignored_older_versions
+        .iter()
+        .find(|entry| entry.candidate_name == "alpha-0.19.0")
+        .expect("superseded legacy 0.19.0 must be recorded as ignored older version");
+    assert_eq!(ignored_legacy.plugin_id, "alpha-files");
+    assert_eq!(ignored_legacy.version, "0.19.0");
+    assert_eq!(ignored_legacy.active_version, "0.21.0");
+    assert_eq!(
+        ignored_legacy.superseded_error_code,
+        Some("unsupported_plugin_spec")
+    );
+    let ignored_valid = report
+        .ignored_older_versions
+        .iter()
+        .find(|entry| entry.candidate_name == "alpha-0.20.0")
+        .expect("valid older 0.20.0 must be recorded as ignored older version");
+    assert_eq!(ignored_valid.superseded_error_code, None);
+
+    assert_eq!(
+        report.skipped.len(),
+        4,
+        "unexpected skipped list: {:?}",
+        report.skipped
+    );
+    let standalone_err = report
+        .skipped
+        .iter()
+        .find(|entry| entry.candidate_name == "standalone-legacy")
+        .expect("standalone legacy must remain in skipped errors");
+    assert_eq!(standalone_err.error_code, "unsupported_plugin_spec");
+    assert_eq!(standalone_err.plugin_id.as_deref(), Some("solo-old"));
+    assert_eq!(standalone_err.version.as_deref(), Some("0.5.0"));
+    assert!(
+        standalone_err.reason.contains("standalone-legacy")
+            && standalone_err.reason.contains("found '0.4.0'")
+            && standalone_err.reason.contains("line 4"),
+        "expected explicit candidate and found spec in reason, got: {}",
+        standalone_err.reason
+    );
+
+    let broken_newer_err = report
+        .skipped
+        .iter()
+        .find(|entry| entry.candidate_name == "alpha-0.22.0-broken")
+        .expect("broken newer 0.22.0 must remain in skipped errors");
+    assert_eq!(broken_newer_err.error_code, "unsupported_plugin_spec");
+    assert_eq!(broken_newer_err.version.as_deref(), Some("0.22.0"));
+
+    let spoof_err = report
+        .skipped
+        .iter()
+        .find(|entry| entry.candidate_name == "alpha-core-spoof")
+        .expect("core-origin spoof must never be silently ignored");
+    assert_eq!(spoof_err.error_code, "plugin_origin_mismatch");
+
+    let tie_err = report
+        .skipped
+        .iter()
+        .find(|entry| entry.plugin_id.as_deref() == Some("tied-plugin"))
+        .expect("ambiguous version tie must be reported in skipped errors");
+    assert_eq!(tie_err.error_code, "duplicate_plugin_id");
+    assert!(
+        tie_err.reason.contains("tie-a")
+            && tie_err.reason.contains("tie-b")
+            && tie_err.reason.contains("0.3.0"),
+        "tie reason must name both candidates and version, got: {}",
+        tie_err.reason
+    );
+
+    let _ = fs::remove_dir_all(&temp);
+}

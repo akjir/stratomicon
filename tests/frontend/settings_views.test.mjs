@@ -897,3 +897,219 @@ test("index.html, i18n.js, and modals.css render and translate Settings scope ba
         "modals.css must use canonical --surface-alt token instead of nonexistent --surface-2"
     );
 });
+
+test("enabling external plugins refreshes externalPluginErrors and warns when broken packages were skipped", async () => {
+    const doc = createMockDocument();
+    const pluginsListContainer = doc.createElement("div");
+    doc.body.appendChild(pluginsListContainer);
+    /** @type {Array<{ message: string, tone: string | undefined }>} */
+    const notifications = [];
+
+    const state = {
+        allowExternalPlugins: false,
+        disposed: false,
+        expandedPluginIds: new Set(),
+        externalPluginErrors: [],
+        externalPluginsPath: "/tmp/vault/.stratomicon/plugins",
+        globalWasmEnabled: true,
+        pluginRuntimeErrors: new Map(),
+        plugins: [],
+        searchQuery: "",
+        transport: {
+            async getRuntimeStatus() {
+                return {
+                    externalPluginErrors: [
+                        {
+                            candidateName: "broken-legacy-0.19.0.nomp",
+                            errorCode: "unsupported_plugin_spec",
+                            pluginId: "broken-legacy",
+                            reason: "External plugin package 'broken-legacy-0.19.0.nomp' (broken-legacy 0.19.0) failed to load: Plugin manifest must declare supported plugin_spec 0.5.0. (found '0.4.0', line 4)",
+                            version: "0.19.0",
+                        },
+                    ],
+                };
+            },
+            async setAllowExternalPlugins(allowed) {
+                return [
+                    {
+                        active: Boolean(allowed),
+                        approvedHostPermissions: [],
+                        blockHandlers: [],
+                        codeAuditability: "inspectable_script",
+                        configSections: [],
+                        declarativeViewDiagnostics: [],
+                        declarativeViews: [],
+                        description: "Valid external plugin",
+                        devMode: false,
+                        devTrustActive: false,
+                        enabled: true,
+                        entityHandlers: [],
+                        executionModel: "isolated_iframe_context",
+                        fileHandlers: [],
+                        globalReadDomains: [],
+                        globalWriteDomains: [],
+                        hostPermissionsDeclared: [],
+                        id: "valid-ext",
+                        isolationLevel: "iframe_sandbox",
+                        linkHandlers: [],
+                        missingDependencies: [],
+                        name: "Valid Ext",
+                        origin: "external",
+                        packageFormat: "archive",
+                        packageSha256: "a".repeat(64),
+                        permissions: [],
+                        required: false,
+                        requires: [],
+                        riskCategory: "isolated_ui_context",
+                        riskLabel: "Medium (Sandboxed UI)",
+                        riskLevel: "medium",
+                        rulesets: [],
+                        status: allowed ? "active" : "disabled_by_external_policy",
+                        sync: null,
+                        thumbnailProviders: [],
+                        trustRequirement: "explicit_user_trust",
+                        ui: { entry: "ui/main.js", styles: null },
+                        uiSlots: [],
+                        vaultSeeds: [],
+                        version: "0.21.0",
+                        views: [],
+                        wasm: null,
+                        wasmApproved: false,
+                        wasmMode: "none",
+                    },
+                ];
+            },
+        },
+    };
+
+    const controller = createSettingsPluginsActionsController({
+        buildPluginSettingsTabMap: () => new Map(),
+        elements: { pluginsListContainer },
+        formatError: (error) => (error instanceof Error ? error.message : String(error)),
+        onNotify(message, tone) {
+            notifications.push({ message, tone });
+        },
+        async onPluginsChanged() {},
+        setActiveSettingsTab() {},
+        state,
+    });
+
+    await controller.handleToggleAllowExternalPlugins(true);
+
+    assert.equal(state.allowExternalPlugins, true);
+    assert.equal(state.externalPluginErrors.length, 1);
+    assert.equal(state.externalPluginErrors[0].candidateName, "broken-legacy-0.19.0.nomp");
+    const errorPanel = pluginsListContainer.querySelector(
+        '[data-role="external-plugin-load-errors"]'
+    );
+    assert.ok(errorPanel, "load errors panel must render after resilient enable");
+    assert.equal(errorPanel.hidden, false);
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].tone, "error");
+    assert.equal(notifications[0].message.includes("1 package failed to load"), true);
+});
+
+test("queued allowExternalPlugins toggle superseded during getRuntimeStatus preserves rollback plugins", async () => {
+    const doc = createMockDocument();
+    const pluginsListContainer = doc.createElement("div");
+    doc.body.appendChild(pluginsListContainer);
+    const runtimeDeferred = createDeferred();
+    const enabledPlugins = [
+        {
+            active: true,
+            approvedHostPermissions: [],
+            blockHandlers: [],
+            codeAuditability: "declarative_data",
+            configSections: [],
+            declarativeViewDiagnostics: [],
+            declarativeViews: [],
+            description: "External plugin",
+            devMode: false,
+            devTrustActive: false,
+            enabled: true,
+            entityHandlers: [],
+            executionModel: "declarative_only",
+            fileHandlers: [],
+            globalReadDomains: [],
+            globalWriteDomains: [],
+            hostPermissionsDeclared: [],
+            id: "ext-a",
+            isolationLevel: "data_model_only",
+            linkHandlers: [],
+            missingDependencies: [],
+            name: "Ext A",
+            origin: "external",
+            packageFormat: "archive",
+            packageSha256: "b".repeat(64),
+            permissions: [],
+            required: false,
+            requires: [],
+            riskCategory: "declarative_only",
+            riskLabel: "Low",
+            riskLevel: "low",
+            rulesets: [],
+            status: "active",
+            sync: null,
+            thumbnailProviders: [],
+            trustRequirement: "minimal_data_only",
+            ui: null,
+            uiSlots: [],
+            vaultSeeds: [],
+            version: "0.2.0",
+            views: [],
+            wasm: null,
+            wasmApproved: false,
+            wasmMode: "none",
+        },
+    ];
+    let allowCallCount = 0;
+
+    const state = {
+        allowExternalPlugins: false,
+        disposed: false,
+        expandedPluginIds: new Set(),
+        externalPluginErrors: [],
+        externalPluginsPath: "/tmp/vault/.stratomicon/plugins",
+        globalWasmEnabled: true,
+        pluginRuntimeErrors: new Map(),
+        plugins: [],
+        searchQuery: "",
+        transport: {
+            getRuntimeStatus() {
+                return runtimeDeferred.promise;
+            },
+            async setAllowExternalPlugins(allowed) {
+                allowCallCount += 1;
+                if (allowed) {
+                    return enabledPlugins;
+                }
+                throw new Error("Simulated persistence failure");
+            },
+        },
+    };
+
+    const controller = createSettingsPluginsActionsController({
+        buildPluginSettingsTabMap: () => new Map(),
+        elements: { pluginsListContainer },
+        formatError: (error) => (error instanceof Error ? error.message : String(error)),
+        onNotify() {},
+        async onPluginsChanged() {},
+        setActiveSettingsTab() {},
+        state,
+    });
+
+    const firstToggle = controller.handleToggleAllowExternalPlugins(true);
+    await Promise.resolve();
+    const secondToggle = controller.handleToggleAllowExternalPlugins(false);
+    runtimeDeferred.resolve({ externalPluginErrors: [] });
+    await Promise.all([firstToggle, secondToggle]);
+
+    assert.equal(allowCallCount, 2);
+    assert.equal(state.allowExternalPlugins, true, "rollback must restore confirmed enabled state");
+    assert.equal(
+        state.plugins.length,
+        1,
+        "rollback must restore plugins confirmed before superseded getRuntimeStatus resolved"
+    );
+    assert.equal(state.plugins[0].id, "ext-a");
+});

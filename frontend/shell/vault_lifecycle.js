@@ -165,6 +165,11 @@ export function createShellVaultLifecycle(context) {
                     );
                 }
             }
+            if (latestRuntime !== null) {
+                settingsController.setExternalPluginErrors?.(
+                    latestRuntime.externalPluginErrors ?? []
+                );
+            }
             if (
                 config !== null &&
                 (typeof eventController?.getConfigFetchGeneration !== "function" ||

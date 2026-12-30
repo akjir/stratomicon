@@ -837,6 +837,7 @@ async function bootstrapShellHost(hostDeps, transport) {
         runtime.externalPluginsPath ??
             (runtime.vaultState === "open" ? deriveExternalPluginsPath(runtime.vaultPath) : null)
     );
+    settingsController.setExternalPluginErrors?.(runtime.externalPluginErrors ?? []);
 
     const capturedConfigWriteState = captureConfigWriteState?.() ?? null;
     const [, , config, plugins, , contextMenusResult] = await Promise.all([
@@ -915,6 +916,7 @@ async function bootstrapShellHost(hostDeps, transport) {
             runtime.externalPluginsPath.trim().length > 0
         ) {
             settingsController.setExternalPluginsPath(runtime.externalPluginsPath);
+            settingsController.setExternalPluginErrors?.(runtime.externalPluginErrors ?? []);
         }
     } else {
         startupTarget = await resolveStartupVaultTarget(runtime, vaultController);

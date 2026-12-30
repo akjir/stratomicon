@@ -50,6 +50,7 @@ impl CoreApi {
             self.vault_session.session(),
             self.events.current_seq(),
             index_health,
+            self.plugins.external_plugin_errors().to_vec(),
         )
     }
 

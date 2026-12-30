@@ -47,9 +47,10 @@ pub use crate::package::{
     PLUGIN_PACKAGE_EXTENSION, PLUGIN_PACKAGE_MIME_TYPE,
 };
 pub use crate::registry::{
-    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport, PluginDescriptor,
-    PluginRegistry, PreparedWasmInvocation, ResolvedPluginAsset, SkippedPluginCandidate,
-    StagedExternalPlugins, EXCLUDE_REQUIRED_CORE_PLUGINS, MAX_REGISTERED_PLUGINS,
+    ActiveCoreVaultSeed, ActivePluginRuleset, ExternalPluginLoadReport,
+    IgnoredOlderPluginCandidate, PluginDescriptor, PluginRegistry, PreparedWasmInvocation,
+    ResolvedPluginAsset, SkippedPluginCandidate, StagedExternalPlugins,
+    EXCLUDE_REQUIRED_CORE_PLUGINS, MAX_REGISTERED_PLUGINS,
 };
 pub use crate::routing::classifier::{
     detect_binary_label, extension_to_config_key, extract_lowercase_extension, has_nom_extension,

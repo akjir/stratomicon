@@ -13,7 +13,7 @@ use stratomicon_library::{
     is_validly_prefixed_directive,
 };
 
-use crate::error::PluginError;
+use crate::error::{self, PluginError};
 use crate::manifest::paths;
 use crate::manifest::types::{
     BlockHandlerSpec, ConfigSectionSpec, EntityHandlerSpec, FileHandlerSpec, LinkHandlerSpec,
@@ -50,7 +50,10 @@ impl PluginManifest {
     /// Shared structural and cross-field manifest validator with optional `SemVer` re-check skip.
     fn validate_inner(&self, version_already_parsed: bool) -> Result<(), PluginError> {
         if self.plugin_spec != PLUGIN_SPEC_VERSION {
-            return Err(PluginError::UnsupportedPluginSpec { line: 1 });
+            return Err(PluginError::UnsupportedPluginSpec {
+                found: error::sanitize_spec_token(&self.plugin_spec),
+                line: 1,
+            });
         }
         if !is_valid_entity_id(&self.entity_id) {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
