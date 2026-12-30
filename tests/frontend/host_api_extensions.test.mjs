@@ -16,7 +16,9 @@ import {
     createScopedPluginFilesApi,
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
+    isReservedShellEventTopic,
 } from "../../frontend/plugin-host/sandbox.js";
+import { projectSystemFsJobProgressForPlugin } from "../../frontend/plugin-host/sandbox_system_fs.js";
 import { createContextMenu } from "../../frontend/shared/context_menu.js";
 import { createShellIcon } from "../../frontend/shared/icons.js";
 import { createShellEventController } from "../../frontend/shell/events.js";
@@ -1899,4 +1901,281 @@ test("pluginSystemFsTrashEntries normalizes created Trash IDs across Tauri, scop
     await settleSandboxMessages();
     assert.deepEqual(iframeUndoResults, [["iframe-undo-id-1"]]);
     assert.deepEqual(restoredBatches, [["iframe-undo-id-1"]]);
+});
+
+test("Tauri transport normalizes stratomicon://system-fs-job-progress, enforces per-plugin isolation, and disposes listeners", async (t) => {
+    const channelHandlers = new Map();
+    let unlistenCalls = 0;
+    const tauriGlobal = {
+        core: {
+            invoke: async () => null,
+        },
+        event: {
+            listen: async (channel, callback) => {
+                channelHandlers.set(channel, callback);
+                return () => {
+                    unlistenCalls += 1;
+                    channelHandlers.delete(channel);
+                };
+            },
+        },
+    };
+
+    const tauriTransport = createTauriTransport(tauriGlobal);
+    const received = [];
+    const unsubscribe = tauriTransport.subscribeSystemFsJobProgress((event) => {
+        received.push(event);
+    });
+    await flushMicrotasks();
+
+    const listener = channelHandlers.get("stratomicon://system-fs-job-progress");
+    assert.equal(typeof listener, "function", "Tauri transport must listen on stratomicon://system-fs-job-progress");
+
+    listener({
+        payload: {
+            bytesDone: 32_768,
+            bytesTotal: 65_536,
+            currentPath: "/home/demo/report.bin",
+            errorCode: null,
+            indeterminate: false,
+            itemsDone: 1,
+            itemsTotal: 2,
+            jobId: "copy-job-1",
+            operation: "copy",
+            phase: "running",
+            pluginId: "plugin-alpha",
+        },
+    });
+    // Malformed payloads must be isolated without breaking subsequent valid updates.
+    listener({ payload: { jobId: "", operation: "invalid", phase: "running", pluginId: "plugin-alpha" } });
+    listener({
+        payload: {
+            bytesDone: 65_536,
+            bytesTotal: 65_536,
+            currentPath: null,
+            errorCode: null,
+            indeterminate: false,
+            itemsDone: 2,
+            itemsTotal: 2,
+            jobId: "copy-job-1",
+            operation: "copy",
+            phase: "completed",
+            pluginId: "plugin-alpha",
+        },
+    });
+
+    assert.equal(received.length, 2, "valid progress events must normalize and isolate malformed frames");
+    assert.deepEqual(received[0], {
+        bytesDone: 32_768,
+        bytesTotal: 65_536,
+        currentPath: "/home/demo/report.bin",
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 1,
+        itemsTotal: 2,
+        jobId: "copy-job-1",
+        operation: "copy",
+        phase: "running",
+        pluginId: "plugin-alpha",
+    });
+    assert.equal(received[1].phase, "completed");
+
+    unsubscribe();
+    assert.equal(unlistenCalls, 1, "unsubscribe must release Tauri unlisten handle cleanly");
+
+    // HTTP transport provides no-op stub and omits onJobProgress from context.systemFs.
+    const httpTransport = createHttpTransport({
+        baseUrl: "http://127.0.0.1:4321",
+        fetchFunction: async () => ({ json: async () => ({}), ok: true, status: 200 }),
+    });
+    const httpUnsub = httpTransport.subscribeSystemFsJobProgress(() => {});
+    assert.equal(typeof httpUnsub, "function");
+    httpUnsub();
+    const httpApi = createScopedPluginSystemFsApi(httpTransport, {
+        approvedHostPermissions: ["system_fs:read", "system_fs:write"],
+        id: "plugin-alpha",
+        origin: "external",
+        permissions: ["system_fs:read", "system_fs:write"],
+    });
+    assert.equal(httpApi.onJobProgress, undefined, "HTTP transport must never expose context.systemFs.onJobProgress");
+
+    // Reserved topic guard blocks forging system-fs:* events.
+    assert.equal(isReservedShellEventTopic("system-fs:job-progress"), true);
+    assert.equal(isReservedShellEventTopic("system-fs:custom"), true);
+
+    // Core Shell host end-to-end: strict per-plugin isolation, live permission revocation, and dispose.
+    let progressStreamHandler = null;
+    let coreEventHandler = null;
+    let streamDisposed = 0;
+    let corePlugins = [
+        {
+            active: true,
+            approvedHostPermissions: ["system_fs:write"],
+            enabled: true,
+            id: "core-alpha",
+            name: "Core Alpha",
+            origin: "core",
+            permissions: ["system_fs:write"],
+            status: "active",
+            ui: { entry: "ui/alpha.js", styles: null, tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+        },
+        {
+            active: true,
+            approvedHostPermissions: ["system_fs:read"],
+            enabled: true,
+            id: "core-beta",
+            name: "Core Beta",
+            origin: "core",
+            permissions: ["system_fs:read"],
+            status: "active",
+            ui: { entry: "ui/beta.js", styles: null, tagName: null },
+            uiSlots: [],
+            version: "0.1.0",
+        },
+    ];
+    const baseTransport = createSkeletonTransport({
+        listPlugins: async () => corePlugins.map((entry) => ({ ...entry })),
+    });
+    const desktopShellTransport = {
+        ...baseTransport,
+        pluginSystemFsCancelJob: async () => true,
+        subscribeEvents(handler) {
+            coreEventHandler = handler;
+            return () => {
+                coreEventHandler = null;
+            };
+        },
+        subscribeSystemFsJobProgress(handler) {
+            progressStreamHandler = handler;
+            return () => {
+                streamDisposed += 1;
+                progressStreamHandler = null;
+            };
+        },
+    };
+
+    const alphaViaMethod = [];
+    const alphaViaShell = [];
+    const betaViaMethod = [];
+    const betaViaShell = [];
+    let forgedTopicBlocked = false;
+    const doc = createMockDocumentFromIndexHtml();
+    const app = mountApp({
+        documentObject: doc,
+        globalObject: doc.defaultView ?? globalThis,
+        importPluginModule: async (url) => {
+            if (url.includes("core-alpha")) {
+                return {
+                    activate(ctx) {
+                        assert.equal(typeof ctx.systemFs.onJobProgress, "function");
+                        ctx.systemFs.onJobProgress((ev) => alphaViaMethod.push(ev));
+                        ctx.shell.on("system-fs:job-progress", (ev) => alphaViaShell.push(ev));
+                        try {
+                            ctx.shell.emit("system-fs:job-progress", { jobId: "forged" });
+                        } catch {
+                            forgedTopicBlocked = true;
+                        }
+                        return { dispose() {} };
+                    },
+                };
+            }
+            return {
+                activate(ctx) {
+                    assert.equal(typeof ctx.systemFs.onJobProgress, "function");
+                    ctx.systemFs.onJobProgress((ev) => betaViaMethod.push(ev));
+                    ctx.shell.on("system-fs:job-progress", (ev) => betaViaShell.push(ev));
+                    return { dispose() {} };
+                },
+            };
+        },
+        transport: desktopShellTransport,
+    });
+    t.after(() => app.dispose());
+    await app.ready;
+
+    assert.equal(forgedTopicBlocked, true, "plugins must not forge reserved system-fs:job-progress events");
+    assert.equal(typeof progressStreamHandler, "function", "Shell host must subscribe to job progress stream");
+
+    progressStreamHandler({
+        bytesDone: 512,
+        bytesTotal: 1_024,
+        currentPath: "/home/demo/doc.pdf",
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 1,
+        itemsTotal: 2,
+        jobId: "alpha-job-1",
+        operation: "copy",
+        phase: "running",
+        pluginId: "core-alpha",
+    });
+
+    assert.equal(alphaViaMethod.length, 1, "owning plugin must receive job progress via onJobProgress");
+    assert.equal(alphaViaShell.length, 1, "owning plugin must receive job progress via shell.on");
+    assert.equal(betaViaMethod.length, 0, "sibling plugin must never observe another plugin's job progress");
+    assert.equal(betaViaShell.length, 0, "sibling plugin shell.on must never observe another plugin's job progress");
+    assert.equal(Object.hasOwn(alphaViaMethod[0], "pluginId"), false, "host-routing pluginId must be stripped");
+    assert.equal(Object.isFrozen(alphaViaMethod[0]), true, "delivered progress payload must be frozen");
+    assert.equal(alphaViaMethod[0].jobId, "alpha-job-1");
+    assert.equal(alphaViaMethod[0].bytesDone, 512);
+
+    // Inactive descriptor must be denied even when approvedHostPermissions remain listed.
+    assert.equal(
+        projectSystemFsJobProgressForPlugin(
+            {
+                bytesDone: 10,
+                bytesTotal: 10,
+                currentPath: null,
+                errorCode: null,
+                indeterminate: false,
+                itemsDone: 1,
+                itemsTotal: 1,
+                jobId: "inactive-job",
+                operation: "copy",
+                phase: "completed",
+                pluginId: "core-alpha",
+            },
+            {
+                active: false,
+                approvedHostPermissions: ["system_fs:write"],
+                id: "core-alpha",
+                permissions: ["system_fs:write"],
+            }
+        ),
+        null,
+        "inactive plugin descriptor must never observe job progress"
+    );
+
+    // Revoking host permissions via plugins_changed immediately blocks subsequent progress delivery.
+    corePlugins = corePlugins.map((entry) =>
+        entry.id === "core-alpha" ? { ...entry, approvedHostPermissions: [] } : entry
+    );
+    coreEventHandler?.({
+        event: { type: "plugins_changed" },
+        seq: 1,
+        source: "core",
+        vaultEpoch: 0,
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+    progressStreamHandler({
+        bytesDone: 1_024,
+        bytesTotal: 1_024,
+        currentPath: null,
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 2,
+        itemsTotal: 2,
+        jobId: "alpha-job-1",
+        operation: "copy",
+        phase: "completed",
+        pluginId: "core-alpha",
+    });
+    assert.equal(alphaViaMethod.length, 1, "revoked plugin must not receive further job progress via onJobProgress");
+    assert.equal(alphaViaShell.length, 1, "revoked plugin must not receive further job progress via shell.on");
+
+    app.dispose();
+    assert.equal(streamDisposed, 1, "Shell host disposal must unsubscribe systemFsJobProgressUnsubscribe");
 });

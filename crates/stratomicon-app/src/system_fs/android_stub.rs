@@ -16,6 +16,7 @@ use super::dto::{
     SystemFsExtractOptionsDto, SystemFsExtractResultDto, SystemFsPermissionsOptionsDto,
     SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
+use super::jobs::JobProgress;
 
 /// Mobile stub rejecting archive compression on Android.
 ///
@@ -27,6 +28,7 @@ pub(crate) fn compress_entries(
     _target_archive_path: &str,
     _options: &SystemFsCompressOptionsDto,
     _cancel_flag: &AtomicBool,
+    _progress: &mut JobProgress,
 ) -> Result<SystemFsEntryDto, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
@@ -41,6 +43,7 @@ pub(crate) fn copy_entries(
     _target_dir: &str,
     _options: &SystemFsTransferOptionsDto,
     _cancel_flag: &AtomicBool,
+    _progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
@@ -88,6 +91,7 @@ pub(crate) fn create_symlink(
 pub(crate) fn delete_permanently(
     _paths: &[String],
     _cancel_flag: &AtomicBool,
+    _progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
@@ -221,6 +225,7 @@ pub(crate) fn move_entries(
     _target_dir: &str,
     _options: &SystemFsTransferOptionsDto,
     _cancel_flag: &AtomicBool,
+    _progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }
@@ -274,6 +279,7 @@ pub(crate) fn search_directory(
     _raw_root: &str,
     _options: &SystemFsSearchOptionsDto,
     _cancel_flag: &AtomicBool,
+    _progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
     Err(IpcError::SystemFsUnavailable)
 }

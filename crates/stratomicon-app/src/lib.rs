@@ -50,6 +50,9 @@ pub use crate::error::IpcError;
 /// Canonical Tauri IPC event channel carrying normalized [`crate::dto::CoreEventEnvelopeDto`] payloads.
 pub const CORE_EVENT_IPC_CHANNEL: &str = "stratomicon://core-event";
 
+/// Canonical Tauri IPC event channel carrying desktop `SystemFsJobProgressDto` updates.
+pub const SYSTEM_FS_JOB_PROGRESS_IPC_CHANNEL: &str = "stratomicon://system-fs-job-progress";
+
 /// Canonical Tauri IPC event channel notifying the frontend of native desktop close requests so
 /// pending workspace state can flush cleanly before the window destroys.
 pub const WINDOW_CLOSE_REQUESTED_IPC_CHANNEL: &str = "stratomicon://window-close-requested";
@@ -106,6 +109,7 @@ pub fn try_run() -> Result<(), tauri::Error> {
         .on_window_event(handle_window_event)
         .setup(|app| {
             bootstrap::initialize_core_event_bridge(app.handle());
+            bootstrap::initialize_system_fs_job_progress_bridge(app.handle());
             bootstrap::initialize_config(app.handle());
             bootstrap::initialize_window_state(app.handle());
             bootstrap::initialize_core_plugins(app.handle());

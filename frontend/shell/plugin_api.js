@@ -22,6 +22,7 @@ import {
     resolveInactiveEntityHandler,
 } from "../plugin-host/nom_views.js";
 import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
+import { projectSystemFsJobProgressForPlugin } from "../plugin-host/sandbox_system_fs.js";
 import { withRetainedPluginStylesheets } from "../plugin-host/style_registry.js";
 import { createShellIcon } from "../shared/icons.js";
 import {
@@ -487,6 +488,26 @@ export function createShellApiForPlugin(
                         );
                         if (sanitized !== null) {
                             handler(sanitized);
+                        }
+                    })
+                );
+            }
+            if (eventName === "system-fs:job-progress") {
+                return trackDisposer(
+                    on(eventName, (payload) => {
+                        if (!isAlive()) {
+                            return;
+                        }
+                        const latestDescriptor =
+                            state.pluginDescriptors instanceof Map
+                                ? (state.pluginDescriptors.get(pluginId) ?? null)
+                                : plugin;
+                        const projected = projectSystemFsJobProgressForPlugin(
+                            payload,
+                            latestDescriptor
+                        );
+                        if (projected !== null) {
+                            handler(projected);
                         }
                     })
                 );

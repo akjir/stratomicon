@@ -283,13 +283,15 @@ Desktop Tauri IPC only (`cfg(not(target_os = "android"))`; omitted on HTTP/MCP/A
 | Permission Gate | Methods |
 | :--- | :--- |
 | **Unconditional** | `getCapabilities() -> Promise<SystemFsCapabilities>` (returns all-false browser fallback on HTTP/Android; exposes `canChmod`, `canCreateSymlink`, `canSetDefaultApp`, etc.). |
-| **Any of `system_fs:read`, `system_fs:write`, `system_fs:trash`** | `cancelJob(jobId)` (matches Rust `ipc.rs`). |
+| **Any of `system_fs:read`, `system_fs:write`, `system_fs:trash`** | `cancelJob(jobId)`, `onJobProgress(handler) -> () => void` (matches Rust `ipc.rs`; owner-scoped progress stream). |
 | **`system_fs:read`** | `listPlaces()` (includes optional capacity `totalBytes`/`freeBytes`/`availableBytes` and mount/filesystem/removable metadata), `getDiskSpace(path)`, `listDirectory(path, opts?)`, `statPath(path)` (includes Unix `permissionsMode`), `measureDirectorySize(path, opts?)`, `searchDirectory(rootPath, opts?)`, `listRecents(opts?)`, `watchDirectory(path)`, `unwatchDirectory(watchId)`. |
 | **`system_fs:write`** | `createDirectory(parentPath, name)`, `createFile(parentPath, name)`, `createSymlink(parentPath, name, targetPath, opts?)`, `renameEntry(path, newName)`, `moveEntries(sourcePaths, targetDir, opts?)`, `copyEntries(sourcePaths, targetDir, opts?)`, `deletePermanently(paths, opts?)`, `compressEntries(paths, targetArchivePath, opts?)`, `extractArchive(archivePath, targetDir, opts?)`, `setExecutable(path, executable)`, `setPermissions(path, opts)`. |
 | **`system_fs:trash`** | `trashEntries(paths) -> Promise<string[]>` (returns created Trash IDs in input order for undo), `listTrash()`, `restoreTrashEntries(ids)`, `emptyTrash()`. |
 | **`system_devices:read`** | `listDevices()`, `watchDevices()`, `unwatchDevices(watchId)`. |
 | **`system_devices:manage`** | `mountDevice(deviceId)`, `unmountDevice(deviceId)`, `ejectDevice(deviceId)` (implies `system_devices:read` when declared). |
 | **`os:launch`** | `listOpenWithApps(path)`, `openWithApp(path, appId?)`, `setDefaultApp(path, appId)`, `openTerminal(directoryPath)`. |
+
+**Opt-In Determinate Job Progress (`onJobProgress` / `"system-fs:job-progress"`):** Pass a non-empty `options.jobId` to `copyEntries`, `moveEntries`, `deletePermanently`, `compressEntries`, `searchDirectory`, `extractArchive`, `measureDirectorySize`, or `setPermissions` to stream frozen `SystemFsJobProgress` snapshots (`{ jobId, operation, phase, indeterminate, bytesDone, bytesTotal, itemsDone, itemsTotal, currentPath }`) over desktop Tauri IPC (`stratomicon://system-fs-job-progress`). Anonymous calls omit progress tracking with zero overhead. Intermediate snapshots throttle at `50 ms` per job while lifecycle transitions (`"scanning"` -> `"running"` -> guaranteed terminal `"completed" | "cancelled" | "failed"`) emit immediately. Events are delivered strictly to the owning plugin while it remains active and holds declared and approved `system_fs:*`, with `pluginId` stripped.
 
 ### 6.7 Central Thumbnails (`context.thumbnails`) and Tier B Previews (`context.previews`)
 
@@ -428,7 +430,7 @@ Handler-only Web Component plugins omit `ui_slot` blocks and load lazily with `?
 
 ## 8. Shell Event Bus and `CoreEvent` Delivery (`shell.on`)
 
-Core plugins subscribe directly to the host event bus. External plugins receive only `"theme:changed"`, `"session-state:changed"`, `"session-state:flush"`, `"session-state:reset"`, `"vault:epoch"`, `"core:resync"`, host-only `"shell:command-run"` (for Command Palette execution), host-only `"shell:open-link"` (for targeted `link_handler.window_slot` windows), permission-filtered `"core:event"` (+ mapped `core:*` topic), and three iframe-local surface events (`"resize"`, `"slot:activate"`, `"slot:action"`). External `context.state` RPCs route through `sessionStateController` (honoring `restore_workspace_state`, serialized writes, and bounded unmount-save awaits).
+Core plugins subscribe directly to the host event bus. External plugins receive only `"theme:changed"`, `"session-state:changed"`, `"session-state:flush"`, `"session-state:reset"`, `"vault:epoch"`, `"core:resync"`, owner-scoped `"system-fs:job-progress"` (when holding declared and approved `system_fs:*`), host-only `"shell:command-run"` (for Command Palette execution), host-only `"shell:open-link"` (for targeted `link_handler.window_slot` windows), permission-filtered `"core:event"` (+ mapped `core:*` topic), and three iframe-local surface events (`"resize"`, `"slot:activate"`, `"slot:action"`). External `context.state` RPCs route through `sessionStateController` (honoring `restore_workspace_state`, serialized writes, and bounded unmount-save awaits).
 
 ### 8.1 Host Shell Events
 
@@ -449,6 +451,7 @@ Core plugins subscribe directly to the host event bus. External plugins receive 
 | `logging:changed` | Logging policy snapshot (emitted by Core `app-log`) | Yes | No |
 | `clipboard:changed` | Metadata-only `ClipboardInfo` (`{ effect, hasItem, hints, id, isSamePlugin, itemCount, preview, revision, sourceOrigin, sourcePluginId, sourceWindowId, types }`, zero raw payload) | Yes | Yes |
 | `clipboard:consumed` | `{ itemId, revision, targetPluginId, targetWindowId }` (delivered strictly to originating `sourcePluginId` after a cut paste commits) | Yes (source only) | Yes (source only) |
+| `system-fs:job-progress` | Frozen `SystemFsJobProgress` (`{ bytesDone, bytesTotal, currentPath, indeterminate, itemsDone, itemsTotal, jobId, operation, phase }`; `pluginId` stripped; desktop Tauri IPC opt-in via `options.jobId`) | Yes (owner + `system_fs:*`) | Yes (owner + `system_fs:*`) |
 | `resize` / `slot:activate` / `slot:action` | `{ width, height }` / `{ slotId }` | No | Yes (iframe-local) |
 
 ### 8.2 Core Event Stream (`core:event` and Mapped `core:*` Topics)

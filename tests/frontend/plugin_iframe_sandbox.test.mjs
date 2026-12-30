@@ -2844,3 +2844,220 @@ test("RPC dispatcher caps concurrent modals, clamps payload strings, forwards se
     dispatcher.dispose();
 });
 
+test("sandboxed external iframe isolates system-fs:job-progress by owning plugin and permission and exposes onJobProgress", async (t) => {
+    const doc = createMockDocument();
+    const ownerContainer = doc.createElement("div");
+    const otherContainer = doc.createElement("div");
+    const unapprovedContainer = doc.createElement("div");
+    doc.body.appendChild(ownerContainer);
+    doc.body.appendChild(otherContainer);
+    doc.body.appendChild(unapprovedContainer);
+
+    const shellListeners = new Map();
+    const onShellEvent = (topic, cb) => {
+        if (!shellListeners.has(topic)) {
+            shellListeners.set(topic, new Set());
+        }
+        shellListeners.get(topic).add(cb);
+        return () => shellListeners.get(topic)?.delete(cb);
+    };
+    const emitShell = (topic, payload) => {
+        for (const cb of shellListeners.get(topic) ?? []) {
+            cb(payload);
+        }
+    };
+
+    const ownerViaMethod = [];
+    const ownerViaShell = [];
+    const otherReceived = [];
+    const unapprovedReceived = [];
+    let ownerHasOnJobProgress = false;
+    let unapprovedHasOnJobProgress = true;
+    let unsubscribeOwner = null;
+
+    const harness = createSandboxTestHarness({
+        modulesByPluginId: {
+            "ext-job-other": {
+                activate(ctx) {
+                    ctx.systemFs.onJobProgress?.((ev) => otherReceived.push(ev));
+                    ctx.shell.on("system-fs:job-progress", (ev) => otherReceived.push(ev));
+                    return { dispose() {} };
+                },
+            },
+            "ext-job-owner": {
+                activate(ctx) {
+                    ownerHasOnJobProgress = typeof ctx.systemFs.onJobProgress === "function";
+                    unsubscribeOwner = ctx.systemFs.onJobProgress((ev) => ownerViaMethod.push(ev));
+                    ctx.shell.on("system-fs:job-progress", (ev) => ownerViaShell.push(ev));
+                    return { dispose() {} };
+                },
+            },
+            "ext-job-unapproved": {
+                activate(ctx) {
+                    unapprovedHasOnJobProgress = typeof ctx.systemFs.onJobProgress === "function";
+                    ctx.shell.on("system-fs:job-progress", (ev) => unapprovedReceived.push(ev));
+                    return { dispose() {} };
+                },
+            },
+        },
+        testContext: t,
+    });
+
+    const desktopTransport = {
+        kind: "tauri",
+        pluginSystemFsCancelJob: async () => true,
+        pluginSystemFsGetCapabilities: async () => ({ canRead: true, canWrite: true, platform: "linux" }),
+        subscribeSystemFsJobProgress: () => () => {},
+    };
+
+    let liveOwnerDescriptor = {
+        active: true,
+        approvedHostPermissions: ["system_fs:write"],
+        id: "ext-job-owner",
+        origin: "external",
+        permissions: ["system_fs:write"],
+    };
+
+    const ownerHandle = mountSandboxedPluginIframe(ownerContainer, {
+        documentObject: doc,
+        entrySource: "mock-ext-owner",
+        getPluginDescriptor: () => liveOwnerDescriptor,
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        onShellEvent,
+        plugin: liveOwnerDescriptor,
+        surface: "window",
+        transport: desktopTransport,
+    });
+    const otherHandle = mountSandboxedPluginIframe(otherContainer, {
+        documentObject: doc,
+        entrySource: "mock-ext-other",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        onShellEvent,
+        plugin: {
+            approvedHostPermissions: ["system_fs:read"],
+            id: "ext-job-other",
+            origin: "external",
+            permissions: ["system_fs:read"],
+        },
+        surface: "window",
+        transport: desktopTransport,
+    });
+    const unapprovedHandle = mountSandboxedPluginIframe(unapprovedContainer, {
+        documentObject: doc,
+        entrySource: "mock-ext-unapproved",
+        globalObject: harness.globalObject,
+        onIframeMounted: harness.onSandboxIframeMounted,
+        onShellEvent,
+        plugin: {
+            approvedHostPermissions: [],
+            id: "ext-job-unapproved",
+            origin: "external",
+            permissions: ["system_fs:write"],
+        },
+        surface: "window",
+        transport: desktopTransport,
+    });
+    t.after(async () => {
+        await Promise.all([
+            ownerHandle.disposeAsync(),
+            otherHandle.disposeAsync(),
+            unapprovedHandle.disposeAsync(),
+        ]);
+    });
+
+    await Promise.all([ownerHandle.ready, otherHandle.ready, unapprovedHandle.ready]);
+    await settleSandboxMessages();
+
+    assert.equal(ownerHasOnJobProgress, true, "approved desktop external iframe must expose context.systemFs.onJobProgress");
+    assert.equal(unapprovedHasOnJobProgress, false, "unapproved external iframe must omit context.systemFs.onJobProgress");
+
+    emitShell("system-fs:job-progress", {
+        bytesDone: 4_096,
+        bytesTotal: 8_192,
+        currentPath: "/home/demo/archive.zip",
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 2,
+        itemsTotal: 4,
+        jobId: "ext-copy-1",
+        operation: "compress",
+        phase: "running",
+        pluginId: "ext-job-owner",
+    });
+    emitShell("system-fs:job-progress", {
+        bytesDone: 100,
+        bytesTotal: 100,
+        currentPath: null,
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 1,
+        itemsTotal: 1,
+        jobId: "ext-unapproved-job",
+        operation: "copy",
+        phase: "completed",
+        pluginId: "ext-job-unapproved",
+    });
+    await settleSandboxMessages();
+
+    assert.equal(ownerViaMethod.length, 1, "owning external iframe must receive progress via onJobProgress");
+    assert.equal(ownerViaShell.length, 1, "owning external iframe must receive progress via shell.on");
+    assert.equal(otherReceived.length, 0, "other external iframe must never observe sibling plugin jobs");
+    assert.equal(unapprovedReceived.length, 0, "unapproved external iframe must never receive progress events");
+    assert.equal(Object.hasOwn(ownerViaMethod[0], "pluginId"), false, "pluginId must be stripped across sandbox boundary");
+    assert.equal(ownerViaMethod[0].jobId, "ext-copy-1");
+    assert.equal(ownerViaMethod[0].bytesDone, 4_096);
+    assert.equal(ownerViaMethod[0].bytesTotal, 8_192);
+
+    unsubscribeOwner?.();
+    emitShell("system-fs:job-progress", {
+        bytesDone: 8_192,
+        bytesTotal: 8_192,
+        currentPath: null,
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 4,
+        itemsTotal: 4,
+        jobId: "ext-copy-1",
+        operation: "compress",
+        phase: "completed",
+        pluginId: "ext-job-owner",
+    });
+    await settleSandboxMessages();
+    assert.equal(ownerViaMethod.length, 1, "disposed onJobProgress listener must stop receiving updates");
+    assert.equal(ownerViaShell.length, 2, "active shell.on listener still receives terminal completion");
+
+    // Live permission revocation or deactivation stops delivery before async iframe unmount.
+    liveOwnerDescriptor = { ...liveOwnerDescriptor, approvedHostPermissions: [] };
+    emitShell("system-fs:job-progress", {
+        bytesDone: 512,
+        bytesTotal: 1_024,
+        currentPath: "/home/demo/after-revoke.bin",
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 1,
+        itemsTotal: 2,
+        jobId: "ext-copy-2",
+        operation: "copy",
+        phase: "running",
+        pluginId: "ext-job-owner",
+    });
+    liveOwnerDescriptor = { ...liveOwnerDescriptor, active: false, approvedHostPermissions: ["system_fs:write"] };
+    emitShell("system-fs:job-progress", {
+        bytesDone: 1_024,
+        bytesTotal: 1_024,
+        currentPath: null,
+        errorCode: null,
+        indeterminate: false,
+        itemsDone: 2,
+        itemsTotal: 2,
+        jobId: "ext-copy-2",
+        operation: "copy",
+        phase: "completed",
+        pluginId: "ext-job-owner",
+    });
+    await settleSandboxMessages();
+    assert.equal(ownerViaShell.length, 2, "revoked or inactive external iframe must not receive further progress events");
+});
+

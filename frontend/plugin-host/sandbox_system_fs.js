@@ -31,6 +31,12 @@ const BROWSER_SYSTEM_FS_CAPABILITIES = Object.freeze({
     platform: "browser",
 });
 
+const SYSTEM_FS_JOB_PERMISSIONS = Object.freeze([
+    "system_fs:read",
+    "system_fs:write",
+    "system_fs:trash",
+]);
+
 /**
  * Declarative permission-to-method bindings for desktop `context.systemFs`.
  * @type {ReadonlyArray<readonly [string | ReadonlyArray<string>, string, string, (pluginId: string, ...args: Array<any>) => Array<any>]>}
@@ -86,7 +92,7 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
         (pluginId, watchId) => [pluginId, watchId],
     ],
     [
-        Object.freeze(["system_fs:read", "system_fs:write", "system_fs:trash"]),
+        SYSTEM_FS_JOB_PERMISSIONS,
         "cancelJob",
         "pluginSystemFsCancelJob",
         (pluginId, jobId) => [pluginId, jobId],
@@ -250,6 +256,23 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
 ]);
 
 /**
+ * Returns true when `plugin` is active and declares and holds hash-pinned approval for at least one
+ * `system_fs:*` host permission (`system_fs:read`, `system_fs:write`, or `system_fs:trash`).
+ * @param {PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, id?: string, permissions?: Array<string> } | null | undefined} plugin Verified plugin descriptor.
+ * @returns {boolean}
+ */
+export function canObserveSystemFsJobProgress(plugin) {
+    if (!plugin || typeof plugin !== "object" || plugin.active === false) {
+        return false;
+    }
+    const declared = new Set(Array.isArray(plugin.permissions) ? plugin.permissions : []);
+    const approved = new Set(
+        Array.isArray(plugin.approvedHostPermissions) ? plugin.approvedHostPermissions : []
+    );
+    return hasApprovedSystemFsPermission(SYSTEM_FS_JOB_PERMISSIONS, declared, approved);
+}
+
+/**
  * Builds the frozen desktop `context.systemFs` API gated strictly by BOTH manifest declarations
  * and hash-pinned per-plugin user approvals (`approvedHostPermissions`).
  *
@@ -259,9 +282,15 @@ const SYSTEM_FS_METHOD_BINDINGS = Object.freeze([
  * @param {StratomiconTransport | Readonly<ScopedPluginTransport> | null | undefined} rawTransport Underlying Shell transport adapter.
  * @param {PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> }} plugin Verified plugin descriptor.
  * @param {(() => PluginDescriptor | { approvedHostPermissions?: Array<string>, id: string, origin?: string, permissions?: Array<string> } | null | undefined) | null} [getLivePluginDescriptor] Optional live descriptor resolver enforcing immediate post-revocation denial.
+ * @param {{ onJobProgress?: ((handler: (progress: SystemFsJobProgress) => void) => () => void) | null } | null} [options] Optional host-managed job progress subscriber.
  * @returns {Readonly<SystemFsHostApi>}
  */
-export function createScopedPluginSystemFsApi(rawTransport, plugin, getLivePluginDescriptor = null) {
+export function createScopedPluginSystemFsApi(
+    rawTransport,
+    plugin,
+    getLivePluginDescriptor = null,
+    options = null
+) {
     const pluginId = String(plugin?.id ?? "");
     const declared = new Set(Array.isArray(plugin?.permissions) ? plugin.permissions : []);
     const approved = new Set(
@@ -317,7 +346,70 @@ export function createScopedPluginSystemFsApi(rawTransport, plugin, getLivePlugi
         }
     }
 
+    const canBindJobProgress =
+        hasApprovedSystemFsPermission(SYSTEM_FS_JOB_PERMISSIONS, declared, approved) &&
+        typeof rawRecord?.pluginSystemFsCancelJob === "function" &&
+        typeof rawRecord?.subscribeSystemFsJobProgress === "function";
+    if (canBindJobProgress) {
+        const hostOnJobProgress =
+            typeof options?.onJobProgress === "function" ? options.onJobProgress : null;
+        api.onJobProgress = (handler) => {
+            if (typeof handler !== "function") {
+                return () => {};
+            }
+            if (hostOnJobProgress !== null) {
+                return hostOnJobProgress(handler);
+            }
+            return rawRecord.subscribeSystemFsJobProgress((event) => {
+                const liveDescriptor =
+                    typeof getLivePluginDescriptor === "function"
+                        ? getLivePluginDescriptor()
+                        : plugin;
+                const projected = projectSystemFsJobProgressForPlugin(event, liveDescriptor);
+                if (projected !== null) {
+                    handler(projected);
+                }
+            });
+        };
+    }
+
     return Object.freeze(/** @type {SystemFsHostApi} */ (api));
+}
+
+/**
+ * Filters and projects a host `SystemFsJobProgressTransportEvent` strictly for its owning plugin,
+ * returning `null` for other plugins or revoked permissions and stripping host-routing `pluginId`.
+ * @param {unknown} payload Host transport progress event.
+ * @param {PluginDescriptor | { active?: boolean, approvedHostPermissions?: Array<string>, id?: string, permissions?: Array<string> } | null | undefined} plugin Target plugin descriptor.
+ * @returns {Readonly<SystemFsJobProgress> | null}
+ */
+export function projectSystemFsJobProgressForPlugin(payload, plugin) {
+    if (!payload || typeof payload !== "object") {
+        return null;
+    }
+    const record = /** @type {Record<string, any>} */ (payload);
+    const pluginId = typeof plugin?.id === "string" ? plugin.id : "";
+    const jobId = typeof record.jobId === "string" ? record.jobId : "";
+    if (pluginId.length === 0 || jobId.length === 0 || record.pluginId !== pluginId) {
+        return null;
+    }
+    if (!canObserveSystemFsJobProgress(plugin)) {
+        return null;
+    }
+    return Object.freeze(
+        /** @type {SystemFsJobProgress} */ ({
+            bytesDone: record.bytesDone,
+            bytesTotal: record.bytesTotal ?? null,
+            currentPath: record.currentPath ?? null,
+            errorCode: record.errorCode ?? null,
+            indeterminate: Boolean(record.indeterminate),
+            itemsDone: record.itemsDone,
+            itemsTotal: record.itemsTotal ?? null,
+            jobId: record.jobId,
+            operation: record.operation,
+            phase: record.phase,
+        })
+    );
 }
 
 /**

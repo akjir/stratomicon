@@ -14,6 +14,7 @@ use stratomicon_library::truncate_utf8;
 
 use crate::error::IpcError;
 
+use super::jobs::JobProgress;
 use super::shared::{
     check_not_cancelled, open_verified_regular_file, CollectedArchiveEntry, CollectedEntryKind,
     MapSystemFsIo, STREAM_BUFFER_BYTES,
@@ -72,13 +73,21 @@ pub(super) fn write_tar_gz_archive(
     output_file: File,
     entries: &[CollectedArchiveEntry],
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let mut encoder = GzEncoder::new(BufWriter::new(output_file), Compression::default());
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
 
     for entry in entries {
         check_not_cancelled(cancel_flag)?;
-        write_tar_entry(&mut encoder, entry, cancel_flag, &mut scratch_buffer)?;
+        write_tar_entry(
+            &mut encoder,
+            entry,
+            cancel_flag,
+            &mut scratch_buffer,
+            progress,
+        )?;
+        progress.advance_items_with_label(1, Some(&entry.archive_name));
     }
     let zero_trailer = [0_u8; 1024];
     encoder.write_all(&zero_trailer).map_sysfs_io()?;
@@ -133,9 +142,11 @@ fn copy_slice_bounded(destination: &mut [u8], source: &[u8]) -> Result<(), IpcEr
 fn stream_file_to_tar<W: Write>(
     writer: &mut W,
     source_path: &Path,
+    archive_name: &str,
     expected_size: u64,
     cancel_flag: &AtomicBool,
     scratch_buffer: &mut [u8],
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let mut input = open_verified_regular_file(source_path)?;
     let buffer_capacity =
@@ -157,6 +168,7 @@ fn stream_file_to_tar<W: Write>(
         let read_bytes_u64 =
             u64::try_from(read_count).map_err(|_| IpcError::SystemFsOperationFailed)?;
         remaining = remaining.saturating_sub(read_bytes_u64);
+        progress.advance_bytes_with_label(read_bytes_u64, Some(archive_name));
     }
     let remainder = usize::try_from(expected_size % 512).unwrap_or(0);
     if remainder != 0 {
@@ -188,6 +200,7 @@ fn write_tar_entry<W: Write>(
     entry: &CollectedArchiveEntry,
     cancel_flag: &AtomicBool,
     scratch_buffer: &mut [u8],
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     match &entry.kind {
         CollectedEntryKind::Directory => {
@@ -208,9 +221,11 @@ fn write_tar_entry<W: Write>(
             stream_file_to_tar(
                 writer,
                 source_path,
+                &entry.archive_name,
                 *size_bytes,
                 cancel_flag,
                 scratch_buffer,
+                progress,
             )?;
         }
     }

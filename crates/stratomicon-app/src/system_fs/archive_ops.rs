@@ -15,6 +15,7 @@ use crate::error::IpcError;
 use super::archive_tar;
 use super::archive_zip;
 use super::dto::SystemFsEntryDto;
+use super::jobs::JobProgress;
 use super::shared::{
     build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, map_io_error,
     open_verified_directory, path_exists_no_follow, validate_single_segment, validate_system_path,
@@ -33,6 +34,7 @@ struct ArchiveCollectionState<'a> {
     cancel_flag: &'a AtomicBool,
     collected: Vec<CollectedArchiveEntry>,
     max_entries: usize,
+    progress: &'a mut JobProgress,
     seen_archive_names: BTreeSet<String>,
     stack: Vec<(PathBuf, String)>,
     total_bytes: u64,
@@ -58,6 +60,7 @@ pub(super) fn compress_entries(
     target_archive_path: &str,
     raw_format: Option<&str>,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<SystemFsEntryDto, IpcError> {
     if source_paths.is_empty() || source_paths.len() > MAX_BATCH_PATHS {
         return Err(IpcError::SystemFsInvalidPath);
@@ -74,13 +77,18 @@ pub(super) fn compress_entries(
     let parent_directory = target_path.parent().ok_or(IpcError::SystemFsInvalidPath)?;
     let verified_parent = open_verified_directory(parent_directory)?;
     let format = resolve_archive_format(&target_path, raw_format)?;
-    let entries = collect_archive_entries(source_paths, cancel_flag)?;
+    let (entries, total_bytes) = collect_archive_entries(source_paths, cancel_flag, progress)?;
+
+    let total_items = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    progress.begin_running(Some(total_items), Some(total_bytes));
 
     let (temporary_path, temporary_file) = create_temp_archive_file(parent_directory)?;
     let write_result = match format {
-        ArchiveFormat::Zip => archive_zip::write_zip_archive(temporary_file, &entries, cancel_flag),
+        ArchiveFormat::Zip => {
+            archive_zip::write_zip_archive(temporary_file, &entries, cancel_flag, progress)
+        }
         ArchiveFormat::TarGz => {
-            archive_tar::write_tar_gz_archive(temporary_file, &entries, cancel_flag)
+            archive_tar::write_tar_gz_archive(temporary_file, &entries, cancel_flag, progress)
         }
     };
 
@@ -113,19 +121,22 @@ fn archive_collision_key(archive_name: &str) -> String {
 fn collect_archive_entries(
     source_paths: &[String],
     cancel_flag: &AtomicBool,
-) -> Result<Vec<CollectedArchiveEntry>, IpcError> {
-    collect_archive_entries_with_limit(source_paths, cancel_flag, MAX_ARCHIVE_ENTRIES)
+    progress: &mut JobProgress,
+) -> Result<(Vec<CollectedArchiveEntry>, u64), IpcError> {
+    collect_archive_entries_with_limit(source_paths, cancel_flag, progress, MAX_ARCHIVE_ENTRIES)
 }
 
 /// Collects regular files, directories, and symlink records up to `max_entries` without following symlinks.
 fn collect_archive_entries_with_limit(
     source_paths: &[String],
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
     max_entries: usize,
-) -> Result<Vec<CollectedArchiveEntry>, IpcError> {
+) -> Result<(Vec<CollectedArchiveEntry>, u64), IpcError> {
     if source_paths.len() > max_entries {
         return Err(IpcError::SystemFsOperationFailed);
     }
+    progress.begin_scanning();
     let mut seen_archive_names = BTreeSet::new();
     let mut root_items: Vec<(PathBuf, String)> = Vec::with_capacity(source_paths.len());
     for raw_source in source_paths {
@@ -146,6 +157,7 @@ fn collect_archive_entries_with_limit(
         cancel_flag,
         collected: Vec::new(),
         max_entries,
+        progress,
         seen_archive_names,
         stack: root_items.into_iter().rev().collect(),
         total_bytes: 0,
@@ -158,7 +170,7 @@ fn collect_archive_entries_with_limit(
         }
         process_archive_node(&current_path, archive_name, &mut state)?;
     }
-    Ok(state.collected)
+    Ok((state.collected, state.total_bytes))
 }
 
 /// Atomically creates a new unpredictable hidden sibling temporary archive file via `create_new(true)`.
@@ -200,6 +212,11 @@ fn process_archive_node(
             archive_name,
             kind: CollectedEntryKind::Symlink { target_text },
         });
+        state.progress.record_scan_discovery(
+            u64::try_from(state.collected.len()).unwrap_or(u64::MAX),
+            state.total_bytes,
+            Some(current_path),
+        );
         return Ok(());
     }
     if file_type.is_file() {
@@ -218,6 +235,11 @@ fn process_archive_node(
                 source_path: current_path.to_path_buf(),
             },
         });
+        state.progress.record_scan_discovery(
+            u64::try_from(state.collected.len()).unwrap_or(u64::MAX),
+            state.total_bytes,
+            Some(current_path),
+        );
         return Ok(());
     }
     if file_type.is_dir() {
@@ -226,6 +248,11 @@ fn process_archive_node(
             archive_name: directory_name,
             kind: CollectedEntryKind::Directory,
         });
+        state.progress.record_scan_discovery(
+            u64::try_from(state.collected.len()).unwrap_or(u64::MAX),
+            state.total_bytes,
+            Some(current_path),
+        );
         push_directory_archive_children(current_path, &archive_name, state)?;
     }
     Ok(())
@@ -406,6 +433,7 @@ mod tests {
             zip_target.to_str().expect("utf8 zip"),
             Some("zip"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             matches!(zip_result, Err(IpcError::SystemFsConflict)),
@@ -425,6 +453,7 @@ mod tests {
             tar_target.to_str().expect("utf8 tar.gz"),
             Some("tar.gz"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             matches!(tar_result, Err(IpcError::SystemFsConflict)),
@@ -443,6 +472,7 @@ mod tests {
             zip_target.to_str().expect("utf8 zip"),
             Some("zip"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             matches!(same_path_result, Err(IpcError::SystemFsConflict)),
@@ -461,6 +491,7 @@ mod tests {
             zip_target.to_str().expect("utf8 zip"),
             Some("zip"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             matches!(dir_file_collision, Err(IpcError::SystemFsConflict)),
@@ -483,22 +514,35 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let source_arg = vec![source_dir.to_string_lossy().into_owned()];
 
-        let exact_fit = collect_archive_entries_with_limit(&source_arg, &cancel, 5)
-            .expect("1 directory + 4 files fits exact limit of 5");
+        let (exact_fit, exact_bytes) = collect_archive_entries_with_limit(
+            &source_arg,
+            &cancel,
+            &mut JobProgress::disabled(),
+            5,
+        )
+        .expect("1 directory + 4 files fits exact limit of 5");
         assert_eq!(exact_fit.len(), 5);
+        assert_eq!(exact_bytes, 4 * 7);
 
         fs::write(source_dir.join("file-4.txt"), "overflow").expect("write 5th file");
-        let overflow = collect_archive_entries_with_limit(&source_arg, &cancel, 5);
+        let overflow = collect_archive_entries_with_limit(
+            &source_arg,
+            &cancel,
+            &mut JobProgress::disabled(),
+            5,
+        );
         assert!(
             matches!(overflow, Err(IpcError::SystemFsOperationFailed)),
             "1 directory + 5 files must fail immediately against limit 5"
         );
 
         let cancelled = AtomicBool::new(true);
+        let mut disabled_progress = JobProgress::disabled();
         let mut state = ArchiveCollectionState {
             cancel_flag: &cancelled,
             collected: Vec::new(),
             max_entries: 10,
+            progress: &mut disabled_progress,
             seen_archive_names: BTreeSet::new(),
             stack: Vec::new(),
             total_bytes: 0,
@@ -539,6 +583,7 @@ mod tests {
             target.to_str().expect("utf8 target"),
             Some("zip"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             result.is_ok(),
@@ -550,6 +595,7 @@ mod tests {
             tar_target.to_str().expect("utf8 tar target"),
             Some("tar.gz"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             tar_result.is_ok(),
@@ -576,6 +622,7 @@ mod tests {
             oversized_target.to_str().expect("utf8 target"),
             Some("zip"),
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             matches!(result, Err(IpcError::SystemFsInvalidPath)),
@@ -590,6 +637,7 @@ mod tests {
                 forbidden_target.to_str().expect("utf8 target"),
                 Some("zip"),
                 &cancel,
+                &mut JobProgress::disabled(),
             );
             assert!(
                 matches!(forbidden_result, Err(IpcError::SystemFsInvalidPath)),
@@ -682,6 +730,7 @@ mod tests {
                     .expect("utf8 symlink target"),
                 Some("zip"),
                 &cancel,
+                &mut JobProgress::disabled(),
             );
             assert!(
                 matches!(symlink_parent_result, Err(IpcError::SystemFsInvalidPath)),

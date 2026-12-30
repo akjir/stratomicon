@@ -7,8 +7,10 @@
  */
 
 import { normalizeCoreEventEnvelope, normalizeWindowState } from "./norm_platform.js";
+import { normalizeSystemFsJobProgress } from "./system_fs.js";
 
 const CORE_EVENT_CHANNEL = "stratomicon://core-event";
+const SYSTEM_FS_JOB_PROGRESS_CHANNEL = "stratomicon://system-fs-job-progress";
 const TAURI_DRAG_CHANNELS = Object.freeze([
     ["tauri://drag-enter", "enter"],
     ["tauri://drag-over", "over"],
@@ -57,6 +59,27 @@ export function subscribeTauriExternalFileDrop(tauriGlobal, handler) {
         },
     }));
     return subscribeTauriChannel(tauriGlobal, registrations);
+}
+
+/**
+ * Subscribes to desktop System-FS determinate job progress events (`stratomicon://system-fs-job-progress`).
+ * @param {unknown} tauriGlobal Global Tauri bridge object.
+ * @param {(event: SystemFsJobProgressTransportEvent) => void} handler Progress update callback.
+ * @returns {() => void}
+ */
+export function subscribeTauriSystemFsJobProgress(tauriGlobal, handler) {
+    if (typeof handler !== "function") {
+        return () => {};
+    }
+    return subscribeTauriChannel(tauriGlobal, [
+        {
+            channel: SYSTEM_FS_JOB_PROGRESS_CHANNEL,
+            onEvent: (tauriEvent) => {
+                const rawPayload = extractTauriEventPayload(tauriEvent);
+                handler(normalizeSystemFsJobProgress(rawPayload, "tauri"));
+            },
+        },
+    ]);
 }
 
 /**

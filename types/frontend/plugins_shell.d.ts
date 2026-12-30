@@ -2400,6 +2400,7 @@ interface ShellHostState {
     ribbonActions: ShellRibbonActionEntry[];
     ribbonBottomActions: ShellRibbonActionEntry[];
     ribbonOrder: string[];
+    systemFsJobProgressUnsubscribe: (() => void) | null;
     theme: string;
     themePreference: "dark" | "light" | "system";
     topBarItems: ShellTopBarItemEntry[];

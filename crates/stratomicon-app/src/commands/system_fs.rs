@@ -18,12 +18,12 @@ use tauri::{AppHandle, State};
 use crate::commands;
 use crate::dto::{
     SystemFsCompressOptionsDto, SystemFsCreateSymlinkOptionsDto, SystemFsDeleteOptionsDto,
-    SystemFsExtractOptionsDto, SystemFsListOptionsDto, SystemFsMeasureOptionsDto,
-    SystemFsPermissionsOptionsDto, SystemFsRecentsOptionsDto, SystemFsSearchOptionsDto,
-    SystemFsTransferOptionsDto,
+    SystemFsExtractOptionsDto, SystemFsJobOperation, SystemFsListOptionsDto,
+    SystemFsMeasureOptionsDto, SystemFsPermissionsOptionsDto, SystemFsRecentsOptionsDto,
+    SystemFsSearchOptionsDto, SystemFsTransferOptionsDto,
 };
 use crate::ipc::{AppState, IpcError};
-use crate::system_fs;
+use crate::system_fs::{self, JobProgress};
 
 /// Handles the `plugin_resolve_system_file_open` IPC command (`system_fs:read`).
 #[tauri::command]
@@ -122,14 +122,16 @@ pub(crate) async fn plugin_system_fs_compress_entries(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Compress,
         job_id,
         "Handled plugin_system_fs_compress_entries IPC request.",
-        move |cancel_flag| {
+        move |cancel_flag, progress| {
             system_fs::compress_entries(
                 &paths,
                 &target_archive_path,
                 &compress_options,
                 cancel_flag,
+                progress,
             )
         },
     )
@@ -151,10 +153,17 @@ pub(crate) async fn plugin_system_fs_copy_entries(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Copy,
         job_id,
         "Handled plugin_system_fs_copy_entries IPC request.",
-        move |cancel_flag| {
-            system_fs::copy_entries(&source_paths, &target_dir, &transfer_options, cancel_flag)
+        move |cancel_flag, progress| {
+            system_fs::copy_entries(
+                &source_paths,
+                &target_dir,
+                &transfer_options,
+                cancel_flag,
+                progress,
+            )
         },
     )
     .await
@@ -230,9 +239,10 @@ pub(crate) async fn plugin_system_fs_delete_permanently(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Delete,
         job_id,
         "Handled plugin_system_fs_delete_permanently IPC request.",
-        move |cancel_flag| system_fs::delete_permanently(&paths, cancel_flag),
+        move |cancel_flag, progress| system_fs::delete_permanently(&paths, cancel_flag, progress),
     )
     .await
 }
@@ -285,9 +295,14 @@ pub(crate) async fn plugin_system_fs_extract_archive(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Extract,
         job_id,
         "Handled plugin_system_fs_extract_archive IPC request.",
-        move |cancel_flag| {
+        move |cancel_flag, progress| {
+            #[cfg(not(target_os = "android"))]
+            progress.begin_running(None, None);
+            #[cfg(target_os = "android")]
+            let _ = progress;
             system_fs::extract_archive(&archive_path, &target_dir, &extract_options, cancel_flag)
         },
     )
@@ -458,9 +473,16 @@ pub(crate) async fn plugin_system_fs_measure_directory_size(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsRead,
+        SystemFsJobOperation::Measure,
         job_id,
         "Handled plugin_system_fs_measure_directory_size IPC request.",
-        move |cancel_flag| system_fs::measure_directory_size(&path, cancel_flag),
+        move |cancel_flag, progress| {
+            #[cfg(not(target_os = "android"))]
+            progress.begin_running(None, None);
+            #[cfg(target_os = "android")]
+            let _ = progress;
+            system_fs::measure_directory_size(&path, cancel_flag)
+        },
     )
     .await
 }
@@ -497,10 +519,17 @@ pub(crate) async fn plugin_system_fs_move_entries(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Move,
         job_id,
         "Handled plugin_system_fs_move_entries IPC request.",
-        move |cancel_flag| {
-            system_fs::move_entries(&source_paths, &target_dir, &transfer_options, cancel_flag)
+        move |cancel_flag, progress| {
+            system_fs::move_entries(
+                &source_paths,
+                &target_dir,
+                &transfer_options,
+                cancel_flag,
+                progress,
+            )
         },
     )
     .await
@@ -591,9 +620,12 @@ pub(crate) async fn plugin_system_fs_search_directory(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsRead,
+        SystemFsJobOperation::Search,
         job_id,
         "Handled plugin_system_fs_search_directory IPC request.",
-        move |cancel_flag| system_fs::search_directory(&root_path, &search_options, cancel_flag),
+        move |cancel_flag, progress| {
+            system_fs::search_directory(&root_path, &search_options, cancel_flag, progress)
+        },
     )
     .await
 }
@@ -648,9 +680,16 @@ pub(crate) async fn plugin_system_fs_set_permissions(
         state.inner(),
         plugin_id,
         PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::SetPermissions,
         job_id,
         "Handled plugin_system_fs_set_permissions IPC request.",
-        move |cancel_flag| system_fs::set_permissions(&path, &permission_options, cancel_flag),
+        move |cancel_flag, progress| {
+            #[cfg(not(target_os = "android"))]
+            progress.begin_running(None, None);
+            #[cfg(target_os = "android")]
+            let _ = progress;
+            system_fs::set_permissions(&path, &permission_options, cancel_flag)
+        },
     )
     .await
 }
@@ -796,13 +835,14 @@ fn run_system_fs_job<T, F>(
     state: &AppState,
     plugin_id: String,
     permission: PluginPermission,
+    job_operation: SystemFsJobOperation,
     job_id: Option<String>,
     debug_message: &'static str,
     operation: F,
 ) -> impl Future<Output = Result<Response, IpcError>> + Send + 'static
 where
     T: Serialize,
-    F: FnOnce(&AtomicBool) -> Result<T, IpcError> + Send + 'static,
+    F: FnOnce(&AtomicBool, &mut JobProgress) -> Result<T, IpcError> + Send + 'static,
 {
     let app_state = state.clone();
     commands::run_blocking_ipc_with_error(
@@ -810,12 +850,17 @@ where
         "system_fs",
         debug_message,
         move || {
-            let lease = app_state.register_verified_system_fs_job(
+            let mut lease = app_state.register_verified_system_fs_job(
                 &plugin_id,
                 permission,
+                job_operation,
                 job_id.as_deref(),
             )?;
-            operation(lease.cancel_flag())
+            lease.begin();
+            let (cancel_flag, progress) = lease.execution_handles();
+            let outcome = operation(cancel_flag, progress);
+            lease.finish(&outcome);
+            outcome
         },
     )
 }

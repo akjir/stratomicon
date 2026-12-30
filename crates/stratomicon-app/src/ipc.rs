@@ -18,10 +18,10 @@ use stratomicon_protocol::{
 
 use crate::dto::{
     PluginDescriptorDto, ResolvedSystemFileOpenDto, RuntimeStatusDto, ServerStatusDto,
-    SystemFileBinaryDto, SystemFsCapabilitiesDto,
+    SystemFileBinaryDto, SystemFsCapabilitiesDto, SystemFsJobOperation,
 };
 use crate::server_manager::EmbeddedServerManager;
-use crate::system_fs::{self, JobLease, SystemFsRuntime};
+use crate::system_fs::{self, JobLease, JobProgressEmitter, SystemFsRuntime};
 #[cfg(not(target_os = "android"))]
 use crate::thumbnails_system::SystemThumbnailProtocolResponse;
 use crate::thumbnails_system::{
@@ -881,6 +881,11 @@ impl AppState {
         self.get_server_status()
     }
 
+    /// Registers the desktop off-lock callback receiving tracked System-FS job progress events.
+    pub fn set_system_fs_job_progress_emitter(&self, emitter: JobProgressEmitter) {
+        self.system_fs.set_job_progress_emitter(emitter);
+    }
+
     /// Returns a cloned handle to the off-lock desktop System-FS job and watcher runtime.
     #[cfg(test)]
     #[must_use]
@@ -906,12 +911,16 @@ impl AppState {
         &self,
         plugin_id: &str,
         permission: PluginPermission,
+        operation: SystemFsJobOperation,
         requested_id: Option<&str>,
     ) -> Result<JobLease, IpcError> {
         let expected_epoch = self.verify_system_fs_job_precondition(plugin_id, permission)?;
-        let lease =
-            self.system_fs
-                .register_job_with_permission(plugin_id, permission, requested_id)?;
+        let lease = self.system_fs.register_job_with_permission(
+            plugin_id,
+            permission,
+            operation,
+            requested_id,
+        )?;
         if let Err(error) =
             self.verify_system_fs_job_postcondition(plugin_id, permission, expected_epoch)
         {

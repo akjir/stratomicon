@@ -725,6 +725,9 @@ interface StratomiconTransport {
     subscribeExternalFileDrop?: (
         handler: (event: ExternalFileDropTransportEvent) => void
     ) => () => void;
+    subscribeSystemFsJobProgress?: (
+        handler: (event: SystemFsJobProgressTransportEvent) => void
+    ) => () => void;
     subscribeWindowCloseRequested?: (handler: () => void) => () => void;
     subscribeWindowStateChanged?: (handler: (windowState: WindowState) => void) => () => void;
     testWebdavConnection?: (

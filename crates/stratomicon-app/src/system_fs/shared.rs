@@ -48,6 +48,8 @@ use crate::fs_open_flags::{
 use super::dto::SystemFsCapabilitiesDto;
 #[cfg(not(target_os = "android"))]
 use super::dto::SystemFsEntryDto;
+#[cfg(not(target_os = "android"))]
+use super::jobs::JobProgress;
 
 /// Maximum directory nesting depth permitted for paths inside an extracted archive.
 #[cfg(not(target_os = "android"))]
@@ -718,6 +720,114 @@ pub(super) fn paths_refer_to_same_entry(left: &Path, right: &Path) -> bool {
         return false;
     };
     canonical_left_parent == canonical_right_parent && file_names_equal(left_name, right_name)
+}
+
+/// Scans a single filesystem entry or directory subtree without following symlinks, counting
+/// items and regular-file bytes up to `remaining_budget` entries for determinate job progress.
+///
+/// Missing or unreadable nodes count as `(1, 0)` so real execution preserves exact error outcomes;
+/// exceeding `remaining_budget` returns `Ok(None)` so callers degrade cleanly to indeterminate.
+///
+/// # Errors
+///
+/// Returns [`IpcError::SystemFsJobCancelled`] immediately if `cancel_flag` is raised.
+#[cfg(not(target_os = "android"))]
+pub(super) fn prescan_tree_entry(
+    root: &Path,
+    remaining_budget: usize,
+    cancel_flag: &AtomicBool,
+    discovered_items: &mut u64,
+    discovered_bytes: &mut u64,
+    progress: &mut JobProgress,
+) -> Result<Option<(u64, u64)>, IpcError> {
+    if remaining_budget == 0 {
+        return Ok(None);
+    }
+    check_not_cancelled(cancel_flag)?;
+    let Ok(root_metadata) = fs::symlink_metadata(root) else {
+        *discovered_items = discovered_items.saturating_add(1);
+        progress.record_scan_discovery(*discovered_items, *discovered_bytes, Some(root));
+        return Ok(Some((1, 0)));
+    };
+    if is_symlink_or_reparse_point(&root_metadata) || !root_metadata.is_dir() {
+        let size = if root_metadata.file_type().is_file() {
+            root_metadata.len()
+        } else {
+            0
+        };
+        *discovered_items = discovered_items.saturating_add(1);
+        *discovered_bytes = discovered_bytes.saturating_add(size);
+        progress.record_scan_discovery(*discovered_items, *discovered_bytes, Some(root));
+        return Ok(Some((1, size)));
+    }
+
+    let mut stack = vec![root.to_path_buf()];
+    let mut entry_items = 0_u64;
+    let mut entry_bytes = 0_u64;
+    let mut visited = 0_usize;
+
+    while let Some(current_directory) = stack.pop() {
+        check_not_cancelled(cancel_flag)?;
+        visited = visited.saturating_add(1);
+        if visited > remaining_budget {
+            return Ok(None);
+        }
+        entry_items = entry_items.saturating_add(1);
+        *discovered_items = discovered_items.saturating_add(1);
+        progress.record_scan_discovery(
+            *discovered_items,
+            *discovered_bytes,
+            Some(&current_directory),
+        );
+
+        let Ok(verified_dir) = open_verified_directory(&current_directory) else {
+            continue;
+        };
+        let Ok(entries) = verified_dir.read_dir() else {
+            continue;
+        };
+        for item_result in entries {
+            check_not_cancelled(cancel_flag)?;
+            if verified_dir.verify_path_unchanged().is_err() {
+                break;
+            }
+            let Ok(item) = item_result else {
+                continue;
+            };
+            let file_name = item.file_name();
+            let child_io_path = verified_dir.child_io_path(&file_name);
+            let Ok(child_metadata) = fs::symlink_metadata(&child_io_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&child_metadata) || !child_metadata.is_dir() {
+                visited = visited.saturating_add(1);
+                if visited > remaining_budget {
+                    return Ok(None);
+                }
+                let size = if child_metadata.file_type().is_file() {
+                    child_metadata.len()
+                } else {
+                    0
+                };
+                entry_items = entry_items.saturating_add(1);
+                entry_bytes = entry_bytes.saturating_add(size);
+                *discovered_items = discovered_items.saturating_add(1);
+                *discovered_bytes = discovered_bytes.saturating_add(size);
+                progress.record_scan_discovery_with_path(
+                    *discovered_items,
+                    *discovered_bytes,
+                    || verified_dir.child_logical_path(&file_name),
+                );
+            } else {
+                if visited.saturating_add(stack.len()) >= remaining_budget {
+                    return Ok(None);
+                }
+                stack.push(verified_dir.child_logical_path(&file_name));
+            }
+        }
+    }
+
+    Ok(Some((entry_items, entry_bytes)))
 }
 
 /// Reads a regular file into memory strictly bounded by `max_bytes`, following symlinks so

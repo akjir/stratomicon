@@ -13,6 +13,7 @@ use flate2::{Compression, Crc};
 
 use crate::error::IpcError;
 
+use super::jobs::JobProgress;
 use super::shared::{
     check_not_cancelled, open_verified_regular_file, CollectedArchiveEntry, CollectedEntryKind,
     MapSystemFsIo, MAX_ARCHIVE_INPUT_BYTES, STREAM_BUFFER_BYTES,
@@ -53,6 +54,7 @@ pub(super) fn write_zip_archive(
     output_file: File,
     entries: &[CollectedArchiveEntry],
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let mut writer = BufWriter::new(output_file);
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
@@ -69,7 +71,9 @@ pub(super) fn write_zip_archive(
             &mut remaining_budget,
             cancel_flag,
             &mut scratch_buffer,
+            progress,
         )?;
+        progress.advance_items_with_label(1, Some(&entry.archive_name));
         records.push(record);
     }
     write_zip_central_directory(&mut writer, &records, offset)?;
@@ -88,9 +92,11 @@ fn compute_crc32(bytes: &[u8]) -> u32 {
 fn stream_file_to_zip_deflate<W: Write>(
     writer: &mut W,
     source_path: &Path,
+    archive_name: &str,
     remaining_budget: &mut u64,
     cancel_flag: &AtomicBool,
     scratch_buffer: &mut [u8],
+    progress: &mut JobProgress,
 ) -> Result<(u32, u32), IpcError> {
     let input = open_verified_regular_file(source_path)?;
     let mut limited_input = input.take(remaining_budget.saturating_add(1));
@@ -115,6 +121,7 @@ fn stream_file_to_zip_deflate<W: Write>(
         let chunk = &scratch_buffer[..read_count];
         crc.update(chunk);
         encoder.write_all(chunk).map_sysfs_io()?;
+        progress.advance_bytes_with_label(read_bytes_u64, Some(archive_name));
     }
 
     let _ = encoder.finish().map_sysfs_io()?;
@@ -187,6 +194,7 @@ fn write_zip_entry<W: Write + Seek>(
     remaining_budget: &mut u64,
     cancel_flag: &AtomicBool,
     scratch_buffer: &mut [u8],
+    progress: &mut JobProgress,
 ) -> Result<ZipCentralRecord, IpcError> {
     let name_bytes = entry.archive_name.as_bytes().to_vec();
     let name_length = u16::try_from(name_bytes.len()).map_err(|_| IpcError::SystemFsInvalidPath)?;
@@ -255,9 +263,11 @@ fn write_zip_entry<W: Write + Seek>(
             let (crc32, uncompressed_size) = stream_file_to_zip_deflate(
                 writer,
                 source_path,
+                &entry.archive_name,
                 remaining_budget,
                 cancel_flag,
                 scratch_buffer,
+                progress,
             )?;
             let payload_end = writer.stream_position().map_sysfs_io()?;
             let compressed_bytes = payload_end

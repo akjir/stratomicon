@@ -82,7 +82,7 @@ pub(crate) use desktop::{
     stat_path, trash_entries, unmount_device,
 };
 pub(crate) use grants::is_valid_grant_token;
-pub(crate) use jobs::JobLease;
+pub(crate) use jobs::{JobLease, JobProgress, JobProgressEmitter};
 pub(crate) use runtime::SystemFsRuntime;
 pub(crate) use shared::build_capabilities;
 

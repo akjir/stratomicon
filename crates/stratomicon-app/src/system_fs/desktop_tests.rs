@@ -207,6 +207,7 @@ fn desktop_crud_copy_conflict_policies_and_delete_work_end_to_end() {
         &folder_b.path,
         &SystemFsTransferOptionsDto::default(),
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("initial copy");
     assert_eq!(copy_first[0].status, "ok");
@@ -219,6 +220,7 @@ fn desktop_crud_copy_conflict_policies_and_delete_work_end_to_end() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("fail conflict copy returns outcome");
     assert_eq!(copy_fail[0].status, "error");
@@ -235,6 +237,7 @@ fn desktop_crud_copy_conflict_policies_and_delete_work_end_to_end() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("rename copy");
     assert_eq!(copy_rename[0].status, "ok");
@@ -251,6 +254,7 @@ fn desktop_crud_copy_conflict_policies_and_delete_work_end_to_end() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("skip copy");
     assert_eq!(copy_skip[0].status, "skipped");
@@ -258,7 +262,8 @@ fn desktop_crud_copy_conflict_policies_and_delete_work_end_to_end() {
     let renamed = rename_entry(&file_one.path, "summary.txt").expect("rename report.txt");
     assert_eq!(renamed.name, "summary.txt");
 
-    delete_permanently(&[folder_b.path], &cancel).expect("delete Beta");
+    delete_permanently(&[folder_b.path], &cancel, &mut JobProgress::disabled())
+        .expect("delete Beta");
     assert!(!root.join("Beta").exists());
 
     let _ = fs::remove_dir_all(&root);
@@ -284,6 +289,7 @@ fn desktop_search_archive_and_job_cancellation_work_end_to_end() {
             query: "summary".to_owned(),
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("search summary");
     assert_eq!(found.len(), 1);
@@ -298,6 +304,7 @@ fn desktop_search_archive_and_job_cancellation_work_end_to_end() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress zip");
     assert!(zip_entry.size_bytes > 22);
@@ -313,6 +320,7 @@ fn desktop_search_archive_and_job_cancellation_work_end_to_end() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress tar.gz");
     assert!(targz_entry.size_bytes > 10);
@@ -334,6 +342,7 @@ fn desktop_search_archive_and_job_cancellation_work_end_to_end() {
             root_str,
             &SystemFsSearchOptionsDto::default(),
             lease.cancel_flag(),
+            &mut JobProgress::disabled(),
         ),
         Err(IpcError::SystemFsJobCancelled)
     ));
@@ -371,11 +380,17 @@ fn unix_symlink_non_traversal_and_chmod_executable_toggle_work_safely() {
             ..SystemFsSearchOptionsDto::default()
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("search with symlink");
     assert_eq!(search_hits, Vec::new());
 
-    delete_permanently(&[inside_dir.to_string_lossy().into_owned()], &cancel).expect("delete Work");
+    delete_permanently(
+        &[inside_dir.to_string_lossy().into_owned()],
+        &cancel,
+        &mut JobProgress::disabled(),
+    )
+    .expect("delete Work");
     assert!(outside_secret.is_file());
 
     let script = root.join("run.sh");
@@ -451,6 +466,7 @@ fn streaming_zip_verifies_crc32_and_multibyte_utf8_ustar_path_splits_cleanly() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("streaming zip compression must succeed");
     assert!(zip_entry.size_bytes > 22);
@@ -516,6 +532,7 @@ fn overwrite_policy_preserves_existing_target_on_failure_or_cancellation_and_swa
         target_dir.to_str().expect("utf8 dst"),
         &overwrite_options,
         &not_cancelled,
+        &mut JobProgress::disabled(),
     )
     .expect("missing copy returns error outcome");
     assert_eq!(copy_missing[0].status, "error");
@@ -529,6 +546,7 @@ fn overwrite_policy_preserves_existing_target_on_failure_or_cancellation_and_swa
         target_dir.to_str().expect("utf8 dst"),
         &overwrite_options,
         &not_cancelled,
+        &mut JobProgress::disabled(),
     )
     .expect("missing move returns error outcome");
     assert_eq!(move_missing[0].status, "error");
@@ -545,6 +563,7 @@ fn overwrite_policy_preserves_existing_target_on_failure_or_cancellation_and_swa
             target_dir.to_str().expect("utf8 dst"),
             &overwrite_options,
             &pre_cancelled,
+            &mut JobProgress::disabled(),
         ),
         Err(IpcError::SystemFsJobCancelled)
     ));
@@ -559,6 +578,7 @@ fn overwrite_policy_preserves_existing_target_on_failure_or_cancellation_and_swa
         target_dir.to_str().expect("utf8 dst"),
         &overwrite_options,
         &not_cancelled,
+        &mut JobProgress::disabled(),
     )
     .expect("successful overwrite copy");
     assert_eq!(copy_ok[0].status, "ok");
@@ -635,8 +655,12 @@ fn delete_permanently_removes_readonly_file_cleanly() {
     fs::set_permissions(&readonly_file, permissions).expect("mark file readonly");
 
     let cancel = AtomicBool::new(false);
-    delete_permanently(&[readonly_file.to_string_lossy().into_owned()], &cancel)
-        .expect("delete_permanently must remove readonly files cleanly");
+    delete_permanently(
+        &[readonly_file.to_string_lossy().into_owned()],
+        &cancel,
+        &mut JobProgress::disabled(),
+    )
+    .expect("delete_permanently must remove readonly files cleanly");
     assert!(!readonly_file.exists());
 
     let _ = fs::remove_dir_all(&root);
@@ -893,6 +917,7 @@ fn unix_trailing_slash_and_dot_on_symlink_never_dereference_or_delete_target() {
         copy_destination.to_str().expect("utf8 copy_destination"),
         &SystemFsTransferOptionsDto::default(),
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("copy trailing-slash symlink");
     assert_eq!(copy_outcomes[0].status, "ok");
@@ -914,6 +939,7 @@ fn unix_trailing_slash_and_dot_on_symlink_never_dereference_or_delete_target() {
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress trailing-slash symlink");
     let zip_bytes = fs::read(&archive_path).expect("read zip bytes");
@@ -937,7 +963,7 @@ fn unix_trailing_slash_and_dot_on_symlink_never_dereference_or_delete_target() {
 
     assert!(
         matches!(
-            delete_permanently(&[link_with_dot], &cancel),
+            delete_permanently(&[link_with_dot], &cancel, &mut JobProgress::disabled()),
             Err(IpcError::SystemFsInvalidPath)
         ),
         "trailing '/.' path must be rejected by validate_system_path"
@@ -947,7 +973,8 @@ fn unix_trailing_slash_and_dot_on_symlink_never_dereference_or_delete_target() {
         "outside target must survive rejected '/.' deletion attempt"
     );
 
-    delete_permanently(&[link_with_slash], &cancel).expect("delete trailing-slash symlink");
+    delete_permanently(&[link_with_slash], &cancel, &mut JobProgress::disabled())
+        .expect("delete trailing-slash symlink");
     assert!(
         !shared::path_exists_no_follow(&link_path),
         "symlink itself must be unlinked"
@@ -1061,6 +1088,7 @@ fn rename_conflict_policy_fails_with_conflict_instead_of_overwriting_overflow_ta
         target_dir.to_str().expect("utf8 dst"),
         &rename_options,
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("move_entries must return per-item outcome");
     assert_eq!(move_outcomes[0].status, "error");
@@ -1082,6 +1110,7 @@ fn rename_conflict_policy_fails_with_conflict_instead_of_overwriting_overflow_ta
         target_dir.to_str().expect("utf8 dst"),
         &rename_options,
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("copy_entries must return per-item outcome");
     assert_eq!(copy_outcomes[0].status, "error");
@@ -1321,6 +1350,7 @@ fn copy_entries_rename_policy_handles_near_max_length_filenames_without_enametoo
                 target_dir.to_str().expect("utf8 dst"),
                 &rename_options,
                 &cancel,
+                &mut JobProgress::disabled(),
             )
             .expect("copy_entries returns outcome");
             assert_eq!(
@@ -1643,6 +1673,7 @@ fn desktop_extract_archive_round_trips_zip_and_tar_gz_and_enforces_policies_and_
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress zip");
 
@@ -1655,6 +1686,7 @@ fn desktop_extract_archive_round_trips_zip_and_tar_gz_and_enforces_policies_and_
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress tar.gz");
 
@@ -1730,6 +1762,7 @@ fn desktop_extract_archive_round_trips_zip_and_tar_gz_and_enforces_policies_and_
             job_id: None,
         },
         &cancel,
+        &mut JobProgress::disabled(),
     )
     .expect("compress single-root zip");
     let auto_single_out = root.join("auto-single");
@@ -1905,6 +1938,321 @@ fn desktop_extract_archive_round_trips_zip_and_tar_gz_and_enforces_policies_and_
             );
         }
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn job_progress_streams_determinate_copy_skip_move_compress_delete_and_indeterminate_search() {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::system_fs::dto::{SystemFsJobOperation, SystemFsJobPhase, SystemFsJobProgressDto};
+    use crate::system_fs::jobs::JobProgressEmitter;
+
+    let root = unique_temp_dir("job-progress-e2e").expect("temp dir");
+    let src_dir = root.join("src");
+    let nested_dir = src_dir.join("sub");
+    let dst_dir = root.join("dst");
+    let outside_dir = root.join("outside");
+    fs::create_dir_all(&nested_dir).expect("create nested src");
+    fs::create_dir_all(&dst_dir).expect("create dst");
+    fs::create_dir_all(&outside_dir).expect("create outside");
+
+    let large_payload = vec![b'x'; 72 * 1024];
+    let small_payload = b"hello world".to_vec();
+    let large_file = src_dir.join("large.bin");
+    let small_file = nested_dir.join("small.txt");
+    fs::write(&large_file, &large_payload).expect("write large.bin");
+    fs::write(&small_file, &small_payload).expect("write small.txt");
+    let outside_secret = outside_dir.join("secret.txt");
+    fs::write(&outside_secret, "keep-me").expect("write outside secret");
+
+    #[cfg(unix)]
+    let has_symlink = {
+        std::os::unix::fs::symlink(&outside_dir, src_dir.join("link-out")).expect("create symlink");
+        true
+    };
+    #[cfg(not(unix))]
+    let has_symlink = false;
+
+    let expected_tree_items: u64 = if has_symlink { 5 } else { 4 };
+    let expected_tree_bytes =
+        u64::try_from(large_payload.len() + small_payload.len()).expect("bytes");
+    let cancel = AtomicBool::new(false);
+
+    let make_collector = || -> (Arc<Mutex<Vec<SystemFsJobProgressDto>>>, JobProgressEmitter) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&buffer);
+        let emitter: JobProgressEmitter = Arc::new(move |event| {
+            sink.lock().expect("lock collector").push(event);
+        });
+        (buffer, emitter)
+    };
+
+    // 1. Copy tree: Scanning -> determinate Running with streaming byte chunks -> Completed.
+    let (copy_buf, copy_emitter) = make_collector();
+    let mut copy_progress = JobProgress::for_test(
+        "files-plugin",
+        "copy-1",
+        SystemFsJobOperation::Copy,
+        Duration::ZERO,
+        copy_emitter,
+    );
+    let copy_result = copy_entries(
+        &[src_dir.to_string_lossy().into_owned()],
+        dst_dir.to_str().expect("utf8 dst"),
+        &SystemFsTransferOptionsDto::default(),
+        &cancel,
+        &mut copy_progress,
+    );
+    copy_progress.finish(&copy_result);
+    assert_eq!(copy_result.expect("copy ok")[0].status, "ok");
+
+    let copy_events = copy_buf.lock().expect("lock copy events").clone();
+    assert_eq!(copy_events[0].phase, SystemFsJobPhase::Scanning);
+    assert!(copy_events[0].indeterminate);
+    assert!(
+        copy_events
+            .iter()
+            .any(|event| event.phase == SystemFsJobPhase::Running
+                && !event.indeterminate
+                && event.bytes_done > 0
+                && event.bytes_done < expected_tree_bytes),
+        "copy_entries must stream intermediate determinate byte chunks"
+    );
+    let copy_last = copy_events.last().expect("copy final");
+    assert_eq!(copy_last.phase, SystemFsJobPhase::Completed);
+    assert_eq!(copy_last.items_done, expected_tree_items);
+    assert_eq!(copy_last.items_total, Some(expected_tree_items));
+    assert_eq!(copy_last.bytes_done, expected_tree_bytes);
+    assert_eq!(copy_last.bytes_total, Some(expected_tree_bytes));
+
+    // 2. Copy with ConflictPolicy::Skip reconciles uncopied bytes truthfully.
+    let skip_dst = root.join("skip-dst");
+    fs::create_dir_all(&skip_dst).expect("create skip-dst");
+    fs::write(skip_dst.join("small.txt"), "existing").expect("seed collision");
+    let (skip_buf, skip_emitter) = make_collector();
+    let mut skip_progress = JobProgress::for_test(
+        "files-plugin",
+        "copy-skip",
+        SystemFsJobOperation::Copy,
+        Duration::ZERO,
+        skip_emitter,
+    );
+    let skip_result = copy_entries(
+        &[
+            large_file.to_string_lossy().into_owned(),
+            small_file.to_string_lossy().into_owned(),
+        ],
+        skip_dst.to_str().expect("utf8 skip dst"),
+        &SystemFsTransferOptionsDto {
+            conflict_policy: Some("skip".to_owned()),
+            job_id: Some("copy-skip".to_owned()),
+        },
+        &cancel,
+        &mut skip_progress,
+    );
+    skip_progress.finish(&skip_result);
+    let skip_outcomes = skip_result.expect("skip batch ok");
+    assert_eq!(skip_outcomes[0].status, "ok");
+    assert_eq!(skip_outcomes[1].status, "skipped");
+    let skip_last = skip_buf
+        .lock()
+        .expect("lock")
+        .last()
+        .cloned()
+        .expect("last");
+    assert_eq!(skip_last.phase, SystemFsJobPhase::Completed);
+    assert_eq!(skip_last.items_done, 2);
+    assert_eq!(skip_last.items_total, Some(2));
+    assert_eq!(
+        skip_last.bytes_done,
+        u64::try_from(large_payload.len()).expect("len")
+    );
+    assert_eq!(skip_last.bytes_total, Some(skip_last.bytes_done));
+
+    // 3. Same-device move: immediate determinate Running item progress without Scanning walk.
+    let move_dst = root.join("move-dst");
+    fs::create_dir_all(&move_dst).expect("create move-dst");
+    let moved_one = root.join("m1.txt");
+    let moved_two = root.join("m2.txt");
+    fs::write(&moved_one, "one").expect("write m1");
+    fs::write(&moved_two, "two").expect("write m2");
+    let (move_buf, move_emitter) = make_collector();
+    let mut move_progress = JobProgress::for_test(
+        "files-plugin",
+        "move-1",
+        SystemFsJobOperation::Move,
+        Duration::ZERO,
+        move_emitter,
+    );
+    let move_result = move_entries(
+        &[
+            moved_one.to_string_lossy().into_owned(),
+            moved_two.to_string_lossy().into_owned(),
+        ],
+        move_dst.to_str().expect("utf8 move dst"),
+        &SystemFsTransferOptionsDto::default(),
+        &cancel,
+        &mut move_progress,
+    );
+    move_progress.finish(&move_result);
+    assert_eq!(move_result.expect("move ok").len(), 2);
+    let move_events = move_buf.lock().expect("lock").clone();
+    assert!(
+        move_events
+            .iter()
+            .all(|event| event.phase != SystemFsJobPhase::Scanning),
+        "same-device move must not perform an upfront recursive scan"
+    );
+    assert_eq!(move_events[0].phase, SystemFsJobPhase::Running);
+    assert!(!move_events[0].indeterminate);
+    assert_eq!(move_events[0].items_total, Some(2));
+    assert_eq!(move_events[0].bytes_total, None);
+    let move_last = move_events.last().expect("move final");
+    assert_eq!(move_last.phase, SystemFsJobPhase::Completed);
+    assert_eq!(move_last.items_done, 2);
+    assert_eq!(move_last.items_total, Some(2));
+
+    // 4. Compress (.zip and .tar.gz): Scanning -> determinate Running with streaming chunks -> Completed.
+    for (format, file_name) in [("zip", "out.zip"), ("tar.gz", "out.tar.gz")] {
+        let (arch_buf, arch_emitter) = make_collector();
+        let mut arch_progress = JobProgress::for_test(
+            "files-plugin",
+            &format!("arch-{format}"),
+            SystemFsJobOperation::Compress,
+            Duration::ZERO,
+            arch_emitter,
+        );
+        let archive_path = root.join(file_name);
+        let arch_result = compress_entries(
+            &[src_dir.to_string_lossy().into_owned()],
+            archive_path.to_str().expect("utf8 archive"),
+            &SystemFsCompressOptionsDto {
+                format: Some(format.to_owned()),
+                job_id: Some(format!("arch-{format}")),
+            },
+            &cancel,
+            &mut arch_progress,
+        );
+        arch_progress.finish(&arch_result);
+        assert!(arch_result.is_ok(), "compress {format} ok");
+
+        let arch_events = arch_buf.lock().expect("lock").clone();
+        assert_eq!(arch_events[0].phase, SystemFsJobPhase::Scanning);
+        assert!(
+            arch_events
+                .iter()
+                .any(|event| event.phase == SystemFsJobPhase::Running
+                    && event.bytes_done > 0
+                    && event.bytes_done < expected_tree_bytes),
+            "compress {format} must stream intermediate byte progress"
+        );
+        let arch_last = arch_events.last().expect("arch final");
+        assert_eq!(arch_last.phase, SystemFsJobPhase::Completed);
+        assert_eq!(arch_last.items_done, expected_tree_items);
+        assert_eq!(arch_last.items_total, Some(expected_tree_items));
+        assert_eq!(arch_last.bytes_done, expected_tree_bytes);
+        assert_eq!(arch_last.bytes_total, Some(expected_tree_bytes));
+    }
+
+    // 5. Search: indeterminate Running streaming scanned entries -> Completed.
+    let (search_buf, search_emitter) = make_collector();
+    let mut search_progress = JobProgress::for_test(
+        "files-plugin",
+        "search-1",
+        SystemFsJobOperation::Search,
+        Duration::ZERO,
+        search_emitter,
+    );
+    let search_result = search_directory(
+        src_dir.to_str().expect("utf8 src"),
+        &SystemFsSearchOptionsDto {
+            query: "small".to_owned(),
+            ..SystemFsSearchOptionsDto::default()
+        },
+        &cancel,
+        &mut search_progress,
+    );
+    search_progress.finish(&search_result);
+    assert_eq!(search_result.expect("search ok").len(), 1);
+    let search_events = search_buf.lock().expect("lock").clone();
+    assert_eq!(search_events[0].phase, SystemFsJobPhase::Running);
+    assert!(search_events[0].indeterminate);
+    let search_last = search_events.last().expect("search final");
+    assert_eq!(search_last.phase, SystemFsJobPhase::Completed);
+    assert!(search_last.indeterminate);
+    assert_eq!(search_last.items_total, None);
+    assert_eq!(search_last.bytes_total, None);
+    assert!(
+        search_last.items_done >= 2,
+        "search must stream scanned item count"
+    );
+
+    // 6. Delete permanently: Scanning -> determinate Running -> Completed (symlink target preserved).
+    let (del_buf, del_emitter) = make_collector();
+    let mut del_progress = JobProgress::for_test(
+        "files-plugin",
+        "del-1",
+        SystemFsJobOperation::Delete,
+        Duration::ZERO,
+        del_emitter,
+    );
+    let del_result = delete_permanently(
+        &[dst_dir.join("src").to_string_lossy().into_owned()],
+        &cancel,
+        &mut del_progress,
+    );
+    del_progress.finish(&del_result);
+    assert!(del_result.is_ok(), "delete ok");
+    let del_events = del_buf.lock().expect("lock").clone();
+    assert_eq!(del_events[0].phase, SystemFsJobPhase::Scanning);
+    let del_last = del_events.last().expect("del final");
+    assert_eq!(del_last.phase, SystemFsJobPhase::Completed);
+    assert!(!del_last.indeterminate);
+    assert_eq!(del_last.items_done, expected_tree_items);
+    assert_eq!(del_last.items_total, Some(expected_tree_items));
+    assert_eq!(del_last.bytes_done, expected_tree_bytes);
+    assert_eq!(del_last.bytes_total, Some(expected_tree_bytes));
+    assert!(
+        outside_secret.is_file(),
+        "symlink target outside deleted tree must survive"
+    );
+
+    // 7. Cancelled job emits Cancelled terminal progress with sanitized error code.
+    let (cancel_buf, cancel_emitter) = make_collector();
+    let mut cancel_progress = JobProgress::for_test(
+        "files-plugin",
+        "copy-cancel",
+        SystemFsJobOperation::Copy,
+        Duration::ZERO,
+        cancel_emitter,
+    );
+    let pre_cancelled = AtomicBool::new(true);
+    let cancelled_result = copy_entries(
+        &[large_file.to_string_lossy().into_owned()],
+        dst_dir.to_str().expect("utf8 dst"),
+        &SystemFsTransferOptionsDto::default(),
+        &pre_cancelled,
+        &mut cancel_progress,
+    );
+    cancel_progress.finish(&cancelled_result);
+    assert!(matches!(
+        cancelled_result,
+        Err(IpcError::SystemFsJobCancelled)
+    ));
+    let cancel_last = cancel_buf
+        .lock()
+        .expect("lock")
+        .last()
+        .cloned()
+        .expect("cancel final");
+    assert_eq!(cancel_last.phase, SystemFsJobPhase::Cancelled);
+    assert_eq!(
+        cancel_last.error_code.as_deref(),
+        Some("system_fs_job_cancelled")
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

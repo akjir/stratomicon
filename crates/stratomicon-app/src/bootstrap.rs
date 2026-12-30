@@ -41,6 +41,8 @@ use crate::window_state::{
     WINDOW_STATE_FILE_NAME,
 };
 use crate::CORE_EVENT_IPC_CHANNEL;
+#[cfg(not(target_os = "android"))]
+use crate::SYSTEM_FS_JOB_PROGRESS_IPC_CHANNEL;
 
 /// Environment variable overriding the active `config.nom` file path.
 const CONFIG_PATH_ENV_VAR: &str = "STRATOMICON_CONFIG_PATH";
@@ -268,6 +270,23 @@ pub(crate) fn initialize_config(app_handle: &AppHandle) {
     }
 
     commands::platform_window::apply_configured_window_frame(app_handle, state.inner());
+}
+
+/// Wires desktop `SystemFsRuntime` job progress updates directly onto Tauri's IPC event channel
+/// off-lock without acquiring `CoreApi` or occupying the core `EventBus` ring buffer.
+pub(crate) fn initialize_system_fs_job_progress_bridge(app_handle: &AppHandle) {
+    #[cfg(not(target_os = "android"))]
+    {
+        let state = app_handle.state::<AppState>();
+        let emitter = app_handle.clone();
+        state.set_system_fs_job_progress_emitter(Arc::new(move |progress| {
+            let _ = emitter.emit(SYSTEM_FS_JOB_PROGRESS_IPC_CHANNEL, progress);
+        }));
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app_handle;
+    }
 }
 
 /// Restores saved desktop window position, size, and startup mode (`normal`, `maximized`,

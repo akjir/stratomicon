@@ -164,6 +164,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "shell:open-entity",
     "shell:open-link",
     "shell:open-vault-file",
+    "system-fs:job-progress",
     "theme:changed",
     "vault:opened",
     "window:closed",
@@ -286,6 +287,7 @@ export function isReservedShellEventTopic(eventName) {
         trimmed.startsWith("core:") ||
         trimmed.startsWith("clipboard:") ||
         trimmed.startsWith("shell:clipboard-") ||
+        trimmed.startsWith("system-fs:") ||
         RESERVED_SHELL_EVENT_TOPICS.has(trimmed)
     );
 }

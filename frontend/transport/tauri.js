@@ -37,6 +37,7 @@ import {
 import {
     subscribeTauriCoreEvents,
     subscribeTauriExternalFileDrop,
+    subscribeTauriSystemFsJobProgress,
     subscribeTauriWindowCloseRequested,
     subscribeTauriWindowStateChanged,
 } from "./tauri_events.js";
@@ -178,6 +179,9 @@ export function createTauriTransport(tauriGlobal, globalObject = globalThis) {
         },
         subscribeExternalFileDrop(handler) {
             return subscribeTauriExternalFileDrop(tauriGlobal, handler);
+        },
+        subscribeSystemFsJobProgress(handler) {
+            return subscribeTauriSystemFsJobProgress(tauriGlobal, handler);
         },
         subscribeWindowCloseRequested(handler) {
             return subscribeTauriWindowCloseRequested(tauriGlobal, handler);

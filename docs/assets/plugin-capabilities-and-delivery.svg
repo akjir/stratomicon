@@ -338,7 +338,7 @@
     <text x="12" y="75" class="mono-amber">getCapabilities() (false on HTTP/Android)</text>
     <text x="12" y="94" class="label-md">system_fs:read (declared + approved):</text>
     <text x="12" y="109" class="mono-amber">listPlaces / diskSpace / stat / measureSize</text>
-    <text x="12" y="124" class="mono-amber">listDir / searchDir / recents / watch / job</text>
+    <text x="12" y="124" class="mono-amber">listDir / search / watch / onJobProgress</text>
     <text x="12" y="142" class="label-md">system_fs:write &amp; system_fs:trash:</text>
     <text x="12" y="157" class="mono-amber">create/symlink, mv/cp, zip/unzip, chmod, rm</text>
     <text x="12" y="172" class="mono-amber">trashEntries / list / restore / emptyTrash</text>
@@ -361,11 +361,11 @@
     <text x="12" y="90" class="mono">theme:changed (tokens, motion)</text>
     <text x="12" y="105" class="mono">resize / vault:epoch / session-state:*</text>
     <text x="12" y="120" class="mono">shell:command-run / slot:activate|action</text>
-    <text x="12" y="139" class="label-md">Permission-Filtered core:* Events:</text>
+    <text x="12" y="139" class="label-md">Permission-Filtered Events:</text>
     <text x="12" y="154" class="mono">core:vault:* / core:index:* / core:resync</text>
     <text x="12" y="169" class="mono">file:read -&gt; core:entity|folder|file:*</text>
     <text x="12" y="184" class="mono">config:read -&gt; core:config:changed</text>
-    <text x="12" y="198" class="mono">system_fs/devices -&gt; core:fs|devices:changed</text>
+    <text x="12" y="198" class="mono">sys_fs/dev -&gt; fs|dev:changed, job-progress</text>
     <text x="12" y="216" class="label-md">Sandboxed Compute (wasm:execute):</text>
     <text x="12" y="233" class="mono-amber">transport.invokePluginCommand(cmd, args)</text>
     <text x="12" y="244" class="label-muted">External: in-place "Retry plugin" card</text>

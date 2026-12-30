@@ -25,14 +25,15 @@ use crate::fs_open_flags::is_symlink_or_reparse_point;
 use super::dto::{
     SystemFsCreateSymlinkOptionsDto, SystemFsEntryDto, SystemFsPermissionsOptionsDto,
 };
+use super::jobs::JobProgress;
 #[cfg(unix)]
 use super::shared::open_verified_regular_file;
 use super::shared::{
     build_system_fs_entry, check_not_cancelled, generate_temp_entropy_token, is_filesystem_root,
     map_io_error, open_verified_directory, path_exists_no_follow, paths_refer_to_same_entry,
-    validate_existing_target_dir, validate_single_segment, validate_symlink_target,
-    validate_system_path, verify_directory_identity, DirectoryIdentity, MapSystemFsIo,
-    VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
+    prescan_tree_entry, validate_existing_target_dir, validate_single_segment,
+    validate_symlink_target, validate_system_path, verify_directory_identity, DirectoryIdentity,
+    MapSystemFsIo, VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS,
 };
 
 /// Monotonic sequence counter guaranteeing unique temporary sibling names during two-step case renames.
@@ -203,6 +204,7 @@ pub(super) fn create_symlink(
 pub(super) fn delete_permanently(
     paths: &[String],
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     if paths.len() > MAX_BATCH_PATHS {
         return Err(IpcError::SystemFsInvalidPath);
@@ -216,9 +218,18 @@ pub(super) fn delete_permanently(
         validated.push(path);
     }
 
+    if progress.is_enabled() {
+        match prescan_delete_targets(&validated, cancel_flag, progress)? {
+            Some((total_items, total_bytes)) => {
+                progress.begin_running(Some(total_items), Some(total_bytes));
+            }
+            None => progress.begin_running(None, None),
+        }
+    }
+
     for target in validated {
         check_not_cancelled(cancel_flag)?;
-        remove_entry_no_follow(&target, cancel_flag)?;
+        remove_entry_no_follow(&target, cancel_flag, progress)?;
     }
     Ok(())
 }
@@ -232,8 +243,9 @@ pub(super) fn delete_permanently(
 pub(super) fn remove_entry_no_follow(
     root: &Path,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
-    remove_entry_no_follow_with_limit(root, cancel_flag, MAX_TREE_OPERATIONS)
+    remove_entry_no_follow_with_limit(root, cancel_flag, MAX_TREE_OPERATIONS, progress)
 }
 
 /// Renames one file, symlink, or folder in place without overwriting colliding siblings.
@@ -637,6 +649,7 @@ fn enqueue_directory_delete_children(
     max_operations: usize,
     operations: &mut usize,
     stack: &mut Vec<DeleteStackItem>,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let entries = verified_directory.read_dir()?;
     for entry_result in entries {
@@ -652,7 +665,15 @@ fn enqueue_directory_delete_children(
             if *operations > max_operations {
                 return Err(IpcError::SystemFsOperationFailed);
             }
+            let leaf_bytes = if child_type.is_file() {
+                metadata.len()
+            } else {
+                0
+            };
             remove_leaf_or_symlink(&child_io_path, child_type)?;
+            progress.advance_items_and_bytes_with_path(1, leaf_bytes, || {
+                verified_directory.child_logical_path(&file_name)
+            });
         } else {
             if operations.saturating_add(stack.len()) >= max_operations {
                 return Err(IpcError::SystemFsOperationFailed);
@@ -682,17 +703,55 @@ const fn is_windows_symlink_dir(_file_type: FileType) -> bool {
     false
 }
 
+/// Scans validated permanent-delete targets without following symlinks up to [`MAX_TREE_OPERATIONS`].
+fn prescan_delete_targets(
+    targets: &[PathBuf],
+    cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
+) -> Result<Option<(u64, u64)>, IpcError> {
+    progress.begin_scanning();
+    let mut discovered_items = 0_u64;
+    let mut discovered_bytes = 0_u64;
+    let mut remaining_budget = MAX_TREE_OPERATIONS;
+
+    for target in targets {
+        check_not_cancelled(cancel_flag)?;
+        let Some((items, _)) = prescan_tree_entry(
+            target,
+            remaining_budget,
+            cancel_flag,
+            &mut discovered_items,
+            &mut discovered_bytes,
+            progress,
+        )?
+        else {
+            return Ok(None);
+        };
+        let consumed = usize::try_from(items).unwrap_or(remaining_budget);
+        remaining_budget = remaining_budget.saturating_sub(consumed);
+    }
+    Ok(Some((discovered_items, discovered_bytes)))
+}
+
 /// Iteratively removes a file, symlink, or directory subtree bounded by `max_operations` without
 /// following symlinks or traversing swapped directories.
 fn remove_entry_no_follow_with_limit(
     root: &Path,
     cancel_flag: &AtomicBool,
     max_operations: usize,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let root_metadata = fs::symlink_metadata(root).map_sysfs_io()?;
     let root_type = root_metadata.file_type();
     if is_non_traversable_leaf(root_type) {
-        return remove_leaf_or_symlink(root, root_type);
+        let leaf_bytes = if root_type.is_file() {
+            root_metadata.len()
+        } else {
+            0
+        };
+        remove_leaf_or_symlink(root, root_type)?;
+        progress.advance_items_and_bytes(1, leaf_bytes, Some(root));
+        return Ok(());
     }
 
     let mut stack = vec![DeleteStackItem::Expand(root.to_path_buf())];
@@ -708,6 +767,7 @@ fn remove_entry_no_follow_with_limit(
             DeleteStackItem::Remove { identity, path } => {
                 verify_directory_identity(&path, identity)?;
                 fs::remove_dir(&path).map_sysfs_io()?;
+                progress.advance_items(1, Some(&path));
             }
             DeleteStackItem::Expand(current) => {
                 let verified_directory = open_verified_directory(&current)?;
@@ -722,6 +782,7 @@ fn remove_entry_no_follow_with_limit(
                     max_operations,
                     &mut operations,
                     &mut stack,
+                    progress,
                 )?;
             }
         }
@@ -879,7 +940,7 @@ mod tests {
         });
 
         let cancel = AtomicBool::new(false);
-        let _ = remove_entry_no_follow(&work, &cancel);
+        let _ = remove_entry_no_follow(&work, &cancel, &mut JobProgress::disabled());
         stop.store(true, Ordering::Relaxed);
         swapper.join().expect("join swapper");
 
@@ -904,7 +965,13 @@ mod tests {
             fs::write(exact_directory.join(format!("f-{index}")), b"").expect("write exact leaf");
         }
         assert!(
-            remove_entry_no_follow_with_limit(&exact_directory, &cancel, leaf_limit).is_ok(),
+            remove_entry_no_follow_with_limit(
+                &exact_directory,
+                &cancel,
+                leaf_limit,
+                &mut JobProgress::disabled(),
+            )
+            .is_ok(),
             "deleting exact operation budget of leaf files must succeed"
         );
         assert!(!path_exists_no_follow(&exact_directory));
@@ -916,7 +983,12 @@ mod tests {
             fs::write(overflow_directory.join(format!("f-{index}")), b"")
                 .expect("write overflow leaf");
         }
-        let result = remove_entry_no_follow_with_limit(&overflow_directory, &cancel, leaf_limit);
+        let result = remove_entry_no_follow_with_limit(
+            &overflow_directory,
+            &cancel,
+            leaf_limit,
+            &mut JobProgress::disabled(),
+        );
         let _ = fs::remove_dir_all(&root);
         assert!(
             matches!(result, Err(IpcError::SystemFsOperationFailed)),
@@ -934,7 +1006,12 @@ mod tests {
         }
 
         let cancel = AtomicBool::new(false);
-        let wide_result = remove_entry_no_follow_with_limit(&wide_directory, &cancel, 5);
+        let wide_result = remove_entry_no_follow_with_limit(
+            &wide_directory,
+            &cancel,
+            5,
+            &mut JobProgress::disabled(),
+        );
         assert!(
             matches!(wide_result, Err(IpcError::SystemFsOperationFailed)),
             "wide directory exceeding operation/stack cap must fail immediately, got: {wide_result:?}"
@@ -946,7 +1023,13 @@ mod tests {
         fs::write(exact_directory.join("two.txt"), "2").expect("write two");
         // Expand (1) + 2 leaf files (2) + remove_dir (1) = 4 operations.
         assert!(
-            remove_entry_no_follow_with_limit(&exact_directory, &cancel, 4).is_ok(),
+            remove_entry_no_follow_with_limit(
+                &exact_directory,
+                &cancel,
+                4,
+                &mut JobProgress::disabled(),
+            )
+            .is_ok(),
             "exact operation limit must succeed"
         );
         assert!(!path_exists_no_follow(&exact_directory));

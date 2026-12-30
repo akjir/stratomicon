@@ -236,6 +236,39 @@ interface SystemDeleteOptions {
     jobId?: string;
 }
 
+/** Canonical operation kind for tracked desktop System-FS jobs. */
+type SystemFsJobOperation =
+    | "compress"
+    | "copy"
+    | "delete"
+    | "extract"
+    | "measure"
+    | "move"
+    | "search"
+    | "set_permissions";
+
+/** Lifecycle phase for desktop System-FS job progress events. */
+type SystemFsJobPhase = "cancelled" | "completed" | "failed" | "running" | "scanning";
+
+/** Sanitized determinate or indeterminate job progress snapshot delivered to owning plugins. */
+interface SystemFsJobProgress {
+    bytesDone: number;
+    bytesTotal: number | null;
+    currentPath: string | null;
+    errorCode: string | null;
+    indeterminate: boolean;
+    itemsDone: number;
+    itemsTotal: number | null;
+    jobId: string;
+    operation: SystemFsJobOperation;
+    phase: SystemFsJobPhase;
+}
+
+/** Host-side transport progress event carrying `pluginId` for strict per-plugin isolation. */
+interface SystemFsJobProgressTransportEvent extends SystemFsJobProgress {
+    pluginId: string;
+}
+
 /** Options accepted by `context.systemFs.compressEntries`. */
 interface SystemCompressOptions {
     format?: "tar.gz" | "zip";
@@ -337,6 +370,7 @@ interface SystemFsHostApi {
         targetDir: string,
         options?: SystemTransferOptions | null
     ) => Promise<SystemFsBatchOutcome[]>;
+    onJobProgress?: (handler: (progress: SystemFsJobProgress) => void) => () => void;
     openTerminal?: (directoryPath: string) => Promise<null>;
     openWithApp?: (path: string, appId?: string | null) => Promise<null>;
     renameEntry?: (path: string, newName: string) => Promise<SystemFsEntry>;

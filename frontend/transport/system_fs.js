@@ -7,6 +7,18 @@
 
 import { TransportError, requireArray, requireRecord } from "./errors.js";
 
+const SYSTEM_FS_JOB_OPERATIONS = new Set([
+    "compress",
+    "copy",
+    "delete",
+    "extract",
+    "measure",
+    "move",
+    "search",
+    "set_permissions",
+]);
+const SYSTEM_FS_JOB_PHASES = new Set(["cancelled", "completed", "failed", "running", "scanning"]);
+
 /**
  * Normalizes a system-file open routing outcome returned by `plugin_resolve_system_file_open`.
  * @param {unknown} payload Raw IPC response.
@@ -447,6 +459,78 @@ export function normalizeSystemFsExtractResult(payload, transportKind) {
             ? /** @type {number} */ (record.totalBytes)
             : 0,
         truncated: Boolean(record.truncated),
+    };
+}
+
+/**
+ * Normalizes a desktop System-FS job progress event streamed over `stratomicon://system-fs-job-progress`.
+ * @param {unknown} payload Raw IPC event payload.
+ * @param {string} transportKind Origin transport identifier.
+ * @returns {SystemFsJobProgressTransportEvent}
+ */
+export function normalizeSystemFsJobProgress(payload, transportKind) {
+    const message = "Backend delivered an invalid system filesystem job progress event.";
+    const record = requireRecord(payload, message, transportKind);
+    const jobId = typeof record.jobId === "string" ? record.jobId.trim() : "";
+    const pluginId = typeof record.pluginId === "string" ? record.pluginId.trim() : "";
+    const operation = typeof record.operation === "string" ? record.operation : "";
+    const phase = typeof record.phase === "string" ? record.phase : "";
+    const bytesDone =
+        typeof record.bytesDone === "number" &&
+        Number.isFinite(record.bytesDone) &&
+        record.bytesDone >= 0
+            ? record.bytesDone
+            : null;
+    const itemsDone =
+        typeof record.itemsDone === "number" &&
+        Number.isFinite(record.itemsDone) &&
+        record.itemsDone >= 0
+            ? record.itemsDone
+            : null;
+    if (
+        jobId.length === 0 ||
+        pluginId.length === 0 ||
+        !SYSTEM_FS_JOB_OPERATIONS.has(operation) ||
+        !SYSTEM_FS_JOB_PHASES.has(phase) ||
+        bytesDone === null ||
+        itemsDone === null
+    ) {
+        throw new TransportError("invalid_response", message, transportKind);
+    }
+    const bytesTotal =
+        typeof record.bytesTotal === "number" &&
+        Number.isFinite(record.bytesTotal) &&
+        record.bytesTotal >= 0
+            ? record.bytesTotal
+            : null;
+    const itemsTotal =
+        typeof record.itemsTotal === "number" &&
+        Number.isFinite(record.itemsTotal) &&
+        record.itemsTotal >= 0
+            ? record.itemsTotal
+            : null;
+    const indeterminate =
+        typeof record.indeterminate === "boolean"
+            ? record.indeterminate
+            : bytesTotal === null && itemsTotal === null;
+    return {
+        bytesDone,
+        bytesTotal,
+        currentPath:
+            typeof record.currentPath === "string" && record.currentPath.length > 0
+                ? record.currentPath
+                : null,
+        errorCode:
+            typeof record.errorCode === "string" && record.errorCode.length > 0
+                ? record.errorCode
+                : null,
+        indeterminate,
+        itemsDone,
+        itemsTotal,
+        jobId,
+        operation: /** @type {SystemFsJobOperation} */ (operation),
+        phase: /** @type {SystemFsJobPhase} */ (phase),
+        pluginId,
     };
 }
 

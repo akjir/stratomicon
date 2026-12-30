@@ -660,6 +660,11 @@ async function loadSingleUiPlugin(
                 ).isRevocation = true;
                 registrationDisposers.add(revokeStateCapability);
                 const isContextAlive = () => !stateRevoked && !abortController.signal.aborted;
+                const shellApi = createShellApiForPlugin(
+                    plugin,
+                    registrationDisposers,
+                    abortController.signal
+                );
                 const pluginContext = Object.freeze({
                     autoSaveDebounceMs,
                     config: createScopedPluginConfigApi(scopedTransport, plugin),
@@ -670,11 +675,7 @@ async function loadSingleUiPlugin(
                     log: createPluginLogApi(scopedTransport, plugin.id),
                     plugin: cloneFrozenPluginSnapshot(plugin),
                     previews: createScopedPluginPreviewsApi(state.transport, plugin),
-                    shell: createShellApiForPlugin(
-                        plugin,
-                        registrationDisposers,
-                        abortController.signal
-                    ),
+                    shell: shellApi,
                     signal: abortController.signal,
                     state: sessionStateController
                         ? sessionStateController.createPluginStateApi(
@@ -686,7 +687,10 @@ async function loadSingleUiPlugin(
                     systemFs: createScopedPluginSystemFsApi(
                         state.transport,
                         plugin,
-                        () => state.pluginDescriptors.get(plugin.id) ?? null
+                        () => state.pluginDescriptors.get(plugin.id) ?? null,
+                        {
+                            onJobProgress: (handler) => shellApi.on("system-fs:job-progress", handler),
+                        }
                     ),
                     thumbnails: createScopedPluginThumbnailsApi(state.transport, plugin, {
                         globalObject,

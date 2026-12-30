@@ -564,7 +564,7 @@ export async function fetchOptionalBootstrapConfig(transport) {
  * @param {StratomiconTransport} transport Active transport adapter.
  */
 export function subscribeTransportStreams(hostDeps, transport) {
-    const { eventController, externalFileDrop, state, topBar, vaultLifecycle, windowChrome } =
+    const { emit, eventController, externalFileDrop, state, topBar, vaultLifecycle, windowChrome } =
         hostDeps;
     if (typeof transport.subscribeEvents === "function") {
         if (typeof state.coreEventUnsubscribe === "function") {
@@ -590,6 +590,19 @@ export function subscribeTransportStreams(hostDeps, transport) {
         }
         state.externalFileDropUnsubscribe = transport.subscribeExternalFileDrop((dropEvent) =>
             externalFileDrop.handleEvent(dropEvent)
+        );
+    }
+    if (typeof transport.subscribeSystemFsJobProgress === "function") {
+        if (typeof state.systemFsJobProgressUnsubscribe === "function") {
+            state.systemFsJobProgressUnsubscribe();
+        }
+        state.systemFsJobProgressUnsubscribe = transport.subscribeSystemFsJobProgress(
+            (progressEvent) => {
+                if (state.disposed || !progressEvent) {
+                    return;
+                }
+                emit?.("system-fs:job-progress", progressEvent);
+            }
         );
     }
     if (typeof transport.subscribeWindowCloseRequested === "function") {

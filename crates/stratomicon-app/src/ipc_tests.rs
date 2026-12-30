@@ -1931,6 +1931,7 @@ fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_ep
         .register_verified_system_fs_job(
             "files-host",
             PluginPermission::SystemFsRead,
+            SystemFsJobOperation::Search,
             Some("search-job-1"),
         )
         .expect("register verified read job");
@@ -1938,6 +1939,7 @@ fn permission_scoped_system_fs_jobs_cancel_selectively_and_reject_stale_vault_ep
         .register_verified_system_fs_job(
             "files-host",
             PluginPermission::SystemFsWrite,
+            SystemFsJobOperation::Delete,
             Some("delete-job-1"),
         )
         .expect("register verified write job");
@@ -2707,6 +2709,7 @@ fn plugins_changed_reconciles_grants_and_transitive_disable_revokes_dependents()
         .register_verified_system_fs_job(
             "dep-files",
             PluginPermission::SystemFsWrite,
+            SystemFsJobOperation::Copy,
             Some("dep-write-job"),
         )
         .expect("register dep-files job");
@@ -2888,6 +2891,7 @@ fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher
         .register_verified_system_fs_job(
             "exit-files",
             PluginPermission::SystemFsWrite,
+            SystemFsJobOperation::Copy,
             Some("exit-job"),
         )
         .expect("register job");
@@ -2938,5 +2942,86 @@ fn shutdown_for_exit_stops_embedded_server_jobs_watches_grants_and_vault_watcher
     );
 
     drop(job_lease);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn app_state_job_progress_emitter_tags_owner_and_stays_silent_on_unauthorized_or_unarmed_jobs() {
+    use crate::system_fs::dto::{SystemFsJobPhase, SystemFsJobProgressDto};
+
+    let root = unique_temp_vault("app-job-progress-emitter");
+    let vault_dir = root.join("vault");
+    let plugins_dir = vault_dir
+        .join(".stratomicon")
+        .join("plugins")
+        .join("files-p");
+    fs::create_dir_all(plugins_dir.join("ui")).expect("create plugin dir");
+    fs::write(
+        plugins_dir.join("plugin.nom"),
+        "NOM 1.0.0\n\nplugin 7jObPrOg01 2026-12-06T00:00:00Z {\n    plugin_spec 0.4.0\n    id files-p\n    name \"Files Progress\"\n    version 0.1.0\n    origin external\n    permissions system_fs:write\n}\n",
+    )
+    .expect("write plugin.nom");
+
+    let state = AppState::new(RuntimeMode::LocalVault);
+    let captured: Arc<Mutex<Vec<SystemFsJobProgressDto>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    state.set_system_fs_job_progress_emitter(Arc::new(move |event| {
+        sink.lock().expect("lock sink").push(event);
+    }));
+
+    state
+        .core()
+        .configure_config_path(&root.join("config.nom"))
+        .expect("configure config path");
+    state
+        .core()
+        .open_vault(vault_dir.to_str().expect("utf8 vault"), false)
+        .expect("open vault");
+    let _ = state
+        .set_allow_external_plugins(true)
+        .expect("allow external plugins");
+
+    // Unapproved plugin registration fails without emitting progress.
+    let denied = state.register_verified_system_fs_job(
+        "files-p",
+        PluginPermission::SystemFsWrite,
+        SystemFsJobOperation::Copy,
+        Some("denied-job"),
+    );
+    assert!(denied.is_err());
+    assert!(captured.lock().expect("lock").is_empty());
+
+    // Approved plugin armed job streams owner-tagged progress cleanly.
+    let _ = state
+        .set_plugin_host_permissions("files-p", &["system_fs:write".to_owned()])
+        .expect("approve system_fs:write");
+    let mut lease = state
+        .register_verified_system_fs_job(
+            "files-p",
+            PluginPermission::SystemFsWrite,
+            SystemFsJobOperation::Copy,
+            Some("tracked-job-1"),
+        )
+        .expect("register verified job");
+    lease.begin();
+    {
+        let (_, progress) = lease.execution_handles();
+        progress.begin_running(Some(1), Some(42));
+        progress.advance_items_and_bytes(1, 42, None);
+    }
+    lease.finish(&Ok::<(), IpcError>(()));
+    drop(lease);
+
+    let events = captured.lock().expect("lock").clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].plugin_id, "files-p");
+    assert_eq!(events[0].job_id, "tracked-job-1");
+    assert_eq!(events[0].operation, SystemFsJobOperation::Copy);
+    assert_eq!(events[0].phase, SystemFsJobPhase::Running);
+    assert_eq!(events[1].phase, SystemFsJobPhase::Completed);
+    assert_eq!(events[1].items_done, 1);
+    assert_eq!(events[1].bytes_done, 42);
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -216,6 +216,9 @@ export function createHttpTransport(configuration) {
         subscribeExternalFileDrop() {
             return () => {};
         },
+        subscribeSystemFsJobProgress() {
+            return () => {};
+        },
         subscribeWindowCloseRequested() {
             return () => {};
         },

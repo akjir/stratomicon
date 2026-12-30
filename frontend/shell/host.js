@@ -64,6 +64,7 @@ import { createShellVaultLifecycle, resolveStartupVaultTarget } from "./vault_li
 const TRANSPORT_UNSUBSCRIBE_KEYS = Object.freeze([
     "coreEventUnsubscribe",
     "externalFileDropUnsubscribe",
+    "systemFsJobProgressUnsubscribe",
     "windowCloseRequestedUnsubscribe",
     "windowStateChangedUnsubscribe",
 ]);
@@ -698,6 +699,7 @@ export function createShellHost(options) {
         disposers,
         dragController,
         elements,
+        emit,
         eventController,
         externalFileDrop,
         fastSwitcher,

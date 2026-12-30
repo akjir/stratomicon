@@ -718,6 +718,11 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 }
             }
         },
+        "system-fs:job-progress": (payload) => {
+            if (payload && typeof payload === "object") {
+                emitLocalEvent("system-fs:job-progress", Object.freeze({ ...payload }));
+            }
+        },
         "shell:command-run": (payload) => {
             invokeCommandHandler(payload?.commandId, payload?.context ?? null);
         },

@@ -349,6 +349,72 @@ pub struct SystemFsExtractResultDto {
     pub truncated: bool,
 }
 
+/// Canonical operation kind for tracked desktop System-FS jobs.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemFsJobOperation {
+    /// Archive creation (`compressEntries`).
+    Compress,
+    /// File or directory tree copy (`copyEntries`).
+    Copy,
+    /// Permanent deletion (`deletePermanently`).
+    Delete,
+    /// Archive extraction (`extractArchive`).
+    Extract,
+    /// Recursive directory size measurement (`measureDirectorySize`).
+    Measure,
+    /// File or directory tree move (`moveEntries`).
+    Move,
+    /// Recursive directory search (`searchDirectory`).
+    Search,
+    /// File or directory permission update (`setPermissions`).
+    SetPermissions,
+}
+
+/// Lifecycle phase emitted by desktop System-FS job progress updates.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemFsJobPhase {
+    /// Job aborted via explicit cancellation, permission revocation, or vault close.
+    Cancelled,
+    /// Job finished cleanly.
+    Completed,
+    /// Job aborted due to a validation or filesystem I/O error.
+    Failed,
+    /// Actively executing filesystem work.
+    Running,
+    /// Collecting bounded source tree totals before mutating disk.
+    Scanning,
+}
+
+/// Serializable progress snapshot streamed over `stratomicon://system-fs-job-progress`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemFsJobProgressDto {
+    /// Total payload bytes processed so far (`0` for item-only operations).
+    pub bytes_done: u64,
+    /// Determinate total payload bytes when known (`None` while scanning or indeterminate).
+    pub bytes_total: Option<u64>,
+    /// Sanitized active path or archive entry currently being processed (`None` on terminal phases).
+    pub current_path: Option<String>,
+    /// Sanitized machine-readable error code when `phase` is `Cancelled` or `Failed`.
+    pub error_code: Option<String>,
+    /// True when neither determinate bytes nor determinate item totals are established yet.
+    pub indeterminate: bool,
+    /// Number of filesystem entries or scanned search entries processed so far.
+    pub items_done: u64,
+    /// Determinate total item count when known (`None` while scanning or indeterminate).
+    pub items_total: Option<u64>,
+    /// Caller-supplied job identifier scoped to `plugin_id`.
+    pub job_id: String,
+    /// Canonical operation kind (`compress`, `copy`, `delete`, `extract`, `measure`, `move`, `search`, `set_permissions`).
+    pub operation: SystemFsJobOperation,
+    /// Current lifecycle phase (`scanning`, `running`, `completed`, `cancelled`, `failed`).
+    pub phase: SystemFsJobPhase,
+    /// Verified owning plugin identifier used by the host App Shell to enforce strict isolation.
+    pub plugin_id: String,
+}
+
 /// Serializable options accepted by `listDirectory`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

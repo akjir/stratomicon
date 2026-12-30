@@ -17,6 +17,7 @@ use super::archive_staging::ExtractionStagingSink;
 use super::archive_tar_extract;
 use super::archive_zip_extract;
 use super::dto::{SystemFsExtractOptionsDto, SystemFsExtractResultDto};
+use super::jobs::JobProgress;
 use super::shared::{
     build_system_fs_entry, build_unique_collision_path, check_not_cancelled,
     generate_temp_entropy_token, map_io_error, open_verified_directory, open_verified_regular_file,
@@ -627,7 +628,8 @@ fn publish_staged_children(
 /// Removes a temporary staging or backup path without following symlinks or honoring job cancellation.
 fn remove_path_best_effort(path: &Path) {
     let never_cancelled = AtomicBool::new(false);
-    let _ = remove_entry_no_follow(path, &never_cancelled);
+    let mut silent = JobProgress::disabled();
+    let _ = remove_entry_no_follow(path, &never_cancelled, &mut silent);
 }
 
 /// Resolves archive format from explicit `raw_format`, filename extension, or leading magic bytes.

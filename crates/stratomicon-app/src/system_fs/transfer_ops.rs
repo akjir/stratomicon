@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::error::IpcError;
 
 use super::dto::SystemFsBatchOutcomeDto;
+use super::jobs::JobProgress;
 use super::shared::{
     build_unique_collision_path, check_not_cancelled, generate_temp_entropy_token,
     is_filesystem_root, map_io_error, open_verified_directory, open_verified_regular_file,
-    path_exists_no_follow, paths_refer_to_same_entry, validate_existing_target_dir,
-    validate_system_path, ConflictPolicy, MapSystemFsIo, VerifiedDirectory, MAX_BATCH_PATHS,
-    MAX_TREE_OPERATIONS, STREAM_BUFFER_BYTES,
+    path_exists_no_follow, paths_refer_to_same_entry, prescan_tree_entry,
+    validate_existing_target_dir, validate_system_path, ConflictPolicy, MapSystemFsIo,
+    VerifiedDirectory, MAX_BATCH_PATHS, MAX_TREE_OPERATIONS, STREAM_BUFFER_BYTES,
 };
 use super::write_ops::remove_entry_no_follow;
 
@@ -29,6 +30,13 @@ const TRANSFER_TEMP_PREFIX: &str = ".stratomicon-transfer-";
 
 /// Monotonic counter ensuring sibling staging and backup paths remain unique across threads.
 static TEMP_TRANSFER_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded pre-scan totals collected before running `copy_entries` with determinate progress.
+struct CopyPrescanPlan {
+    per_source: Vec<(u64, u64)>,
+    total_bytes: u64,
+    total_items: u64,
+}
 
 /// Error returned by [`copy_tree_no_follow`] tracking whether this call created the root destination.
 enum CopyTreeError {
@@ -47,6 +55,13 @@ enum FileCopyError {
         destination_created: bool,
         error: IpcError,
     },
+}
+
+/// Mutable transfer execution state shared across iterative copy/move helpers.
+struct TransferContext<'a> {
+    cancel_flag: &'a AtomicBool,
+    progress: &'a mut JobProgress,
+    scratch_buffer: &'a mut [u8],
 }
 
 /// Resolved target plan for a single copy or move entry without prematurely removing existing data.
@@ -69,26 +84,62 @@ pub(super) fn copy_entries(
     target_dir: &str,
     conflict_policy: ConflictPolicy,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     let destination_root = validate_existing_target_dir(target_dir)?;
     if source_paths.len() > MAX_BATCH_PATHS {
         return Err(IpcError::SystemFsInvalidPath);
     }
 
+    let prescan = if progress.is_enabled() {
+        let plan = prescan_copy_sources(source_paths, cancel_flag, progress)?;
+        match &plan {
+            Some(scanned) => {
+                progress.begin_running(Some(scanned.total_items), Some(scanned.total_bytes));
+            }
+            None => progress.begin_running(None, None),
+        }
+        plan
+    } else {
+        None
+    };
+
     let canonical_destination =
         fs::canonicalize(&destination_root).unwrap_or_else(|_| destination_root.clone());
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
+    let mut context = TransferContext {
+        cancel_flag,
+        progress,
+        scratch_buffer: &mut scratch_buffer,
+    };
     let mut outcomes = Vec::with_capacity(source_paths.len());
-    for raw_source in source_paths {
-        check_not_cancelled(cancel_flag)?;
+    for (index, raw_source) in source_paths.iter().enumerate() {
+        check_not_cancelled(context.cancel_flag)?;
+        let items_before = context.progress.items_done();
+        let bytes_before = context.progress.bytes_done();
         let outcome = copy_one_entry(
             raw_source,
             &destination_root,
             &canonical_destination,
             conflict_policy,
-            cancel_flag,
-            &mut scratch_buffer,
+            &mut context,
         )?;
+        if let Some(ref scanned) = prescan {
+            let (planned_items, planned_bytes) = scanned.per_source[index];
+            let done_items = context.progress.items_done().saturating_sub(items_before);
+            let done_bytes = context.progress.bytes_done().saturating_sub(bytes_before);
+            if outcome.status != "ok" || done_items == 0 {
+                context.progress.reconcile_untransferred_entry(
+                    planned_items.saturating_sub(done_items),
+                    planned_bytes.saturating_sub(done_bytes),
+                );
+            } else if done_items < planned_items || done_bytes < planned_bytes {
+                context.progress.reconcile_shrunk_totals(
+                    planned_items.saturating_sub(done_items),
+                    planned_bytes.saturating_sub(done_bytes),
+                );
+            }
+        }
         outcomes.push(outcome);
     }
     Ok(outcomes)
@@ -104,25 +155,35 @@ pub(super) fn move_entries(
     target_dir: &str,
     conflict_policy: ConflictPolicy,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     let destination_root = validate_existing_target_dir(target_dir)?;
     if source_paths.len() > MAX_BATCH_PATHS {
         return Err(IpcError::SystemFsInvalidPath);
     }
 
+    if progress.is_enabled() {
+        let total_items = u64::try_from(source_paths.len()).unwrap_or(u64::MAX);
+        progress.begin_running(Some(total_items), None);
+    }
+
     let canonical_destination =
         fs::canonicalize(&destination_root).unwrap_or_else(|_| destination_root.clone());
     let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES].into_boxed_slice();
+    let mut context = TransferContext {
+        cancel_flag,
+        progress,
+        scratch_buffer: &mut scratch_buffer,
+    };
     let mut outcomes = Vec::with_capacity(source_paths.len());
     for raw_source in source_paths {
-        check_not_cancelled(cancel_flag)?;
+        check_not_cancelled(context.cancel_flag)?;
         let outcome = move_one_entry(
             raw_source,
             &destination_root,
             &canonical_destination,
             conflict_policy,
-            cancel_flag,
-            &mut scratch_buffer,
+            &mut context,
         )?;
         outcomes.push(outcome);
     }
@@ -152,16 +213,9 @@ fn copy_direct_staged(
     source: &Path,
     destination: &Path,
     destination_root: &Path,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
-    let staged_path = match stage_copy_in_sibling_temp(
-        source,
-        destination_root,
-        "copy",
-        cancel_flag,
-        scratch_buffer,
-    ) {
+    let staged_path = match stage_copy_in_sibling_temp(source, destination_root, "copy", context) {
         Ok(path) => path,
         Err(IpcError::SystemFsJobCancelled) => return Err(IpcError::SystemFsJobCancelled),
         Err(error) => return Ok(error_outcome(raw_source, &error)),
@@ -186,8 +240,8 @@ fn copy_directory_node(
     is_root: bool,
     root_created: &mut bool,
     operations: usize,
-    cancel_flag: &AtomicBool,
     stack: &mut Vec<(PathBuf, PathBuf, bool)>,
+    context: &mut TransferContext<'_>,
 ) -> Result<(), CopyTreeError> {
     let verified_source =
         open_verified_directory(source).map_err(|error| CopyTreeError::Failed {
@@ -199,6 +253,7 @@ fn copy_directory_node(
             if is_root {
                 *root_created = true;
             }
+            context.progress.advance_items(1, Some(source));
         }
         Err(io_error) if io_error.kind() == ErrorKind::AlreadyExists && is_root => {
             return Err(CopyTreeError::RootAlreadyExists);
@@ -213,7 +268,7 @@ fn copy_directory_node(
     enqueue_directory_copy_children(
         &verified_source,
         destination,
-        cancel_flag,
+        context.cancel_flag,
         operations,
         stack,
     )
@@ -229,14 +284,14 @@ fn copy_file_node(
     destination: &Path,
     is_root: bool,
     root_created: &mut bool,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<(), CopyTreeError> {
-    match copy_regular_file_cancelable(source, destination, cancel_flag, scratch_buffer) {
+    match copy_regular_file_cancelable(source, destination, context) {
         Ok(()) => {
             if is_root {
                 *root_created = true;
             }
+            context.progress.advance_items(1, Some(source));
             Ok(())
         }
         Err(FileCopyError::DestinationAlreadyExists) if is_root => {
@@ -262,8 +317,7 @@ fn copy_one_entry(
     destination_root: &Path,
     canonical_destination: &Path,
     conflict_policy: ConflictPolicy,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
     let source = match validate_system_path(raw_source) {
         Ok(path) => path,
@@ -291,23 +345,11 @@ fn copy_one_entry(
             if paths_refer_to_same_entry(&source, &destination) {
                 return Ok(ok_outcome(raw_source, &destination));
             }
-            copy_direct_staged(
-                raw_source,
-                &source,
-                &destination,
-                destination_root,
-                cancel_flag,
-                scratch_buffer,
-            )
+            copy_direct_staged(raw_source, &source, &destination, destination_root, context)
         }
-        PlannedTransferTarget::OverwriteExisting(destination) => copy_overwrite_staged(
-            raw_source,
-            &source,
-            &destination,
-            destination_root,
-            cancel_flag,
-            scratch_buffer,
-        ),
+        PlannedTransferTarget::OverwriteExisting(destination) => {
+            copy_overwrite_staged(raw_source, &source, &destination, destination_root, context)
+        }
     }
 }
 
@@ -317,16 +359,9 @@ fn copy_overwrite_staged(
     source: &Path,
     destination: &Path,
     destination_root: &Path,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
-    let staged_path = match stage_copy_in_sibling_temp(
-        source,
-        destination_root,
-        "copy",
-        cancel_flag,
-        scratch_buffer,
-    ) {
+    let staged_path = match stage_copy_in_sibling_temp(source, destination_root, "copy", context) {
         Ok(path) => path,
         Err(IpcError::SystemFsJobCancelled) => return Err(IpcError::SystemFsJobCancelled),
         Err(error) => return Ok(error_outcome(raw_source, &error)),
@@ -344,8 +379,7 @@ fn copy_overwrite_staged(
 fn copy_regular_file_cancelable(
     source: &Path,
     destination: &Path,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<(), FileCopyError> {
     let mut input = open_verified_regular_file(source).map_err(|error| FileCopyError::Failed {
         destination_created: false,
@@ -377,30 +411,31 @@ fn copy_regular_file_cancelable(
     };
 
     loop {
-        if let Err(error) = check_not_cancelled(cancel_flag) {
+        if let Err(error) = check_not_cancelled(context.cancel_flag) {
             return Err(FileCopyError::Failed {
                 destination_created: true,
                 error,
             });
         }
-        let read_count =
-            input
-                .read(scratch_buffer)
-                .map_sysfs_io()
-                .map_err(|error| FileCopyError::Failed {
-                    destination_created: true,
-                    error,
-                })?;
-        if read_count == 0 {
-            break;
-        }
-        output
-            .write_all(&scratch_buffer[..read_count])
+        let read_count = input
+            .read(context.scratch_buffer)
             .map_sysfs_io()
             .map_err(|error| FileCopyError::Failed {
                 destination_created: true,
                 error,
             })?;
+        if read_count == 0 {
+            break;
+        }
+        output
+            .write_all(&context.scratch_buffer[..read_count])
+            .map_sysfs_io()
+            .map_err(|error| FileCopyError::Failed {
+                destination_created: true,
+                error,
+            })?;
+        let written_bytes = u64::try_from(read_count).unwrap_or(0);
+        context.progress.advance_bytes(written_bytes, Some(source));
     }
     let _ = output.set_permissions(source_metadata.permissions());
     Ok(())
@@ -425,12 +460,14 @@ fn copy_symlink_node(
     destination: &Path,
     is_root: bool,
     root_created: &mut bool,
+    progress: &mut JobProgress,
 ) -> Result<(), CopyTreeError> {
     match copy_symlink_entry(source, destination) {
         Ok(()) => {
             if is_root {
                 *root_created = true;
             }
+            progress.advance_items(1, Some(source));
             Ok(())
         }
         Err(IpcError::SystemFsConflict) if is_root => Err(CopyTreeError::RootAlreadyExists),
@@ -445,8 +482,7 @@ fn copy_symlink_node(
 fn copy_tree_no_follow(
     source_root: &Path,
     destination_root: &Path,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<(), CopyTreeError> {
     let mut stack = vec![(
         source_root.to_path_buf(),
@@ -457,7 +493,7 @@ fn copy_tree_no_follow(
     let mut root_created = false;
 
     while let Some((source, destination, is_root)) = stack.pop() {
-        if let Err(error) = check_not_cancelled(cancel_flag) {
+        if let Err(error) = check_not_cancelled(context.cancel_flag) {
             return Err(CopyTreeError::Failed {
                 error,
                 root_created,
@@ -479,16 +515,15 @@ fn copy_tree_no_follow(
             })?;
         let file_type = metadata.file_type();
         if file_type.is_symlink() {
-            copy_symlink_node(&source, &destination, is_root, &mut root_created)?;
-        } else if file_type.is_file() {
-            copy_file_node(
+            copy_symlink_node(
                 &source,
                 &destination,
                 is_root,
                 &mut root_created,
-                cancel_flag,
-                scratch_buffer,
+                context.progress,
             )?;
+        } else if file_type.is_file() {
+            copy_file_node(&source, &destination, is_root, &mut root_created, context)?;
         } else if file_type.is_dir() {
             copy_directory_node(
                 &source,
@@ -496,8 +531,8 @@ fn copy_tree_no_follow(
                 is_root,
                 &mut root_created,
                 operations,
-                cancel_flag,
                 &mut stack,
+                context,
             )?;
         } else {
             return Err(CopyTreeError::Failed {
@@ -588,20 +623,45 @@ fn move_cross_device_staged(
     destination: &Path,
     destination_root: &Path,
     backup_path: Option<&Path>,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
-    let staged_path = match stage_copy_in_sibling_temp(
-        source,
-        destination_root,
-        "move",
-        cancel_flag,
-        scratch_buffer,
-    ) {
+    let items_before = context.progress.items_done();
+    let bytes_before = context.progress.bytes_done();
+    let planned_subtree = if context.progress.is_enabled() {
+        let mut scan_items = 0_u64;
+        let mut scan_bytes = 0_u64;
+        let mut silent_scan = JobProgress::disabled();
+        let scanned = prescan_tree_entry(
+            source,
+            MAX_TREE_OPERATIONS,
+            context.cancel_flag,
+            &mut scan_items,
+            &mut scan_bytes,
+            &mut silent_scan,
+        )?;
+        if let Some((subtree_items, subtree_bytes)) = scanned {
+            context
+                .progress
+                .add_dynamic_totals(subtree_items.saturating_sub(1), subtree_bytes);
+        }
+        scanned
+    } else {
+        None
+    };
+
+    let staged_path = match stage_copy_in_sibling_temp(source, destination_root, "move", context) {
         Ok(path) => path,
         Err(error) => {
             if let Some(backup) = backup_path {
                 let _ = fs::rename(backup, destination);
+            }
+            if let Some((planned_items, planned_bytes)) = planned_subtree {
+                let done_items = context.progress.items_done().saturating_sub(items_before);
+                let done_bytes = context.progress.bytes_done().saturating_sub(bytes_before);
+                context.progress.reconcile_untransferred_entry(
+                    planned_items.saturating_sub(done_items),
+                    planned_bytes.saturating_sub(done_bytes),
+                );
             }
             return match error {
                 IpcError::SystemFsJobCancelled => Err(IpcError::SystemFsJobCancelled),
@@ -619,7 +679,8 @@ fn move_cross_device_staged(
     if let Some(backup) = backup_path {
         remove_path_best_effort(backup);
     }
-    match remove_entry_no_follow(source, cancel_flag) {
+    let mut silent_cleanup = JobProgress::disabled();
+    match remove_entry_no_follow(source, context.cancel_flag, &mut silent_cleanup) {
         Ok(()) => Ok(ok_outcome(raw_source, destination)),
         Err(IpcError::SystemFsJobCancelled) => Err(IpcError::SystemFsJobCancelled),
         Err(error) => Ok(error_outcome(raw_source, &error)),
@@ -632,60 +693,75 @@ fn move_one_entry(
     destination_root: &Path,
     canonical_destination: &Path,
     conflict_policy: ConflictPolicy,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
     let source = match validate_system_path(raw_source) {
         Ok(path) => path,
-        Err(error) => return Ok(error_outcome(raw_source, &error)),
+        Err(error) => {
+            context
+                .progress
+                .advance_items_with_label(1, Some(raw_source));
+            return Ok(error_outcome(raw_source, &error));
+        }
     };
     if is_filesystem_root(&source) {
+        context.progress.advance_items(1, Some(&source));
         return Ok(error_outcome(raw_source, &IpcError::SystemFsInvalidPath));
     }
     let Some(file_name) = source.file_name().and_then(|name| name.to_str()) else {
+        context.progress.advance_items(1, Some(&source));
         return Ok(error_outcome(raw_source, &IpcError::SystemFsInvalidPath));
     };
     if is_path_same_or_descendant(&source, canonical_destination) {
+        context.progress.advance_items(1, Some(&source));
         return Ok(error_outcome(raw_source, &IpcError::SystemFsInvalidPath));
     }
     if let Err(io_error) = fs::symlink_metadata(&source) {
+        context.progress.advance_items(1, Some(&source));
         return Ok(error_outcome(raw_source, &map_io_error(&io_error)));
     }
 
     let planned =
         match resolve_transfer_destination(&source, destination_root, file_name, conflict_policy) {
             Ok(plan) => plan,
-            Err(error) => return Ok(error_outcome(raw_source, &error)),
+            Err(error) => {
+                context.progress.advance_items(1, Some(&source));
+                return Ok(error_outcome(raw_source, &error));
+            }
         };
 
     match planned {
-        PlannedTransferTarget::Skip => Ok(skipped_outcome(raw_source)),
+        PlannedTransferTarget::Skip => {
+            context.progress.advance_items(1, Some(&source));
+            Ok(skipped_outcome(raw_source))
+        }
         PlannedTransferTarget::Direct(destination) => {
             if paths_refer_to_same_entry(&source, &destination) {
+                context.progress.advance_items(1, Some(&source));
                 return Ok(ok_outcome(raw_source, &destination));
             }
             match fs::rename(&source, &destination) {
-                Ok(()) => Ok(ok_outcome(raw_source, &destination)),
+                Ok(()) => {
+                    context.progress.advance_items(1, Some(&source));
+                    Ok(ok_outcome(raw_source, &destination))
+                }
                 Err(io_error) if is_cross_device_error(&io_error) => move_cross_device_staged(
                     raw_source,
                     &source,
                     &destination,
                     destination_root,
                     None,
-                    cancel_flag,
-                    scratch_buffer,
+                    context,
                 ),
-                Err(io_error) => Ok(error_outcome(raw_source, &map_io_error(&io_error))),
+                Err(io_error) => {
+                    context.progress.advance_items(1, Some(&source));
+                    Ok(error_outcome(raw_source, &map_io_error(&io_error)))
+                }
             }
         }
-        PlannedTransferTarget::OverwriteExisting(destination) => move_overwrite_with_backup(
-            raw_source,
-            &source,
-            &destination,
-            destination_root,
-            cancel_flag,
-            scratch_buffer,
-        ),
+        PlannedTransferTarget::OverwriteExisting(destination) => {
+            move_overwrite_with_backup(raw_source, &source, &destination, destination_root, context)
+        }
     }
 }
 
@@ -695,26 +771,32 @@ fn move_overwrite_with_backup(
     source: &Path,
     destination: &Path,
     destination_root: &Path,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<SystemFsBatchOutcomeDto, IpcError> {
     if paths_refer_to_same_entry(source, destination) {
+        context.progress.advance_items(1, Some(source));
         return Ok(ok_outcome(raw_source, destination));
     }
     if let Err(io_error) = fs::symlink_metadata(source) {
+        context.progress.advance_items(1, Some(source));
         return Ok(error_outcome(raw_source, &map_io_error(&io_error)));
     }
     let backup_path = match allocate_sibling_temp_path(destination_root, "backup") {
         Ok(path) => path,
-        Err(error) => return Ok(error_outcome(raw_source, &error)),
+        Err(error) => {
+            context.progress.advance_items(1, Some(source));
+            return Ok(error_outcome(raw_source, &error));
+        }
     };
     if let Err(io_error) = fs::rename(destination, &backup_path) {
+        context.progress.advance_items(1, Some(source));
         return Ok(error_outcome(raw_source, &map_io_error(&io_error)));
     }
 
     match fs::rename(source, destination) {
         Ok(()) => {
             remove_path_best_effort(&backup_path);
+            context.progress.advance_items(1, Some(source));
             Ok(ok_outcome(raw_source, destination))
         }
         Err(io_error) if is_cross_device_error(&io_error) => move_cross_device_staged(
@@ -723,11 +805,11 @@ fn move_overwrite_with_backup(
             destination,
             destination_root,
             Some(&backup_path),
-            cancel_flag,
-            scratch_buffer,
+            context,
         ),
         Err(io_error) => {
             let _ = fs::rename(&backup_path, destination);
+            context.progress.advance_items(1, Some(source));
             Ok(error_outcome(raw_source, &map_io_error(&io_error)))
         }
     }
@@ -743,10 +825,67 @@ fn ok_outcome(source_path: &str, destination: &Path) -> SystemFsBatchOutcomeDto 
     }
 }
 
+/// Runs a bounded non-symlink pre-scan over `source_paths` returning total items, total bytes,
+/// and per-source `(items, bytes)` pairs, or `Ok(None)` when exceeding [`MAX_TREE_OPERATIONS`].
+fn prescan_copy_sources(
+    source_paths: &[String],
+    cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
+) -> Result<Option<CopyPrescanPlan>, IpcError> {
+    prescan_copy_sources_with_limit(source_paths, cancel_flag, progress, MAX_TREE_OPERATIONS)
+}
+
+/// Runs a bounded non-symlink pre-scan over `source_paths` capped at `max_entries`.
+fn prescan_copy_sources_with_limit(
+    source_paths: &[String],
+    cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
+    max_entries: usize,
+) -> Result<Option<CopyPrescanPlan>, IpcError> {
+    progress.begin_scanning();
+    let mut per_source = Vec::with_capacity(source_paths.len());
+    let mut discovered_items = 0_u64;
+    let mut discovered_bytes = 0_u64;
+    let mut remaining_budget = max_entries;
+
+    for raw_source in source_paths {
+        check_not_cancelled(cancel_flag)?;
+        let Ok(source) = validate_system_path(raw_source) else {
+            if remaining_budget == 0 {
+                return Ok(None);
+            }
+            remaining_budget = remaining_budget.saturating_sub(1);
+            discovered_items = discovered_items.saturating_add(1);
+            per_source.push((1, 0));
+            continue;
+        };
+        let Some((items, bytes)) = prescan_tree_entry(
+            &source,
+            remaining_budget,
+            cancel_flag,
+            &mut discovered_items,
+            &mut discovered_bytes,
+            progress,
+        )?
+        else {
+            return Ok(None);
+        };
+        let consumed = usize::try_from(items).unwrap_or(remaining_budget);
+        remaining_budget = remaining_budget.saturating_sub(consumed);
+        per_source.push((items, bytes));
+    }
+    Ok(Some(CopyPrescanPlan {
+        per_source,
+        total_bytes: discovered_bytes,
+        total_items: discovered_items,
+    }))
+}
+
 /// Removes a temporary staging or backup path on a best-effort basis without following symlinks.
 fn remove_path_best_effort(path: &Path) {
     let never_cancelled = AtomicBool::new(false);
-    let _ = remove_entry_no_follow(path, &never_cancelled);
+    let mut silent = JobProgress::disabled();
+    let _ = remove_entry_no_follow(path, &never_cancelled, &mut silent);
 }
 
 /// Computes the transfer plan for a copy/move item without deleting existing targets prematurely.
@@ -796,12 +935,11 @@ fn stage_copy_in_sibling_temp(
     source: &Path,
     destination_root: &Path,
     role: &str,
-    cancel_flag: &AtomicBool,
-    scratch_buffer: &mut [u8],
+    context: &mut TransferContext<'_>,
 ) -> Result<PathBuf, IpcError> {
     for _ in 0..MAX_TEMP_ALLOCATION_ATTEMPTS {
         let staged_path = allocate_sibling_temp_path(destination_root, role)?;
-        match copy_tree_no_follow(source, &staged_path, cancel_flag, scratch_buffer) {
+        match copy_tree_no_follow(source, &staged_path, context) {
             Ok(()) => return Ok(staged_path),
             Err(CopyTreeError::RootAlreadyExists) => {}
             Err(CopyTreeError::Failed {
@@ -903,6 +1041,7 @@ mod tests {
             real_dir.to_str().expect("utf8 real_dir"),
             ConflictPolicy::Overwrite,
             &cancel,
+            &mut JobProgress::disabled(),
         )
         .expect("self-move through parent symlink must return outcomes");
         assert_eq!(outcomes.len(), 1);
@@ -918,6 +1057,7 @@ mod tests {
             real_dir.to_str().expect("utf8 real_dir"),
             ConflictPolicy::Overwrite,
             &cancel,
+            &mut JobProgress::disabled(),
         )
         .expect("self-move of symlink leaf through parent symlink must succeed");
         assert_eq!(link_outcomes[0].status, "ok");
@@ -962,6 +1102,7 @@ mod tests {
             destination_dir.to_str().expect("utf8 dst"),
             ConflictPolicy::Fail,
             &cancel,
+            &mut JobProgress::disabled(),
         )
         .expect("copy_entries on socket returns outcome");
         assert_eq!(
@@ -982,6 +1123,7 @@ mod tests {
             destination_dir.to_str().expect("utf8 dst"),
             ConflictPolicy::Fail,
             &cancel,
+            &mut JobProgress::disabled(),
         )
         .expect("copy_entries on directory containing socket returns outcome");
         assert_eq!(
@@ -994,6 +1136,12 @@ mod tests {
         );
 
         let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+        let mut disabled_progress = JobProgress::disabled();
+        let mut move_context = TransferContext {
+            cancel_flag: &cancel,
+            progress: &mut disabled_progress,
+            scratch_buffer: &mut scratch_buffer,
+        };
         let moved_destination = destination_dir.join("moved-src");
         let move_outcome = move_cross_device_staged(
             source_dir.to_str().expect("utf8 src"),
@@ -1001,8 +1149,7 @@ mod tests {
             &moved_destination,
             &destination_dir,
             None,
-            &cancel,
-            &mut scratch_buffer,
+            &mut move_context,
         )
         .expect("move_cross_device_staged returns outcome");
         assert_eq!(
@@ -1057,6 +1204,7 @@ mod tests {
             destination_directory.to_str().expect("utf8 dst"),
             ConflictPolicy::Overwrite,
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             !victim_directory.join("payload.txt").exists(),
@@ -1081,6 +1229,7 @@ mod tests {
             destination_directory.to_str().expect("utf8 dst"),
             ConflictPolicy::Overwrite,
             &cancel,
+            &mut JobProgress::disabled(),
         );
         assert!(
             planted
@@ -1098,12 +1247,14 @@ mod tests {
         std::os::unix::fs::symlink(&victim_directory, &direct_symlink)
             .expect("create direct symlink");
         let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES];
-        let direct_result = copy_tree_no_follow(
-            &source_directory,
-            &direct_symlink,
-            &cancel,
-            &mut scratch_buffer,
-        );
+        let mut disabled_progress = JobProgress::disabled();
+        let mut direct_context = TransferContext {
+            cancel_flag: &cancel,
+            progress: &mut disabled_progress,
+            scratch_buffer: &mut scratch_buffer,
+        };
+        let direct_result =
+            copy_tree_no_follow(&source_directory, &direct_symlink, &mut direct_context);
         assert!(
             matches!(direct_result, Err(CopyTreeError::RootAlreadyExists)),
             "copy_tree_no_follow must fail atomically with RootAlreadyExists on symlinked dir target"
@@ -1132,6 +1283,7 @@ mod tests {
                 root.to_str().expect("utf8 root"),
                 policy,
                 &cancel,
+                &mut JobProgress::disabled(),
             )
             .expect("copy_entries returns outcome");
             assert_eq!(copy_outcomes[0].status, "error", "policy={policy:?}");
@@ -1146,6 +1298,7 @@ mod tests {
                 root.to_str().expect("utf8 root"),
                 policy,
                 &cancel,
+                &mut JobProgress::disabled(),
             )
             .expect("move_entries returns outcome");
             assert_eq!(move_outcomes[0].status, "error", "policy={policy:?}");
@@ -1179,6 +1332,7 @@ mod tests {
             destination_directory.to_str().expect("utf8 dst"),
             ConflictPolicy::Fail,
             &cancel,
+            &mut JobProgress::disabled(),
         )
         .expect("copy_entries returns outcome");
         assert_eq!(outcomes[0].status, "error");
@@ -1200,6 +1354,7 @@ mod tests {
             destination_directory.to_str().expect("utf8 dst"),
             ConflictPolicy::Fail,
             &cancelled,
+            &mut JobProgress::disabled(),
         );
         assert!(matches!(
             cancelled_result,
@@ -1209,6 +1364,104 @@ mod tests {
             !path_exists_no_follow(&destination_directory.join("keep.txt")),
             "cancelled direct copy must not leave partial file at destination"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_device_move_and_prescan_cap_fallback_emit_consistent_progress() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use super::super::dto::{SystemFsJobOperation, SystemFsJobPhase, SystemFsJobProgressDto};
+
+        let root = unique_transfer_temp_dir("exdev-progress");
+        let source_dir = root.join("src-tree");
+        let destination_dir = root.join("dst");
+        fs::create_dir_all(&source_dir).expect("create src-tree");
+        fs::create_dir_all(&destination_dir).expect("create dst");
+
+        let payload_a = vec![b'a'; STREAM_BUFFER_BYTES + 4_096];
+        let payload_b = vec![b'b'; 2_048];
+        fs::write(source_dir.join("big.bin"), &payload_a).expect("write big.bin");
+        fs::write(source_dir.join("small.bin"), &payload_b).expect("write small.bin");
+        let expected_bytes = u64::try_from(payload_a.len() + payload_b.len()).expect("bytes u64");
+
+        // 1. Pre-scan cap overflow degrades cleanly to Ok(None) indeterminate without failing.
+        let cancel = AtomicBool::new(false);
+        let cap_events: Arc<Mutex<Vec<SystemFsJobProgressDto>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_sink = Arc::clone(&cap_events);
+        let mut cap_progress = JobProgress::for_test(
+            "files-plugin",
+            "copy-cap",
+            SystemFsJobOperation::Copy,
+            Duration::ZERO,
+            Arc::new(move |event| cap_sink.lock().expect("lock").push(event)),
+        );
+        let capped = prescan_copy_sources_with_limit(
+            &[source_dir.to_string_lossy().into_owned()],
+            &cancel,
+            &mut cap_progress,
+            2,
+        )
+        .expect("cap overflow must return Ok(None), not Err");
+        assert!(
+            capped.is_none(),
+            "3-entry tree (dir + 2 files) must return None when pre-scan cap is 2"
+        );
+
+        // 2. Cross-device staged move dynamically expands totals and streams determinate chunks.
+        let move_events: Arc<Mutex<Vec<SystemFsJobProgressDto>>> = Arc::new(Mutex::new(Vec::new()));
+        let move_sink = Arc::clone(&move_events);
+        let mut move_progress = JobProgress::for_test(
+            "files-plugin",
+            "move-exdev",
+            SystemFsJobOperation::Move,
+            Duration::ZERO,
+            Arc::new(move |event| move_sink.lock().expect("lock").push(event)),
+        );
+        move_progress.begin_running(Some(1), None);
+
+        let mut scratch_buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+        let mut context = TransferContext {
+            cancel_flag: &cancel,
+            progress: &mut move_progress,
+            scratch_buffer: &mut scratch_buffer,
+        };
+        let moved_destination = destination_dir.join("src-tree");
+        let outcome = move_cross_device_staged(
+            source_dir.to_str().expect("utf8 src"),
+            &source_dir,
+            &moved_destination,
+            &destination_dir,
+            None,
+            &mut context,
+        )
+        .expect("cross-device move succeeds");
+        assert_eq!(outcome.status, "ok");
+        move_progress.finish(&Ok::<(), IpcError>(()));
+
+        let recorded = move_events.lock().expect("lock").clone();
+        assert_eq!(recorded[0].phase, SystemFsJobPhase::Running);
+        assert_eq!(recorded[0].items_total, Some(1));
+        assert_eq!(recorded[0].bytes_total, None);
+        assert!(
+            recorded
+                .iter()
+                .any(|event| event.phase == SystemFsJobPhase::Running
+                    && event.bytes_done > 0
+                    && event.bytes_done < expected_bytes),
+            "multi-chunk cross-device move must stream intermediate byte progress"
+        );
+        let last = recorded.last().expect("final event");
+        assert_eq!(last.phase, SystemFsJobPhase::Completed);
+        assert!(!last.indeterminate);
+        assert_eq!(last.items_done, 3);
+        assert_eq!(last.items_total, Some(3));
+        assert_eq!(last.bytes_done, expected_bytes);
+        assert_eq!(last.bytes_total, Some(expected_bytes));
+        assert!(!source_dir.exists());
+        assert!(moved_destination.join("big.bin").is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

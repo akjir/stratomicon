@@ -22,6 +22,7 @@ use crate::fs_open_flags::is_symlink_or_reparse_point;
 use super::dto::{
     SystemDirListingDto, SystemDirectorySizeDto, SystemFsEntryDto, SystemFsSearchOptionsDto,
 };
+use super::jobs::JobProgress;
 #[cfg(unix)]
 use super::shared::MAX_MEASURE_HARDLINK_TRACK;
 use super::shared::{
@@ -159,6 +160,7 @@ pub(super) fn search_directory(
     raw_root: &str,
     options: &SystemFsSearchOptionsDto,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
     search_directory_with_limits(
         raw_root,
@@ -166,6 +168,7 @@ pub(super) fn search_directory(
         cancel_flag,
         MAX_SEARCH_VISITED_DIRS,
         MAX_SEARCH_ENTRIES_PER_DIR,
+        progress,
     )
 }
 
@@ -176,11 +179,14 @@ fn search_directory_with_limits(
     cancel_flag: &AtomicBool,
     max_visited_dirs: usize,
     max_entries_per_dir: usize,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
     let root = validate_system_path(raw_root)?;
     if !root.is_dir() {
         return Err(IpcError::SystemFsNotFound);
     }
+
+    progress.begin_running(None, None);
 
     let query_lower = options.query.trim().to_ascii_lowercase();
     let normalized_extensions = normalize_extension_filters(&options.extensions);
@@ -214,6 +220,7 @@ fn search_directory_with_limits(
             visited_directories,
             &mut stack,
             &mut results,
+            progress,
         )?;
     }
 
@@ -512,6 +519,7 @@ fn scan_search_directory(
     visited_directories: usize,
     stack: &mut Vec<PathBuf>,
     results: &mut Vec<SystemFsEntryDto>,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
     let Ok(read_dir) = fs::read_dir(directory) else {
         return Ok(());
@@ -525,6 +533,7 @@ fn scan_search_directory(
             break;
         }
         scanned_entries = scanned_entries.saturating_add(1);
+        progress.advance_items(1, Some(directory));
         let Ok(item) = item_result else {
             continue;
         };
@@ -577,8 +586,15 @@ mod tests {
         };
         let mut stack = Vec::new();
         let mut results = Vec::new();
-        scan_search_directory(&root, &search_context, 1, &mut stack, &mut results)
-            .expect("scan root with visited_dirs cap");
+        scan_search_directory(
+            &root,
+            &search_context,
+            1,
+            &mut stack,
+            &mut results,
+            &mut JobProgress::disabled(),
+        )
+        .expect("scan root with visited_dirs cap");
         assert_eq!(
             stack.len(),
             2,
@@ -597,6 +613,7 @@ mod tests {
             &cancel,
             3,
             100,
+            &mut JobProgress::disabled(),
         )
         .expect("bounded dir search");
         assert_eq!(
@@ -623,6 +640,7 @@ mod tests {
             &cancel,
             10,
             4,
+            &mut JobProgress::disabled(),
         )
         .expect("bounded per-dir scan");
         assert_eq!(

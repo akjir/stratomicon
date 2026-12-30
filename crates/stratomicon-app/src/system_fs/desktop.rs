@@ -16,6 +16,7 @@ use super::dto::{
     SystemFsExtractOptionsDto, SystemFsExtractResultDto, SystemFsPermissionsOptionsDto,
     SystemFsSearchOptionsDto, SystemFsTransferOptionsDto, SystemPlaceEntryDto, SystemTrashEntryDto,
 };
+use super::jobs::JobProgress;
 use super::{
     archive_extract, archive_ops, devices, launch_ops, places_recents, read_ops, shared,
     transfer_ops, trash_ops, write_ops,
@@ -31,12 +32,14 @@ pub(crate) fn compress_entries(
     target_archive_path: &str,
     options: &SystemFsCompressOptionsDto,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<SystemFsEntryDto, IpcError> {
     archive_ops::compress_entries(
         paths,
         target_archive_path,
         options.format.as_deref(),
         cancel_flag,
+        progress,
     )
 }
 
@@ -50,9 +53,10 @@ pub(crate) fn copy_entries(
     target_dir: &str,
     options: &SystemFsTransferOptionsDto,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     let policy = shared::ConflictPolicy::parse(options.conflict_policy.as_deref())?;
-    transfer_ops::copy_entries(source_paths, target_dir, policy, cancel_flag)
+    transfer_ops::copy_entries(source_paths, target_dir, policy, cancel_flag, progress)
 }
 
 /// Creates a new child directory under `parent_path`.
@@ -98,8 +102,9 @@ pub(crate) fn create_symlink(
 pub(crate) fn delete_permanently(
     paths: &[String],
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<(), IpcError> {
-    write_ops::delete_permanently(paths, cancel_flag)
+    write_ops::delete_permanently(paths, cancel_flag, progress)
 }
 
 /// Safely unmounts and ejects or powers off a removable desktop storage device.
@@ -225,9 +230,10 @@ pub(crate) fn move_entries(
     target_dir: &str,
     options: &SystemFsTransferOptionsDto,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsBatchOutcomeDto>, IpcError> {
     let policy = shared::ConflictPolicy::parse(options.conflict_policy.as_deref())?;
-    transfer_ops::move_entries(source_paths, target_dir, policy, cancel_flag)
+    transfer_ops::move_entries(source_paths, target_dir, policy, cancel_flag, progress)
 }
 
 /// Opens the user's preferred desktop terminal emulator in `directory_path`.
@@ -279,8 +285,9 @@ pub(crate) fn search_directory(
     raw_root: &str,
     options: &SystemFsSearchOptionsDto,
     cancel_flag: &AtomicBool,
+    progress: &mut JobProgress,
 ) -> Result<Vec<SystemFsEntryDto>, IpcError> {
-    read_ops::search_directory(raw_root, options, cancel_flag)
+    read_ops::search_directory(raw_root, options, cancel_flag, progress)
 }
 
 /// Sets the OS default desktop application for the MIME type of `raw_path` (Linux only).

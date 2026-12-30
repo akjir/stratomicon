@@ -12,10 +12,11 @@ use crate::error::IpcError;
 
 #[cfg(not(target_os = "android"))]
 use super::device_watcher::DeviceWatchRegistry;
+use super::dto::SystemFsJobOperation;
 #[cfg(not(target_os = "android"))]
 use super::grants::SystemFileGrant;
 use super::grants::SystemFileGrantRegistry;
-use super::jobs::{JobLease, JobRegistry};
+use super::jobs::{JobLease, JobProgressEmitter, JobRegistry};
 #[cfg(not(target_os = "android"))]
 use super::watcher::WatchRegistry;
 
@@ -200,7 +201,7 @@ impl SystemFsRuntime {
         self.jobs.register_job(plugin_id, requested_id)
     }
 
-    /// Registers a cancelable job bound to `plugin_id` and pinned to `required_permission`.
+    /// Registers a cancelable job bound to `plugin_id`, pinned to `required_permission` and `operation`.
     ///
     /// # Errors
     ///
@@ -210,10 +211,20 @@ impl SystemFsRuntime {
         &self,
         plugin_id: &str,
         required_permission: PluginPermission,
+        operation: SystemFsJobOperation,
         requested_id: Option<&str>,
     ) -> Result<JobLease, IpcError> {
-        self.jobs
-            .register_job_with_permission(plugin_id, required_permission, requested_id)
+        self.jobs.register_job_with_permission(
+            plugin_id,
+            required_permission,
+            operation,
+            requested_id,
+        )
+    }
+
+    /// Registers the off-lock callback receiving desktop System-FS job progress updates.
+    pub fn set_job_progress_emitter(&self, emitter: JobProgressEmitter) {
+        self.jobs.set_progress_emitter(emitter);
     }
 
     /// Schedules an off-lock plugin permission and active-state reconciliation for device watchers.

@@ -107,6 +107,7 @@ export function createInitialShellState(documentObject) {
         ribbonActions: [],
         ribbonBottomActions: [],
         ribbonOrder: [],
+        systemFsJobProgressUnsubscribe: null,
         theme: initialTheme,
         themePreference: initialTheme,
         topBarItems: [],

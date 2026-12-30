@@ -553,6 +553,7 @@ export function createSandboxPluginContext(runtimeDeps) {
         mountDevice: (deviceId) => sendRpcRequest("systemFs.mountDevice", { deviceId }),
         moveEntries: (sourcePaths, targetDir, options = null) =>
             sendRpcRequest("systemFs.moveEntries", { options, sourcePaths, targetDir }),
+        onJobProgress: (handler) => onLocal("system-fs:job-progress", handler),
         openTerminal: (directoryPath) =>
             sendRpcRequest("systemFs.openTerminal", { directoryPath }),
         openWithApp: (path, appId = null) =>

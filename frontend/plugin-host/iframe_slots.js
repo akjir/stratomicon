@@ -18,6 +18,7 @@ import {
     createScopedPluginSystemFsApi,
     createScopedPluginTransport,
 } from "./sandbox.js";
+import { projectSystemFsJobProgressForPlugin } from "./sandbox_system_fs.js";
 
 const DRAWER_MAX_HEIGHT_PX = 340;
 const DRAWER_MAX_WIDTH_PX = 360;
@@ -163,7 +164,7 @@ export function activateSandboxedExternalPluginWithMount(
         handle = mountIframe(container, {
             documentObject,
             fetchAssetText: context.fetchPluginAssetText,
-            getPluginDescriptor: getLivePluginDescriptor,
+            getPluginDescriptor: () => state.pluginDescriptors.get(plugin.id) ?? null,
             getVaultEpoch: () => capturedVaultEpoch,
             globalObject,
             initialDrawerState: extraOptions.initialDrawerState ?? null,
@@ -358,6 +359,14 @@ export function attachSandboxHostObservers(args) {
                         (isCore || perms.approvedHost.has("clipboard:read")));
                 if (canObserve) {
                     sendEvent("clipboard:consumed", payload);
+                }
+            }),
+            onShellEvent("system-fs:job-progress", (payload) => {
+                const liveDescriptor =
+                    typeof getPluginDescriptor === "function" ? getPluginDescriptor() : plugin;
+                const projected = projectSystemFsJobProgressForPlugin(payload, liveDescriptor);
+                if (projected !== null) {
+                    sendEvent("system-fs:job-progress", projected);
                 }
             })
         );
