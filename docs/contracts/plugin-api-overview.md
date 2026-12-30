@@ -18,9 +18,9 @@
 | Bridge protocol | `plugin-bridge/1` |
 | WASM ABI version | `2` |
 | `windowShell` methods | `19` |
-| `context.ui` namespaces / symbols | `7` / `54` |
+| `context.ui` namespaces / symbols | `7` / `60` |
 | `plugin-bridge/1` RPC allowlist | `167` methods |
-| Host-to-sandbox events | `19` topics |
+| Host-to-sandbox events | `20` topics |
 | RPC rate / inflight / timeout | `120 req/s` / `32` inflight / `15000 ms` |
 | State quota (per plugin / total) | `65536 B` / `262144 B` |
 | Command / menu / header caps | `32` cmds / `32` items (depth `4`) / `6` header actions |
@@ -55,10 +55,10 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 | :--- | :--- |
 | `context.bridge` | `on`, `protocol`, `request` |
 | `context.config` | `get`, `removeOption`, `setOption`, `watch` |
-| `context.files` | `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `moveFolder`, `moveVaultFile`, `renameFolder` |
+| `context.files` | `copyFolder`, `copyVaultFile`, `createBinaryVaultFile`, `createMediaUrlPool`, `createRawTextFile`, `deleteFolder`, `deleteVaultFile`, `moveFolder`, `moveVaultFile`, `renameFolder` |
 | `context.log` | `batch`, `debug`, `error`, `event`, `info`, `warn`, `withContext` |
 | `context.previews` | `inspect` |
-| `context.shell` | `clipboard`, `closeSettings`, `closeWindow`, `copyText`, `createIcon`, `emit`, `focusWindow`, `getFocusedWindowId`, `getOpenWindows`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `getVaultSnapshot`, `isContextMenuOpen`, `isModalOpen`, `mountWindowSlot`, `notify`, `on`, `openContextMenu`, `openEntity`, `openExternalLink`, `openSettings`, `openSystemFile`, `openVaultFile`, `registerAction`, `registerCommand`, `registerRibbonAction`, `registerSettingsSection`, `registerTopBarStatusItem`, `showConfirm`, `showPrompt`, `spawnWindow` |
+| `context.shell` | `clipboard`, `closeSettings`, `closeWindow`, `copyText`, `createIcon`, `emit`, `focusWindow`, `getFocusedWindowId`, `getOpenWindows`, `getPlatformCapabilities`, `getTheme`, `getVaultEpoch`, `getVaultSnapshot`, `isContextMenuOpen`, `isModalOpen`, `mountWindowSlot`, `notify`, `on`, `openContextMenu`, `openEntity`, `openExternalLink`, `openSettings`, `openSystemFile`, `openVaultFile`, `registerAction`, `registerCommand`, `registerRibbonAction`, `registerSettingsSection`, `registerTopBarStatusItem`, `showConfirm`, `showPrompt`, `spawnWindow`, `watchVault` |
 | `context.shell.clipboard` | `clear`, `consumeCut`, `executeAction`, `getCutState`, `getInfo`, `onCutStateChange`, `paste`, `read`, `registerAction`, `resolvePasteMenu`, `syncFromOs`, `write` |
 | `context.state` | `clear`, `isEnabled`, `load`, `markDirty`, `registerProvider`, `runRestore`, `save` |
 | `context.systemFs` | `cancelJob`, `compressEntries`, `copyEntries`, `createDirectory`, `createFile`, `createSymlink`, `deletePermanently`, `ejectDevice`, `emptyTrash`, `extractArchive`, `getCapabilities`, `getDiskSpace`, `listDevices`, `listDirectory`, `listOpenWithApps`, `listPlaces`, `listRecents`, `listTrash`, `measureDirectorySize`, `mountDevice`, `moveEntries`, `onJobProgress`, `openTerminal`, `openWithApp`, `renameEntry`, `restoreTrashEntries`, `searchDirectory`, `setDefaultApp`, `setExecutable`, `setPermissions`, `statPath`, `trashEntries`, `unmountDevice`, `unwatchDevices`, `unwatchDirectory`, `watchDevices`, `watchDirectory` |
@@ -74,7 +74,7 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 | Namespace | Exported Symbols |
 | :--- | :--- |
 | `context.ui.components` | `createBadge`, `createBanner`, `createButton`, `createCard`, `createConfigForm`, `createEmptyState`, `createField`, `createFramedCard`, `createIconButton`, `createInput`, `createListRow`, `createProgressBar`, `createSection`, `createSelect`, `createSurface`, `createTabs`, `createTextarea`, `createToggle`, `createToolbar`, `createVirtualGrid`, `createVirtualList` |
-| `context.ui.dom` | `SVG_NAMESPACE`, `appendChildren`, `clampNumber`, `composeClasses`, `createElement`, `createKbdBadge`, `createSvgIcon`, `isEditableTarget`, `readBoundingRect`, `replaceChildrenSafe` |
+| `context.ui.dom` | `SVG_NAMESPACE`, `appendChildren`, `clampNumber`, `composeClasses`, `createDisposableScope`, `createElement`, `createKbdBadge`, `createSvgIcon`, `defineNomElement`, `formatByteSize`, `isEditableTarget`, `observeTileVisibility`, `patchNomBlockFields`, `readBoundingRect`, `replaceChildrenSafe`, `splitVaultPath` |
 | `context.ui.overlays` | `createOverlayService` |
 | `context.ui.pointerDrag` | `createPointerDragController` |
 | `context.ui.selection` | `clearSelection`, `computeNormalizedRect`, `createSelectionState`, `getSelectedIds`, `moveCursor`, `reconcileSelection`, `selectAll`, `selectByMarqueeRect`, `selectRange`, `selectSingle`, `toggleItem` |
@@ -102,4 +102,4 @@ Top-level keys: `bridge`, `config`, `documentObject`, `files`, `globalObject`, `
 
 ## 7. Host Events
 
-`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:config:changed`, `core:devices:changed`, `core:event`, `core:fs:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`
+`clipboard:changed`, `clipboard:consumed`, `clipboard:cut-changed`, `core:config:changed`, `core:devices:changed`, `core:event`, `core:fs:changed`, `memory:trim`, `shell:active-entity-changed`, `shell:command-run`, `shell:context-menu-select`, `shell:open-external-link`, `shell:open-system-file`, `shell:open-vault-file`, `shell:overlay-state`, `shell:reduced-motion-changed`, `shell:theme-changed`, `system-fs:job-progress`, `vault:changed`, `window:tile-visibility`

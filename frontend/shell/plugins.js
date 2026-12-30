@@ -32,6 +32,7 @@ import {
     trimAllThumbnailBindings,
 } from "../plugin-host/thumbnails.js";
 import { STRATOMICON_UI } from "../stratomicon-ui/index.js";
+import { createShellAutoSettingsManager } from "./auto_settings.js";
 import { createShellDeclarativeViewsManager } from "./declarative_views.js";
 import {
     formatShellError,
@@ -70,6 +71,7 @@ export function createShellPluginManager(context) {
         workspaceStore,
     } = context;
     const runtimeState = /** @type {PluginSessionHostState} */ (state);
+    const autoSettings = createShellAutoSettingsManager(context);
     const declarativeViews = createShellDeclarativeViewsManager(context);
     /** @type {Promise<void> | null} */
     let activeReconcilePromise = null;
@@ -97,6 +99,7 @@ export function createShellPluginManager(context) {
     const unloadPluginById = (pluginId) => {
         const handle = state.loadedPlugins.get(pluginId);
         const disposedLazy = disposeLazyPluginRuntime(pluginId);
+        const disposedAutoSettings = autoSettings.unloadPluginById(pluginId);
         const disposedDeclarative = declarativeViews.unloadPluginById(pluginId);
         context.commandRegistry?.unregisterPluginCommands?.(pluginId);
         context.clipboardController?.unregisterPlugin?.(pluginId);
@@ -105,7 +108,7 @@ export function createShellPluginManager(context) {
         if (!handle) {
             closeOwnedTransientSurfaces(overlayController, contextMenu, pluginId);
             const removedWindows = workspaceStore.unloadPluginWindows(pluginId) > 0;
-            return disposedLazy || disposedDeclarative || removedWindows;
+            return disposedLazy || disposedAutoSettings || disposedDeclarative || removedWindows;
         }
         state.loadedPlugins.delete(pluginId);
         try {
@@ -144,6 +147,7 @@ export function createShellPluginManager(context) {
             }
         }
         let removedAny = declarativeViews.unloadExternal();
+        removedAny = autoSettings.unloadExternal() || removedAny;
         for (const [pluginId, handle] of [...state.loadedPlugins.entries()]) {
             if (handle.origin !== "core") {
                 removedAny = unloadPluginById(pluginId) || removedAny;
@@ -165,6 +169,7 @@ export function createShellPluginManager(context) {
         runtimeState.externalPluginSessionGeneration =
             (runtimeState.externalPluginSessionGeneration ?? 0) + 1;
         declarativeViews.unloadAll();
+        autoSettings.unloadAll();
         for (const pluginId of [...state.loadedPlugins.keys()]) {
             unloadPluginById(pluginId);
         }
@@ -194,6 +199,7 @@ export function createShellPluginManager(context) {
         }
         const activeDescriptors = [...state.pluginDescriptors.values()];
         declarativeViews.reconcile(activeDescriptors);
+        autoSettings.reconcile(activeDescriptors);
         const candidates = sortPluginsForLoad(activeDescriptors);
         const prefetchedModules = loadOptions?.prefetchCoreModules
             ? prefetchEligibleCorePluginModules(context, candidates)
@@ -839,7 +845,10 @@ async function loadSingleUiPlugin(
                         signal: abortController.signal,
                     }),
                     documentObject,
-                    files: createScopedPluginFilesApi(scopedTransport, plugin),
+                    files: createScopedPluginFilesApi(scopedTransport, plugin, {
+                        globalObject,
+                        signal: abortController.signal,
+                    }),
                     globalObject,
                     importPluginModule,
                     log: createPluginLogApi(scopedTransport, plugin.id),

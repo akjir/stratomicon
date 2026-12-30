@@ -104,7 +104,12 @@ impl PluginManifest {
         validate_rulesets(&self.rulesets)?;
         validate_views(&self.views)?;
         validate_config_modules(&self.config_modules)?;
-        validate_config_sections(&self.config_sections)?;
+        validate_config_sections(
+            &self.config_sections,
+            !self.rulesets.is_empty(),
+            self.has_permission(PluginPermission::ConfigRead),
+            self.has_permission(PluginPermission::ConfigWrite),
+        )?;
         validate_vault_seeds(&self.vault_seeds)?;
         if self.required && self.wasm_mode() == WasmMode::Required {
             return Err(PluginError::ManifestInvalidValue { line: 1 });
@@ -363,8 +368,14 @@ fn validate_config_modules(modules: &[String]) -> Result<(), PluginError> {
     Ok(())
 }
 
-/// Validates `config_section` bounds, suffix syntax, uniqueness, and optional descriptions.
-fn validate_config_sections(sections: &[ConfigSectionSpec]) -> Result<(), PluginError> {
+/// Validates `config_section` bounds, suffix syntax, uniqueness, optional descriptions, and
+/// `auto_form` prerequisites (`config:read`, `config:write`, and at least one `ruleset_file`).
+fn validate_config_sections(
+    sections: &[ConfigSectionSpec],
+    has_rulesets: bool,
+    has_config_read: bool,
+    has_config_write: bool,
+) -> Result<(), PluginError> {
     if sections.len() > MAX_MANIFEST_CONFIG_SECTIONS {
         return Err(PluginError::ManifestLimitExceeded {
             limit: MAX_MANIFEST_CONFIG_SECTIONS,
@@ -379,6 +390,12 @@ fn validate_config_sections(sections: &[ConfigSectionSpec]) -> Result<(), Plugin
         }
         if let Some(description) = &section_spec.description {
             validate_non_empty_text(description, MAX_MANIFEST_DESCRIPTION_SCALARS, 1)?;
+        }
+        if let Some(title) = &section_spec.settings_title {
+            validate_non_empty_text(title, MAX_MANIFEST_NAME_SCALARS, 1)?;
+        }
+        if section_spec.auto_form && (!has_rulesets || !has_config_read || !has_config_write) {
+            return Err(PluginError::ManifestInvalidValue { line: 1 });
         }
     }
     Ok(())

@@ -14,12 +14,14 @@ import {
     createPluginConfigWatcher,
     normalizePluginConfigWatchScope,
 } from "../shared/plugin_config_watch.js";
+import { createPluginMediaUrlPool, decodeBase64ToBytes } from "../shared/plugin_media_urls.js";
 import {
     createManagedThumbnailBinding,
     createManagedThumbnailPool,
     isThumbnailElementVisibleForRestore,
     normalizeThumbnailPoolRequest,
 } from "../shared/plugin_thumbnail_pool.js";
+import { createPluginVaultWatcher } from "../shared/plugin_vault_watch.js";
 import { STRATOMICON_UI, STRATOMICON_UI_VERSION } from "../stratomicon-ui/index.js";
 
 export const SANDBOX_KIT = Object.freeze({
@@ -30,6 +32,9 @@ export const SANDBOX_KIT = Object.freeze({
     createManagedThumbnailBinding,
     createManagedThumbnailPool,
     createPluginConfigWatcher,
+    createPluginMediaUrlPool,
+    createPluginVaultWatcher,
+    decodeBase64ToBytes,
     isThumbnailElementVisibleForRestore,
     normalizePluginConfigWatchScope,
     normalizeThumbnailPoolRequest,
@@ -43,6 +48,9 @@ export {
     createManagedThumbnailBinding,
     createManagedThumbnailPool,
     createPluginConfigWatcher,
+    createPluginMediaUrlPool,
+    createPluginVaultWatcher,
+    decodeBase64ToBytes,
     isThumbnailElementVisibleForRestore,
     normalizePluginConfigWatchScope,
     normalizeThumbnailPoolRequest,

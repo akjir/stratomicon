@@ -25,6 +25,7 @@ import { isReservedShellEventTopic } from "../plugin-host/sandbox.js";
 import { projectSystemFsJobProgressForPlugin } from "../plugin-host/sandbox_system_fs.js";
 import { withRetainedPluginStylesheets } from "../plugin-host/style_registry.js";
 import { createShellIcon } from "../shared/icons.js";
+import { createPluginVaultWatcher } from "../shared/plugin_vault_watch.js";
 import {
     normalizeContextMenuTrigger,
     resolveContextMenuItemsWithRegistry,
@@ -1086,6 +1087,21 @@ export function createShellApiForPlugin(
         toggleTheme() {
             requireCoreShellAction("toggleTheme");
             toggleTheme();
+        },
+        watchVault(optionsOrCallback, maybeCallback) {
+            if (!isAlive()) {
+                return () => {};
+            }
+            const disposeWatch = createPluginVaultWatcher({
+                getVaultEpoch: () =>
+                    Number.isFinite(state.activeVaultEpoch) ? state.activeVaultEpoch : 0,
+                isDisposed: () => !isAlive(),
+                lifecycleSignal: signal,
+                maybeCallback,
+                onShellEvent: on,
+                optionsOrCallback,
+            });
+            return trackDisposer(disposeWatch);
         },
     });
 }

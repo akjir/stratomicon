@@ -662,6 +662,25 @@ export function attachSandboxHostObservers(args) {
         );
     }
 
+    if (surface === "window" && typeof container?.addEventListener === "function") {
+        const handleTileVisibility = (event) => {
+            const detail = /** @type {{ hidden?: unknown, visible?: unknown } | null} */ (
+                /** @type {CustomEvent} */ (event)?.detail ?? null
+            );
+            const hidden =
+                detail !== null && typeof detail.hidden === "boolean"
+                    ? detail.hidden
+                    : detail !== null && typeof detail.visible === "boolean"
+                      ? !detail.visible
+                      : false;
+            sendEvent("window:tile-visibility", { hidden, visible: !hidden });
+        };
+        container.addEventListener("stratomicon:tile-visibility", handleTileVisibility);
+        hostCleanups.push(() => {
+            container.removeEventListener?.("stratomicon:tile-visibility", handleTileVisibility);
+        });
+    }
+
     const ResizeObserverCtor = globalObject?.ResizeObserver;
     if (typeof ResizeObserverCtor === "function") {
         try {

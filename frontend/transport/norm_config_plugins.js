@@ -116,6 +116,25 @@ export function normalizePluginDescriptor(payload, transportKind) {
         configModules: Array.isArray(record.configModules)
             ? record.configModules.filter((entry) => typeof entry === "string")
             : [],
+        configSections: Array.isArray(record.configSections)
+            ? record.configSections
+                  .filter((entry) => entry && typeof entry === "object" && typeof entry.section === "string")
+                  .map((entry) => ({
+                      autoForm: Boolean(entry.autoForm),
+                      description:
+                          typeof entry.description === "string" ? entry.description : null,
+                      section: String(entry.section),
+                      settingsOrder:
+                          typeof entry.settingsOrder === "number" &&
+                          Number.isFinite(entry.settingsOrder)
+                              ? entry.settingsOrder
+                              : null,
+                      settingsTitle:
+                          typeof entry.settingsTitle === "string" ? entry.settingsTitle : null,
+                      tierPolicy:
+                          typeof entry.tierPolicy === "string" ? entry.tierPolicy : "portable",
+                  }))
+            : [],
         declarativeViewDiagnostics: Array.isArray(record.declarativeViewDiagnostics)
             ? record.declarativeViewDiagnostics
             : [],

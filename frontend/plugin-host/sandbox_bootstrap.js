@@ -876,6 +876,28 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
                 runtime.activeWindowController?.triggerHeaderAction(payload.id);
             }
         },
+        "window:tile-visibility": (payload) => {
+            const hidden = Boolean(payload?.hidden);
+            const detail = { hidden, visible: !hidden };
+            const target =
+                runtime.activeWindowController?.surface ??
+                documentObject?.getElementById?.("plugin-root") ??
+                documentObject?.body;
+            if (target && typeof target.dispatchEvent === "function") {
+                const CustomEventCtor =
+                    windowObject?.CustomEvent ??
+                    (typeof CustomEvent === "function" ? CustomEvent : null);
+                const eventObject =
+                    typeof CustomEventCtor === "function"
+                        ? new CustomEventCtor("stratomicon:tile-visibility", {
+                              bubbles: false,
+                              detail,
+                          })
+                        : { detail, type: "stratomicon:tile-visibility" };
+                runIsolated(() => target.dispatchEvent(eventObject));
+            }
+            emitLocalEvent("window:tile-visibility", detail);
+        },
         "window:transfer-complete": (payload) => {
             runtime.activeWindowController?.handleTransferComplete?.(payload);
         },

@@ -41,6 +41,14 @@ import {
     readBoundingRect,
     replaceChildrenSafe,
 } from "./dom_helpers.js";
+import {
+    createDisposableScope,
+    defineNomElement,
+    formatByteSize,
+    observeTileVisibility,
+    patchNomBlockFields,
+    splitVaultPath,
+} from "./lifecycle_helpers.js";
 import { createOverlayService } from "./overlay_service.js";
 import { createPointerDragController } from "./pointer_drag.js";
 import {
@@ -107,12 +115,18 @@ export function createStratomiconUiApi() {
             appendChildren,
             clampNumber,
             composeClasses,
+            createDisposableScope,
             createElement,
             createKbdBadge,
             createSvgIcon,
+            defineNomElement,
+            formatByteSize,
             isEditableTarget,
+            observeTileVisibility,
+            patchNomBlockFields,
             readBoundingRect,
             replaceChildrenSafe,
+            splitVaultPath,
         }),
         overlays: Object.freeze({
             createOverlayService,

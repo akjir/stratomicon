@@ -435,9 +435,17 @@ function parsePluginManifestNom(rawManifest) {
             case "config_section": {
                 const section = firstFieldScalar(block, "section");
                 if (section) {
+                    const rawOrder = firstFieldScalar(block, "settings_order");
+                    const parsedOrder =
+                        rawOrder !== null && /^\d+$/.test(rawOrder)
+                            ? Number.parseInt(rawOrder, 10)
+                            : null;
                     configSections.push({
-                        description: firstFieldScalar(block, "description") ?? "",
+                        autoForm: firstFieldScalar(block, "auto_form") === "true",
+                        description: firstFieldScalar(block, "description") ?? null,
                         section,
+                        settingsOrder: parsedOrder,
+                        settingsTitle: firstFieldScalar(block, "settings_title") ?? null,
                         tierPolicy: firstFieldScalar(block, "tier_policy") ?? "portable",
                     });
                 }

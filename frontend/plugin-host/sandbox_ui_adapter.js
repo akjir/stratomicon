@@ -277,6 +277,7 @@ export function createSandboxUiAdapter(runtimeDeps) {
         clampNumber: baseDom.clampNumber,
         clearChildren,
         composeClasses: baseDom.composeClasses,
+        createDisposableScope: baseDom.createDisposableScope,
         createElement: (docOrTag, tagOrOpts, maybeOpts) => {
             if (typeof docOrTag === "string") {
                 return el(docOrTag, tagOrOpts, maybeOpts);
@@ -285,10 +286,16 @@ export function createSandboxUiAdapter(runtimeDeps) {
         },
         createKbdBadge: wrapDocFirst(baseDom.createKbdBadge),
         createSvgIcon: wrapDocTwoArg(baseDom.createSvgIcon),
+        defineNomElement: (tagName, spec, targetGlobal = windowObject) =>
+            baseDom.defineNomElement(tagName, spec, targetGlobal),
         el,
+        formatByteSize: baseDom.formatByteSize,
         isEditableTarget: baseDom.isEditableTarget,
+        observeTileVisibility: baseDom.observeTileVisibility,
+        patchNomBlockFields: baseDom.patchNomBlockFields,
         readBoundingRect: baseDom.readBoundingRect,
         replaceChildrenSafe: wrapDocTwoArg(baseDom.replaceChildrenSafe),
+        splitVaultPath: baseDom.splitVaultPath,
         text: (value) => documentObject.createTextNode(String(value ?? "")),
     });
 

@@ -26,8 +26,11 @@ interface ConfigSnapshot {
 
 /** Declarative `STRAT-CONFIG 0.9.0` section and tier policy override from `plugin.nom`. */
 interface ConfigSectionSpec {
-    description: string;
+    autoForm?: boolean;
+    description: string | null;
     section: string;
+    settingsOrder?: number | null;
+    settingsTitle?: string | null;
     tierPolicy: string;
 }
 
@@ -2159,6 +2162,66 @@ interface PluginConfigApi {
 }
 
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */
+/** Options accepted by `context.files.createMediaUrlPool`. */
+interface PluginMediaUrlPoolOptions {
+    signal?: AbortSignal | null;
+}
+
+/** Source descriptor accepted by `PluginMediaUrlPool.acquire`. */
+type PluginMediaUrlSource =
+    | { kind: "vault"; mimeType?: string; relativePath: string }
+    | {
+          displayPath?: string;
+          fileName?: string;
+          fileUrl?: string | null;
+          kind: "system";
+          mimeType?: string;
+          readBase64?: (() => Promise<{ bytesBase64?: string; mimeType?: string } | null>) | null;
+      };
+
+/** Resolved direct or Blob URL handle returned by `PluginMediaUrlPool.acquire`. */
+interface PluginMediaUrlHandle {
+    readonly isBlob: boolean;
+    readonly mimeType: string;
+    release: () => void;
+    readonly url: string;
+}
+
+/** Managed full-resolution media URL pool returned by `context.files.createMediaUrlPool`. */
+interface PluginMediaUrlPool {
+    acquire: (
+        source: PluginMediaUrlSource,
+        options?: { cacheBustToken?: string | number | null; mimeType?: string; preferBlob?: boolean }
+    ) => Promise<Readonly<PluginMediaUrlHandle> | null>;
+    acquireBlobFallback: (
+        source: PluginMediaUrlSource,
+        options?: { mimeType?: string }
+    ) => Promise<Readonly<PluginMediaUrlHandle> | null>;
+    dispose: () => void;
+    getStats: () => Readonly<{ activeBlobUrls: number }>;
+    trimMemory: () => void;
+}
+
+/** Options accepted by `context.shell.watchVault`. */
+interface PluginVaultWatchOptions {
+    debounceMs?: number;
+    extensions?: ReadonlyArray<string>;
+    paths?: ReadonlyArray<string>;
+    signal?: AbortSignal | null;
+}
+
+/** Coalesced vault lifecycle batch delivered to `context.shell.watchVault` listeners. */
+interface PluginVaultWatchBatch {
+    readonly bustCache: boolean;
+    readonly changedPaths: ReadonlyArray<string>;
+    readonly events: ReadonlyArray<CoreEventEnvelope>;
+    readonly kind: "delta" | "full" | "vault_closed" | "vault_opened";
+    readonly vaultEpoch: number;
+}
+
+/** Listener callback invoked by `context.shell.watchVault`. */
+type PluginVaultWatchCallback = (batch: Readonly<PluginVaultWatchBatch>) => void;
+
 interface PluginFilesApi {
     copyFolder: (
         sourceRelativePath: string,
@@ -2169,6 +2232,7 @@ interface PluginFilesApi {
         targetRelativePath: string
     ) => Promise<VaultFileEntry>;
     createBinaryVaultFile: (relativePath: string, bytesBase64: string) => Promise<VaultFileEntry>;
+    createMediaUrlPool?: (poolOptions?: PluginMediaUrlPoolOptions) => Readonly<PluginMediaUrlPool>;
     createRawTextFile: (relativePath: string, content?: string) => Promise<RawTextFileDetail>;
     deleteFolder: (
         relativePath: string,
@@ -2559,6 +2623,10 @@ interface ShellPluginApi {
         }
     ) => string | null;
     toggleTheme: () => void;
+    watchVault: (
+        optionsOrCallback: PluginVaultWatchOptions | PluginVaultWatchCallback,
+        maybeCallback?: PluginVaultWatchCallback
+    ) => () => void;
 }
 
 /** Frozen context object passed into a UI plugin's `activate(context)` entrypoint. */

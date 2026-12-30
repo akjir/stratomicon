@@ -13,6 +13,7 @@
  */
 
 import { createPluginConfigWatcher } from "../shared/plugin_config_watch.js";
+import { createPluginMediaUrlPool } from "../shared/plugin_media_urls.js";
 import { TransportError } from "../transport/errors.js";
 import { dispatchScopedPluginCall } from "./sandbox_dispatch.js";
 import { createScopedPluginSystemFsApi } from "./sandbox_system_fs.js";
@@ -174,6 +175,7 @@ export const RESERVED_SHELL_EVENT_TOPICS = new Set([
     "window:drawer-command",
     "window:focused",
     "window:opened",
+    "window:tile-visibility",
     "workspace:changed",
 ]);
 
@@ -243,10 +245,13 @@ export function createScopedPluginConfigApi(scopedTransport, plugin, options = {
  * Builds the frozen plugin-scoped vault file mutation API backed by a permission-enforced transport.
  * @param {ScopedPluginTransport} scopedTransport Plugin-scoped transport proxy.
  * @param {PluginDescriptor | { id: string, origin?: string, permissions?: Array<string> }} plugin Plugin descriptor.
+ * @param {{ globalObject?: StratomiconGlobalObject, signal?: AbortSignal | null }} [options] Optional runtime globals and abort signal.
  * @returns {Readonly<PluginFilesApi>}
  */
-export function createScopedPluginFilesApi(scopedTransport, plugin) {
+export function createScopedPluginFilesApi(scopedTransport, plugin, options = {}) {
     const pluginId = String(plugin?.id ?? "");
+    const globalObject = options?.globalObject ?? globalThis;
+    const lifecycleSignal = options?.signal ?? null;
     const missingMethodError = (methodName) =>
         Promise.reject(
             new TransportError(
@@ -265,6 +270,23 @@ export function createScopedPluginFilesApi(scopedTransport, plugin) {
             typeof scopedTransport.pluginCreateBinaryVaultFile === "function"
                 ? scopedTransport.pluginCreateBinaryVaultFile(pluginId, relativePath, bytesBase64)
                 : missingMethodError("pluginCreateBinaryVaultFile"),
+        createMediaUrlPool: (poolOptions = {}) =>
+            createPluginMediaUrlPool({
+                globalObject,
+                lifecycleSignal,
+                poolOptions,
+                readVaultFileBase64: (relativePath) =>
+                    typeof scopedTransport.readVaultFileBase64 === "function"
+                        ? scopedTransport.readVaultFileBase64(relativePath)
+                        : typeof scopedTransport.pluginReadVaultFileBase64 === "function"
+                          ? scopedTransport.pluginReadVaultFileBase64(pluginId, relativePath)
+                          : Promise.resolve(null),
+                resolveVaultFileUrl:
+                    typeof scopedTransport.resolveVaultFileUrl === "function"
+                        ? (relativePath) =>
+                              scopedTransport.resolveVaultFileUrl?.(relativePath) ?? null
+                        : null,
+            }),
         createRawTextFile: (relativePath, content = "") =>
             scopedTransport.pluginCreateRawTextFile(pluginId, relativePath, content),
         deleteFolder: (relativePath, deleteOptions = {}) =>

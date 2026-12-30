@@ -1,6 +1,6 @@
 # Stratomicon UI Kit Specification
 
-**Version:** 0.14.0
+**Version:** 0.15.0
 **Status:** Active (runtime namespace `context.ui` v`1.0.0`)
 **Normative Rule Prefix:** `STRAT-UIKIT-*`
 **Runtime Namespace:** `context.ui` (`STRATOMICON_UI`, runtime version `1.0.0`)
@@ -113,6 +113,12 @@ Rule IDs (`STRAT-UIKIT-*`) are immutable once assigned and indexed in [Appendix 
 - `isEditableTarget(target)`: Returns `true` for `INPUT`, `SELECT`, `TEXTAREA`, `isContentEditable === true`, or direct text children whose `parentElement.isContentEditable === true`.
 - `readBoundingRect(element)`: Returns finite `{ bottom, height, left, right, top, width }` or `null`.
 - `replaceChildrenSafe(documentObject, parent, children)`: Atomically replaces children with safe nodes and text nodes.
+- `createDisposableScope(parentSignal?)`: Creates a leak-safe resource scope (`add`, `on`, `timeout`, `debounce`, `guardAsync`, `isAlive`, `signal`, `dispose`) bound to an optional parent `AbortSignal`.
+- `observeTileVisibility(target, options?)`: Observes `stratomicon:tile-visibility` events on a Tile Window surface with a default `15_000 ms` grace timer for `onTrim` and `onRestore` callbacks (works identically in Core windows and bridged external sandbox iframes).
+- `defineNomElement(tagName, spec, globalObject?)`: Idempotently defines a Custom Element for `.nom` `block_handler`, `entity_handler`, or `file_handler` surfaces with managed `WeakMap` state, `AbortSignal` teardown, `chrome`/`commitMode` registration, and `setPluginContext`/`updateNomContext` dispatch.
+- `patchNomBlockFields(block, fieldUpdates)`: Losslessly patches direct fields on a `NomBlock` AST while preserving unknown `NOM-EXT-001` fields, existing order, and `children` sub-blocks.
+- `formatByteSize(rawBytes)`: Formats non-negative byte counts into concise binary units (`B`..`TB`).
+- `splitVaultPath(rawRelativePath)`: Splits a normalized vault-relative path into `{ directory, extension, fileName, stem }`.
 
 ### 3.2 Theme Tokens, Stacking Tiers, and Style Scoping (`context.ui.theme`, `STRAT-UIKIT-006`)
 

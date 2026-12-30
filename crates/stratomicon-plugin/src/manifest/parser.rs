@@ -643,6 +643,66 @@ plugin 9bRdVw3kLm 2026-12-06T00:00:00Z {
             manifest.config_sections[0].tier_policy,
             ConfigTierPolicy::DeviceOnly
         );
+        assert!(!manifest.config_sections[0].auto_form);
+        assert_eq!(manifest.config_sections[0].settings_title, None);
+        assert_eq!(manifest.config_sections[0].settings_order, None);
+    }
+
+    #[test]
+    fn parser_reads_and_validates_config_section_auto_form_fields() {
+        let valid = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-30T00:00:00Z {\n\
+            plugin_spec 0.5.0\n\
+            id auto-cfg\n\
+            name \"Auto Config\"\n\
+            version 0.1.0\n\
+            origin external\n\
+            permissions config:read config:write\n\
+            ruleset_file rs1 2026-12-30T00:00:00Z {\n\
+                path \"rulesets/config.nom\"\n\
+            }\n\
+            config_section cs1 2026-12-30T00:00:00Z {\n\
+                section config\n\
+                tier_policy device_only\n\
+                description \"Auto-rendered settings.\"\n\
+                auto_form true\n\
+                settings_title \"Auto Config\"\n\
+                settings_order 35\n\
+            }\n\
+        }\n";
+        let manifest = parse_plugin_manifest(valid).expect("auto_form config_section must parse");
+        assert_eq!(manifest.config_sections.len(), 1);
+        assert!(manifest.config_sections[0].auto_form);
+        assert_eq!(
+            manifest.config_sections[0].settings_title.as_deref(),
+            Some("Auto Config")
+        );
+        assert_eq!(manifest.config_sections[0].settings_order, Some(35));
+
+        let missing_write = valid.replace(
+            "permissions config:read config:write",
+            "permissions config:read",
+        );
+        assert!(matches!(
+            parse_plugin_manifest(&missing_write),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
+
+        let missing_ruleset = "NOM 1.0.0\n\nplugin 1a2b3c4d5e 2026-12-30T00:00:00Z {\n\
+            plugin_spec 0.5.0\n\
+            id auto-cfg\n\
+            name \"Auto Config\"\n\
+            version 0.1.0\n\
+            origin external\n\
+            permissions config:read config:write\n\
+            config_section cs1 2026-12-30T00:00:00Z {\n\
+                section config\n\
+                auto_form true\n\
+            }\n\
+        }\n";
+        assert!(matches!(
+            parse_plugin_manifest(missing_ruleset),
+            Err(PluginError::ManifestInvalidValue { .. })
+        ));
     }
 
     #[test]

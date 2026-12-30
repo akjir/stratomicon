@@ -195,6 +195,23 @@ export function createSandboxPluginContext(runtimeDeps) {
             sendRpcRequest("files.copyVaultFile", { sourceRelativePath, targetRelativePath }),
         createBinaryVaultFile: (relativePath, bytesBase64 = "") =>
             sendRpcRequest("files.createBinaryVaultFile", { bytesBase64, relativePath }),
+        createMediaUrlPool: (poolOptions = {}) =>
+            sandboxKit.createPluginMediaUrlPool({
+                globalObject: windowObject,
+                isContextDisposed: () => runtime.disposed || Boolean(lifecycleSignal?.aborted),
+                lifecycleSignal,
+                poolOptions,
+                readVaultFileBase64: (relativePath) =>
+                    sendRpcRequest("transport.readVaultFileBase64", { relativePath }),
+                registerCleanup: (fn) => mountedCleanups.push(fn),
+                resolveVaultFileUrl: null,
+                unregisterCleanup: (fn) => {
+                    const idx = mountedCleanups.indexOf(fn);
+                    if (idx >= 0) {
+                        mountedCleanups.splice(idx, 1);
+                    }
+                },
+            }),
         createRawTextFile: (relativePath, content = "") =>
             sendRpcRequest("files.createRawTextFile", { content, relativePath }),
         deleteFolder: (relativePath, deleteOptions = {}) =>
@@ -1207,6 +1224,22 @@ export function createSandboxPluginContext(runtimeDeps) {
         },
         spawnWindow: (typeId, options = {}) =>
             sendRpcRequest("shell.spawnWindow", { options, typeId }),
+        watchVault: (optionsOrCallback, maybeCallback) =>
+            sandboxKit.createPluginVaultWatcher({
+                getVaultEpoch: () => runtime.activeVaultEpoch,
+                isDisposed: () => runtime.disposed,
+                lifecycleSignal,
+                maybeCallback,
+                onShellEvent: onLocal,
+                optionsOrCallback,
+                registerCleanup: (fn) => mountedCleanups.push(fn),
+                unregisterCleanup: (fn) => {
+                    const idx = mountedCleanups.indexOf(fn);
+                    if (idx >= 0) {
+                        mountedCleanups.splice(idx, 1);
+                    }
+                },
+            }),
     });
 
     const ui = runtimeModules.createSandboxUiAdapter({

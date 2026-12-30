@@ -1,6 +1,6 @@
 # Stratomicon Plugin Architecture Specification
 
-**Version:** 0.23.0
+**Version:** 0.24.0
 **Status:** Active (manifest wire header `plugin_spec 0.5.0`)
 **Base Format Dependency:** `NOM 1.0.0` ([NOM Base](nom-base-spec.md))
 **Entity Directive:** `plugin`
@@ -227,6 +227,9 @@ Declares an explicit `STRAT-CONFIG` configuration section `<plugin_id>::<section
 - `section <section_name>` *(Required, `1..=1`, 1 `BareWord`)*: Suffix matching `[a-z][a-z0-9-]{0,29}` (`1..=30` lowercase ASCII bytes, zero `_`; combined `<plugin_id>::<section_name>` is guaranteed `<= 64` bytes), unique across all `config_section` blocks in the same manifest (`ManifestInvalidValue` on syntax or duplicate failure).
 - `tier_policy <policy>` *(Optional, `0..=1`, 1 `BareWord`: `portable` | `local_only` | `device_only`; default `portable`)*: Restricts which `STRAT-CONFIG` tiers may persist `<plugin_id>::<section>` (`STRAT-PLUGIN-015`).
 - `description "<text>"` *(Optional, `0..=1`, 1 `QuotedString`, `1..=512` Unicode scalars)*: Optional plain-text documentation for Settings UI and MCP schema inspection.
+- `auto_form <bool>` *(Optional, `0..=1`, 1 `BareWord`: `true` | `false`; default `false`)*: When `true`, the App Shell natively registers a schema-driven Settings section rendered via `STRATOMICON_UI.components.createConfigForm` against `<plugin_id>::<section>` without loading plugin JS or spawning an external iframe (skipped if a manual `region settings` `ui_slot` claims the section). Requires `config:read`, `config:write`, and at least one declared `ruleset_file` (`ManifestInvalidValue` otherwise).
+- `settings_title "<text>"` *(Optional, `0..=1`, 1 `QuotedString`, `1..=128` Unicode scalars)*: Optional Sentence-case section title applied when `auto_form true` registers a native Host Settings tab.
+- `settings_order <u32>` *(Optional, `0..=1`, 1 `BareWord` integer)*: Optional sort order applied when `auto_form true` registers a native Host Settings tab.
 
 #### 8. `entity_handler <block_id> <modified_utc> { ... }` *(Optional Repeatable, `0..=32`)*
 

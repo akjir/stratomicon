@@ -217,6 +217,7 @@
         "copyFolder",
         "copyVaultFile",
         "createBinaryVaultFile",
+        "createMediaUrlPool",
         "createRawTextFile",
         "deleteFolder",
         "deleteVaultFile",
@@ -268,7 +269,8 @@
         "registerTopBarStatusItem",
         "showConfirm",
         "showPrompt",
-        "spawnWindow"
+        "spawnWindow",
+        "watchVault"
       ],
       "shell.clipboard": [
         "clear",
@@ -443,12 +445,18 @@
         "appendChildren",
         "clampNumber",
         "composeClasses",
+        "createDisposableScope",
         "createElement",
         "createKbdBadge",
         "createSvgIcon",
+        "defineNomElement",
+        "formatByteSize",
         "isEditableTarget",
+        "observeTileVisibility",
+        "patchNomBlockFields",
         "readBoundingRect",
-        "replaceChildrenSafe"
+        "replaceChildrenSafe",
+        "splitVaultPath"
       ],
       "overlays": [
         "createOverlayService"
@@ -673,6 +681,7 @@
     "shell:reduced-motion-changed",
     "shell:theme-changed",
     "system-fs:job-progress",
-    "vault:changed"
+    "vault:changed",
+    "window:tile-visibility"
   ]
 }

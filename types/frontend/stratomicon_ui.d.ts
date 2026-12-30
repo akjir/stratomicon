@@ -48,6 +48,65 @@ interface UiBoundingRect {
     width: number;
 }
 
+/** Leak-safe disposable resource scope returned by `context.ui.dom.createDisposableScope`. */
+interface UiDisposableScope {
+    add: (disposer: (() => void) | null | undefined) => () => void;
+    debounce: <T extends (...args: any[]) => void>(
+        callback: T,
+        delayMs: number
+    ) => ((...args: Parameters<T>) => void) & { cancel: () => void; flush: () => void };
+    dispose: () => void;
+    guardAsync: <T extends (...args: any[]) => Promise<any>>(
+        asyncFn: T,
+        getEpoch?: (() => unknown) | null
+    ) => (...args: Parameters<T>) => Promise<Awaited<ReturnType<T>> | undefined>;
+    isAlive: () => boolean;
+    on: (
+        target: EventTarget | null | undefined,
+        eventType: string,
+        listener: (event: any) => void,
+        options?: boolean | AddEventListenerOptions
+    ) => () => void;
+    readonly signal: AbortSignal;
+    timeout: (callback: () => void, delayMs: number) => () => void;
+}
+
+/** Declarative `.nom` / file-handler Web Component definition accepted by `context.ui.dom.defineNomElement`. */
+interface UiNomElementSpec {
+    chrome?: "framed" | "inline";
+    commitMode?: "explicit" | "live";
+    mount: (
+        host: HTMLElement,
+        context: any,
+        scope: UiDisposableScope
+    ) => void | (() => void) | { dispose?: () => void; update?: (nextContext: any) => boolean | void };
+}
+
+/** Options accepted by `context.ui.dom.observeTileVisibility`. */
+interface UiTileVisibilityOptions {
+    onRestore?: () => void;
+    onTrim?: () => void;
+    onVisibilityChange?: (visible: boolean) => void;
+    signal?: AbortSignal | null;
+    trimDelayMs?: number;
+}
+
+/** Control handle returned by `context.ui.dom.observeTileVisibility`. */
+interface UiTileVisibilityHandle {
+    dispose: () => void;
+    isHidden: () => boolean;
+    isTrimmed: () => boolean;
+    markTrimmed: () => void;
+}
+
+/** Split components of a normalized vault-relative path returned by `context.ui.dom.splitVaultPath`. */
+interface UiVaultPathParts {
+    readonly directory: string;
+    readonly extension: string;
+    readonly fileName: string;
+    readonly stem: string;
+}
+
 /** Canonical `STRAT-UI` Tier 2 CSS custom property dictionary exposed at `context.ui.theme.UI_TOKENS`. */
 interface UiThemeTokenMap {
     readonly accent: string;
@@ -758,6 +817,22 @@ interface StratomiconUiDomApi {
         parent: ParentNode,
         children: UiChildInput
     ) => void;
+    createDisposableScope: (parentSignal?: AbortSignal | null) => Readonly<UiDisposableScope>;
+    defineNomElement: (
+        tagName: string,
+        spec: UiNomElementSpec,
+        globalObject?: StratomiconGlobalObject | Record<string, any>
+    ) => boolean;
+    formatByteSize: (rawBytes: unknown) => string;
+    observeTileVisibility: (
+        target: EventTarget | null | undefined,
+        options?: UiTileVisibilityOptions
+    ) => Readonly<UiTileVisibilityHandle>;
+    patchNomBlockFields: (
+        block: NomBlock,
+        fieldUpdates: Readonly<Record<string, unknown>>
+    ) => NomBlock;
+    splitVaultPath: (rawRelativePath: unknown) => Readonly<UiVaultPathParts>;
 }
 
 /** Overlay controller factory exposed at `context.ui.overlays`. */

@@ -59,6 +59,7 @@ const EXTERNAL_FORBIDDEN_SHELL_EVENT_TOPICS = new Set([
     "shell:command-run",
     "shell:context-menu-select",
     "shell:overlay-state",
+    "window:tile-visibility",
 ]);
 const FILTER_TRANSPORT_METHODS = Object.freeze(["listEntities", "listEntitiesPage", "listVaultFilesPage"]);
 const GROUP_ID_TRANSPORT_METHODS = Object.freeze(["finishChangeGroup", "getChangeGroup"]);

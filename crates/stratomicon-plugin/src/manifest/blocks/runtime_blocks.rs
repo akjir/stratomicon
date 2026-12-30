@@ -12,12 +12,14 @@ use stratomicon_library::{
 };
 
 use crate::error::PluginError;
-use crate::manifest::blocks::args::{self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3};
+use crate::manifest::blocks::args::{
+    self, SEEN_BIT_0, SEEN_BIT_1, SEEN_BIT_2, SEEN_BIT_3, SEEN_BIT_4, SEEN_BIT_5,
+};
 use crate::manifest::paths;
 use crate::manifest::types::{
     ConfigSectionSpec, ConfigTierPolicy, RulesetDeclSpec, VaultSeedSpec, ViewDeclSpec,
-    WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_WASM_COMMANDS,
-    MAX_MANIFEST_WASM_HOOKS,
+    WasmDependencyMode, WasmSpec, MAX_MANIFEST_DESCRIPTION_SCALARS, MAX_MANIFEST_NAME_SCALARS,
+    MAX_MANIFEST_WASM_COMMANDS, MAX_MANIFEST_WASM_HOOKS,
 };
 use crate::manifest::validate;
 use crate::sync_contract::{
@@ -27,8 +29,11 @@ use crate::sync_contract::{
 
 /// Internal accumulator populated while decoding a `config_section` Top-Level Block.
 struct ConfigSectionAccumulator {
+    auto_form: bool,
     description: Option<String>,
     section: Option<String>,
+    settings_order: Option<u32>,
+    settings_title: Option<String>,
     tier_policy: ConfigTierPolicy,
 }
 
@@ -36,8 +41,11 @@ impl ConfigSectionAccumulator {
     /// Creates an empty [`ConfigSectionAccumulator`] with canonical defaults.
     const fn new() -> Self {
         Self {
+            auto_form: false,
             description: None,
             section: None,
+            settings_order: None,
+            settings_title: None,
             tier_policy: ConfigTierPolicy::Portable,
         }
     }
@@ -98,8 +106,11 @@ pub(crate) fn parse_config_section_block(
         .section
         .ok_or(PluginError::ManifestMissingField { field: "section" })?;
     Ok(ConfigSectionSpec {
+        auto_form: accumulator.auto_form,
         description: accumulator.description,
         section,
+        settings_order: accumulator.settings_order,
+        settings_title: accumulator.settings_title,
         tier_policy: accumulator.tier_policy,
     })
 }
@@ -253,6 +264,20 @@ fn apply_config_section_field(
             let raw = args::single_quoted_argument(field)?;
             validate::validate_non_empty_text(raw, MAX_MANIFEST_DESCRIPTION_SCALARS, line)?;
             accumulator.description = Some(raw.to_owned());
+        }
+        "auto_form" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_3, "auto_form", line)?;
+            accumulator.auto_form = args::parse_bool_argument(field)?;
+        }
+        "settings_title" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_4, "settings_title", line)?;
+            let raw = args::single_quoted_argument(field)?;
+            validate::validate_non_empty_text(raw, MAX_MANIFEST_NAME_SCALARS, line)?;
+            accumulator.settings_title = Some(raw.to_owned());
+        }
+        "settings_order" => {
+            args::mark_unique_field(seen_mask, SEEN_BIT_5, "settings_order", line)?;
+            accumulator.settings_order = Some(args::parse_u32_argument(field)?);
         }
         other => {
             return Err(PluginError::ManifestUnexpectedDirective {

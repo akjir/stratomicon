@@ -134,10 +134,20 @@ pub struct BlockHandlerSpec {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSectionSpec {
+    /// When `true`, the Host Settings view natively renders a schema-driven `createConfigForm`
+    /// section from `<plugin_id>::<section>` without loading plugin JS or spawning an iframe.
+    #[serde(default)]
+    pub auto_form: bool,
     /// Optional plain-text documentation for Settings UI and MCP schema inspection.
     pub description: Option<String>,
     /// Validated `<section>` suffix (`[a-z][a-z0-9-]{0,29}`, zero `_`) owning `<plugin_id>::<section>`.
     pub section: String,
+    /// Optional sort order applied when `auto_form` registers a native Host Settings section.
+    #[serde(default)]
+    pub settings_order: Option<u32>,
+    /// Optional display title applied when `auto_form` registers a native Host Settings section.
+    #[serde(default)]
+    pub settings_title: Option<String>,
     /// Storage tier restriction enforced by `STRAT-CONFIG 0.8.0` (`portable`, `local_only`, or `device_only`).
     pub tier_policy: ConfigTierPolicy,
 }
