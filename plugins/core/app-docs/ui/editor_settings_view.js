@@ -12,6 +12,14 @@ import {
     normalizeTabWidth,
 } from "./raw_editor_editing.js";
 
+const BYTES_PER_MIB = 1024 * 1024;
+const MAX_HISTORY_AGE_DAYS = 3650;
+const MAX_HISTORY_ENTRIES = 1000;
+const MAX_HISTORY_TOTAL_MIB = 2048;
+const SETTINGS_SCOPE_BADGE_LABELS = Object.freeze({
+    vault_local: "This vault (local)",
+    vault_shared: "Synced with vault",
+});
 const WORKSPACE_SHORTCUT_ROWS = Object.freeze([
     ["Ctrl+O", "Open quick file switcher across all vault files"],
     ["Ctrl+N", "Create a new entity or instantiate a template"],
@@ -27,11 +35,6 @@ const WORKSPACE_SHORTCUT_ROWS = Object.freeze([
     ["Alt+Z", "Toggle word wrap while focused in the Raw .nom editor"],
     ["Enter", "Auto-indent new lines and expand brace blocks in Raw mode"],
 ]);
-
-const BYTES_PER_MIB = 1024 * 1024;
-const MAX_HISTORY_ENTRIES = 1000;
-const MAX_HISTORY_AGE_DAYS = 3650;
-const MAX_HISTORY_TOTAL_MIB = 2048;
 
 /**
  * Builds the safe-DOM Editor and Version History settings pane owned by the `app-docs` Core plugin.
@@ -57,6 +60,7 @@ export function buildEditorSettingsDom(documentObject) {
         checked: true,
         description:
             "Automatically format and indent valid .nom source with the configured tab width when saving in Raw edit mode.",
+        scopeBadge: "vault_shared",
         title: "Auto-format .nom on save",
     });
     const autoIndentRow = buildCheckboxSettingsRow(documentObject, {
@@ -65,6 +69,7 @@ export function buildEditorSettingsDom(documentObject) {
         checked: true,
         description:
             "Match line indentation on Enter, indent after opening braces, and outdent closing braces in Raw edit mode.",
+        scopeBadge: "vault_shared",
         title: "Smart auto-indent",
     });
     const wordWrapRow = buildCheckboxSettingsRow(documentObject, {
@@ -73,12 +78,19 @@ export function buildEditorSettingsDom(documentObject) {
         checked: false,
         description:
             "Wrap long lines inside the Raw .nom editor with gutter continuation markers.",
+        scopeBadge: "vault_shared",
         title: "Word wrap in Raw editor",
     });
 
+    const historyHeadingRow = documentObject.createElement("div");
+    historyHeadingRow.className = "settings-label-row";
     const historyHeading = documentObject.createElement("h3");
     historyHeading.className = "settings-sub-heading";
     historyHeading.textContent = "Version history";
+    historyHeadingRow.append(
+        historyHeading,
+        buildSettingsScopeBadge(documentObject, "vault_local")
+    );
 
     const historyEnabledRow = buildCheckboxSettingsRow(documentObject, {
         checkboxId: "settings-history-enabled",
@@ -120,7 +132,7 @@ export function buildEditorSettingsDom(documentObject) {
         autoFormatRow.row,
         autoIndentRow.row,
         wordWrapRow.row,
-        historyHeading,
+        historyHeadingRow,
         historyEnabledRow.row,
         historyMaxEntriesRow.row,
         historyAgeDaysRow.row,
@@ -292,7 +304,7 @@ function bindEditorSettingsListeners(disposers, elements, callbacks) {
 /**
  * Builds one checkbox toggle row inside the Editor settings pane.
  * @param {Document} documentObject DOM factory.
- * @param {{ checkboxId: string, checkboxLabel: string, checked: boolean, description: string, title: string }} descriptor Row metadata.
+ * @param {{ checkboxId: string, checkboxLabel: string, checked: boolean, description: string, scopeBadge?: "vault_local" | "vault_shared" | null, title: string }} descriptor Row metadata.
  * @returns {{ checkbox: HTMLInputElement, row: HTMLDivElement }}
  */
 function buildCheckboxSettingsRow(documentObject, descriptor) {
@@ -303,7 +315,8 @@ function buildCheckboxSettingsRow(documentObject, descriptor) {
         documentObject,
         descriptor.checkboxId,
         descriptor.title,
-        descriptor.description
+        descriptor.description,
+        descriptor.scopeBadge ?? null
     );
     const toggle = documentObject.createElement("label");
     toggle.className = "settings-checkbox-toggle";
@@ -361,9 +374,16 @@ function buildNumberSettingsRow(documentObject, descriptor) {
  * @param {string} controlId Target form control ID.
  * @param {string} labelText Label text.
  * @param {string} noteText Explanatory description text.
+ * @param {"vault_local" | "vault_shared" | null} [scopeBadge] Optional storage-scope badge.
  * @returns {HTMLDivElement}
  */
-function buildSettingsRowInfo(documentObject, controlId, labelText, noteText) {
+function buildSettingsRowInfo(
+    documentObject,
+    controlId,
+    labelText,
+    noteText,
+    scopeBadge = null
+) {
     const info = documentObject.createElement("div");
     info.className = "settings-row-info";
 
@@ -375,9 +395,31 @@ function buildSettingsRowInfo(documentObject, controlId, labelText, noteText) {
     const note = documentObject.createElement("p");
     note.className = "muted-note";
     note.textContent = noteText;
-    info.append(label, note);
+
+    if (scopeBadge !== null) {
+        const labelRow = documentObject.createElement("div");
+        labelRow.className = "settings-label-row";
+        labelRow.append(label, buildSettingsScopeBadge(documentObject, scopeBadge));
+        info.append(labelRow, note);
+    } else {
+        info.append(label, note);
+    }
 
     return info;
+}
+
+/**
+ * Builds one Sentence-case storage-scope badge sibling element for Editor or Version History controls.
+ * @param {Document} documentObject DOM factory.
+ * @param {"vault_local" | "vault_shared"} scope Storage scope token.
+ * @returns {HTMLSpanElement}
+ */
+function buildSettingsScopeBadge(documentObject, scope) {
+    const badge = documentObject.createElement("span");
+    badge.className = "settings-scope-badge";
+    badge.setAttribute("data-settings-scope-badge", scope);
+    badge.textContent = SETTINGS_SCOPE_BADGE_LABELS[scope];
+    return badge;
 }
 
 /**
@@ -428,7 +470,8 @@ function buildTabWidthSettingsRow(documentObject) {
         documentObject,
         "settings-editor-tab-width",
         "Tab width",
-        "Number of spaces inserted by Tab and used when formatting .nom files."
+        "Number of spaces inserted by Tab and used when formatting .nom files.",
+        "vault_shared"
     );
 
     const tabWidthSelect = documentObject.createElement("select");

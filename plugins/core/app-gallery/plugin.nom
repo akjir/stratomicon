@@ -4,7 +4,7 @@ plugin 6gAlApP100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-gallery
     name "Gallery"
-    version 0.13.0
+    version 0.14.0
     description "Optional core single-window vault image gallery, filter and details drawers, file management, and image import."
     origin core
     requires app-images
@@ -37,6 +37,6 @@ plugin 6gAlApP100 2026-12-27T00:00:00Z {
     config_section cfg-config 2026-12-27T00:00:00Z {
         section config
         storage_bucket device
-        description "Device-local gallery grid size and image import folder preferences."
+        description "Gallery grid size (device) and default image import folder (synced with vault)."
     }
 }

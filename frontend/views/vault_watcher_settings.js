@@ -29,10 +29,20 @@ export function createVaultWatcherSettingsSection(documentObject, callbacks) {
     section.className = "file-handling-section vault-watcher-settings-section";
     section.setAttribute("data-section", "vault-watcher");
 
+    const headerRow = documentObject.createElement("div");
+    headerRow.className = "settings-label-row";
+
     const heading = documentObject.createElement("h4");
     heading.className = "file-handling-section-title";
     heading.textContent = "Live vault watcher";
-    section.appendChild(heading);
+
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "vault_local");
+    scopeBadge.textContent = "This vault (local)";
+
+    headerRow.append(heading, scopeBadge);
+    section.appendChild(headerRow);
 
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";

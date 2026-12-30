@@ -5,7 +5,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-    MAX_CONFIG_CHUNK_UTF8_BYTES,
+    BOOKMARK_GROUPS_CONFIG_KEY,
+    BOOKMARKS_CONFIG_KEY,
+    MAX_BOOKMARK_GROUPS,
+    MAX_BOOKMARK_ITEMS,
+    MAX_BOOKMARKS_SERIALIZED_BYTES,
     buildBookmarkTree,
     canSerializeBookmarksStore,
     collectBookmarkGroupPaths,
@@ -13,16 +17,31 @@ import {
     createBookmarkGroup,
     createEmptyBookmarksStore,
     deleteBookmarkGroup,
-    deserializeBookmarksConfigValue,
+    deserializeBookmarksSettingsRecords,
     findBookmarkItem,
+    fnv1a64Hex,
     normalizeBookmarkGroupPath,
     removeBookmarkItem,
     renameBookmarkGroup,
     rewriteBookmarksForFileMove,
     rewriteBookmarksForFolderRename,
-    serializeBookmarksConfigValue,
+    serializeBookmarksSettingsRecords,
     upsertBookmarkItem,
 } from "../../plugins/core/app-docs/ui/bookmarks_model.js";
+
+const RECORD_ID_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
+const FORBIDDEN_SECRET_SUBSTRINGS = [
+    "api_key",
+    "apikey",
+    "authorization",
+    "bearer",
+    "credential",
+    "passwd",
+    "password",
+    "private_key",
+    "secret",
+    "token",
+];
 
 test("normalizeBookmarkGroupPath enforces path safety, slash normalization, and depth bounds", () => {
     assert.equal(normalizeBookmarkGroupPath("  Work / Q4 // Planning  "), "Work/Q4/Planning");
@@ -174,49 +193,167 @@ test("file move and folder rename rewrite non-.nom and folder bookmarks without 
     assert.equal(findBookmarkItem(removed.store, "entity", "4wElC0mE1a"), null);
 });
 
-test("bookmarks settings codec handles empty, single-string, multi-chunk UTF-8 payloads, and malformed input safely", () => {
-    assert.equal(serializeBookmarksConfigValue(createEmptyBookmarksStore()), null);
+test("vault_shared bookmarks Record codec produces deterministic safe IDs, zero null fields, and bijective round-trips", () => {
+    assert.equal(BOOKMARKS_CONFIG_KEY, "bookmarks");
+    assert.equal(BOOKMARK_GROUPS_CONFIG_KEY, "bookmark_groups");
+    assert.equal(MAX_BOOKMARK_ITEMS, 128);
+    assert.equal(MAX_BOOKMARK_GROUPS, 128);
+    assert.equal(MAX_BOOKMARKS_SERIALIZED_BYTES, 48_000);
 
-    let smallStore = createEmptyBookmarksStore();
-    smallStore = upsertBookmarkItem(smallStore, {
+    // Deterministic FNV-1a 64-bit vectors across ASCII and multi-byte UTF-8.
+    assert.equal(fnv1a64Hex(""), "cbf29ce484222325");
+    assert.equal(fnv1a64Hex("a"), "af63dc4c8601ec8c");
+    assert.equal(fnv1a64Hex("foobar"), "85944171f73967e8");
+    const utf8Hash = fnv1a64Hex("Übung/日本語");
+    assert.equal(/^[0-9a-f]{16}$/.test(utf8Hash), true);
+    assert.equal(fnv1a64Hex("Übung/日本語"), utf8Hash);
+
+    // Empty store emits null for both records.
+    assert.deepEqual(serializeBookmarksSettingsRecords(createEmptyBookmarksStore()), {
+        bookmarkGroups: null,
+        bookmarks: null,
+    });
+
+    // Store with entity, file, folder, secret-substring entity ID, optional label/group, and empty group.
+    let store = createEmptyBookmarksStore();
+    store = createBookmarkGroup(store, "Archive/Empty").store;
+    store = upsertBookmarkItem(store, {
         group: "Work/Q4",
         kind: "entity",
         label: "Übersicht",
         target: "4wElC0mE1a",
     }).store;
-    const smallEncoded = serializeBookmarksConfigValue(smallStore);
-    assert.equal(typeof smallEncoded, "string");
-    assert.deepEqual(deserializeBookmarksConfigValue(smallEncoded), smallStore);
+    store = upsertBookmarkItem(store, {
+        group: "",
+        kind: "entity",
+        label: null,
+        target: "12ToKeN345",
+    }).store;
+    store = upsertBookmarkItem(store, {
+        group: "Work",
+        kind: "file",
+        label: "Spec-日本語",
+        target: "docs/spec.md",
+    }).store;
+    store = upsertBookmarkItem(store, {
+        group: "",
+        kind: "folder",
+        label: null,
+        target: "projects/sub",
+    }).store;
 
-    // Build a large store exceeding MAX_CONFIG_CHUNK_UTF8_BYTES with multi-byte UTF-8 labels.
-    let largeStore = createEmptyBookmarksStore();
-    for (let index = 0; index < 80; index += 1) {
-        const suffix = String(index).padStart(4, "0");
-        largeStore = upsertBookmarkItem(largeStore, {
-            group: `Übung/Gruppe${index % 5}`,
-            kind: "file",
-            label: `Prüfung-${suffix}-日本語`,
-            target: `folder/file-${suffix}.md`,
-        }).store;
-    }
-    const chunked = serializeBookmarksConfigValue(largeStore);
-    assert.equal(Array.isArray(chunked), true);
-    assert.ok(chunked.length >= 2);
-    for (const chunk of chunked) {
-        assert.ok(Buffer.byteLength(chunk, "utf8") <= MAX_CONFIG_CHUNK_UTF8_BYTES);
-    }
-    const decodedLarge = deserializeBookmarksConfigValue(chunked);
-    assert.equal(decodedLarge.items.length, largeStore.items.length);
-    assert.deepEqual(decodedLarge.groups, largeStore.groups);
-    assert.equal(decodedLarge.items[79].label, "Prüfung-0079-日本語");
+    const encoded = serializeBookmarksSettingsRecords(store);
+    assert.ok(encoded.bookmarks !== null);
+    assert.ok(encoded.bookmarkGroups !== null);
 
-    // Malformed / unknown version inputs degrade safely to empty store.
-    assert.deepEqual(deserializeBookmarksConfigValue("{not-json"), createEmptyBookmarksStore());
-    assert.deepEqual(deserializeBookmarksConfigValue('{"v":99,"g":[],"i":[]}'), createEmptyBookmarksStore());
-    assert.deepEqual(deserializeBookmarksConfigValue([123, null]), createEmptyBookmarksStore());
+    // Verify exact deterministic ID formats: e_, f_, d_, g_.
+    const expectedFileKey = `f_${fnv1a64Hex("docs/spec.md")}`;
+    const expectedFolderKey = `d_${fnv1a64Hex("projects/sub")}`;
+    const expectedGroupKey = `g_${fnv1a64Hex("Work/Q4")}`;
+    const expectedEmptyGroupKey = `g_${fnv1a64Hex("Archive/Empty")}`;
+
+    assert.deepEqual(encoded.bookmarks["e_4wElC0mE1a"], {
+        group: "Work/Q4",
+        kind: "entity",
+        label: "Übersicht",
+        target: "4wElC0mE1a",
+    });
+    assert.deepEqual(encoded.bookmarks[expectedFileKey], {
+        group: "Work",
+        kind: "file",
+        label: "Spec-日本語",
+        target: "docs/spec.md",
+    });
+    assert.deepEqual(encoded.bookmarks[expectedFolderKey], {
+        kind: "folder",
+        target: "projects/sub",
+    });
+    assert.equal(encoded.bookmarkGroups[expectedGroupKey], "Work/Q4");
+    assert.equal(encoded.bookmarkGroups[expectedEmptyGroupKey], "Archive/Empty");
+
+    // Every emitted key matches /^[0-9A-Za-z_-]{1,64}$/, avoids forbidden secret substrings,
+    // and every bookmark record omits null/undefined fields completely.
+    const allKeys = [
+        ...Object.keys(encoded.bookmarks),
+        ...Object.keys(encoded.bookmarkGroups),
+    ];
+    for (const key of allKeys) {
+        assert.equal(RECORD_ID_PATTERN.test(key), true, `invalid record key: ${key}`);
+        const lowered = key.toLowerCase();
+        for (const forbidden of FORBIDDEN_SECRET_SUBSTRINGS) {
+            assert.equal(
+                lowered.includes(forbidden),
+                false,
+                `record key ${key} must not contain forbidden substring ${forbidden}`
+            );
+        }
+    }
+    for (const record of Object.values(encoded.bookmarks)) {
+        for (const [fieldKey, fieldValue] of Object.entries(record)) {
+            assert.equal(
+                typeof fieldValue,
+                "string",
+                `bookmark record field ${fieldKey} must be a non-null string`
+            );
+            assert.equal(fieldValue.length > 0, true);
+        }
+    }
+    // Root folder bookmark omits optional `group` and `label` keys entirely.
+    assert.equal(Object.hasOwn(encoded.bookmarks[expectedFolderKey], "group"), false);
+    assert.equal(Object.hasOwn(encoded.bookmarks[expectedFolderKey], "label"), false);
+
+    // Bijective decode restores the exact store (including the secret-substring entity ID).
+    const decoded = deserializeBookmarksSettingsRecords(encoded.bookmarks, encoded.bookmarkGroups);
+    assert.deepEqual(decoded, store);
+    assert.equal(canSerializeBookmarksStore(store), true);
 });
 
-test("renameBookmarkGroup aborts atomically on descendant depth or length overflow and serializer rejects over-budget payloads without corrupting JSON", () => {
+test("deserializeBookmarksSettingsRecords strips prototype keys, deduplicates targets, expands ancestors, and ignores malformed input", () => {
+    assert.deepEqual(deserializeBookmarksSettingsRecords(null, null), createEmptyBookmarksStore());
+    assert.deepEqual(deserializeBookmarksSettingsRecords("legacy-string", ["bad"]), createEmptyBookmarksStore());
+    assert.deepEqual(deserializeBookmarksSettingsRecords([123], 456), createEmptyBookmarksStore());
+
+    // Prototype pollution payloads parsed via JSON.parse must be stripped cleanly.
+    const hostileBookmarks = JSON.parse(
+        '{"__proto__":{"kind":"entity","target":"4wElC0mE1a"},"constructor":{"kind":"entity","target":"7cOrEdEs1g"},"prototype":{"kind":"file","target":"a.md"},"e_4wElC0mE1a":{"kind":"entity","target":"4wElC0mE1a","group":"Alpha/Beta/Gamma"},"dup_key":{"kind":"entity","target":"4wElC0mE1a","group":"Other"},"bad_kind":{"kind":"symlink","target":"4wElC0mE1a"},"bad_path":{"kind":"file","target":"../etc/passwd"},"bad_entry":null}'
+    );
+    const hostileGroups = JSON.parse(
+        '{"__proto__":"Evil","constructor":"Bad","prototype":"Nope","g_valid":"Zeta/Sub","g_bad":"../escape","g_num":42}'
+    );
+
+    const decoded = deserializeBookmarksSettingsRecords(hostileBookmarks, hostileGroups);
+    assert.equal(decoded.items.length, 1);
+    assert.deepEqual(decoded.items[0], {
+        group: "Alpha/Beta/Gamma",
+        kind: "entity",
+        label: null,
+        target: "4wElC0mE1a",
+    });
+    assert.deepEqual(decoded.groups, [
+        "Alpha",
+        "Alpha/Beta",
+        "Alpha/Beta/Gamma",
+        "Zeta",
+        "Zeta/Sub",
+    ]);
+
+    // Caps enforced at MAX_BOOKMARK_ITEMS and MAX_BOOKMARK_GROUPS.
+    const oversizedBookmarks = {};
+    const oversizedGroups = {};
+    for (let index = 0; index < 160; index += 1) {
+        const suffix = String(index).padStart(3, "0");
+        oversizedBookmarks[`f_${suffix}`] = {
+            kind: "file",
+            target: `docs/item-${suffix}.md`,
+        };
+        oversizedGroups[`g_${suffix}`] = `Group-${suffix}`;
+    }
+    const capped = deserializeBookmarksSettingsRecords(oversizedBookmarks, oversizedGroups);
+    assert.equal(capped.items.length, MAX_BOOKMARK_ITEMS);
+    assert.equal(capped.groups.length, MAX_BOOKMARK_GROUPS);
+});
+
+test("renameBookmarkGroup aborts atomically on descendant depth or length overflow and serializer rejects over-budget payloads", () => {
     let store = createEmptyBookmarksStore();
     store = createBookmarkGroup(store, "A/B/C/D").store;
     store = upsertBookmarkItem(store, {
@@ -231,19 +368,26 @@ test("renameBookmarkGroup aborts atomically on descendant depth or length overfl
     assert.ok(typeof overflowRename.error === "string" && overflowRename.error.length > 0);
     assert.deepEqual(overflowRename.store, store);
 
-    // Build an oversized store that exceeds MAX_CONFIG_CHUNKS * MAX_CONFIG_CHUNK_UTF8_BYTES.
+    // Build a store within MAX_BOOKMARK_ITEMS whose UTF-8 serialized JSON exceeds MAX_BOOKMARKS_SERIALIZED_BYTES (48_000).
     let hugeStore = createEmptyBookmarksStore();
     const longTargetPrefix = "deep-folder/".repeat(25);
     const longLabel = "Ü".repeat(120);
-    for (let index = 0; index < 500; index += 1) {
+    for (let index = 0; index < MAX_BOOKMARK_ITEMS; index += 1) {
         const suffix = String(index).padStart(4, "0");
         hugeStore = upsertBookmarkItem(hugeStore, {
-            group: `Grp${index % 20}/Sub${index % 10}`,
+            group: `Grp${index % 10}/Sub${index % 5}`,
             kind: "file",
             label: longLabel,
             target: `${longTargetPrefix}document-${suffix}.md`,
         }).store;
     }
+    assert.equal(hugeStore.items.length, MAX_BOOKMARK_ITEMS);
     assert.equal(canSerializeBookmarksStore(hugeStore), false);
-    assert.throws(() => serializeBookmarksConfigValue(hugeStore), RangeError);
+    assert.throws(
+        () => serializeBookmarksSettingsRecords(hugeStore),
+        (error) =>
+            error instanceof RangeError &&
+            error.message ===
+                "Bookmarks storage limit reached. Remove older bookmarks or shorten labels before saving."
+    );
 });

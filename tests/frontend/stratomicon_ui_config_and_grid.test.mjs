@@ -1093,3 +1093,106 @@ test("createVirtualGrid handles empty-scroll zero-read short-circuit, no-rAF syn
     grid.dispose();
 });
 
+test("createConfigForm renders scope indicator badge for bound settings buckets and omits it when unbound or empty", () => {
+    const doc = createMockDocument();
+    const rule = {
+        directive: "scope-plugin::config",
+        fields: [
+            makeFieldRule("auto_save", "bool", {
+                defaultValue: { type: "bool", value: true },
+            }),
+        ],
+    };
+
+    const cases = [
+        { bucket: "vault_shared", expectedBucket: "vault_shared", expectedLabel: "Synced with vault" },
+        { bucket: "vault_local", expectedBucket: "vault_local", expectedLabel: "This vault (local)" },
+        { bucket: "device", expectedBucket: "device", expectedLabel: "This device" },
+        { bucket: undefined, expectedBucket: "device", expectedLabel: "This device" },
+    ];
+
+    for (const testCase of cases) {
+        const form = createConfigForm(doc, {
+            bindSettings: {
+                ...(testCase.bucket === undefined ? {} : { bucket: testCase.bucket }),
+                settings: {},
+            },
+            blockRule: rule,
+        });
+        const scopeBar = form.root.querySelector(".skit-config-form-scope-bar");
+        const fieldsContainer = form.root.querySelector(".skit-config-form-fields");
+        const scopeBadge = form.root.querySelector(".skit-config-form-scope-badge");
+
+        assert.equal(scopeBar !== null, true, `scope bar must render for bucket ${String(testCase.bucket)}`);
+        assert.equal(fieldsContainer !== null, true);
+        assert.equal(
+            form.root.children[0] === scopeBar,
+            true,
+            "scope bar must render above fieldsContainer"
+        );
+        assert.equal(
+            form.root.children[1] === fieldsContainer,
+            true,
+            "fieldsContainer must follow scope bar"
+        );
+        assert.equal(scopeBadge !== null, true, "scope badge must render inside scope bar");
+        assert.equal(
+            scopeBadge.getAttribute("data-settings-scope-badge"),
+            testCase.expectedBucket,
+            `expected data-settings-scope-badge="${testCase.expectedBucket}"`
+        );
+        assert.equal(
+            scopeBadge.textContent,
+            testCase.expectedLabel,
+            `expected Sentence-case scope label "${testCase.expectedLabel}"`
+        );
+        form.dispose();
+    }
+
+    // Standalone schema form without bindSettings must NOT render the scope bar.
+    const unboundForm = createConfigForm(doc, { blockRule: rule });
+    assert.equal(
+        unboundForm.root.querySelector(".skit-config-form-scope-bar") === null,
+        true,
+        "unbound createConfigForm must omit scope bar"
+    );
+    assert.equal(
+        unboundForm.root.querySelector("[data-settings-scope-badge]") === null,
+        true,
+        "unbound createConfigForm must omit scope badge"
+    );
+    unboundForm.dispose();
+
+    // Empty schema form with bindSettings must NOT render the scope bar.
+    const emptyBoundForm = createConfigForm(doc, {
+        bindSettings: { bucket: "vault_shared", settings: {} },
+        blockRule: { directive: "scope-plugin::empty", fields: [] },
+    });
+    assert.equal(
+        emptyBoundForm.root.querySelector(".skit-config-form-scope-bar") === null,
+        true,
+        "empty createConfigForm must omit scope bar even when bindSettings is provided"
+    );
+    emptyBoundForm.dispose();
+
+    // Verify stratomicon-ui.css defines scope bar and scope badge selectors with Tier 2 tokens only.
+    const uiCssPath = fileURLToPath(
+        new URL("../../frontend/stratomicon-ui/stratomicon-ui.css", import.meta.url)
+    );
+    const uiCss = fs.readFileSync(uiCssPath, "utf8");
+    for (const selector of [
+        ".skit-config-form-scope-bar",
+        ".skit-config-form-scope-badge",
+        '[data-settings-scope-badge="vault_shared"]',
+        '[data-settings-scope-badge="vault_local"]',
+        '[data-settings-scope-badge="device"]',
+    ]) {
+        assert.equal(uiCss.includes(selector), true, `stratomicon-ui.css must define ${selector}`);
+    }
+    assert.equal(
+        uiCss.includes("--surface-2"),
+        false,
+        "stratomicon-ui.css must use canonical --surface-alt token instead of nonexistent --surface-2"
+    );
+});
+

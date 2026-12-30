@@ -22,6 +22,10 @@ import {
     normalizeGraphPreferences,
     readGraphPreferences,
 } from "./graph_model.js";
+import {
+    GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+    GRAPH_PRESETS_SETTINGS_KEY,
+} from "./graph_presets.js";
 import { createGraphSettingsController } from "./graph_settings_view.js";
 import { createGraphWorkspaceController } from "./graph_view.js";
 
@@ -418,13 +422,27 @@ export async function activate(context) {
                 if (scope.isAlive()) {
                     void refreshPreferences();
                 }
-            })
+            }),
+            context.settings.watch(
+                () => {
+                    if (scope.isAlive()) {
+                        void workspaceController.refreshPresets({ ignoreWhileSaving: true });
+                    }
+                },
+                {
+                    bucket: "vault_shared",
+                    keys: [GRAPH_PRESETS_SETTINGS_KEY, GRAPH_DEFAULT_PRESET_SETTINGS_KEY],
+                }
+            )
         );
     } else if (typeof shell.on === "function") {
         track(
             shell.on("core:settings:changed", (envelope) => {
                 if (isRelevantSettingsChangeEvent(envelope)) {
                     void refreshPreferences();
+                    if (isRelevantPresetsChangeEvent(envelope)) {
+                        void workspaceController.refreshPresets({ ignoreWhileSaving: true });
+                    }
                 }
             })
         );
@@ -451,7 +469,7 @@ export async function activate(context) {
         );
     }
 
-    await refreshPreferences();
+    await Promise.all([refreshPreferences(), workspaceController.refreshPresets()]);
     return { dispose: () => scope.dispose(), trimMemory: trimPluginMemory };
 }
 
@@ -514,6 +532,29 @@ function createFallbackDisposableScope(parentSignal) {
         dispose,
         isAlive: () => !disposed,
     };
+}
+
+/**
+ * Returns true when a `core:settings:changed` event may affect `vault_shared` graph presets.
+ * @param {any} envelope Raw `CoreEventEnvelope` or unwrapped payload.
+ * @returns {boolean}
+ */
+function isRelevantPresetsChangeEvent(envelope) {
+    const payload =
+        envelope && typeof envelope === "object" && envelope.event ? envelope.event : envelope;
+    if (!payload || typeof payload !== "object") {
+        return true;
+    }
+    if (typeof payload.bucket === "string" && payload.bucket !== "vault_shared") {
+        return false;
+    }
+    if (Array.isArray(payload.keys) && payload.keys.length > 0) {
+        return (
+            payload.keys.includes(GRAPH_PRESETS_SETTINGS_KEY) ||
+            payload.keys.includes(GRAPH_DEFAULT_PRESET_SETTINGS_KEY)
+        );
+    }
+    return true;
 }
 
 /**

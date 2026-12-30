@@ -1409,7 +1409,8 @@ async function openDefaultViewInPane(runtime, controllers, pane) {
 }
 
 /**
- * Persists one `global:editor` setting in device settings and notifies listeners.
+ * Persists one `global:editor` setting in `vault_shared` (or `device` when no vault is open) and
+ * notifies listeners.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @param {string} key Option key (`tab_width`, `auto_format`, `auto_indent`, or `word_wrap`).
@@ -1422,9 +1423,14 @@ async function updateEditorConfigOption(runtime, controllers, key, value, succes
     if (typeof settingsApi?.set !== "function") {
         return;
     }
+    const bucket =
+        typeof runtime.shell?.getVaultSnapshot === "function" &&
+        runtime.shell.getVaultSnapshot() === null
+            ? "device"
+            : "vault_shared";
     try {
         const snapshot = await settingsApi.set(key, value, {
-            bucket: "device",
+            bucket,
             global: "editor",
         });
         const updatedEntries =

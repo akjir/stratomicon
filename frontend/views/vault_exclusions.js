@@ -115,7 +115,11 @@ export function createVaultExclusionsSection(documentObject, callbacks) {
     const titleLabel = documentObject.createElement("span");
     titleLabel.className = "vault-exclusions-title";
     titleLabel.textContent = "Excluded vault paths";
-    titleGroup.append(chevronIcon, titleLabel);
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "vault_shared");
+    scopeBadge.textContent = "Synced with vault";
+    titleGroup.append(chevronIcon, titleLabel, scopeBadge);
 
     const badge = documentObject.createElement("span");
     badge.className = "vault-exclusions-badge";

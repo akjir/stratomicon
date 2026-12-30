@@ -18,8 +18,8 @@ mod tests {
     use stratomicon_core::{
         ArgumentToken, BlockMember, BlockNode, ConflictKind, CreateEntityRequest, DeviceConfig,
         FieldNode, NomUtcTimestamp, PutCondition, ResolveSyncConflictRequest, SettingsBucket,
-        SettingsScope, SettingsValue, SettingsWriteOptions, SyncConflictResolutionStrategy,
-        SyncRemote, SyncSimulator, SHARED_VAULT_CONFIG_REMOTE_PATH,
+        SettingsReadView, SettingsScope, SettingsValue, SettingsWriteOptions,
+        SyncConflictResolutionStrategy, SyncRemote, SyncSimulator, SHARED_VAULT_CONFIG_REMOTE_PATH,
     };
 
     static SETTINGS_SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -698,5 +698,206 @@ mod tests {
             Some(false),
             "ApplyManualMerge must strip disallowed server scope"
         );
+    }
+
+    #[test]
+    fn large_bookmarks_and_graph_preset_records_roundtrip_and_merge_across_devices() {
+        let dir = TempDirGuard::new("large-records");
+        let mut sim = new_two_device_simulator(dir.path(), "2026-12-30T15:00:00Z");
+
+        let docs_scope = SettingsScope::plugin("app-docs").expect("app-docs scope");
+        let graph_scope = SettingsScope::plugin("app-graph").expect("app-graph scope");
+
+        // Build 127 bookmarks + 15 graph presets (with nested color groups) on dev-a so the
+        // nested sub-block count exceeds 128 while staying within MAX_SYNCED_TOTAL_BLOCKS (1024).
+        let mut initial_bookmarks = BTreeMap::new();
+        for index in 0..127 {
+            let mut item = BTreeMap::new();
+            item.insert(
+                "kind".to_owned(),
+                SettingsValue::String("entity".to_owned()),
+            );
+            item.insert(
+                "target".to_owned(),
+                SettingsValue::String(format!("BmEnt{index:05}")),
+            );
+            initial_bookmarks.insert(format!("e_BmEnt{index:05}"), SettingsValue::Record(item));
+        }
+        let mut initial_groups = BTreeMap::new();
+        initial_groups.insert(
+            "g_0000000000000001".to_owned(),
+            SettingsValue::String("Work".to_owned()),
+        );
+
+        let mut initial_presets = BTreeMap::new();
+        for preset_idx in 0..15 {
+            let mut groups = BTreeMap::new();
+            for rule_idx in 0..10 {
+                let mut rule = BTreeMap::new();
+                rule.insert(
+                    "color".to_owned(),
+                    SettingsValue::String(format!("slot-{}", (rule_idx % 9) + 1)),
+                );
+                rule.insert("kind".to_owned(), SettingsValue::String("tag".to_owned()));
+                rule.insert("order".to_owned(), SettingsValue::Int(rule_idx));
+                rule.insert(
+                    "value".to_owned(),
+                    SettingsValue::String(format!("tag-{rule_idx}")),
+                );
+                rule.insert("visible".to_owned(), SettingsValue::Bool(true));
+                groups.insert(format!("r_rule_{rule_idx}"), SettingsValue::Record(rule));
+            }
+            let mut preset = BTreeMap::new();
+            preset.insert(
+                "color_by".to_owned(),
+                SettingsValue::String("custom".to_owned()),
+            );
+            preset.insert("groups".to_owned(), SettingsValue::Record(groups));
+            preset.insert(
+                "name".to_owned(),
+                SettingsValue::String(format!("Preset {preset_idx}")),
+            );
+            preset.insert("order".to_owned(), SettingsValue::Int(preset_idx));
+            initial_presets.insert(
+                format!("preset_{preset_idx:02}"),
+                SettingsValue::Record(preset),
+            );
+        }
+
+        let seed_core = sim.device_mut("dev-a").expect("dev-a").core_mut();
+        let seed_epoch = seed_core.vault_epoch();
+        seed_core
+            .settings_set_batch(
+                &docs_scope,
+                &[
+                    (
+                        "bookmarks".to_owned(),
+                        Some(SettingsValue::Record(initial_bookmarks.clone())),
+                    ),
+                    (
+                        "bookmark_groups".to_owned(),
+                        Some(SettingsValue::Record(initial_groups)),
+                    ),
+                ],
+                SettingsWriteOptions::new(SettingsBucket::VaultShared)
+                    .with_expected_vault_epoch(seed_epoch),
+            )
+            .expect("write 127 bookmarks into vault_shared");
+        seed_core
+            .settings_set(
+                &graph_scope,
+                "presets",
+                SettingsValue::Record(initial_presets.clone()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared)
+                    .with_expected_vault_epoch(seed_epoch),
+            )
+            .expect("write 15x10 nested graph presets into vault_shared");
+
+        sim.sync_device("dev-a").expect("push initial records");
+        sim.sync_device("dev-b").expect("pull initial records");
+
+        // Concurrently add bookmark #128 on dev-a and preset #16 on dev-b, then merge cleanly.
+        let mut expanded_bookmarks = initial_bookmarks;
+        let mut extra_bookmark = BTreeMap::new();
+        extra_bookmark.insert(
+            "kind".to_owned(),
+            SettingsValue::String("entity".to_owned()),
+        );
+        extra_bookmark.insert(
+            "target".to_owned(),
+            SettingsValue::String("BmEnt00127".to_owned()),
+        );
+        expanded_bookmarks.insert(
+            "e_BmEnt00127".to_owned(),
+            SettingsValue::Record(extra_bookmark),
+        );
+
+        let writer_first = sim.device_mut("dev-a").expect("dev-a").core_mut();
+        let epoch_first = writer_first.vault_epoch();
+        writer_first
+            .settings_set(
+                &docs_scope,
+                "bookmarks",
+                SettingsValue::Record(expanded_bookmarks),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared)
+                    .with_expected_vault_epoch(epoch_first),
+            )
+            .expect("dev-a adds 128th bookmark");
+
+        let mut expanded_presets = initial_presets;
+        let mut extra_preset = BTreeMap::new();
+        extra_preset.insert(
+            "color_by".to_owned(),
+            SettingsValue::String("tag".to_owned()),
+        );
+        extra_preset.insert(
+            "name".to_owned(),
+            SettingsValue::String("Preset 15".to_owned()),
+        );
+        extra_preset.insert("order".to_owned(), SettingsValue::Int(15));
+        expanded_presets.insert("preset_15".to_owned(), SettingsValue::Record(extra_preset));
+
+        let writer_second = sim.device_mut("dev-b").expect("dev-b").core_mut();
+        let epoch_second = writer_second.vault_epoch();
+        writer_second
+            .settings_set(
+                &graph_scope,
+                "presets",
+                SettingsValue::Record(expanded_presets),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared)
+                    .with_expected_vault_epoch(epoch_second),
+            )
+            .expect("dev-b adds 16th preset");
+
+        sim.sync_device("dev-a")
+            .expect("dev-a pushes 128th bookmark");
+        let merge_summary = sim
+            .sync_device("dev-b")
+            .expect("dev-b merges 128 bookmarks + 16 presets without conflict");
+        assert!(
+            merge_summary.conflicts.is_empty(),
+            "expected conflict-free SettingsBlockMerger convergence, got: {:?}",
+            merge_summary.conflicts
+        );
+        sim.sync_device("dev-a").expect("dev-a pulls merged result");
+
+        for device_name in ["dev-a", "dev-b"] {
+            let core = sim.device(device_name).expect(device_name).core();
+            let bookmarks_read = core
+                .settings_get(
+                    &docs_scope,
+                    Some("bookmarks"),
+                    SettingsReadView::Bucket(SettingsBucket::VaultShared),
+                )
+                .expect("read synced bookmarks");
+            match bookmarks_read.value {
+                Some(SettingsValue::Record(bookmarks_map)) => {
+                    assert_eq!(bookmarks_map.len(), 128);
+                    assert!(bookmarks_map.contains_key("e_BmEnt00127"));
+                }
+                other => assert!(
+                    matches!(other, Some(SettingsValue::Record(_))),
+                    "{device_name}: expected Record for bookmarks"
+                ),
+            }
+
+            let presets_read = core
+                .settings_get(
+                    &graph_scope,
+                    Some("presets"),
+                    SettingsReadView::Bucket(SettingsBucket::VaultShared),
+                )
+                .expect("read synced presets");
+            match presets_read.value {
+                Some(SettingsValue::Record(presets_map)) => {
+                    assert_eq!(presets_map.len(), 16);
+                    assert!(presets_map.contains_key("preset_15"));
+                }
+                other => assert!(
+                    matches!(other, Some(SettingsValue::Record(_))),
+                    "{device_name}: expected Record for presets"
+                ),
+            }
+        }
     }
 }

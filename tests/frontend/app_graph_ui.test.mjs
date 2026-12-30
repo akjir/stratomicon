@@ -236,6 +236,12 @@ function createFakeGraphHarness(options = {}) {
         show_orphans: true,
         show_stubs: true,
     };
+    const vaultSharedStore = {
+        ...(options.initialVaultShared ?? {}),
+    };
+    const settingsBatchCalls = [];
+    const settingsSetCalls = [];
+    const settingsRemoveCalls = [];
 
     let activeEntity = options.initialActiveEntity ?? null;
     let vaultOpen = true;
@@ -328,45 +334,75 @@ function createFakeGraphHarness(options = {}) {
         globalObject,
         log: { warn: async () => ({ recorded: true }) },
         settings: {
-            async get(key = null) {
+            async get(key = null, readOptions = null) {
+                const view = readOptions?.view ?? readOptions?.bucket ?? "effective";
+                const source =
+                    view === "vault_shared"
+                        ? vaultOpen
+                            ? vaultSharedStore
+                            : {}
+                        : view === "device"
+                          ? configStore
+                          : { ...configStore, ...(vaultOpen ? vaultSharedStore : {}) };
                 if (typeof key === "string" && key.length > 0) {
-                    return configStore[key] ?? null;
+                    return Object.hasOwn(source, key) ? structuredClone(source[key]) : undefined;
                 }
-                return { ...configStore };
+                return structuredClone(source);
             },
-            async getAll() {
-                return { ...configStore };
+            async getAll(readOptions = null) {
+                return this.get(null, readOptions);
             },
             async remove(key, writeOptions = {}) {
-                delete configStore[key];
+                const bucket = writeOptions?.bucket ?? "device";
+                settingsRemoveCalls.push({ bucket, key });
+                const target = bucket === "vault_shared" ? vaultSharedStore : configStore;
+                delete target[key];
                 return {
-                    bucket: writeOptions?.bucket ?? "device",
-                    bucketEntries: { ...configStore },
-                    effectiveEntries: { ...configStore },
+                    bucket,
+                    bucketEntries: structuredClone(target),
+                    effectiveEntries: structuredClone({
+                        ...configStore,
+                        ...(vaultOpen ? vaultSharedStore : {}),
+                    }),
                     scope: { kind: "plugin", name: "app-graph" },
                 };
             },
             async set(key, value, writeOptions = {}) {
-                configStore[key] = value;
+                const bucket = writeOptions?.bucket ?? "device";
+                settingsSetCalls.push({ bucket, key, value: structuredClone(value) });
+                const target = bucket === "vault_shared" ? vaultSharedStore : configStore;
+                target[key] = structuredClone(value);
                 return {
-                    bucket: writeOptions?.bucket ?? "device",
-                    bucketEntries: { ...configStore },
-                    effectiveEntries: { ...configStore },
+                    bucket,
+                    bucketEntries: structuredClone(target),
+                    effectiveEntries: structuredClone({
+                        ...configStore,
+                        ...(vaultOpen ? vaultSharedStore : {}),
+                    }),
                     scope: { kind: "plugin", name: "app-graph" },
                 };
             },
             async setBatch(entries, writeOptions = {}) {
+                const bucket = writeOptions?.bucket ?? "device";
+                settingsBatchCalls.push({
+                    bucket,
+                    entries: structuredClone(entries),
+                });
+                const target = bucket === "vault_shared" ? vaultSharedStore : configStore;
                 for (const entry of entries ?? []) {
                     if (entry.remove === true || entry.value === undefined || entry.value === null) {
-                        delete configStore[entry.key];
+                        delete target[entry.key];
                     } else {
-                        configStore[entry.key] = entry.value;
+                        target[entry.key] = structuredClone(entry.value);
                     }
                 }
                 return {
-                    bucket: writeOptions?.bucket ?? "device",
-                    bucketEntries: { ...configStore },
-                    effectiveEntries: { ...configStore },
+                    bucket,
+                    bucketEntries: structuredClone(target),
+                    effectiveEntries: structuredClone({
+                        ...configStore,
+                        ...(vaultOpen ? vaultSharedStore : {}),
+                    }),
                     scope: { kind: "plugin", name: "app-graph" },
                 };
             },
@@ -501,7 +537,11 @@ function createFakeGraphHarness(options = {}) {
         setVaultOpen(open) {
             vaultOpen = open;
         },
+        settingsBatchCalls,
+        settingsRemoveCalls,
+        settingsSetCalls,
         spawnedWindows,
+        vaultSharedStore,
     };
 }
 
@@ -784,6 +824,10 @@ test("Settings -> Graph persists device-local defaults and launches Graph window
     const container = harness.documentObject.createElement("div");
     const unmount = settingsSection.mount(container);
     t.after(() => unmount());
+
+    const scopeBadge = container.querySelector('[data-settings-scope-badge="device"]');
+    assert.equal(scopeBadge !== null, true, "Settings -> Graph must render a device scope badge");
+    assert.equal(scopeBadge.textContent, "This device");
 
     const hopsSelect = findAllDescendants(
         container,
@@ -1692,30 +1736,54 @@ test("app-graph v2 session persistence restores camera, paused physics, pinned n
     zoomInButton.dispatchEvent({ type: "click" });
 
     const capturedV2 = provider.capture();
-    assert.ok(Array.isArray(capturedV2.presets) && capturedV2.presets.length === 1);
-    assert.ok(capturedV2.defaultPresetId);
+    assert.equal(
+        Object.hasOwn(capturedV2, "presets"),
+        false,
+        "workspace_state captureState() must no longer persist presets"
+    );
+    assert.equal(
+        Object.hasOwn(capturedV2, "defaultPresetId"),
+        false,
+        "workspace_state captureState() must no longer persist defaultPresetId"
+    );
+    await flushMicrotasks();
+    assert.equal(
+        harness.vaultSharedStore.presets !== undefined &&
+            Object.keys(harness.vaultSharedStore.presets).length === 1,
+        true,
+        "saving a preset must persist to vault_shared settings"
+    );
+    assert.equal(
+        typeof harness.vaultSharedStore.default_preset_id === "string" &&
+            harness.vaultSharedStore.default_preset_id.length > 0,
+        true,
+        "setting a default preset must persist default_preset_id in vault_shared settings"
+    );
+    const savedVaultSharedSnapshot = structuredClone(harness.vaultSharedStore);
     const savedWin1 = capturedV2.windows["graph-v06-1"];
     assert.equal(savedWin1.physicsPaused, true);
     assert.ok(savedWin1.camera && Number.isFinite(savedWin1.camera.zoom));
     assert.equal(Object.keys(savedWin1.pinnedPositions).length, 1);
 
-    // Deleting the default preset removes it and clears defaultPresetId cleanly.
+    // Deleting the default preset removes presets and default_preset_id from vault_shared cleanly.
     const deletePresetBtn = findAllDescendants(
         filtersRoot,
         (element) => element.tagName === "BUTTON" && element.textContent === "Delete"
     )[0];
     deletePresetBtn.dispatchEvent({ type: "click" });
-    const afterDelete = provider.capture();
-    assert.equal(afterDelete.presets.length, 0);
-    assert.equal(afterDelete.defaultPresetId, null);
+    await flushMicrotasks();
+    assert.equal(Object.hasOwn(harness.vaultSharedStore, "presets"), false);
+    assert.equal(Object.hasOwn(harness.vaultSharedStore, "default_preset_id"), false);
 
     // Click Unpin all and verify pin state clears.
     unpinAllBefore.dispatchEvent({ type: "click" });
     assert.equal(unpinAllBefore.hidden, true, "Unpin all must clear pins and hide itself");
     assert.equal(Object.keys(mounted.captureCloseState().pinnedPositions).length, 0);
 
-    // 5. Restore captured v2 payload into a fresh plugin session without spurious dirty marks.
-    const harness2 = createFakeGraphHarness();
+    // 5. Restore captured v3 payload and vault_shared presets into a fresh plugin session without spurious dirty marks.
+    const harness2 = createFakeGraphHarness({
+        initialVaultShared: savedVaultSharedSnapshot,
+    });
     const pluginHandle2 = await activateAppGraph(harness2.context);
     t.after(() => {
         pluginHandle2.dispose();
@@ -1737,6 +1805,37 @@ test("app-graph v2 session persistence restores camera, paused physics, pinned n
     assert.equal(restoredSnapshot.physicsPaused, true);
     assert.equal(Object.keys(restoredSnapshot.pinnedPositions).length, 1);
     assert.deepEqual(restoredSnapshot.camera, savedWin1.camera);
+
+    // A brand new window in harness2 must inherit the vault_shared default preset loaded on activation.
+    const freshWinInSession2 = harness2.mountWindow("graph-v06-3");
+    await flushMicrotasks();
+    const freshWinState = freshWinInSession2.captureCloseState();
+    assert.equal(freshWinState.colorGroups.length, 2);
+    assert.equal(freshWinState.colorGroups[0].label, "Core docs");
+
+    // Closing the vault clears in-memory presets without deleting vault_shared settings.
+    harness2.emit("core:vault:closed", {});
+    await flushMicrotasks();
+    assert.equal(
+        Object.keys(harness2.vaultSharedStore.presets ?? {}).length,
+        1,
+        "handleVaultClosed must preserve vault_shared presets on disk"
+    );
+    const afterCloseFilters = restoredWin.drawers.left.get("filters").container;
+    assert.equal(
+        afterCloseFilters.textContent.includes("Core focus"),
+        false,
+        "handleVaultClosed must clear in-memory presets from open drawers"
+    );
+
+    // Re-opening the vault reloads presets from vault_shared automatically.
+    harness2.emit("core:vault:opened", {});
+    await flushMicrotasks();
+    assert.equal(
+        afterCloseFilters.textContent.includes("Core focus"),
+        true,
+        "core:vault:opened must reload presets from vault_shared"
+    );
 
     const resumeButton = findAllDescendants(
         restoredWin.container,
@@ -2362,14 +2461,14 @@ test("app-graph clears activePath on null/vault-close/reset, defers hidden vault
     );
 });
 
-test("app-graph adopts context.settings.watch and cleans up watcher and settings listeners on dispose", async (t) => {
+test("app-graph adopts context.settings.watch for preferences and vault_shared presets and cleans up on dispose", async (t) => {
     const harness = createFakeGraphHarness();
-    let watchCallback = null;
-    let watchDisposed = false;
-    harness.context.settings.watch = (callback) => {
-        watchCallback = callback;
+    const watchers = [];
+    harness.context.settings.watch = (callback, watchOptions = null) => {
+        const record = { callback, disposed: false, options: watchOptions };
+        watchers.push(record);
         return () => {
-            watchDisposed = true;
+            record.disposed = true;
         };
     };
 
@@ -2379,7 +2478,11 @@ test("app-graph adopts context.settings.watch and cleans up watcher and settings
         disposePluginRuntime();
     });
 
-    assert.equal(typeof watchCallback, "function");
+    assert.equal(watchers.length, 2, "app-graph must register device preferences and vault_shared presets watchers");
+    const prefsWatcher = watchers.find((entry) => !entry.options?.bucket);
+    const presetsWatcher = watchers.find((entry) => entry.options?.bucket === "vault_shared");
+    assert.equal(prefsWatcher !== undefined && presetsWatcher !== undefined, true);
+    assert.deepEqual(presetsWatcher.options.keys, ["presets", "default_preset_id"]);
 
     const settingsHost = harness.documentObject.createElement("div");
     const unmountSettings = harness.getRegisteredSettingsSection().mount(settingsHost);
@@ -2387,16 +2490,113 @@ test("app-graph adopts context.settings.watch and cleans up watcher and settings
         settingsHost,
         (element) => element.id === "settings-graph-default-hops"
     )[0];
-    assert.ok(hopsSelect !== undefined);
+    assert.equal(hopsSelect !== undefined, true);
     assert.equal(hopsSelect.value, "1");
 
     harness.configStore.default_local_hops = 3;
     harness.configStore.default_mode = "local";
-    watchCallback({ default_local_hops: 3, default_mode: "local" });
+    prefsWatcher.callback({ default_local_hops: 3, default_mode: "local" });
     await flushMicrotasks();
     assert.equal(hopsSelect.value, "3", "settings.watch delivery must update Settings -> Graph controls");
 
+    // Remote vault_shared preset update refreshes open Filters drawers reactively.
+    const mounted = harness.mountWindow("graph-watch-1");
+    await flushMicrotasks();
+    harness.vaultSharedStore.presets = {
+        synced_p1: {
+            color_by: "custom",
+            groups: {
+                r_stub: { color: "warn", kind: "stub", order: 0, value: "", visible: true },
+            },
+            name: "Synced preset",
+            order: 0,
+        },
+    };
+    harness.vaultSharedStore.default_preset_id = "synced_p1";
+    presetsWatcher.callback(harness.vaultSharedStore);
+    await flushMicrotasks();
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    assert.equal(
+        filtersRoot.textContent.includes("Synced preset"),
+        true,
+        "vault_shared presets watcher must update open Filters drawers"
+    );
+
     unmountSettings();
     pluginHandle.dispose();
-    assert.equal(watchDisposed, true, "dispose must unsubscribe context.settings.watch handle");
+    assert.equal(prefsWatcher.disposed, true, "dispose must unsubscribe preferences settings.watch handle");
+    assert.equal(presetsWatcher.disposed, true, "dispose must unsubscribe vault_shared presets watch handle");
+});
+
+test("app-graph preset persistence falls back to set/remove when setBatch is omitted and suppresses watcher clobber during in-flight write", async (t) => {
+    const harness = createFakeGraphHarness();
+    let resolvePendingSet = null;
+    const presetWatchers = [];
+    delete harness.context.settings.setBatch;
+    harness.context.settings.watch = (callback, watchOptions = null) => {
+        if (watchOptions?.bucket === "vault_shared") {
+            presetWatchers.push(callback);
+        }
+        return () => {};
+    };
+    const origSet = harness.context.settings.set.bind(harness.context.settings);
+    harness.context.settings.set = async (key, value, writeOptions = {}) => {
+        if (key === "presets" && resolvePendingSet === null) {
+            await new Promise((resolve) => {
+                resolvePendingSet = resolve;
+            });
+        }
+        return origSet(key, value, writeOptions);
+    };
+
+    const pluginHandle = await activateAppGraph(harness.context);
+    t.after(() => {
+        pluginHandle.dispose();
+        disposePluginRuntime();
+    });
+
+    const mounted = harness.mountWindow("graph-fallback-1");
+    await flushMicrotasks();
+    const filtersRoot = mounted.drawers.left.get("filters").container;
+    const presetNameInput = findAllDescendants(
+        filtersRoot,
+        (element) => element.getAttribute?.("aria-label") === "Preset name"
+    )[0];
+    const presetSaveForm = findAllDescendants(
+        filtersRoot,
+        (element) => element.className === "app-graph-preset-save-form"
+    )[0];
+    assert.equal(presetNameInput !== undefined && presetSaveForm !== undefined, true);
+
+    presetNameInput.value = "Fallback Preset";
+    presetSaveForm.dispatchEvent({ preventDefault() {}, type: "submit" });
+    await flushMicrotasks();
+
+    // While set() is in flight, watcher callback must not wipe local optimistic preset via stale empty vault_shared.
+    for (const notify of presetWatchers) {
+        notify({});
+    }
+    await flushMicrotasks();
+    assert.equal(
+        filtersRoot.textContent.includes("Fallback Preset"),
+        true,
+        "inFlightPresetWrites guard must prevent mid-write watcher from clobbering optimistic preset"
+    );
+
+    resolvePendingSet?.();
+    await flushMicrotasks();
+    assert.equal(
+        harness.settingsSetCalls.some(
+            (call) => call.bucket === "vault_shared" && call.key === "presets"
+        ),
+        true,
+        "fallback persistence must call settings.set with bucket: vault_shared"
+    );
+    assert.equal(
+        harness.settingsRemoveCalls.some(
+            (call) => call.bucket === "vault_shared" && call.key === "default_preset_id"
+        ),
+        true,
+        "fallback persistence must call settings.remove for unset default_preset_id"
+    );
 });

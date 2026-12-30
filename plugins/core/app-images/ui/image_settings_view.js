@@ -167,7 +167,7 @@ function buildSelectRow(documentObject, descriptor) {
 }
 
 /**
- * Builds the shared two-column settings row wrapper with title and description.
+ * Builds the shared two-column settings row wrapper with title, device scope badge, and description.
  * @param {Document} documentObject DOM factory.
  * @param {string} title Row heading.
  * @param {string} description Concise explanation text.
@@ -180,15 +180,25 @@ function buildSettingsRowShell(documentObject, title, description) {
     const info = documentObject.createElement("div");
     info.className = "settings-row-info";
 
+    const labelRow = documentObject.createElement("div");
+    labelRow.className = "settings-label-row";
+
     const heading = documentObject.createElement("div");
     heading.className = "settings-label";
     heading.textContent = title;
+
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "device");
+    scopeBadge.textContent = "This device";
+
+    labelRow.append(heading, scopeBadge);
 
     const note = documentObject.createElement("p");
     note.className = "muted-note";
     note.textContent = description;
 
-    info.append(heading, note);
+    info.append(labelRow, note);
     row.appendChild(info);
     return row;
 }

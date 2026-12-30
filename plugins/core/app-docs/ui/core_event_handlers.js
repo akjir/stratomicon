@@ -112,7 +112,7 @@ export function registerCoreEventHandlers(runtime, controllers, disposers) {
                               });
                           }
                       },
-                      { bucket: "vault_local", keys: ["bookmarks"] }
+                      { bucket: "vault_shared", keys: ["bookmarks", "bookmark_groups"] }
                   ),
               ]
             : [

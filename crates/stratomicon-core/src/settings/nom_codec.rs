@@ -750,18 +750,17 @@ fn validate_nom_settings_file_node(file_node: &FileNode) -> Result<(), CoreError
         if SettingsScope::from_nom_directive(&block.directive).is_none() {
             return Err(CoreError::ConfigInvalidScope);
         }
-        let mut scope_sub_blocks: usize = 0;
-        validate_nom_block_bounds(block, 2, &mut total_blocks, &mut scope_sub_blocks)?;
+        validate_nom_block_bounds(block, 2, &mut total_blocks)?;
     }
     Ok(())
 }
 
-/// Recursively validates nesting depth, statement count, sibling key uniqueness, and string bounds.
+/// Recursively validates nesting depth, per-block statement count, sibling key uniqueness, total
+/// block count, and string bounds.
 fn validate_nom_block_bounds(
     block: &BlockNode,
     body_depth: usize,
     total_blocks: &mut usize,
-    scope_sub_blocks: &mut usize,
 ) -> Result<(), CoreError> {
     if body_depth > MAX_SYNCED_NOM_DEPTH {
         return Err(CoreError::ConfigValueTooLarge {
@@ -805,19 +804,7 @@ fn validate_nom_block_bounds(
                 if !seen_keys.insert(sub_block.id.as_str()) {
                     return Err(CoreError::ConfigInvalidKey);
                 }
-                *scope_sub_blocks = scope_sub_blocks.saturating_add(1);
-                if *scope_sub_blocks > MAX_SETTINGS_KEYS_PER_SCOPE {
-                    return Err(CoreError::ConfigValueTooLarge {
-                        length: *scope_sub_blocks,
-                        max_length: MAX_SETTINGS_KEYS_PER_SCOPE,
-                    });
-                }
-                validate_nom_block_bounds(
-                    sub_block,
-                    body_depth + 1,
-                    total_blocks,
-                    scope_sub_blocks,
-                )?;
+                validate_nom_block_bounds(sub_block, body_depth + 1, total_blocks)?;
             }
         }
     }

@@ -94,9 +94,16 @@ export async function activate(context) {
             }
             preferencesGeneration += 1;
             const requestGeneration = preferencesGeneration;
+            const bucket =
+                key === "import_folder"
+                    ? typeof shell.getVaultSnapshot === "function" &&
+                      shell.getVaultSnapshot() === null
+                        ? "device"
+                        : "vault_shared"
+                    : "device";
             try {
                 const snapshot = await context.settings.set(key, value, {
-                    bucket: "device",
+                    bucket,
                 });
                 if (!scope.isAlive() || requestGeneration !== preferencesGeneration) {
                     return;
@@ -192,7 +199,7 @@ export async function activate(context) {
                 },
                 (batch) => {
                     if (scope.isAlive()) {
-                        handleVaultWatchBatch(workspaceController, batch);
+                        handleVaultWatchBatch(workspaceController, batch, refreshPreferences);
                     }
                 }
             )
@@ -207,8 +214,14 @@ export async function activate(context) {
             ["core:index:rebuilt", () => void workspaceController.refreshVaultImages({ bustCache: true })],
             ["core:sync:completed", () => void workspaceController.refreshVaultImages({ bustCache: true })],
             ["core:resync", () => void workspaceController.refreshVaultImages({ bustCache: true })],
-            ["core:vault:opened", () => void workspaceController.refreshVaultImages()],
-            ["core:vault:closed", () => workspaceController.handleVaultClosed()],
+            ["core:vault:opened", () => {
+                void refreshPreferences();
+                void workspaceController.refreshVaultImages();
+            }],
+            ["core:vault:closed", () => {
+                workspaceController.handleVaultClosed();
+                void refreshPreferences();
+            }],
         ];
         for (const [topic, handler] of fallbackTopics) {
             scope.add(shell.on(topic, handler));
@@ -315,14 +328,17 @@ function createPluginScope(ui, parentSignal) {
  * Routes one coalesced `shell.watchVault` lifecycle batch into the Gallery workspace controller.
  * @param {ReturnType<typeof createGalleryWorkspaceController>} workspaceController Active workspace controller.
  * @param {Readonly<PluginVaultWatchBatch>} batch Coalesced vault lifecycle batch.
+ * @param {() => Promise<void>} refreshPreferences Reloads effective device and vault_shared preferences.
  */
-function handleVaultWatchBatch(workspaceController, batch) {
+function handleVaultWatchBatch(workspaceController, batch, refreshPreferences) {
     if (batch.kind === "vault_opened") {
+        void refreshPreferences();
         void workspaceController.refreshVaultImages();
         return;
     }
     if (batch.kind === "vault_closed") {
         workspaceController.handleVaultClosed();
+        void refreshPreferences();
         return;
     }
     if (batch.kind === "full") {

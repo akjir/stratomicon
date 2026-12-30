@@ -649,9 +649,38 @@ test("Editor settings configure tab width, auto-format on save, and smart auto-i
         assert.deepEqual(tabWidthWrite.scope, { kind: "global", name: "editor" });
         assert.equal(tabWidthWrite.key, "tab_width");
         assert.equal(tabWidthWrite.value, 2);
-        assert.equal(tabWidthWrite.bucket, "device");
+        assert.equal(tabWidthWrite.bucket, "vault_shared");
         assert.equal(indentButton.textContent, "Spaces: 2");
         assert.equal(rawFrame.style.getPropertyValue("--raw-tab-size"), "2");
+
+        // Editor settings pane renders Sentence-case scope badges without altering label text or control IDs.
+        const sharedBadges = editorPane.querySelectorAll('[data-settings-scope-badge="vault_shared"]');
+        assert.equal(sharedBadges.length, 4, "all 4 Editor setting rows must carry vault_shared scope badges");
+        for (const badge of sharedBadges) {
+            assert.equal(badge.classList.contains("settings-scope-badge"), true);
+            assert.equal(badge.textContent, "Synced with vault");
+        }
+        const editorLabels = [
+            editorPane.querySelector('label[for="settings-editor-tab-width"]'),
+            editorPane.querySelector('label[for="settings-editor-auto-format"]'),
+            editorPane.querySelector('label[for="settings-editor-auto-indent"]'),
+            editorPane.querySelector('label[for="settings-editor-word-wrap"]'),
+        ];
+        assert.deepEqual(
+            editorLabels.map((label) => label?.textContent ?? null),
+            [
+                "Tab width",
+                "Auto-format .nom on save",
+                "Smart auto-indent",
+                "Word wrap in Raw editor",
+            ]
+        );
+        const historyHeading = editorPane.querySelector(".settings-sub-heading");
+        assert.equal(historyHeading?.textContent, "Version history");
+        const localBadges = editorPane.querySelectorAll('[data-settings-scope-badge="vault_local"]');
+        assert.equal(localBadges.length >= 1, true, "Version history must render a vault_local scope badge");
+        assert.equal(localBadges[0].classList.contains("settings-scope-badge"), true);
+        assert.equal(localBadges[0].textContent, "This vault (local)");
 
         // Tab inserts 2 spaces and Save auto-formats using 2-space indentation
         const messySource = `NOM 1.0.0\n\ndocument ${WELCOME_ENTITY_ID} {\ndoc_spec 0.1.0\ntext tXt1 {\nbody "Hi"\n}\n}\n`;
@@ -1181,9 +1210,14 @@ test("Raw word wrap defaults off, toggles via toolbar pill, Alt+Z (including Rea
     assert.equal(rawFrame.classList.contains("raw-editor-frame-wrap"), false);
     assert.equal(rawEditor.getAttribute("wrap"), "off");
 
-    // Clicking toolbar pill enables word wrap and persists `editor.word_wrap = true`
+    // Clicking toolbar pill enables word wrap and persists `editor.word_wrap = true` to vault_shared
     wrapButton.dispatchEvent({ type: "click" });
     await flushMicrotasks();
+    const wrapWrite = transport.calls.pluginSettingsSet.at(-1);
+    assert.ok(wrapWrite, "toggling word wrap must persist via pluginSettingsSet");
+    assert.equal(wrapWrite.key, "word_wrap");
+    assert.equal(wrapWrite.value, true);
+    assert.equal(wrapWrite.bucket, "vault_shared");
     assert.equal(wrapButton.textContent, "Wrap: On");
     assert.equal(wrapButton.getAttribute("aria-pressed"), "true");
     assert.equal(wrapButton.classList.contains("raw-wrap-button-active"), true);
@@ -1448,7 +1482,7 @@ test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-o
     );
 
     pendingWrites[1].resolve({
-        bucket: "device",
+        bucket: "vault_shared",
         bucketEntries: { word_wrap: false },
         effectiveEntries: { auto_format: true, auto_indent: true, tab_width: 4, word_wrap: false },
         scope: { kind: "global", name: "editor" },
@@ -1456,4 +1490,120 @@ test("rapid double toggleRawWordWrap updates optimistically and ignores out-of-o
     await secondPromise;
     assert.equal(runtime.state.editorConfig.wordWrap, false);
     assert.ok(syncedVisualsCount >= 2);
+});
+
+test("editor settings and toggleRawWordWrap write to vault_shared when vault is open and device when no vault is open", async (t) => {
+    const { registerEditorSettings } = await import(
+        "../../plugins/core/app-docs/ui/app_docs_registrations.js"
+    );
+    const { toggleRawWordWrap } = await import(
+        "../../plugins/core/app-docs/ui/save_entity_lifecycle.js"
+    );
+
+    const documentObject = createMockDocumentFromIndexHtml();
+    let activeVaultSnapshot = { vaultPath: "/tmp/open-vault" };
+    /** @type {Array<{ bucket: string, global: string, key: string, value: unknown }>} */
+    const recordedWrites = [];
+    /** @type {((container: HTMLElement) => () => void) | null} */
+    let mountEditorSection = null;
+    const runtime = {
+        disposed: false,
+        documentObject,
+        editorSettings: null,
+        getMountedPanes: () => [],
+        settingsApi: {
+            async set(key, value, options) {
+                recordedWrites.push({
+                    bucket: options?.bucket,
+                    global: options?.global,
+                    key,
+                    value,
+                });
+                return {
+                    bucket: options?.bucket,
+                    bucketEntries: { [key]: value },
+                    effectiveEntries: {
+                        auto_format: true,
+                        auto_indent: true,
+                        tab_width:
+                            key === "tab_width" ? Number(value) : runtime.state.editorConfig.tabWidth,
+                        word_wrap:
+                            key === "word_wrap"
+                                ? Boolean(value)
+                                : runtime.state.editorConfig.wordWrap,
+                    },
+                    scope: { kind: "global", name: "editor" },
+                };
+            },
+        },
+        shell: {
+            getVaultSnapshot: () => activeVaultSnapshot,
+            registerSettingsSection(section) {
+                mountEditorSection = section.mount;
+                return () => {};
+            },
+        },
+        state: {
+            editorConfig: { autoFormat: true, autoIndent: true, tabWidth: 4, wordWrap: false },
+            historyConfig: {
+                enabled: true,
+                maxAgeDays: 30,
+                maxEntriesPerDocument: 50,
+                maxTotalBytes: 104_857_600,
+            },
+            vaultGeneration: 1,
+            wordWrapToggleSeq: 0,
+        },
+    };
+    const controllers = {
+        save: {
+            applyEditorConfig(raw) {
+                runtime.state.editorConfig = {
+                    autoFormat: raw?.auto_format !== false,
+                    autoIndent: raw?.auto_indent !== false,
+                    tabWidth: Number(raw?.tab_width ?? 4),
+                    wordWrap: Boolean(raw?.word_wrap),
+                };
+            },
+            refreshEditorConfig: async () => {},
+            refreshHistoryConfig: async () => {},
+            setNotice() {},
+            syncRawEditorVisuals() {},
+        },
+    };
+
+    const disposers = [];
+    registerEditorSettings(runtime, controllers, disposers);
+    t.after(() => {
+        for (const dispose of disposers) {
+            dispose();
+        }
+    });
+    assert.equal(typeof mountEditorSection, "function");
+
+    const host = documentObject.createElement("div");
+    const unmount = mountEditorSection(host);
+    t.after(() => unmount());
+
+    // 1. Vault open -> tab_width and word_wrap both persist to vault_shared.
+    const tabWidthSelect = host.querySelector("#settings-editor-tab-width");
+    assert.ok(tabWidthSelect);
+    tabWidthSelect.value = "2";
+    tabWidthSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    await toggleRawWordWrap(runtime, controllers);
+
+    // 2. No vault open (getVaultSnapshot() === null) -> tab_width and word_wrap fall back to device.
+    activeVaultSnapshot = null;
+    tabWidthSelect.value = "6";
+    tabWidthSelect.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+    await toggleRawWordWrap(runtime, controllers);
+
+    assert.deepEqual(recordedWrites, [
+        { bucket: "vault_shared", global: "editor", key: "tab_width", value: 2 },
+        { bucket: "vault_shared", global: "editor", key: "word_wrap", value: true },
+        { bucket: "device", global: "editor", key: "tab_width", value: 6 },
+        { bucket: "device", global: "editor", key: "word_wrap", value: false },
+    ]);
 });

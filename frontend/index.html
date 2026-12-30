@@ -415,7 +415,10 @@
                     <div class="settings-pane" id="settings-pane-appearance" role="tabpanel" aria-labelledby="settings-tab-appearance">
                         <div class="settings-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-theme-select" data-i18n="settings.appearance.colorTheme">Color theme</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-theme-select" data-i18n="settings.appearance.colorTheme">Color theme</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.colorThemeDesc">Switch between dark, light, and system shell themes.</p>
                             </div>
                             <select id="settings-theme-select" class="select-input settings-select" aria-label="Color theme" data-i18n-aria-label="settings.appearance.colorTheme">
@@ -427,7 +430,10 @@
 
                         <div class="settings-row" id="settings-reduced-motion-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-reduced-motion-select" data-i18n="settings.appearance.reducedMotion">Reduced motion</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-reduced-motion-select" data-i18n="settings.appearance.reducedMotion">Reduced motion</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.reducedMotionDesc">Minimize interface transitions and animations.</p>
                             </div>
                             <select id="settings-reduced-motion-select" class="select-input settings-select" aria-label="Reduced motion" data-i18n-aria-label="settings.appearance.reducedMotion">
@@ -439,7 +445,10 @@
 
                         <div class="settings-row" id="settings-window-header-mode-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-window-header-mode-select" data-i18n="settings.appearance.windowHeaders">Window headers</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-window-header-mode-select" data-i18n="settings.appearance.windowHeaders">Window headers</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.windowHeadersDesc">Pinned keeps desktop tile headers always visible; Auto hides them until hovered near the top edge (touch devices keep a persistent bar).</p>
                             </div>
                             <select id="settings-window-header-mode-select" class="select-input settings-select" aria-label="Window headers" data-i18n-aria-label="settings.appearance.windowHeaders">
@@ -450,7 +459,10 @@
 
                         <div class="settings-row" id="settings-window-hover-focus-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-window-hover-focus-checkbox" data-i18n="settings.appearance.windowHoverFocus">Focus window on hover</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-window-hover-focus-checkbox" data-i18n="settings.appearance.windowHoverFocus">Focus window on hover</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.windowHoverFocusDesc">Automatically focus tiled windows when moving the mouse pointer over them on desktop (ignored in maximum mode and on touch devices).</p>
                             </div>
                             <label class="settings-checkbox-toggle" for="settings-window-hover-focus-checkbox">
@@ -464,7 +476,10 @@
 
                         <div class="settings-row" id="settings-window-frame-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-window-frame-select" data-i18n="settings.appearance.windowFrame">Desktop window frame</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.windowFrameDesc">Use custom frameless top bar with integrated controls or native OS frame (saved in device settings).</p>
                             </div>
                             <select id="settings-window-frame-select" class="select-input settings-select" aria-label="Desktop window frame" data-i18n-aria-label="settings.appearance.windowFrame">
@@ -475,7 +490,10 @@
 
                         <div class="settings-row" id="settings-restore-workspace-state-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-restore-workspace-state-checkbox" data-i18n="settings.appearance.restoreWorkspaceState">Restore workspace state</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-restore-workspace-state-checkbox" data-i18n="settings.appearance.restoreWorkspaceState">Restore workspace state</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="vault_local" data-i18n="settings.scope.vaultLocal">This vault (local)</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.restoreWorkspaceStateDesc">Reopen workspaces, tiled windows, per-window drawers, and plugin state for the active vault on launch. Disabling clears saved state for this vault.</p>
                             </div>
                             <label class="settings-checkbox-toggle" for="settings-restore-workspace-state-checkbox">
@@ -518,7 +536,10 @@
                     <div class="settings-pane" id="settings-pane-context-menu" role="tabpanel" aria-labelledby="settings-tab-context-menu" hidden>
                         <div class="settings-row" id="settings-context-menu-mode-row">
                             <div class="settings-row-info">
-                                <label class="settings-label" for="settings-context-menu-mode-select" data-i18n="settings.appearance.contextMenuMode">Context menu style</label>
+                                <div class="settings-label-row">
+                                    <label class="settings-label" for="settings-context-menu-mode-select" data-i18n="settings.appearance.contextMenuMode">Context menu style</label>
+                                    <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
+                                </div>
                                 <p class="muted-note" data-i18n="settings.appearance.contextMenuModeDesc">Use the classic list menu, replace right-click with the radial pie menu (Shift + Right-click opens classic), or activate a custom radial menu via a dedicated trigger.</p>
                             </div>
                             <select id="settings-context-menu-mode-select" class="select-input settings-select" aria-label="Context menu style" data-i18n-aria-label="settings.appearance.contextMenuMode">
@@ -570,6 +591,7 @@
                         <div class="server-controls-section" id="server-controls-section" hidden>
                             <div class="server-controls-header">
                                 <span class="move-label" data-i18n="settings.server.title">Local API and MCP server</span>
+                                <span class="settings-scope-badge" data-settings-scope-badge="device" data-i18n="settings.scope.device">This device</span>
                                 <span class="pill" id="server-status-badge">Stopped</span>
                                 <button class="btn btn-primary btn-xs" id="server-toggle-button" type="button">Start server</button>
                             </div>

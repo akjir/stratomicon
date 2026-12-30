@@ -249,7 +249,8 @@ export async function refreshHistoryConfig(runtime) {
 }
 
 /**
- * Toggles `editor.word_wrap` in device settings (or locally when `settingsApi` is absent) and updates all mounted Raw editors.
+ * Toggles `editor.word_wrap` in `vault_shared` (or `device` when no vault is open, or locally
+ * when `settingsApi` is absent) and updates all mounted Raw editors.
  * @param {AppBaseRuntime} runtime Shared workspace runtime.
  * @param {AppBaseControllers} controllers Cross-controller registry.
  * @returns {Promise<void>}
@@ -266,10 +267,15 @@ export async function toggleRawWordWrap(runtime, controllers) {
     if (typeof settingsApi?.set !== "function") {
         return;
     }
+    const bucket =
+        typeof runtime.shell?.getVaultSnapshot === "function" &&
+        runtime.shell.getVaultSnapshot() === null
+            ? "device"
+            : "vault_shared";
     const capturedGeneration = runtime.state.vaultGeneration;
     try {
         const snapshot = await settingsApi.set("word_wrap", nextWordWrap, {
-            bucket: "device",
+            bucket,
             global: "editor",
         });
         if (

@@ -3,11 +3,12 @@
 
 /**
  * Interactive controller for the `app-docs` Left drawer `Bookmarks` (hierarchical `group/subgroup`,
- * persisted per vault in `vault_local` settings) and `Tags` (`tag1/subtag` hierarchy with
+ * persisted per vault in `vault_shared` settings) and `Tags` (`tag1/subtag` hierarchy with
  * rolled-up deduplicated counts and Search prefix filtering) views.
  */
 
 import {
+    BOOKMARK_GROUPS_CONFIG_KEY,
     BOOKMARKS_CONFIG_KEY,
     buildBookmarkTree,
     canSerializeBookmarksStore,
@@ -16,14 +17,14 @@ import {
     createBookmarkGroup,
     createEmptyBookmarksStore,
     deleteBookmarkGroup,
-    deserializeBookmarksConfigValue,
+    deserializeBookmarksSettingsRecords,
     findBookmarkItem,
     normalizeBookmarkGroupPath,
     removeBookmarkItem,
     renameBookmarkGroup,
     rewriteBookmarksForFileMove,
     rewriteBookmarksForFolderRename,
-    serializeBookmarksConfigValue,
+    serializeBookmarksSettingsRecords,
     upsertBookmarkItem,
 } from "./bookmarks_model.js";
 import {
@@ -56,8 +57,8 @@ import {
  * @returns {AppBaseBookmarksTagsController}
  */
 export function createBookmarksTagsController(runtime, controllers) {
-    const bookmarksReadOptions = Object.freeze({ view: "vault_local" });
-    const bookmarksWriteOptions = Object.freeze({ bucket: "vault_local" });
+    const bookmarksReadOptions = Object.freeze({ view: "vault_shared" });
+    const bookmarksWriteOptions = Object.freeze({ bucket: "vault_shared" });
 
     let bookmarkMutationSeq = 0;
     let bookmarkSaveTail = Promise.resolve();
@@ -80,6 +81,7 @@ export function createBookmarksTagsController(runtime, controllers) {
     const persistBookmarks = () => {
         const { settingsApi, state } = runtime;
         if (
+            typeof settingsApi?.setBatch !== "function" &&
             typeof settingsApi?.set !== "function" &&
             typeof settingsApi?.remove !== "function"
         ) {
@@ -94,15 +96,46 @@ export function createBookmarksTagsController(runtime, controllers) {
             if (runtime.disposed || state.vaultGeneration !== capturedGeneration) {
                 return;
             }
-            const serialized = serializeBookmarksConfigValue(snapshot);
+            const { bookmarkGroups, bookmarks } = serializeBookmarksSettingsRecords(snapshot);
             inFlightLocalWrites += 1;
             try {
-                if (serialized === null) {
-                    if (typeof settingsApi.remove === "function") {
-                        await settingsApi.remove(BOOKMARKS_CONFIG_KEY, bookmarksWriteOptions);
+                if (typeof settingsApi.setBatch === "function") {
+                    /** @type {Array<SettingsBatchEntry>} */
+                    const batchEntries = [
+                        bookmarks === null
+                            ? { key: BOOKMARKS_CONFIG_KEY, remove: true }
+                            : { key: BOOKMARKS_CONFIG_KEY, value: bookmarks },
+                        bookmarkGroups === null
+                            ? { key: BOOKMARK_GROUPS_CONFIG_KEY, remove: true }
+                            : { key: BOOKMARK_GROUPS_CONFIG_KEY, value: bookmarkGroups },
+                    ];
+                    await settingsApi.setBatch(batchEntries, bookmarksWriteOptions);
+                } else {
+                    if (bookmarks === null) {
+                        if (typeof settingsApi.remove === "function") {
+                            await settingsApi.remove(BOOKMARKS_CONFIG_KEY, bookmarksWriteOptions);
+                        }
+                    } else if (typeof settingsApi.set === "function") {
+                        await settingsApi.set(
+                            BOOKMARKS_CONFIG_KEY,
+                            bookmarks,
+                            bookmarksWriteOptions
+                        );
                     }
-                } else if (typeof settingsApi.set === "function") {
-                    await settingsApi.set(BOOKMARKS_CONFIG_KEY, serialized, bookmarksWriteOptions);
+                    if (bookmarkGroups === null) {
+                        if (typeof settingsApi.remove === "function") {
+                            await settingsApi.remove(
+                                BOOKMARK_GROUPS_CONFIG_KEY,
+                                bookmarksWriteOptions
+                            );
+                        }
+                    } else if (typeof settingsApi.set === "function") {
+                        await settingsApi.set(
+                            BOOKMARK_GROUPS_CONFIG_KEY,
+                            bookmarkGroups,
+                            bookmarksWriteOptions
+                        );
+                    }
                 }
             } catch (error) {
                 if (!runtime.disposed && state.vaultGeneration === capturedGeneration) {
@@ -141,13 +174,35 @@ export function createBookmarksTagsController(runtime, controllers) {
         }
         const capturedGeneration = state.vaultGeneration;
         const capturedSeq = bookmarkMutationSeq;
-        if (typeof settingsApi?.get !== "function") {
+        if (
+            typeof settingsApi?.getAll !== "function" &&
+            typeof settingsApi?.get !== "function"
+        ) {
             renderBookmarksDrawers();
             syncHeaderBookmarkButton();
             return;
         }
         try {
-            const rawValue = await settingsApi.get(BOOKMARKS_CONFIG_KEY, bookmarksReadOptions);
+            let rawBookmarks = null;
+            let rawGroups = null;
+            if (typeof settingsApi.getAll === "function") {
+                const entries = await settingsApi.getAll(bookmarksReadOptions);
+                if (entries && typeof entries === "object" && !Array.isArray(entries)) {
+                    rawBookmarks = Object.hasOwn(entries, BOOKMARKS_CONFIG_KEY)
+                        ? entries[BOOKMARKS_CONFIG_KEY]
+                        : null;
+                    rawGroups = Object.hasOwn(entries, BOOKMARK_GROUPS_CONFIG_KEY)
+                        ? entries[BOOKMARK_GROUPS_CONFIG_KEY]
+                        : null;
+                }
+            } else {
+                const [fetchedBookmarks, fetchedGroups] = await Promise.all([
+                    settingsApi.get(BOOKMARKS_CONFIG_KEY, bookmarksReadOptions),
+                    settingsApi.get(BOOKMARK_GROUPS_CONFIG_KEY, bookmarksReadOptions),
+                ]);
+                rawBookmarks = fetchedBookmarks ?? null;
+                rawGroups = fetchedGroups ?? null;
+            }
             if (
                 runtime.disposed ||
                 state.vaultGeneration !== capturedGeneration ||
@@ -155,7 +210,7 @@ export function createBookmarksTagsController(runtime, controllers) {
             ) {
                 return;
             }
-            state.bookmarks = deserializeBookmarksConfigValue(rawValue);
+            state.bookmarks = deserializeBookmarksSettingsRecords(rawBookmarks, rawGroups);
             renderBookmarksDrawers();
             syncHeaderBookmarkButton();
         } catch {

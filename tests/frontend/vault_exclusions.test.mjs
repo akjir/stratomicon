@@ -62,12 +62,29 @@ test("renderFileHandlingOverview renders compact collapsible Excluded vault path
     });
 
     const toggle = container.querySelector('[data-action="toggle-vault-exclusions"]');
+    const titleGroup = container.querySelector(".vault-exclusions-title-group");
+    const titleLabel = container.querySelector(".vault-exclusions-title");
+    const scopeBadge = titleGroup?.querySelector(".settings-scope-badge") ?? null;
     const body = container.querySelector("#vault-exclusions-body");
     const badge = container.querySelector(".vault-exclusions-badge");
     const textarea = container.querySelector('[data-action="vault-excluded-paths-input"]');
     const saveButton = container.querySelector('[data-action="save-vault-excluded-paths"]');
 
-    assert.ok(toggle && body && badge && textarea && saveButton);
+    assert.equal(
+        toggle !== null &&
+            titleGroup !== null &&
+            titleLabel !== null &&
+            scopeBadge !== null &&
+            body !== null &&
+            badge !== null &&
+            textarea !== null &&
+            saveButton !== null,
+        true,
+        "vault exclusions header must render title, vault_shared scope badge, count badge, and controls"
+    );
+    assert.equal(titleLabel.textContent, "Excluded vault paths");
+    assert.equal(scopeBadge.getAttribute("data-settings-scope-badge"), "vault_shared");
+    assert.equal(scopeBadge.textContent, "Synced with vault");
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     assert.equal(body.hidden, true);
     assert.equal(badge.textContent, "No vault open");

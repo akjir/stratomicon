@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Safe-DOM `Settings -> Gallery` view controller persisting device-local `app-gallery`
- * grid size and default import folder preferences in `config.nom`.
+ * Safe-DOM `Settings -> Gallery` view controller persisting device-local `gallery_grid_size` and
+ * vault-synced `import_folder` preferences via `context.settings`.
  */
 
 import {
@@ -18,6 +18,12 @@ const GRID_SIZE_OPTIONS = Object.freeze([
     ["medium", "Medium"],
     ["large", "Large"],
 ]);
+
+/** @type {Readonly<Record<"device" | "vault_shared", string>>} */
+const SCOPE_BADGE_LABELS = Object.freeze({
+    device: "This device",
+    vault_shared: "Synced with vault",
+});
 
 /**
  * Creates the mount and sync controller for the `Settings -> Gallery` section.
@@ -60,6 +66,7 @@ export function createGallerySettingsController(options) {
             description: "Thumbnail card size used in the Gallery grid.",
             id: "settings-gallery-grid-size",
             options: GRID_SIZE_OPTIONS,
+            scopeBucket: "device",
             title: "Gallery grid size",
         });
         const importRow = buildTextRow(documentObject, {
@@ -67,6 +74,7 @@ export function createGallerySettingsController(options) {
                 "Default vault folder for pasted or imported images when no folder is selected. Leave empty for vault root.",
             id: "settings-gallery-import-folder",
             placeholder: DEFAULT_GALLERY_PREFERENCES.importFolder,
+            scopeBucket: "vault_shared",
             title: "Default import folder",
         });
         const actionRow = buildFooterRow(documentObject);
@@ -143,11 +151,16 @@ function buildFooterRow(documentObject) {
 /**
  * Builds one dropdown preference row inside `Settings -> Gallery`.
  * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, options: ReadonlyArray<readonly [string, string]>, title: string }} descriptor Row metadata.
+ * @param {{ description: string, id: string, options: ReadonlyArray<readonly [string, string]>, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
  * @returns {{ row: HTMLDivElement, select: HTMLSelectElement }}
  */
 function buildSelectRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
+    const row = buildSettingsRowShell(
+        documentObject,
+        descriptor.title,
+        descriptor.description,
+        descriptor.scopeBucket ?? null
+    );
     const select = documentObject.createElement("select");
     select.id = descriptor.id;
     select.className = "select-input";
@@ -163,13 +176,14 @@ function buildSelectRow(documentObject, descriptor) {
 }
 
 /**
- * Builds the shared two-column settings row wrapper with title and description.
+ * Builds the shared two-column settings row wrapper with title, optional scope badge, and description.
  * @param {Document} documentObject DOM factory.
  * @param {string} title Row heading.
  * @param {string} description Concise explanation text.
+ * @param {"device" | "vault_shared" | null} [scopeBucket] Optional settings storage scope badge.
  * @returns {HTMLDivElement}
  */
-function buildSettingsRowShell(documentObject, title, description) {
+function buildSettingsRowShell(documentObject, title, description, scopeBucket = null) {
     const row = documentObject.createElement("div");
     row.className = "settings-row";
 
@@ -180,11 +194,24 @@ function buildSettingsRowShell(documentObject, title, description) {
     heading.className = "settings-label";
     heading.textContent = title;
 
+    if (scopeBucket !== null) {
+        const labelRow = documentObject.createElement("div");
+        labelRow.className = "settings-label-row";
+        const badge = documentObject.createElement("span");
+        badge.className = "settings-scope-badge";
+        badge.setAttribute("data-settings-scope-badge", scopeBucket);
+        badge.textContent = SCOPE_BADGE_LABELS[scopeBucket];
+        labelRow.append(heading, badge);
+        info.appendChild(labelRow);
+    } else {
+        info.appendChild(heading);
+    }
+
     const note = documentObject.createElement("p");
     note.className = "muted-note";
     note.textContent = description;
 
-    info.append(heading, note);
+    info.appendChild(note);
     row.appendChild(info);
     return row;
 }
@@ -192,11 +219,16 @@ function buildSettingsRowShell(documentObject, title, description) {
 /**
  * Builds one text input preference row inside `Settings -> Gallery`.
  * @param {Document} documentObject DOM factory.
- * @param {{ description: string, id: string, placeholder: string, title: string }} descriptor Row metadata.
+ * @param {{ description: string, id: string, placeholder: string, scopeBucket?: "device" | "vault_shared" | null, title: string }} descriptor Row metadata.
  * @returns {{ input: HTMLInputElement, row: HTMLDivElement }}
  */
 function buildTextRow(documentObject, descriptor) {
-    const row = buildSettingsRowShell(documentObject, descriptor.title, descriptor.description);
+    const row = buildSettingsRowShell(
+        documentObject,
+        descriptor.title,
+        descriptor.description,
+        descriptor.scopeBucket ?? null
+    );
     const input = documentObject.createElement("input");
     input.type = "text";
     input.id = descriptor.id;

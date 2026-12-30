@@ -18,7 +18,7 @@ use stratomicon_library::nom_base::{
 use crate::sync::nom_reconcile::{Layer2BlockMergeOutcome, Layer2BlockMerger};
 
 use super::nom_codec::{NOM_LIST_SUB_BLOCK_DIRECTIVE, NOM_RECORD_SUB_BLOCK_DIRECTIVE};
-use super::types::{MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH};
+use super::types::{MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_TOTAL_BLOCKS};
 
 /// Deterministic tie-break winner side (`NOM-SYNC-013` Step 4).
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -314,7 +314,7 @@ fn validate_merged_members(
     for member in members {
         if let BlockMember::SubBlock(sub_block) = member {
             *sub_blocks_total = sub_blocks_total.saturating_add(1);
-            if *sub_blocks_total > MAX_SETTINGS_KEYS_PER_SCOPE {
+            if *sub_blocks_total > MAX_SYNCED_TOTAL_BLOCKS {
                 return false;
             }
             if !validate_merged_members(&sub_block.children, body_depth + 1, sub_blocks_total) {

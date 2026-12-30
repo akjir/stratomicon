@@ -30,8 +30,21 @@ import {
  * }} GraphGroupPreset
  */
 
+export const GRAPH_DEFAULT_PRESET_SETTINGS_KEY = "default_preset_id";
+export const GRAPH_PRESETS_SETTINGS_KEY = "presets";
 export const MAX_GROUP_PRESETS = 16;
 export const MAX_PRESET_NAME_LENGTH = 48;
+
+const FORBIDDEN_NOM_SCALARS_PATTERN =
+    /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const FORBIDDEN_SECRET_KEY_PATTERN =
+    /api_key|apikey|authorization|bearer|credential|passwd|password|private_key|secret|token/i;
+const INVALID_RECORD_KEY_CHARS_PATTERN = /[^0-9A-Za-z_-]+/g;
+const LEADING_TRAILING_DASHES_PATTERN = /^-+|-+$/g;
+const MAX_RECORD_KEY_LENGTH = 64;
+const RULE_KEY_PREFIX = "r_";
+const SAFE_RECORD_KEY_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Applies a saved group preset to a window state, replacing `colorBy` and `colorGroups` and
@@ -100,8 +113,8 @@ export function createGroupPreset(input, sequenceIndex = 0) {
         }
     }
 
-    const rawId = sanitizeSingleLineLabel(input.id, 64);
-    const id = rawId.length > 0 ? rawId : generateUniquePresetId(sequenceIndex);
+    const rawId = sanitizeSingleLineLabel(input.id, MAX_RECORD_KEY_LENGTH);
+    const id = sanitizePresetRecordKey(rawId, sequenceIndex);
 
     return {
         colorBy,
@@ -110,6 +123,69 @@ export function createGroupPreset(input, sequenceIndex = 0) {
         id,
         name,
     };
+}
+
+/**
+ * Deserializes a `vault_shared` settings `Record` back into an ordered `Array<GraphGroupPreset>`
+ * sorted by `order` then `id` (with each preset's `colorGroups` sorted by `order` then `id`),
+ * mapping `color` -> `colorToken`, rejecting prototype keys and malformed entries, and capping at
+ * `MAX_GROUP_PRESETS` and `MAX_COLOR_GROUPS`.
+ * @param {unknown} rawRecord Raw `presets` value read from `vault_shared` settings.
+ * @returns {Array<GraphGroupPreset>}
+ */
+export function deserializeGraphPresetsRecord(rawRecord) {
+    if (!rawRecord || typeof rawRecord !== "object" || Array.isArray(rawRecord)) {
+        return [];
+    }
+    /** @type {Array<{ id: string, order: number, raw: Record<string, unknown> }>} */
+    const candidates = [];
+    for (const [rawPresetKey, rawValue] of Object.entries(rawRecord)) {
+        if (
+            UNSAFE_OBJECT_KEYS.has(rawPresetKey) ||
+            !isSafeSettingsRecordKey(rawPresetKey) ||
+            !rawValue ||
+            typeof rawValue !== "object" ||
+            Array.isArray(rawValue)
+        ) {
+            continue;
+        }
+        const entry = /** @type {Record<string, unknown>} */ (rawValue);
+        const order =
+            typeof entry.order === "number" && Number.isFinite(entry.order)
+                ? Math.trunc(entry.order)
+                : Number.MAX_SAFE_INTEGER;
+        candidates.push({ id: rawPresetKey, order, raw: entry });
+    }
+    candidates.sort(compareOrderThenId);
+
+    /** @type {Array<GraphGroupPreset>} */
+    const presets = [];
+    /** @type {Set<string>} */
+    const seenPresetIds = new Set();
+    for (
+        let index = 0;
+        index < candidates.length && presets.length < MAX_GROUP_PRESETS;
+        index += 1
+    ) {
+        const candidate = candidates[index];
+        const colorGroups = deserializePresetGroupsRecord(candidate.raw.groups);
+        const preset = createGroupPreset(
+            {
+                colorBy: candidate.raw.color_by,
+                colorByField: candidate.raw.color_by_field,
+                colorGroups,
+                id: candidate.id,
+                name: candidate.raw.name,
+            },
+            index
+        );
+        if (preset === null) {
+            continue;
+        }
+        const uniqueId = resolveUniqueRecordKey(preset.id, "preset-", index, seenPresetIds);
+        presets.push(uniqueId === preset.id ? preset : { ...preset, id: uniqueId });
+    }
+    return presets;
 }
 
 /**
@@ -168,6 +244,92 @@ export function normalizeGraphPresetCatalog(raw) {
         presets.push(uniqueId === preset.id ? preset : { ...preset, id: uniqueId });
     }
     return presets;
+}
+
+/**
+ * Serializes an ordered array of group presets into a `vault_shared`-compliant nested `Record`
+ * (max depth 4, safe `[0-9A-Za-z_-]{1,64}` keys with zero forbidden secret substrings, zero null/
+ * undefined fields, and zero arrays). Returns `null` when empty.
+ * @param {ReadonlyArray<GraphGroupPreset>} presets Ordered group presets.
+ * @returns {Record<string, Record<string, any>> | null}
+ */
+export function serializeGraphPresetsRecord(presets) {
+    if (!Array.isArray(presets) || presets.length === 0) {
+        return null;
+    }
+    /** @type {Record<string, Record<string, any>>} */
+    const presetsRecord = {};
+    /** @type {Set<string>} */
+    const seenPresetKeys = new Set();
+    let presetOrder = 0;
+
+    for (let index = 0; index < presets.length && presetOrder < MAX_GROUP_PRESETS; index += 1) {
+        const normalized = createGroupPreset(presets[index], index);
+        if (normalized === null) {
+            continue;
+        }
+        const cleanName = stripForbiddenNomScalars(normalized.name);
+        if (cleanName.length === 0) {
+            continue;
+        }
+        const presetKey = resolveUniqueRecordKey(
+            sanitizePresetRecordKey(normalized.id, presetOrder),
+            "preset-",
+            presetOrder,
+            seenPresetKeys
+        );
+
+        /** @type {Record<string, Record<string, boolean | number | string>>} */
+        const groupsRecord = {};
+        /** @type {Set<string>} */
+        const seenRuleKeys = new Set();
+        let ruleOrder = 0;
+        for (
+            let ruleIndex = 0;
+            ruleIndex < normalized.colorGroups.length && ruleOrder < MAX_COLOR_GROUPS;
+            ruleIndex += 1
+        ) {
+            const rule = normalized.colorGroups[ruleIndex];
+            const ruleKey = resolveUniqueRecordKey(
+                sanitizeRuleRecordKey(rule.id, ruleOrder),
+                RULE_KEY_PREFIX,
+                ruleOrder,
+                seenRuleKeys
+            );
+            /** @type {Record<string, boolean | number | string>} */
+            const ruleRecord = {
+                color: rule.colorToken,
+                kind: rule.kind,
+                order: ruleOrder,
+                value: stripForbiddenNomScalars(rule.value),
+                visible: Boolean(rule.visible),
+            };
+            const cleanLabel = stripForbiddenNomScalars(rule.label);
+            if (cleanLabel.length > 0) {
+                ruleRecord.label = cleanLabel;
+            }
+            groupsRecord[ruleKey] = ruleRecord;
+            ruleOrder += 1;
+        }
+
+        /** @type {Record<string, any>} */
+        const presetRecord = {
+            color_by: normalized.colorBy,
+            name: cleanName,
+            order: presetOrder,
+        };
+        const cleanColorByField = stripForbiddenNomScalars(normalized.colorByField ?? "");
+        if (cleanColorByField.length > 0) {
+            presetRecord.color_by_field = cleanColorByField;
+        }
+        if (ruleOrder > 0) {
+            presetRecord.groups = groupsRecord;
+        }
+        presetsRecord[presetKey] = presetRecord;
+        presetOrder += 1;
+    }
+
+    return presetOrder > 0 ? presetsRecord : null;
 }
 
 /**
@@ -236,15 +398,160 @@ export function updateColorGroupRule(rules, groupId, patch) {
     return nextRules;
 }
 
+function compareOrderThenId(left, right) {
+    if (left.order !== right.order) {
+        return left.order - right.order;
+    }
+    if (left.id < right.id) {
+        return -1;
+    }
+    if (left.id > right.id) {
+        return 1;
+    }
+    return 0;
+}
+
+function deserializePresetGroupsRecord(rawGroups) {
+    if (!rawGroups || typeof rawGroups !== "object" || Array.isArray(rawGroups)) {
+        return [];
+    }
+    /** @type {Array<{ id: string, order: number, raw: Record<string, unknown> }>} */
+    const candidates = [];
+    for (const [rawRuleKey, rawRule] of Object.entries(rawGroups)) {
+        if (
+            UNSAFE_OBJECT_KEYS.has(rawRuleKey) ||
+            !isSafeSettingsRecordKey(rawRuleKey) ||
+            !rawRule ||
+            typeof rawRule !== "object" ||
+            Array.isArray(rawRule)
+        ) {
+            continue;
+        }
+        const entry = /** @type {Record<string, unknown>} */ (rawRule);
+        const ruleId =
+            rawRuleKey.startsWith(RULE_KEY_PREFIX) && rawRuleKey.length > RULE_KEY_PREFIX.length
+                ? rawRuleKey.slice(RULE_KEY_PREFIX.length)
+                : rawRuleKey;
+        const order =
+            typeof entry.order === "number" && Number.isFinite(entry.order)
+                ? Math.trunc(entry.order)
+                : Number.MAX_SAFE_INTEGER;
+        candidates.push({ id: ruleId, order, raw: entry });
+    }
+    candidates.sort(compareOrderThenId);
+
+    /** @type {Array<GraphColorGroupRule>} */
+    const rules = [];
+    /** @type {Set<string>} */
+    const seenIds = new Set();
+    for (
+        let index = 0;
+        index < candidates.length && rules.length < MAX_COLOR_GROUPS;
+        index += 1
+    ) {
+        const candidate = candidates[index];
+        const rule = createColorGroupRule(
+            {
+                colorToken: candidate.raw.color,
+                id: candidate.id,
+                kind: candidate.raw.kind,
+                label: candidate.raw.label,
+                value: candidate.raw.value,
+                visible: candidate.raw.visible,
+            },
+            index
+        );
+        if (rule === null) {
+            continue;
+        }
+        let uniqueId = rule.id;
+        let suffix = 2;
+        while (seenIds.has(uniqueId)) {
+            uniqueId = `${rule.id.slice(0, 56)}-${suffix}`;
+            suffix += 1;
+        }
+        seenIds.add(uniqueId);
+        rules.push(uniqueId === rule.id ? rule : { ...rule, id: uniqueId });
+    }
+    return rules;
+}
+
 function generateUniquePresetId(sequenceIndex) {
     const cryptoApi = globalThis.crypto;
     if (cryptoApi && typeof cryptoApi.randomUUID === "function") {
-        return `preset-${cryptoApi.randomUUID().slice(0, 12)}`;
+        const candidate = `preset-${cryptoApi.randomUUID().slice(0, 12)}`;
+        if (isSafeSettingsRecordKey(candidate)) {
+            return candidate;
+        }
     }
     if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
         const bytes = new Uint32Array(2);
         cryptoApi.getRandomValues(bytes);
-        return `preset-${bytes[0].toString(36)}${bytes[1].toString(36)}`;
+        const candidate = `preset-${bytes[0].toString(16).padStart(8, "0")}${bytes[1].toString(16).padStart(8, "0")}`;
+        if (isSafeSettingsRecordKey(candidate)) {
+            return candidate;
+        }
     }
-    return `preset-${sequenceIndex + 1}-${Date.now()}`;
+    return `preset-${sequenceIndex + 1}-${Date.now().toString(16)}`;
+}
+
+function isSafeSettingsRecordKey(key) {
+    if (
+        typeof key !== "string" ||
+        !SAFE_RECORD_KEY_PATTERN.test(key) ||
+        UNSAFE_OBJECT_KEYS.has(key)
+    ) {
+        return false;
+    }
+    return !FORBIDDEN_SECRET_KEY_PATTERN.test(key);
+}
+
+function resolveUniqueRecordKey(candidate, fallbackPrefix, fallbackIndex, seenKeys) {
+    const base = isSafeSettingsRecordKey(candidate)
+        ? candidate
+        : `${fallbackPrefix}${fallbackIndex + 1}`;
+    let uniqueKey = base;
+    let suffix = 2;
+    while (seenKeys.has(uniqueKey) || !isSafeSettingsRecordKey(uniqueKey)) {
+        uniqueKey = `${base.slice(0, 56)}_${suffix}`;
+        suffix += 1;
+    }
+    seenKeys.add(uniqueKey);
+    return uniqueKey;
+}
+
+function sanitizePresetRecordKey(rawId, sequenceIndex) {
+    if (typeof rawId === "string" && rawId.length > 0) {
+        const cleaned = rawId
+            .replace(INVALID_RECORD_KEY_CHARS_PATTERN, "-")
+            .replace(LEADING_TRAILING_DASHES_PATTERN, "")
+            .slice(0, MAX_RECORD_KEY_LENGTH);
+        if (isSafeSettingsRecordKey(cleaned)) {
+            return cleaned;
+        }
+    }
+    return generateUniquePresetId(sequenceIndex);
+}
+
+function sanitizeRuleRecordKey(rawId, sequenceIndex) {
+    const fallback = `${RULE_KEY_PREFIX}${sequenceIndex + 1}`;
+    if (typeof rawId !== "string" || rawId.length === 0) {
+        return fallback;
+    }
+    const cleaned = rawId
+        .replace(INVALID_RECORD_KEY_CHARS_PATTERN, "-")
+        .replace(LEADING_TRAILING_DASHES_PATTERN, "")
+        .slice(0, MAX_RECORD_KEY_LENGTH - RULE_KEY_PREFIX.length);
+    if (cleaned.length === 0) {
+        return fallback;
+    }
+    const prefixed = `${RULE_KEY_PREFIX}${cleaned}`;
+    return isSafeSettingsRecordKey(prefixed) ? prefixed : fallback;
+}
+
+function stripForbiddenNomScalars(rawValue) {
+    if (typeof rawValue !== "string") {
+        return "";
+    }
+    return rawValue.replace(FORBIDDEN_NOM_SCALARS_PATTERN, "").trim();
 }

@@ -2975,6 +2975,14 @@ body.is-dragging-block {
 }
 
 /* Editor & Version History settings controls */
+.settings-label-row:has(> .settings-sub-heading) {
+    display: flex;
+    width: 100%;
+    margin: 12px 0 4px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+}
+
 .settings-sub-heading {
     margin: 12px 0 4px;
     padding-top: 10px;
@@ -2984,6 +2992,12 @@ body.is-dragging-block {
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-muted);
+}
+
+.settings-label-row > .settings-sub-heading {
+    margin: 0;
+    padding-top: 0;
+    border-top: none;
 }
 
 .settings-number-input {

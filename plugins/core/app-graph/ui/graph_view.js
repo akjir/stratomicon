@@ -5,8 +5,9 @@
  * Multi-window `app-graph:graph` Tile Window controller coordinating global vault graphs,
  * local N-hop neighborhood graphs synced to the focused document (`shell:active-entity-changed`),
  * Left/Right `WindowShell` drawers, interactive Canvas 2D rendering, context menus, `15s`
- * hidden-tile memory trimming, `version: 2` session state persistence (camera, physics pause,
- * pinned coordinates, and vault-scoped reusable group presets), and debounced `CoreEvent` updates.
+ * hidden-tile memory trimming, `version: 3` per-window session state persistence (camera, physics
+ * pause, pinned coordinates), `vault_shared` synced group presets, and debounced `CoreEvent`
+ * updates.
  */
 
 import { createGraphCanvasController } from "./graph_canvas.js";
@@ -36,16 +37,20 @@ import {
     createGroupPreset,
     moveColorGroupRule,
     normalizeCameraState,
-    normalizeGraphPresetCatalog,
     normalizeLocalDirection,
     normalizePinnedPositions,
     normalizeWindowState,
     resetGraphFilters,
-    serializeGroupPreset,
     serializeWindowState,
     updateColorGroupRule,
 } from "./graph_model.js";
 import { findShortestGraphPath } from "./graph_path.js";
+import {
+    GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+    GRAPH_PRESETS_SETTINGS_KEY,
+    deserializeGraphPresetsRecord,
+    serializeGraphPresetsRecord,
+} from "./graph_presets.js";
 import {
     registerGraphShellTargets,
     showGraphCanvasContextMenu,
@@ -77,6 +82,8 @@ import {
 
 const CAMERA_SAVE_DEBOUNCE_MS = 220;
 const HIDDEN_TILE_TRIM_DELAY_MS = 15_000;
+const PRESETS_READ_OPTIONS = Object.freeze({ view: "vault_shared" });
+const PRESETS_WRITE_OPTIONS = Object.freeze({ bucket: "vault_shared" });
 const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
@@ -148,12 +155,160 @@ export function createGraphWorkspaceController(options) {
     let savedPresets = [];
     /** @type {string | null} */
     let defaultPresetId = null;
+    let inFlightPresetWrites = 0;
+    let presetMutationSeq = 0;
+    let presetSaveTail = Promise.resolve();
+    let vaultGeneration = 0;
     /** @type {Readonly<ShellActiveEntityInfo> | null} */
     let activeEntity =
         typeof shell.getActiveEntity === "function" ? shell.getActiveEntity() : null;
     /** @type {Readonly<GraphThemePalette>} */
     let activePalette = readGraphThemePalette(documentObject, globalObject, context.ui?.theme);
     let disposed = false;
+
+    const persistPresets = () => {
+        const settingsApi = context.settings;
+        if (
+            !settingsApi ||
+            (typeof settingsApi.setBatch !== "function" &&
+                typeof settingsApi.set !== "function" &&
+                typeof settingsApi.remove !== "function")
+        ) {
+            return Promise.resolve();
+        }
+        const capturedGeneration = vaultGeneration;
+        const snapshotPresets = savedPresets.map((preset) => ({
+            ...preset,
+            colorGroups: preset.colorGroups.map((rule) => ({ ...rule })),
+        }));
+        const snapshotDefaultId = defaultPresetId;
+
+        const task = presetSaveTail.then(async () => {
+            if (disposed || vaultGeneration !== capturedGeneration) {
+                return;
+            }
+            const serializedRecord = serializeGraphPresetsRecord(snapshotPresets);
+            const effectiveDefaultId =
+                serializedRecord !== null &&
+                typeof snapshotDefaultId === "string" &&
+                Object.hasOwn(serializedRecord, snapshotDefaultId)
+                    ? snapshotDefaultId
+                    : null;
+            inFlightPresetWrites += 1;
+            try {
+                if (typeof settingsApi.setBatch === "function") {
+                    /** @type {Array<SettingsBatchEntry>} */
+                    const batchEntries = [
+                        serializedRecord === null
+                            ? { key: GRAPH_PRESETS_SETTINGS_KEY, remove: true }
+                            : { key: GRAPH_PRESETS_SETTINGS_KEY, value: serializedRecord },
+                        effectiveDefaultId === null
+                            ? { key: GRAPH_DEFAULT_PRESET_SETTINGS_KEY, remove: true }
+                            : {
+                                  key: GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+                                  value: effectiveDefaultId,
+                              },
+                    ];
+                    await settingsApi.setBatch(batchEntries, PRESETS_WRITE_OPTIONS);
+                } else {
+                    if (serializedRecord === null) {
+                        if (typeof settingsApi.remove === "function") {
+                            await settingsApi.remove(
+                                GRAPH_PRESETS_SETTINGS_KEY,
+                                PRESETS_WRITE_OPTIONS
+                            );
+                        }
+                    } else if (typeof settingsApi.set === "function") {
+                        await settingsApi.set(
+                            GRAPH_PRESETS_SETTINGS_KEY,
+                            serializedRecord,
+                            PRESETS_WRITE_OPTIONS
+                        );
+                    }
+                    if (effectiveDefaultId === null) {
+                        if (typeof settingsApi.remove === "function") {
+                            await settingsApi.remove(
+                                GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+                                PRESETS_WRITE_OPTIONS
+                            );
+                        }
+                    } else if (typeof settingsApi.set === "function") {
+                        await settingsApi.set(
+                            GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+                            effectiveDefaultId,
+                            PRESETS_WRITE_OPTIONS
+                        );
+                    }
+                }
+            } catch (error) {
+                if (!disposed && vaultGeneration === capturedGeneration) {
+                    const reason =
+                        typeof error?.message === "string" && error.message.length > 0
+                            ? error.message
+                            : "Could not save graph presets.";
+                    void context.log?.warn?.("graph.presets_save_failed", { reason });
+                    shell.notify(reason, "error");
+                }
+            } finally {
+                inFlightPresetWrites = Math.max(0, inFlightPresetWrites - 1);
+            }
+        });
+        presetSaveTail = task.catch(() => {});
+        return task;
+    };
+
+    const refreshPresets = async (refreshOptions = {}) => {
+        if (disposed) {
+            return;
+        }
+        if (refreshOptions?.ignoreWhileSaving && inFlightPresetWrites > 0) {
+            return;
+        }
+        if (typeof shell.getVaultSnapshot === "function" && shell.getVaultSnapshot() === null) {
+            savedPresets = [];
+            defaultPresetId = null;
+            syncAllFiltersDrawers();
+            return;
+        }
+        const settingsApi = context.settings;
+        if (!settingsApi || typeof settingsApi.get !== "function") {
+            return;
+        }
+        const capturedGeneration = vaultGeneration;
+        const capturedSeq = presetMutationSeq;
+        try {
+            const [rawPresets, rawDefaultId] = await Promise.all([
+                settingsApi.get(GRAPH_PRESETS_SETTINGS_KEY, PRESETS_READ_OPTIONS),
+                settingsApi.get(GRAPH_DEFAULT_PRESET_SETTINGS_KEY, PRESETS_READ_OPTIONS),
+            ]);
+            if (
+                disposed ||
+                vaultGeneration !== capturedGeneration ||
+                presetMutationSeq !== capturedSeq
+            ) {
+                return;
+            }
+            const nextPresets = deserializeGraphPresetsRecord(rawPresets);
+            const nextDefaultId =
+                typeof rawDefaultId === "string" &&
+                nextPresets.some((item) => item.id === rawDefaultId)
+                    ? rawDefaultId
+                    : null;
+            savedPresets = nextPresets;
+            defaultPresetId = nextDefaultId;
+            syncAllFiltersDrawers();
+        } catch {
+            if (
+                !disposed &&
+                vaultGeneration === capturedGeneration &&
+                presetMutationSeq === capturedSeq
+            ) {
+                savedPresets = [];
+                defaultPresetId = null;
+                syncAllFiltersDrawers();
+            }
+        }
+    };
 
     const scheduleTimeout = (callback, delayMs) => {
         if (typeof globalObject?.setTimeout === "function") {
@@ -655,8 +810,9 @@ export function createGraphWorkspaceController(options) {
                 if (defaultPresetId === presetId) {
                     defaultPresetId = null;
                 }
-                onStateChanged();
+                presetMutationSeq += 1;
                 syncAllFiltersDrawers();
+                void persistPresets();
                 shell.notify(`Deleted preset "${target.name}".`, "info");
             },
             onEditColorGroup: (groupId, patch) => {
@@ -747,8 +903,9 @@ export function createGraphWorkspaceController(options) {
                     }
                     savedPresets = [...savedPresets, candidate];
                 }
-                onStateChanged();
+                presetMutationSeq += 1;
                 syncAllFiltersDrawers();
+                void persistPresets();
                 shell.notify(`Saved preset "${candidate.name}".`, "success");
                 return savedId;
             },
@@ -760,8 +917,9 @@ export function createGraphWorkspaceController(options) {
                     return;
                 }
                 defaultPresetId = nextDefaultId;
-                onStateChanged();
+                presetMutationSeq += 1;
                 syncAllFiltersDrawers();
+                void persistPresets();
             },
             onStepSearchMatch: (delta) => {
                 const matches = pane.viewModel.searchMatchedIds;
@@ -1479,8 +1637,6 @@ export function createGraphWorkspaceController(options) {
         },
         applySavedState(saved) {
             savedWindowStates.clear();
-            savedPresets = [];
-            defaultPresetId = null;
             if (
                 !saved ||
                 typeof saved !== "object" ||
@@ -1492,12 +1648,6 @@ export function createGraphWorkspaceController(options) {
                 return false;
             }
             const payload = /** @type {Record<string, unknown>} */ (saved.data);
-            savedPresets = normalizeGraphPresetCatalog(payload.presets);
-            defaultPresetId =
-                typeof payload.defaultPresetId === "string" &&
-                savedPresets.some((item) => item.id === payload.defaultPresetId)
-                    ? payload.defaultPresetId
-                    : null;
 
             const windowsRecord =
                 payload.windows &&
@@ -1541,8 +1691,6 @@ export function createGraphWorkspaceController(options) {
                 windows[windowId] = serializeWindowState(pane.state);
             }
             return {
-                defaultPresetId,
-                presets: savedPresets.map(serializeGroupPreset),
                 windows,
             };
         },
@@ -1551,6 +1699,8 @@ export function createGraphWorkspaceController(options) {
                 return;
             }
             disposed = true;
+            vaultGeneration += 1;
+            presetMutationSeq += 1;
             clearRefreshTimer();
             for (const pane of [...openWindows.values()]) {
                 pane.disposePane();
@@ -1592,6 +1742,8 @@ export function createGraphWorkspaceController(options) {
             }
         },
         handleVaultClosed() {
+            vaultGeneration += 1;
+            presetMutationSeq += 1;
             clearRefreshTimer();
             activeEntity = null;
             savedWindowStates.clear();
@@ -1625,15 +1777,19 @@ export function createGraphWorkspaceController(options) {
             }
         },
         handleVaultOpened() {
+            vaultGeneration += 1;
+            presetMutationSeq += 1;
+            savedPresets = [];
+            defaultPresetId = null;
             activeEntity =
                 typeof shell.getActiveEntity === "function" ? shell.getActiveEntity() : null;
+            void refreshPresets();
             refreshAllOpenWindows({ autoFit: true, preservePositions: false });
         },
         mount,
+        refreshPresets,
         resetState() {
             savedWindowStates.clear();
-            savedPresets = [];
-            defaultPresetId = null;
             const defaults = getPreferences();
             for (const pane of openWindows.values()) {
                 if (pane.cameraSaveTimerId !== null) {

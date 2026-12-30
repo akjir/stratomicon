@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
+import { applyDocumentTranslations, translateUi } from "../../frontend/shared/i18n.js";
 import { queryShellElements } from "../../frontend/shell/dom.js";
 import { createSettingsFileHandlingController } from "../../frontend/views/file_handling.js";
 import { buildPluginRowCard } from "../../frontend/views/plugins_card.js";
@@ -25,6 +26,7 @@ import {
 } from "./helpers/mock_dom.mjs";
 
 const INDEX_HTML_URL = new URL("../../frontend/index.html", import.meta.url);
+const MODALS_CSS_URL = new URL("../../frontend/styles/modals.css", import.meta.url);
 
 function createDeferred() {
     /** @type {(value?: any) => void} */
@@ -608,6 +610,18 @@ test("thumbnail_settings associates cache and source labels with inputs via matc
     assert.equal(labels[0].getAttribute("for"), cacheInput.id);
     assert.equal(labels[1].htmlFor, sourceInput.id);
     assert.equal(labels[1].getAttribute("for"), sourceInput.id);
+
+    const headerRow = section.element.querySelector(".settings-label-row");
+    const heading = section.element.querySelector("h4.file-handling-section-title");
+    const scopeBadge = section.element.querySelector(".settings-scope-badge");
+    assert.equal(headerRow !== null, true, "thumbnail_settings must wrap header in .settings-label-row");
+    assert.equal(heading !== null, true, "thumbnail_settings must preserve h4 heading");
+    assert.equal(heading.textContent, "Thumbnails");
+    assert.equal(headerRow.contains(heading), true);
+    assert.equal(scopeBadge !== null, true, "thumbnail_settings must render device scope badge");
+    assert.equal(headerRow.contains(scopeBadge), true);
+    assert.equal(scopeBadge.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(scopeBadge.textContent, "This device");
 });
 
 test("vault quick switcher focuses active/first menuitem, navigates with ArrowUp/ArrowDown/Home/End, restores focus on Escape, and uses Sentence case", async (t) => {
@@ -742,5 +756,144 @@ test("index.html uses Sentence case Shift + Right-click and declares ARIA tab/ta
         markup.includes('aria-labelledby="settings-tab-appearance"'),
         true,
         "index.html Settings panes must declare aria-labelledby"
+    );
+});
+
+test("index.html, i18n.js, and modals.css render and translate Settings scope badges while preserving label associations", () => {
+    const doc = createMockDocumentFromIndexHtml();
+
+    // Verify Appearance tab scope badges and preserved label associations.
+    const expectedRowBadges = [
+        {
+            bucket: "device",
+            enLabel: "Color theme",
+            forId: "settings-theme-select",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "device",
+            enLabel: "Reduced motion",
+            forId: "settings-reduced-motion-select",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "device",
+            enLabel: "Window headers",
+            forId: "settings-window-header-mode-select",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "device",
+            enLabel: "Focus window on hover",
+            forId: "settings-window-hover-focus-checkbox",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "device",
+            enLabel: "Desktop window frame",
+            forId: "settings-window-frame-select",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "vault_local",
+            enLabel: "Restore workspace state",
+            forId: "settings-restore-workspace-state-checkbox",
+            i18nKey: "settings.scope.vaultLocal",
+            paneId: "settings-pane-appearance",
+        },
+        {
+            bucket: "device",
+            enLabel: "Context menu style",
+            forId: "settings-context-menu-mode-select",
+            i18nKey: "settings.scope.device",
+            paneId: "settings-pane-context-menu",
+        },
+    ];
+
+    for (const expected of expectedRowBadges) {
+        const pane = doc.getElementById(expected.paneId);
+        assert.equal(pane !== null, true, `missing pane ${expected.paneId}`);
+        const label = pane.querySelector(`label[for="${expected.forId}"]`);
+        assert.equal(label !== null, true, `missing label[for="${expected.forId}"]`);
+        assert.equal(label.textContent, expected.enLabel);
+        assert.equal(
+            doc.getElementById(expected.forId) !== null,
+            true,
+            `control #${expected.forId} must resolve for label[for]`
+        );
+        const labelRow = label.parentElement;
+        assert.equal(
+            labelRow !== null && labelRow.classList.contains("settings-label-row"),
+            true,
+            `label[for="${expected.forId}"] must be wrapped in .settings-label-row`
+        );
+        const badge = labelRow.querySelector(".settings-scope-badge");
+        assert.equal(badge !== null, true, `missing scope badge for ${expected.forId}`);
+        assert.equal(badge.getAttribute("data-settings-scope-badge"), expected.bucket);
+        assert.equal(badge.getAttribute("data-i18n"), expected.i18nKey);
+        assert.equal(
+            badge.textContent,
+            expected.bucket === "vault_local" ? "This vault (local)" : "This device"
+        );
+    }
+
+    // Verify Local server tab header scope badge next to Local API and MCP server.
+    const serverHeader = doc.querySelector("#settings-pane-server .server-controls-header");
+    assert.equal(serverHeader !== null, true, "missing .server-controls-header");
+    const serverBadge = serverHeader.querySelector(".settings-scope-badge");
+    assert.equal(serverBadge !== null, true, "missing device scope badge in .server-controls-header");
+    assert.equal(serverBadge.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(serverBadge.getAttribute("data-i18n"), "settings.scope.device");
+    assert.equal(serverBadge.textContent, "This device");
+
+    // Verify i18n translations for all 3 scope keys in en, en-GB, and de.
+    assert.equal(translateUi("en", "settings.scope.device"), "This device");
+    assert.equal(translateUi("en", "settings.scope.vaultLocal"), "This vault (local)");
+    assert.equal(translateUi("en", "settings.scope.vaultShared"), "Synced with vault");
+    assert.equal(translateUi("en-GB", "settings.scope.device"), "This device");
+    assert.equal(translateUi("en-GB", "settings.scope.vaultLocal"), "This vault (local)");
+    assert.equal(translateUi("en-GB", "settings.scope.vaultShared"), "Synced with vault");
+    assert.equal(translateUi("de", "settings.scope.device"), "Dieses Gerät");
+    assert.equal(translateUi("de", "settings.scope.vaultLocal"), "Dieser Vault (lokal)");
+    assert.equal(translateUi("de", "settings.scope.vaultShared"), "Mit Vault synchronisiert");
+
+    // Applying German translations updates every scope badge without changing label associations.
+    applyDocumentTranslations(doc, "de");
+    const deviceBadges = doc.querySelectorAll('.settings-scope-badge[data-settings-scope-badge="device"]');
+    const vaultLocalBadges = doc.querySelectorAll(
+        '.settings-scope-badge[data-settings-scope-badge="vault_local"]'
+    );
+    assert.equal(deviceBadges.length, 7, "expected 7 static device scope badges in index.html");
+    assert.equal(vaultLocalBadges.length, 1, "expected 1 static vault_local scope badge in index.html");
+    for (const badge of deviceBadges) {
+        assert.equal(badge.textContent, "Dieses Gerät");
+    }
+    assert.equal(vaultLocalBadges[0].textContent, "Dieser Vault (lokal)");
+
+    // Switching back to English restores Sentence-case labels.
+    applyDocumentTranslations(doc, "en");
+    for (const badge of deviceBadges) {
+        assert.equal(badge.textContent, "This device");
+    }
+    assert.equal(vaultLocalBadges[0].textContent, "This vault (local)");
+
+    // Verify modals.css defines reusable scope badge classes using canonical Tier 2 tokens.
+    const modalsCss = readFileSync(MODALS_CSS_URL, "utf8");
+    for (const selector of [
+        ".settings-label-row",
+        ".settings-scope-badge",
+        '[data-settings-scope-badge="vault_shared"]',
+    ]) {
+        assert.equal(modalsCss.includes(selector), true, `modals.css must define ${selector}`);
+    }
+    assert.equal(
+        modalsCss.includes("--surface-2"),
+        false,
+        "modals.css must use canonical --surface-alt token instead of nonexistent --surface-2"
     );
 });

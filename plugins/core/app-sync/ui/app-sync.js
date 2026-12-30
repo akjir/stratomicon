@@ -212,6 +212,7 @@ export async function activate(context) {
         },
         onRefreshAll: refreshAll,
         onTriggerSync: triggerManualSync,
+        settings: context.settings ?? null,
         shell,
         transport,
         ui,
@@ -320,6 +321,15 @@ export async function activate(context) {
                     void settingsController.refresh({ background: true });
                 },
                 { global: "sync" }
+            ),
+            context.settings.watch(
+                () => {
+                    if (disposed) {
+                        return;
+                    }
+                    void settingsController.refreshTombstoneRetention({ background: true });
+                },
+                { global: "sync", keys: ["tombstone_retention_days"] }
             )
         );
     } else {
@@ -346,6 +356,7 @@ export async function activate(context) {
         currentStatus = null;
         conflictController.resetForVaultChange();
         syncAllIndicators();
+        void settingsController.refreshTombstoneRetention();
     });
     subscribeEvent("app-sync:open-conflicts", (payload) => {
         if (disposed) {

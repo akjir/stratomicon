@@ -88,10 +88,24 @@ function createFakeGalleryShellHarness(initialFiles) {
     };
 
     const vaultFiles = [...initialFiles];
-    const configStore = {
+    const deviceConfigStore = {
         gallery_grid_size: "medium",
         import_folder: "assets/images",
     };
+    const vaultSharedConfigStore = {};
+    const configStore = new Proxy(deviceConfigStore, {
+        get(_target, prop) {
+            if (Object.hasOwn(vaultSharedConfigStore, prop)) {
+                return vaultSharedConfigStore[prop];
+            }
+            return deviceConfigStore[prop];
+        },
+        set(_target, prop, value) {
+            deviceConfigStore[prop] = value;
+            return true;
+        },
+    });
+    const settingsSetCalls = [];
     const eventHandlers = new Map();
     const notifications = [];
     const copiedTexts = [];
@@ -107,6 +121,7 @@ function createFakeGalleryShellHarness(initialFiles) {
     let registeredStateProvider = null;
     let stateDirtyCount = 0;
     let vaultEpoch = 1;
+    let vaultOpen = true;
 
     let clipboardPayload = null;
     const shell = {
@@ -155,7 +170,9 @@ function createFakeGalleryShellHarness(initialFiles) {
             return vaultEpoch;
         },
         getVaultSnapshot() {
-            return { fileCount: vaultFiles.length, vaultName: "Demo", vaultPath: "/vault" };
+            return vaultOpen
+                ? { fileCount: vaultFiles.length, vaultName: "Demo", vaultPath: "/vault" }
+                : null;
         },
         notify(message, tone = "info") {
             notifications.push({ message, tone });
@@ -271,46 +288,68 @@ function createFakeGalleryShellHarness(initialFiles) {
         },
     };
 
+    const getEffectiveSettingsEntries = () => ({
+        ...deviceConfigStore,
+        ...(vaultOpen ? vaultSharedConfigStore : {}),
+    });
+
+    const getBucketStore = (bucket) =>
+        bucket === "vault_shared" ? vaultSharedConfigStore : deviceConfigStore;
+
     const settings = {
-        async get(key = null) {
+        async get(key = null, readOptions = null) {
+            const view = readOptions?.view ?? readOptions?.bucket ?? "effective";
+            const entries =
+                view === "device"
+                    ? { ...deviceConfigStore }
+                    : view === "vault_shared"
+                      ? { ...(vaultOpen ? vaultSharedConfigStore : {}) }
+                      : getEffectiveSettingsEntries();
             if (typeof key === "string" && key.length > 0) {
-                return configStore[key] ?? null;
+                return entries[key] ?? null;
             }
-            return { ...configStore };
+            return entries;
         },
-        async getAll() {
-            return { ...configStore };
+        async getAll(readOptions = null) {
+            return this.get(null, readOptions);
         },
         async remove(key, options = {}) {
-            delete configStore[key];
+            const bucket = options?.bucket ?? "device";
+            const targetStore = getBucketStore(bucket);
+            delete targetStore[key];
             return {
-                bucket: options?.bucket ?? "device",
-                bucketEntries: { ...configStore },
-                effectiveEntries: { ...configStore },
+                bucket,
+                bucketEntries: { ...targetStore },
+                effectiveEntries: getEffectiveSettingsEntries(),
                 scope: { kind: "plugin", name: "app-gallery" },
             };
         },
         async set(key, value, options = {}) {
-            configStore[key] = value;
+            const bucket = options?.bucket ?? "device";
+            settingsSetCalls.push({ bucket, key, value });
+            const targetStore = getBucketStore(bucket);
+            targetStore[key] = value;
             return {
-                bucket: options?.bucket ?? "device",
-                bucketEntries: { ...configStore },
-                effectiveEntries: { ...configStore },
+                bucket,
+                bucketEntries: { ...targetStore },
+                effectiveEntries: getEffectiveSettingsEntries(),
                 scope: { kind: "plugin", name: "app-gallery" },
             };
         },
         async setBatch(entries, options = {}) {
+            const bucket = options?.bucket ?? "device";
+            const targetStore = getBucketStore(bucket);
             for (const entry of entries ?? []) {
                 if (entry.remove === true || entry.value === undefined || entry.value === null) {
-                    delete configStore[entry.key];
+                    delete targetStore[entry.key];
                 } else {
-                    configStore[entry.key] = entry.value;
+                    targetStore[entry.key] = entry.value;
                 }
             }
             return {
-                bucket: options?.bucket ?? "device",
-                bucketEntries: { ...configStore },
-                effectiveEntries: { ...configStore },
+                bucket,
+                bucketEntries: { ...targetStore },
+                effectiveEntries: getEffectiveSettingsEntries(),
                 scope: { kind: "plugin", name: "app-gallery" },
             };
         },
@@ -431,6 +470,7 @@ function createFakeGalleryShellHarness(initialFiles) {
         context,
         copiedTexts,
         createWindowShell,
+        deviceConfigStore,
         doc,
         emitShellEvent,
         externalOpens,
@@ -448,8 +488,13 @@ function createFakeGalleryShellHarness(initialFiles) {
         setPromptReply(reply) {
             promptReply = reply;
         },
+        setVaultOpen(open) {
+            vaultOpen = Boolean(open);
+        },
+        settingsSetCalls,
         spawnedWindows,
         vaultFiles,
+        vaultSharedConfigStore,
     };
 }
 
@@ -1564,4 +1609,70 @@ test("app-gallery dogfoods observeTileVisibility, createDisposableScope, config.
         "stratomicon-plugin://localhost/thumb/vault/md/assets/pool-a.png",
         "observeTileVisibility must restore visible gallery cards"
     );
+});
+
+test("app-gallery writes import_folder to vault_shared when vault is open, device when vault is closed, keeps gallery_grid_size device-local, and renders scope badges", async (t) => {
+    const harness = createFakeGalleryShellHarness([makeImageEntry("assets/sample.png", 1024, 1000)]);
+    const handle = await activateAppGallery(harness.context);
+    t.after(() => {
+        handle.dispose();
+        disposePluginRuntime();
+    });
+
+    const settingsContainer = harness.doc.createElement("div");
+    const unmountSettings = harness.getRegisteredSettings().mount(settingsContainer);
+    t.after(() => unmountSettings());
+
+    // Verify clean .settings-label text wrapped in .settings-label-row with sibling scope badges.
+    const labelRows = settingsContainer.querySelectorAll(".settings-label-row");
+    assert.equal(labelRows.length, 2, "Gallery grid size and Default import folder must wrap labels in .settings-label-row");
+
+    const gridSizeLabel = labelRows[0].querySelector(".settings-label");
+    const gridSizeBadge = labelRows[0].querySelector(".settings-scope-badge");
+    assert.equal(gridSizeLabel?.textContent, "Gallery grid size");
+    assert.equal(gridSizeBadge?.getAttribute("data-settings-scope-badge"), "device");
+    assert.equal(gridSizeBadge?.textContent, "This device");
+
+    const importFolderLabel = labelRows[1].querySelector(".settings-label");
+    const importFolderBadge = labelRows[1].querySelector(".settings-scope-badge");
+    assert.equal(importFolderLabel?.textContent, "Default import folder");
+    assert.equal(importFolderBadge?.getAttribute("data-settings-scope-badge"), "vault_shared");
+    assert.equal(importFolderBadge?.textContent, "Synced with vault");
+
+    // With an active vault open: gallery_grid_size -> device, import_folder -> vault_shared.
+    const gridSizeSelect = settingsContainer.querySelector("#settings-gallery-grid-size");
+    const folderInput = settingsContainer.querySelector("#settings-gallery-import-folder");
+    assert.equal(gridSizeSelect !== null && folderInput !== null, true);
+
+    gridSizeSelect.value = "large";
+    gridSizeSelect.dispatchEvent({ type: "change" });
+    folderInput.value = "media/shared";
+    folderInput.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+
+    assert.deepEqual(harness.settingsSetCalls[0], {
+        bucket: "device",
+        key: "gallery_grid_size",
+        value: "large",
+    });
+    assert.deepEqual(harness.settingsSetCalls[1], {
+        bucket: "vault_shared",
+        key: "import_folder",
+        value: "media/shared",
+    });
+    assert.equal(harness.vaultSharedConfigStore.import_folder, "media/shared");
+    assert.equal(harness.deviceConfigStore.gallery_grid_size, "large");
+
+    // With no vault open: import_folder falls back to device bucket.
+    harness.setVaultOpen(false);
+    folderInput.value = "media/device-default";
+    folderInput.dispatchEvent({ type: "change" });
+    await flushMicrotasks();
+
+    assert.deepEqual(harness.settingsSetCalls[2], {
+        bucket: "device",
+        key: "import_folder",
+        value: "media/device-default",
+    });
+    assert.equal(harness.deviceConfigStore.import_folder, "media/device-default");
 });

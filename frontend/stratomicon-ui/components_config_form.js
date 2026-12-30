@@ -42,6 +42,11 @@ const MONO_PRIMITIVE_TYPES = new Set([
 const SEMVER_CORE_SEGMENT_PATTERN = /^(?:0|[1-9][0-9]*)$/;
 const SEMVER_DIGITS_ONLY_PATTERN = /^[0-9]+$/;
 const SEMVER_IDENT_PATTERN = /^[0-9A-Za-z-]+$/;
+const SETTINGS_SCOPE_LABELS = Object.freeze({
+    device: "This device",
+    vault_local: "This vault (local)",
+    vault_shared: "Synced with vault",
+});
 const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 
 /**
@@ -253,6 +258,21 @@ export function createConfigForm(documentObject, options = {}) {
             initialSource !== null && Object.hasOwn(initialSource, runtime.name);
         const seedValue = hasInitialOverride ? initialSource[runtime.name] : runtime.defaultValue;
         applyFieldValue(runtime, seedValue, currentValues, hasInitialOverride);
+    }
+
+    if (safeOptions.bindSettings && typeof safeOptions.bindSettings === "object") {
+        const scopeBucket = resolveBoundSettingsBucket(safeOptions.bindSettings);
+        const scopeBar = createElement(documentObject, "div", {
+            className: "skit-config-form-scope-bar",
+        });
+        scopeBar.appendChild(
+            createElement(documentObject, "span", {
+                attrs: { "data-settings-scope-badge": scopeBucket },
+                className: "skit-config-form-scope-badge",
+                textContent: SETTINGS_SCOPE_LABELS[scopeBucket],
+            })
+        );
+        root.appendChild(scopeBar);
     }
 
     root.appendChild(fieldsContainer);
@@ -1143,6 +1163,18 @@ function isValidSemver(raw) {
         }
     }
     return true;
+}
+
+/**
+ * Normalizes `bindSettings.bucket` onto the canonical settings scope buckets.
+ * @param {UiConfigFormBinding} binding Bound settings configuration.
+ * @returns {"device" | "vault_local" | "vault_shared"}
+ */
+function resolveBoundSettingsBucket(binding) {
+    if (binding.bucket === "vault_shared" || binding.bucket === "vault_local") {
+        return binding.bucket;
+    }
+    return "device";
 }
 
 function resolveDebounceMs(rawValue) {

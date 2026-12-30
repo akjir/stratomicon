@@ -29,10 +29,20 @@ export function createThumbnailSettingsSection(documentObject, callbacks) {
     section.className = "file-handling-section thumbnail-settings-section";
     section.setAttribute("data-section", "thumbnails");
 
+    const headerRow = documentObject.createElement("div");
+    headerRow.className = "settings-label-row";
+
     const heading = documentObject.createElement("h4");
     heading.className = "file-handling-section-title";
     heading.textContent = "Thumbnails";
-    section.appendChild(heading);
+
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "device");
+    scopeBadge.textContent = "This device";
+
+    headerRow.append(heading, scopeBadge);
+    section.appendChild(headerRow);
 
     const intro = documentObject.createElement("p");
     intro.className = "muted-note file-handling-intro";

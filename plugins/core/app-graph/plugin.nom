@@ -4,7 +4,7 @@ plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     plugin_spec 0.5.0
     id app-graph
     name "Graph"
-    version 0.14.0
+    version 0.15.0
     description "Optional core multi-window interactive link graph with global and local N-hop views, directive/tag/folder color and filter groups, and visual distinction for stubs and orphans."
     origin core
     permissions clipboard:read clipboard:write file:read settings:read settings:write
@@ -36,6 +36,6 @@ plugin 7gRaPhV100 2026-12-27T00:00:00Z {
     config_section cfg-config 2026-12-27T00:00:00Z {
         section config
         storage_bucket device
-        description "Device-local link graph default mode, hop depth, and display preferences."
+        description "Device-local link graph defaults and vault-synced color/filter group presets."
     }
 }

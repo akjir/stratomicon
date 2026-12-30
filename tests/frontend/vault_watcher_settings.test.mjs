@@ -61,8 +61,20 @@ test("renderFileHandlingOverview hides Live vault watcher on unsupported platfor
     });
 
     const section = container.querySelector('[data-section="vault-watcher"]');
-    assert.ok(section !== null, "vault-watcher section element must exist");
+    assert.equal(section !== null, true, "vault-watcher section element must exist");
     assert.equal(section.hidden, true, "unsupported platforms must hide Live vault watcher");
+
+    const headerRow = section.querySelector(".settings-label-row");
+    const heading = section.querySelector("h4.file-handling-section-title");
+    const scopeBadge = section.querySelector(".settings-scope-badge");
+    assert.equal(headerRow !== null, true, "vault_watcher_settings must wrap header in .settings-label-row");
+    assert.equal(heading !== null, true, "vault_watcher_settings must preserve h4 heading");
+    assert.equal(heading.textContent, "Live vault watcher");
+    assert.equal(headerRow.contains(heading), true);
+    assert.equal(scopeBadge !== null, true, "vault_watcher_settings must render vault_local scope badge");
+    assert.equal(headerRow.contains(scopeBadge), true);
+    assert.equal(scopeBadge.getAttribute("data-settings-scope-badge"), "vault_local");
+    assert.equal(scopeBadge.textContent, "This vault (local)");
 
     renderFileHandlingOverview(container, [], {
         hasActiveVault: false,

@@ -129,6 +129,7 @@ export function createGraphSettingsController(options) {
         const root = documentObject.createElement("div");
         root.className = "app-graph-settings-root";
 
+        const scopeHeader = buildScopeHeader(documentObject);
         const modeRow = buildSelectRow(documentObject, {
             description: "Initial mode when opening a new Graph window.",
             id: "settings-graph-default-mode",
@@ -232,6 +233,7 @@ export function createGraphSettingsController(options) {
         const footerRow = buildFooterRow(documentObject);
 
         root.append(
+            scopeHeader,
             modeRow.row,
             layoutRow.row,
             hopsRow.row,
@@ -459,6 +461,42 @@ function buildNumberRow(documentObject, descriptor) {
     input.setAttribute("aria-label", descriptor.title);
     row.appendChild(input);
     return { input, row };
+}
+
+/**
+ * Builds the top scope indicator header for `Settings -> Graph`.
+ * @param {Document} documentObject DOM factory.
+ * @returns {HTMLDivElement}
+ */
+function buildScopeHeader(documentObject) {
+    const row = documentObject.createElement("div");
+    row.className = "settings-row";
+
+    const info = documentObject.createElement("div");
+    info.className = "settings-row-info";
+
+    const labelRow = documentObject.createElement("div");
+    labelRow.className = "settings-label-row";
+
+    const heading = documentObject.createElement("div");
+    heading.className = "settings-label";
+    heading.textContent = "Default graph settings";
+
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "device");
+    scopeBadge.textContent = "This device";
+
+    labelRow.append(heading, scopeBadge);
+
+    const note = documentObject.createElement("p");
+    note.className = "muted-note";
+    note.textContent =
+        "Default mode, layout, physics, and display options apply to this device. Saved color-group presets sync with the active vault.";
+
+    info.append(labelRow, note);
+    row.appendChild(info);
+    return row;
 }
 
 /**

@@ -63,6 +63,12 @@ import {
 } from "../../plugins/core/app-graph/ui/graph_model.js";
 import { findShortestGraphPath } from "../../plugins/core/app-graph/ui/graph_path.js";
 import {
+    GRAPH_DEFAULT_PRESET_SETTINGS_KEY,
+    GRAPH_PRESETS_SETTINGS_KEY,
+    deserializeGraphPresetsRecord,
+    serializeGraphPresetsRecord,
+} from "../../plugins/core/app-graph/ui/graph_presets.js";
+import {
     matchesParsedGraphQuery,
     parseGraphSearchQuery,
 } from "../../plugins/core/app-graph/ui/graph_query.js";
@@ -1456,4 +1462,209 @@ test("0.10.0 SVG export escapes XML safely and transfer resolver validates Base6
         null,
         "Invalid Base62 IDs must be rejected"
     );
+});
+
+test("graph_presets vault_shared record codec preserves order, strips secret/token keys, rejects prototype keys, and enforces caps", () => {
+    assert.equal(GRAPH_PRESETS_SETTINGS_KEY, "presets");
+    assert.equal(GRAPH_DEFAULT_PRESET_SETTINGS_KEY, "default_preset_id");
+    assert.equal(serializeGraphPresetsRecord([]), null);
+    assert.deepEqual(deserializeGraphPresetsRecord(null), []);
+    assert.deepEqual(deserializeGraphPresetsRecord([]), []);
+
+    const ruleZ = createColorGroupRule(
+        {
+            colorToken: "teal",
+            id: "z-high-priority",
+            kind: "folder",
+            label: "Primary Folder",
+            value: "projects/alpha",
+            visible: false,
+        },
+        0
+    );
+    const ruleA = createColorGroupRule(
+        {
+            colorToken: "warn",
+            id: "a-second-priority",
+            kind: "stub",
+            value: "",
+            visible: true,
+        },
+        1
+    );
+    assert.equal(ruleZ !== null && ruleA !== null, true);
+
+    const presetSecondAlpha = createGroupPreset({
+        colorBy: "custom",
+        colorGroups: [ruleZ, ruleA],
+        id: "z_first_preset",
+        name: "First by order",
+    });
+    const presetFirstAlpha = createGroupPreset({
+        colorBy: "field",
+        colorByField: "status",
+        colorGroups: [],
+        id: "a_second_preset",
+        name: "Second by order",
+    });
+    assert.equal(presetSecondAlpha !== null && presetFirstAlpha !== null, true);
+
+    const serialized = serializeGraphPresetsRecord([presetSecondAlpha, presetFirstAlpha]);
+    assert.equal(serialized !== null, true);
+
+    // Check record structure, omitted optional fields, depth <= 4, no arrays/nulls, and zero secret substrings.
+    const forbiddenSubstrings = [
+        "api_key",
+        "apikey",
+        "authorization",
+        "bearer",
+        "credential",
+        "passwd",
+        "password",
+        "private_key",
+        "secret",
+        "token",
+    ];
+    const safeKeyRegex = /^[0-9A-Za-z_-]{1,64}$/;
+    const assertVaultSharedSafeRecord = (node, depth) => {
+        assert.equal(depth <= 4, true, `vault_shared record depth must not exceed 4 (got ${depth})`);
+        assert.equal(node !== null && typeof node === "object" && !Array.isArray(node), true);
+        for (const [key, value] of Object.entries(node)) {
+            assert.equal(safeKeyRegex.test(key), true, `invalid vault_shared key: ${key}`);
+            const lower = key.toLowerCase();
+            for (const forbidden of forbiddenSubstrings) {
+                assert.equal(
+                    lower.includes(forbidden),
+                    false,
+                    `vault_shared key "${key}" must not contain forbidden substring "${forbidden}"`
+                );
+            }
+            assert.equal(value !== null && value !== undefined, true, `key "${key}" must not be null/undefined`);
+            assert.equal(Array.isArray(value), false, `key "${key}" must not be an array`);
+            if (typeof value === "object") {
+                assertVaultSharedSafeRecord(value, depth + 1);
+            }
+        }
+    };
+    assertVaultSharedSafeRecord(serialized, 0);
+
+    assert.equal(Object.hasOwn(serialized.z_first_preset, "color_by_field"), false);
+    assert.equal(serialized.z_first_preset.order, 0);
+    assert.equal(
+        Object.hasOwn(serialized.z_first_preset.groups["r_z-high-priority"], "colorToken"),
+        false
+    );
+    assert.equal(serialized.z_first_preset.groups["r_z-high-priority"].color, "teal");
+    assert.equal(serialized.z_first_preset.groups["r_z-high-priority"].order, 0);
+    assert.equal(serialized.z_first_preset.groups["r_z-high-priority"].visible, false);
+    assert.equal(serialized.z_first_preset.groups["r_a-second-priority"].color, "warn");
+    assert.equal(serialized.z_first_preset.groups["r_a-second-priority"].order, 1);
+    assert.equal(Object.hasOwn(serialized.a_second_preset, "groups"), false);
+    assert.equal(serialized.a_second_preset.color_by_field, "status");
+    assert.equal(serialized.a_second_preset.order, 1);
+
+    // Simulate alphabetical BTreeMap key iteration order by rebuilding object keys sorted alphabetically.
+    const sortedLikeBTree = {};
+    for (const presetKey of Object.keys(serialized).sort()) {
+        const entry = { ...serialized[presetKey] };
+        if (entry.groups) {
+            const sortedGroups = {};
+            for (const ruleKey of Object.keys(entry.groups).sort()) {
+                sortedGroups[ruleKey] = { ...entry.groups[ruleKey] };
+            }
+            entry.groups = sortedGroups;
+        }
+        sortedLikeBTree[presetKey] = entry;
+    }
+
+    const roundTripped = deserializeGraphPresetsRecord(sortedLikeBTree);
+    assert.equal(roundTripped.length, 2);
+    assert.deepEqual(
+        roundTripped.map((preset) => preset.id),
+        ["z_first_preset", "a_second_preset"],
+        "deserializeGraphPresetsRecord must sort presets by order then id"
+    );
+    assert.deepEqual(
+        roundTripped[0].colorGroups.map((rule) => rule.id),
+        ["z-high-priority", "a-second-priority"],
+        "deserializeGraphPresetsRecord must preserve rule precedence order"
+    );
+    assert.equal(roundTripped[0].colorGroups[0].colorToken, "teal");
+    assert.equal(roundTripped[0].colorGroups[0].visible, false);
+    assert.equal(roundTripped[0].colorGroups[0].label, "Primary Folder");
+    assert.equal(roundTripped[1].colorByField, "status");
+
+    // Secret-bearing or punctuation-heavy preset/rule IDs must be sanitized away before emission.
+    const secretNamedSerialized = serializeGraphPresetsRecord([
+        {
+            colorBy: "custom",
+            colorByField: "",
+            colorGroups: [
+                {
+                    colorToken: "accent",
+                    id: "my-secret-token-rule!!",
+                    kind: "orphan",
+                    label: "Orphans",
+                    value: "",
+                    visible: true,
+                },
+            ],
+            id: "preset-password-api_key",
+            name: "Safe Name",
+        },
+    ]);
+    assert.equal(secretNamedSerialized !== null, true);
+    assertVaultSharedSafeRecord(secretNamedSerialized, 0);
+
+    // Prototype pollution keys and malformed entries must be ignored cleanly.
+    const poisoned = JSON.parse(
+        JSON.stringify({
+            constructor: { color_by: "custom", name: "BadCtor", order: 0 },
+            good_one: {
+                color_by: "custom",
+                groups: {
+                    __proto__: { color: "accent", kind: "stub", order: 0, value: "", visible: true },
+                    constructor: { color: "accent", kind: "stub", order: 1, value: "", visible: true },
+                    malformed_rule: { color: "accent", kind: "tag", order: 2, value: "###", visible: true },
+                    prototype: { color: "accent", kind: "stub", order: 3, value: "", visible: true },
+                    r_valid: { color: "success", kind: "stub", order: 4, value: "", visible: true },
+                },
+                name: "Clean Preset",
+                order: 0,
+            },
+            malformed_preset: "not-an-object",
+            missing_name: { color_by: "custom", order: 1 },
+            prototype: { color_by: "custom", name: "BadProto", order: 0 },
+        }).replace('"good_one"', '"__proto__":{"color_by":"custom","name":"BadProtoKey","order":0},"good_one"')
+    );
+    const sanitizedCatalog = deserializeGraphPresetsRecord(poisoned);
+    assert.equal(sanitizedCatalog.length, 1);
+    assert.equal(sanitizedCatalog[0].id, "good_one");
+    assert.equal(sanitizedCatalog[0].colorGroups.length, 1);
+    assert.equal(sanitizedCatalog[0].colorGroups[0].id, "valid");
+    assert.equal(sanitizedCatalog[0].colorGroups[0].colorToken, "success");
+
+    // Cardinality caps at MAX_GROUP_PRESETS and MAX_COLOR_GROUPS.
+    const oversizedRecord = {};
+    for (let index = 0; index < MAX_GROUP_PRESETS + 5; index += 1) {
+        const groups = {};
+        for (let ruleIndex = 0; ruleIndex < 30; ruleIndex += 1) {
+            groups[`r_rule_${ruleIndex}`] = {
+                color: "accent",
+                kind: "tag",
+                order: ruleIndex,
+                value: `tag${ruleIndex}`,
+                visible: true,
+            };
+        }
+        oversizedRecord[`preset_${index}`] = {
+            color_by: "custom",
+            groups,
+            name: `Preset ${index}`,
+            order: index,
+        };
+    }
+    const capped = deserializeGraphPresetsRecord(oversizedRecord);
+    assert.equal(capped.length, MAX_GROUP_PRESETS);
+    assert.equal(capped[0].colorGroups.length, 24);
 });

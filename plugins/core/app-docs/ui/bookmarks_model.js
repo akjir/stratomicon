@@ -2,28 +2,34 @@
 // Copyright (C) 2026 Stefan Stark
 
 /**
- * Pure DOM-free data model, `vault_local` settings codec, hierarchical `group/subgroup` tree
+ * Pure DOM-free data model, `vault_shared` settings Record codec, hierarchical `group/subgroup` tree
  * builder, and path-rewrite mutators for `app-docs` bookmarks.
  */
 
 import { isPathInsideFolder, normalizeVaultRelativePath, rewriteFolderPrefix } from "./workspace_helpers.js";
 
+export const BOOKMARK_GROUPS_CONFIG_KEY = "bookmark_groups";
 export const BOOKMARKS_CONFIG_KEY = "bookmarks";
-export const BOOKMARKS_SCHEMA_VERSION = 1;
-export const MAX_BOOKMARK_GROUPS = 256;
-export const MAX_BOOKMARK_ITEMS = 500;
+export const MAX_BOOKMARK_GROUPS = 128;
+export const MAX_BOOKMARK_ITEMS = 128;
 export const MAX_BOOKMARK_LABEL_LENGTH = 120;
-export const MAX_CONFIG_CHUNKS = 48;
-export const MAX_CONFIG_CHUNK_UTF8_BYTES = 3600;
+export const MAX_BOOKMARKS_SERIALIZED_BYTES = 48_000;
 export const MAX_GROUP_DEPTH = 6;
 export const MAX_GROUP_PATH_LENGTH = 128;
 
 const COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001F\u007F-\u009F]/;
 const CONTROL_CHARS_STRIP_PATTERN = /[\u0000-\u001F\u007F-\u009F]+/g;
+const FNV1A_64_MASK = 0xffffffffffffffffn;
+const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
+const FNV1A_64_PRIME = 0x100000001b3n;
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const FORBIDDEN_SECRET_PATTERN =
+    /(?:api_key|apikey|authorization|bearer|credential|passwd|password|private_key|secret|token)/i;
 const FORBIDDEN_SEGMENTS = new Set([".", "..", "__proto__", "constructor", "prototype"]);
-const KIND_TO_WIRE = Object.freeze({ entity: "e", file: "f", folder: "d" });
-const WIRE_TO_KIND = Object.freeze({ d: "folder", e: "entity", f: "file" });
+const RECORD_ID_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
+const UTF8_ENCODER = new TextEncoder();
+const VALID_BOOKMARK_KINDS = new Set(["entity", "file", "folder"]);
 
 /**
  * @typedef {"entity" | "file" | "folder"} BookmarkTargetKind
@@ -301,60 +307,30 @@ export function deleteBookmarkGroup(store, rawGroupPath, mode = "keep_items") {
 }
 
 /**
- * Decodes a `vault_local` settings `"bookmarks"` option (`string` or `string[]`) safely.
- * Malformed or oversized payloads degrade cleanly to an empty store without throwing.
- * @param {unknown} rawConfigValue Stored settings option value.
+ * Decodes `vault_shared` `bookmarks` and `bookmark_groups` Record maps safely into a normalized
+ * `BookmarksStore`. Malformed entries, arrays, prototype keys, and invalid targets are ignored
+ * without throwing.
+ * @param {unknown} rawBookmarks Stored `bookmarks` Record map (`Record<string, Record<string, string>>`).
+ * @param {unknown} [rawGroups] Optional stored `bookmark_groups` Record map (`Record<string, string>`).
  * @returns {BookmarksStore}
  */
-export function deserializeBookmarksConfigValue(rawConfigValue) {
-    let serialized = "";
-    if (typeof rawConfigValue === "string") {
-        serialized = rawConfigValue;
-    } else if (Array.isArray(rawConfigValue)) {
-        const chunks = [];
-        const limit = Math.min(rawConfigValue.length, MAX_CONFIG_CHUNKS);
-        for (let index = 0; index < limit; index += 1) {
-            if (typeof rawConfigValue[index] !== "string") {
-                return createEmptyBookmarksStore();
-            }
-            chunks.push(rawConfigValue[index]);
-        }
-        serialized = chunks.join("");
-    } else {
-        return createEmptyBookmarksStore();
-    }
-
-    if (serialized.trim().length === 0) {
-        return createEmptyBookmarksStore();
-    }
-
-    /** @type {unknown} */
-    let parsed;
-    try {
-        parsed = JSON.parse(serialized);
-    } catch {
-        return createEmptyBookmarksStore();
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return createEmptyBookmarksStore();
-    }
-    const record = /** @type {Record<string, unknown>} */ (parsed);
-    if (record.v !== BOOKMARKS_SCHEMA_VERSION) {
-        return createEmptyBookmarksStore();
-    }
-
+export function deserializeBookmarksSettingsRecords(rawBookmarks, rawGroups = null) {
     /** @type {Set<string>} */
     const groupSet = new Set();
-    const rawGroups = Array.isArray(record.g) ? record.g : [];
-    for (const rawGroup of rawGroups) {
-        if (groupSet.size >= MAX_BOOKMARK_GROUPS) {
-            break;
-        }
-        const normalized = normalizeBookmarkGroupPath(rawGroup);
-        if (normalized.length > 0) {
-            for (const ancestor of expandGroupAncestors(normalized)) {
-                if (groupSet.size < MAX_BOOKMARK_GROUPS) {
-                    groupSet.add(ancestor);
+    if (isPlainRecord(rawGroups)) {
+        for (const [entryKey, rawGroupPath] of Object.entries(rawGroups)) {
+            if (groupSet.size >= MAX_BOOKMARK_GROUPS) {
+                break;
+            }
+            if (FORBIDDEN_OBJECT_KEYS.has(entryKey) || typeof rawGroupPath !== "string") {
+                continue;
+            }
+            const normalized = normalizeBookmarkGroupPath(rawGroupPath);
+            if (normalized.length > 0) {
+                for (const ancestor of expandGroupAncestors(normalized)) {
+                    if (groupSet.size < MAX_BOOKMARK_GROUPS) {
+                        groupSet.add(ancestor);
+                    }
                 }
             }
         }
@@ -364,28 +340,44 @@ export function deserializeBookmarksConfigValue(rawConfigValue) {
     const items = [];
     /** @type {Set<string>} */
     const seenKeys = new Set();
-    const rawItems = Array.isArray(record.i) ? record.i : [];
-    for (const rawEntry of rawItems) {
-        if (items.length >= MAX_BOOKMARK_ITEMS) {
-            break;
-        }
-        const decoded = decodeWireBookmarkTuple(rawEntry);
-        if (decoded === null) {
-            continue;
-        }
-        const key = buildBookmarkItemKey(decoded.kind, decoded.target);
-        if (seenKeys.has(key)) {
-            continue;
-        }
-        seenKeys.add(key);
-        if (decoded.group.length > 0) {
-            for (const ancestor of expandGroupAncestors(decoded.group)) {
-                if (groupSet.size < MAX_BOOKMARK_GROUPS) {
-                    groupSet.add(ancestor);
+    if (isPlainRecord(rawBookmarks)) {
+        for (const [entryKey, rawEntry] of Object.entries(rawBookmarks)) {
+            if (items.length >= MAX_BOOKMARK_ITEMS) {
+                break;
+            }
+            if (FORBIDDEN_OBJECT_KEYS.has(entryKey) || !isPlainRecord(rawEntry)) {
+                continue;
+            }
+            const rawKind = Object.hasOwn(rawEntry, "kind") ? rawEntry.kind : null;
+            if (typeof rawKind !== "string" || !VALID_BOOKMARK_KINDS.has(rawKind)) {
+                continue;
+            }
+            const kind = /** @type {BookmarkTargetKind} */ (rawKind);
+            const rawTarget = Object.hasOwn(rawEntry, "target") ? rawEntry.target : null;
+            const target = normalizeBookmarkTarget(kind, rawTarget);
+            if (target.length === 0) {
+                continue;
+            }
+            const dedupeKey = buildBookmarkItemKey(kind, target);
+            if (seenKeys.has(dedupeKey)) {
+                continue;
+            }
+            seenKeys.add(dedupeKey);
+            const group = Object.hasOwn(rawEntry, "group")
+                ? normalizeBookmarkGroupPath(rawEntry.group)
+                : "";
+            const label = Object.hasOwn(rawEntry, "label")
+                ? normalizeBookmarkLabel(rawEntry.label)
+                : null;
+            if (group.length > 0) {
+                for (const ancestor of expandGroupAncestors(group)) {
+                    if (groupSet.size < MAX_BOOKMARK_GROUPS) {
+                        groupSet.add(ancestor);
+                    }
                 }
             }
+            items.push({ group, kind, label, target });
         }
-        items.push(decoded);
     }
 
     return {
@@ -412,6 +404,20 @@ export function findBookmarkItem(store, kind, rawTarget) {
         }
     }
     return null;
+}
+
+/**
+ * Computes a deterministic 64-bit FNV-1a hex digest (`16` lowercase hex characters) over UTF-8 bytes.
+ * @param {string} text Input UTF-8 string.
+ * @returns {string}
+ */
+export function fnv1a64Hex(text) {
+    const bytes = UTF8_ENCODER.encode(String(text));
+    let hash = FNV1A_64_OFFSET_BASIS;
+    for (let index = 0; index < bytes.length; index += 1) {
+        hash = ((hash ^ BigInt(bytes[index])) * FNV1A_64_PRIME) & FNV1A_64_MASK;
+    }
+    return hash.toString(16).padStart(16, "0");
 }
 
 /**
@@ -481,7 +487,22 @@ export function normalizeBookmarkTarget(kind, rawTarget) {
         return /^[0-9A-Za-z]{10}$/.test(trimmed) ? trimmed : "";
     }
     if (kind === "file" || kind === "folder") {
-        return normalizeVaultRelativePath(rawTarget);
+        if (CONTROL_CHARS_PATTERN.test(rawTarget)) {
+            return "";
+        }
+        const normalized = normalizeVaultRelativePath(rawTarget);
+        if (normalized.length === 0) {
+            return "";
+        }
+        const segments = normalized.split("/");
+        if (
+            segments.some(
+                (segment) => segment.length === 0 || segment === "." || segment === ".."
+            )
+        ) {
+            return "";
+        }
+        return normalized;
     }
     return "";
 }
@@ -514,13 +535,13 @@ export function removeBookmarkItem(store, kind, rawTarget) {
 }
 
 /**
- * Returns true when `store` serializes cleanly within `MAX_CONFIG_CHUNKS` without truncation.
+ * Returns true when `store` serializes cleanly within `MAX_BOOKMARKS_SERIALIZED_BYTES`.
  * @param {BookmarksStore | null | undefined} store Candidate bookmarks store.
  * @returns {boolean}
  */
 export function canSerializeBookmarksStore(store) {
     try {
-        serializeBookmarksConfigValue(store);
+        serializeBookmarksSettingsRecords(store);
         return true;
     } catch {
         return false;
@@ -709,38 +730,87 @@ export function rewriteBookmarksForFolderRename(store, rawOldFolder, rawNewFolde
 }
 
 /**
- * Serializes `store` into a bounded settings value (`string`, `string[]`, or `null` when empty).
- * Splits UTF-8 payloads larger than `MAX_CONFIG_CHUNK_UTF8_BYTES` cleanly on code-point boundaries.
+ * Serializes `store` into conflict-free `vault_shared` `Record` payloads (`bookmarks` and
+ * `bookmark_groups`) with deterministic entry IDs and zero `null`/`undefined` record fields.
+ * Throws `RangeError` when the serialized UTF-8 payload exceeds `MAX_BOOKMARKS_SERIALIZED_BYTES`.
  * @param {BookmarksStore | null | undefined} store Bookmarks store.
- * @returns {string | Array<string> | null}
+ * @returns {{ bookmarkGroups: Record<string, string> | null, bookmarks: Record<string, Record<string, string>> | null }}
  */
-export function serializeBookmarksConfigValue(store) {
+export function serializeBookmarksSettingsRecords(store) {
     const groups = [...new Set((store?.groups ?? []).map(normalizeBookmarkGroupPath).filter(Boolean))]
         .sort((left, right) => COLLATOR.compare(left, right))
         .slice(0, MAX_BOOKMARK_GROUPS);
-    const items = (store?.items ?? []).slice(0, MAX_BOOKMARK_ITEMS);
-    if (groups.length === 0 && items.length === 0) {
-        return null;
+
+    /** @type {Record<string, string> | null} */
+    let bookmarkGroups = null;
+    if (groups.length > 0) {
+        /** @type {Record<string, string>} */
+        const groupsRecord = {};
+        for (const groupPath of groups) {
+            const groupId = buildBookmarkGroupRecordId(groupPath);
+            if (isSafeRecordId(groupId)) {
+                groupsRecord[groupId] = groupPath;
+            }
+        }
+        if (Object.keys(groupsRecord).length > 0) {
+            bookmarkGroups = groupsRecord;
+        }
     }
 
-    const wireItems = items.map((item) => {
-        const wireKind = KIND_TO_WIRE[item.kind] ?? "e";
-        return item.label
-            ? [wireKind, item.target, item.group, item.label]
-            : [wireKind, item.target, item.group];
-    });
-    const encoded = JSON.stringify({
-        g: groups,
-        i: wireItems,
-        v: BOOKMARKS_SCHEMA_VERSION,
-    });
-    const chunks = splitStringIntoUtf8Chunks(encoded, MAX_CONFIG_CHUNK_UTF8_BYTES);
-    if (chunks.length > MAX_CONFIG_CHUNKS) {
-        throw new RangeError(
-            "Bookmarks storage limit reached. Remove older bookmarks or shorten labels before saving."
-        );
+    /** @type {Record<string, Record<string, string>>} */
+    const bookmarksRecord = {};
+    /** @type {Set<string>} */
+    const seenKeys = new Set();
+    let itemCount = 0;
+    for (const item of store?.items ?? []) {
+        if (itemCount >= MAX_BOOKMARK_ITEMS) {
+            break;
+        }
+        if (!item || typeof item.kind !== "string" || !VALID_BOOKMARK_KINDS.has(item.kind)) {
+            continue;
+        }
+        const target = normalizeBookmarkTarget(item.kind, item.target);
+        if (target.length === 0) {
+            continue;
+        }
+        const dedupeKey = buildBookmarkItemKey(item.kind, target);
+        if (seenKeys.has(dedupeKey)) {
+            continue;
+        }
+        seenKeys.add(dedupeKey);
+        const recordId = buildBookmarkRecordId(item.kind, target);
+        if (!isSafeRecordId(recordId)) {
+            continue;
+        }
+        const group = normalizeBookmarkGroupPath(item.group ?? "");
+        const label = normalizeBookmarkLabel(item.label ?? null);
+        /** @type {Record<string, string>} */
+        const record = {
+            kind: item.kind,
+            target,
+        };
+        if (group.length > 0) {
+            record.group = group;
+        }
+        if (label !== null) {
+            record.label = label;
+        }
+        bookmarksRecord[recordId] = record;
+        itemCount += 1;
     }
-    return chunks.length === 1 ? chunks[0] : chunks;
+
+    const bookmarks = itemCount > 0 ? bookmarksRecord : null;
+    if (bookmarks !== null || bookmarkGroups !== null) {
+        const serializedBytes = UTF8_ENCODER.encode(
+            JSON.stringify({ bookmarks, bookmarkGroups })
+        ).length;
+        if (serializedBytes > MAX_BOOKMARKS_SERIALIZED_BYTES) {
+            throw new RangeError(
+                "Bookmarks storage limit reached. Remove older bookmarks or shorten labels before saving."
+            );
+        }
+    }
+    return { bookmarkGroups, bookmarks };
 }
 
 /**
@@ -801,6 +871,21 @@ export function upsertBookmarkItem(store, input) {
     };
 }
 
+function buildBookmarkGroupRecordId(groupPath) {
+    return `g_${fnv1a64Hex(groupPath)}`;
+}
+
+function buildBookmarkRecordId(kind, target) {
+    if (kind === "entity") {
+        const directId = `e_${target}`;
+        return isSafeRecordId(directId) ? directId : `eh_${fnv1a64Hex(target)}`;
+    }
+    if (kind === "file") {
+        return `f_${fnv1a64Hex(target)}`;
+    }
+    return `d_${fnv1a64Hex(target)}`;
+}
+
 function buildVaultFileLookup(vaultFiles) {
     /** @type {Map<string, VaultFileEntry>} */
     const lookup = new Map();
@@ -847,25 +932,6 @@ function computeBookmarkCounts(node) {
     }
     node.totalItemCount = total;
     return total;
-}
-
-function decodeWireBookmarkTuple(rawEntry) {
-    if (!Array.isArray(rawEntry) || rawEntry.length < 2) {
-        return null;
-    }
-    const kind = /** @type {BookmarkTargetKind | undefined} */ (
-        typeof rawEntry[0] === "string" ? WIRE_TO_KIND[rawEntry[0]] : undefined
-    );
-    if (!kind) {
-        return null;
-    }
-    const target = normalizeBookmarkTarget(kind, rawEntry[1]);
-    if (target.length === 0) {
-        return null;
-    }
-    const group = normalizeBookmarkGroupPath(rawEntry[2] ?? "");
-    const label = normalizeBookmarkLabel(rawEntry[3] ?? null);
-    return { group, kind, label, target };
 }
 
 function expandGroupAncestors(normalizedGroupPath) {
@@ -953,6 +1019,19 @@ function isGroupOrDescendant(candidatePath, targetGroupPath) {
     return isPathInsideFolder(candidatePath, targetGroupPath);
 }
 
+function isPlainRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isSafeRecordId(key) {
+    return (
+        typeof key === "string" &&
+        RECORD_ID_PATTERN.test(key) &&
+        !FORBIDDEN_OBJECT_KEYS.has(key) &&
+        !FORBIDDEN_SECRET_PATTERN.test(key)
+    );
+}
+
 /**
  * Resolves one stored bookmark item against the live vault catalog.
  * @param {BookmarkItem} item Stored bookmark entry.
@@ -1023,30 +1102,4 @@ function sortBookmarkTreeNode(node) {
         const titleDiff = COLLATOR.compare(left.displayTitle, right.displayTitle);
         return titleDiff !== 0 ? titleDiff : left.key.localeCompare(right.key);
     });
-}
-
-function splitStringIntoUtf8Chunks(text, maxUtf8Bytes) {
-    const encoder = new TextEncoder();
-    if (encoder.encode(text).length <= maxUtf8Bytes) {
-        return [text];
-    }
-    /** @type {Array<string>} */
-    const chunks = [];
-    let current = "";
-    let currentBytes = 0;
-    for (const character of text) {
-        const charBytes = encoder.encode(character).length;
-        if (currentBytes + charBytes > maxUtf8Bytes && current.length > 0) {
-            chunks.push(current);
-            current = character;
-            currentBytes = charBytes;
-        } else {
-            current += character;
-            currentBytes += charBytes;
-        }
-    }
-    if (current.length > 0) {
-        chunks.push(current);
-    }
-    return chunks;
 }

@@ -3,16 +3,21 @@
 
 /**
  * Settings -> Sync section controller for `app-sync`.
- * Provides vault-local WebDAV configuration, write-only credential entry, connection testing,
- * manual sync triggering, live sync status summary, and Conflict Center launch using
- * `context.ui.components` and safe DOM APIs.
+ * Provides vault-local WebDAV configuration, vault-synced tombstone retention policy,
+ * write-only credential entry, connection testing, manual sync triggering, live sync status
+ * summary, and Conflict Center launch using `context.ui.components` and safe DOM APIs.
  */
 
 import { formatSyncCycleSummary, formatSyncError } from "./sync_conflict_model.js";
 
 const DEFAULT_SYNC_INTERVAL_SECONDS = 300;
-const MIN_SYNC_INTERVAL_SECONDS = 30;
+const DEFAULT_TOMBSTONE_RETENTION_DAYS = 30;
+const INTEGER_DIGITS_PATTERN = /^\d+$/;
 const MAX_SYNC_INTERVAL_SECONDS = 86_400;
+const MAX_TOMBSTONE_RETENTION_DAYS = 3_650;
+const MIN_SYNC_INTERVAL_SECONDS = 30;
+const MIN_TOMBSTONE_RETENTION_DAYS = 1;
+const TOMBSTONE_RETENTION_SETTINGS_KEY = "tombstone_retention_days";
 
 /**
  * Creates the Settings -> Sync section controller.
@@ -25,6 +30,7 @@ const MAX_SYNC_INTERVAL_SECONDS = 86_400;
  *   onOpenConflicts: () => void,
  *   onRefreshAll: () => Promise<void>,
  *   onTriggerSync: () => Promise<SyncCycleSummary | null>,
+ *   settings?: ShellPluginContext["settings"] | null,
  *   shell: Readonly<ShellPluginApi>,
  *   transport: Readonly<ScopedPluginTransport>,
  *   ui: Readonly<StratomiconUiApi>,
@@ -33,6 +39,7 @@ const MAX_SYNC_INTERVAL_SECONDS = 86_400;
  *   dispose: () => void,
  *   mount: (container: HTMLElement) => () => void,
  *   refresh: (refreshOptions?: { background?: boolean }) => Promise<void>,
+ *   refreshTombstoneRetention: (refreshOptions?: { background?: boolean }) => Promise<void>,
  *   syncStatusDisplay: (status: SyncStatus | null, conflictCount: number) => void,
  * }}
  */
@@ -46,6 +53,7 @@ export function createSyncSettingsViewController(options) {
         onOpenConflicts,
         onRefreshAll,
         onTriggerSync,
+        settings = null,
         shell,
         transport,
         ui,
@@ -63,6 +71,10 @@ export function createSyncSettingsViewController(options) {
     let clearStoredCredentials = false;
     let configGeneration = 0;
     let formDirty = false;
+    let retentionDirty = false;
+    let retentionGeneration = 0;
+    let retentionSaveGeneration = 0;
+    let retentionSaveInFlight = false;
     let saveGeneration = 0;
     let saveInFlight = false;
 
@@ -406,13 +418,103 @@ export function createSyncSettingsViewController(options) {
         }
     };
 
-    const refresh = async (refreshOptions = {}) => {
+    const applyRetentionToForm = (rawDays, applyOptions = {}) => {
+        if (!dom?.tombstoneRetentionInput) {
+            return;
+        }
+        const isFocused = documentObject?.activeElement === dom.tombstoneRetentionInput;
+        if (applyOptions.background === true && (retentionDirty || isFocused)) {
+            return;
+        }
+        retentionDirty = false;
+        dom.tombstoneRetentionInput.value = String(normalizeRetentionDays(rawDays));
+    };
+
+    const handleSaveRetention = async () => {
         if (isDisposed() || !dom) {
             return;
         }
-        if (refreshOptions.background === true && saveInFlight) {
+        const days = parseStrictRetentionDays(dom.tombstoneRetentionInput.value);
+        if (days === null) {
+            const invalidMessage =
+                "Tombstone retention must be a whole number between 1 and 3650 days.";
+            showFeedbackBanner(invalidMessage, "danger");
+            shell.notify(invalidMessage, "warn");
             return;
         }
+        if (typeof settings?.set !== "function") {
+            return;
+        }
+        retentionSaveGeneration += 1;
+        const currentSaveGeneration = retentionSaveGeneration;
+        const capturedEpoch = getVaultEpoch();
+        retentionSaveInFlight = true;
+        dom.saveRetentionButton.disabled = true;
+        showFeedbackBanner("", "info");
+        try {
+            await settings.set(TOMBSTONE_RETENTION_SETTINGS_KEY, days, {
+                bucket: "vault_shared",
+                global: "sync",
+            });
+            if (
+                isDisposed() ||
+                getVaultEpoch() !== capturedEpoch ||
+                currentSaveGeneration !== retentionSaveGeneration
+            ) {
+                return;
+            }
+            retentionGeneration += 1;
+            retentionDirty = false;
+            dom.tombstoneRetentionInput.value = String(days);
+            showFeedbackBanner("Vault tombstone retention saved.", "success");
+            shell.notify("Saved vault tombstone retention.", "success");
+        } catch (error) {
+            if (
+                !isDisposed() &&
+                getVaultEpoch() === capturedEpoch &&
+                currentSaveGeneration === retentionSaveGeneration
+            ) {
+                const message = formatSyncError(error, "Unable to save tombstone retention.");
+                showFeedbackBanner(message, "danger");
+                shell.notify(message, "error");
+            }
+        } finally {
+            if (currentSaveGeneration === retentionSaveGeneration) {
+                retentionSaveInFlight = false;
+                if (!isDisposed() && dom?.saveRetentionButton) {
+                    dom.saveRetentionButton.disabled = false;
+                }
+            }
+        }
+    };
+
+    const refreshTombstoneRetention = async (refreshOptions = {}) => {
+        if (isDisposed() || !dom || typeof settings?.get !== "function") {
+            return;
+        }
+        if (refreshOptions.background === true && retentionSaveInFlight) {
+            return;
+        }
+        retentionGeneration += 1;
+        const requestGeneration = retentionGeneration;
+        const capturedEpoch = getVaultEpoch();
+        try {
+            const rawDays = await settings.get(TOMBSTONE_RETENTION_SETTINGS_KEY, {
+                global: "sync",
+            });
+            if (
+                !isDisposed() &&
+                getVaultEpoch() === capturedEpoch &&
+                requestGeneration === retentionGeneration
+            ) {
+                applyRetentionToForm(rawDays, refreshOptions);
+            }
+        } catch {
+            // Keep default when sync policy settings are unavailable.
+        }
+    };
+
+    const refreshWebdavConfig = async (refreshOptions = {}) => {
         configGeneration += 1;
         const requestGeneration = configGeneration;
         const capturedEpoch = getVaultEpoch();
@@ -437,6 +539,18 @@ export function createSyncSettingsViewController(options) {
         ) {
             syncStatusDisplay(getStatus(), getConflictsCount());
         }
+    };
+
+    const refresh = async (refreshOptions = {}) => {
+        if (isDisposed() || !dom) {
+            return;
+        }
+        const webdavTask =
+            refreshOptions.background === true && saveInFlight
+                ? Promise.resolve()
+                : refreshWebdavConfig(refreshOptions);
+        const retentionTask = refreshTombstoneRetention(refreshOptions);
+        await Promise.all([webdavTask, retentionTask]);
     };
 
     const mount = (container) => {
@@ -675,6 +789,7 @@ export function createSyncSettingsViewController(options) {
         cloudSyncWarningBanner.dataset.syncWarning = "parallel-cloud-sync";
 
         const configSection = ui.components.createSection(documentObject, {
+            actions: createSettingsScopeBadge(documentObject, "vault_local", "This vault (local)"),
             children: [
                 cloudSyncWarningBanner,
                 enabledToggle.root,
@@ -693,7 +808,55 @@ export function createSyncSettingsViewController(options) {
             title: "WebDAV server",
         });
 
-        root.append(statusSection.root, configSection.root);
+        const tombstoneRetentionInput = ui.components.createInput(documentObject, {
+            ariaLabel: "Tombstone retention (days)",
+            signal,
+            type: "number",
+            value: String(DEFAULT_TOMBSTONE_RETENTION_DAYS),
+        });
+        tombstoneRetentionInput.min = String(MIN_TOMBSTONE_RETENTION_DAYS);
+        tombstoneRetentionInput.max = String(MAX_TOMBSTONE_RETENTION_DAYS);
+        tombstoneRetentionInput.step = "1";
+        tombstoneRetentionInput.dataset.syncField = "tombstoneRetentionDays";
+        tombstoneRetentionInput.dataset.nomPlainInput = "true";
+        tombstoneRetentionInput.addEventListener(
+            "input",
+            () => {
+                retentionDirty = true;
+            },
+            { signal }
+        );
+        const tombstoneRetentionField = ui.components.createField(documentObject, {
+            control: tombstoneRetentionInput,
+            hint: "Days deleted block tombstones are retained across synced devices (1 to 3650).",
+            label: "Tombstone retention (days)",
+        });
+
+        const saveRetentionButton = ui.components.createButton(documentObject, {
+            label: "Save retention",
+            onClick: () => void handleSaveRetention(),
+            signal,
+            size: "md",
+            variant: "primary",
+        });
+        saveRetentionButton.dataset.syncAction = "save-tombstone-retention";
+
+        const policyActions = documentObject.createElement("div");
+        policyActions.className = "sync-settings-actions";
+        policyActions.append(saveRetentionButton);
+
+        const policySection = ui.components.createSection(documentObject, {
+            actions: createSettingsScopeBadge(
+                documentObject,
+                "vault_shared",
+                "Synced with vault"
+            ),
+            children: [tombstoneRetentionField.root, policyActions],
+            description: "Synchronization retention policy shared across synced devices for this vault.",
+            title: "Vault sync policy",
+        });
+
+        root.append(statusSection.root, configSection.root, policySection.root);
         container.replaceChildren(root);
 
         dom = {
@@ -711,10 +874,12 @@ export function createSyncSettingsViewController(options) {
             passwordInput,
             reviewConflictsButton,
             saveButton,
+            saveRetentionButton,
             statusBadge,
             statusSummary,
             syncNowButton,
             testButton,
+            tombstoneRetentionInput,
             urlInput,
             usernameInput,
         };
@@ -727,6 +892,10 @@ export function createSyncSettingsViewController(options) {
 
     const disposeMount = () => {
         configGeneration += 1;
+        retentionGeneration += 1;
+        retentionSaveGeneration += 1;
+        retentionSaveInFlight = false;
+        retentionDirty = false;
         saveGeneration += 1;
         saveInFlight = false;
         formDirty = false;
@@ -749,6 +918,40 @@ export function createSyncSettingsViewController(options) {
         dispose: disposeMount,
         mount,
         refresh,
+        refreshTombstoneRetention,
         syncStatusDisplay,
     };
+}
+
+function createSettingsScopeBadge(documentObject, bucket, label) {
+    const badge = documentObject.createElement("span");
+    badge.className = "settings-scope-badge";
+    badge.setAttribute("data-settings-scope-badge", bucket);
+    badge.textContent = label;
+    return badge;
+}
+
+function normalizeRetentionDays(rawValue) {
+    const numeric = typeof rawValue === "number" ? rawValue : Number(rawValue);
+    if (!Number.isFinite(numeric)) {
+        return DEFAULT_TOMBSTONE_RETENTION_DAYS;
+    }
+    const rounded = Math.trunc(numeric);
+    return Math.max(MIN_TOMBSTONE_RETENTION_DAYS, Math.min(MAX_TOMBSTONE_RETENTION_DAYS, rounded));
+}
+
+function parseStrictRetentionDays(rawValue) {
+    const trimmed = String(rawValue ?? "").trim();
+    if (!INTEGER_DIGITS_PATTERN.test(trimmed)) {
+        return null;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < MIN_TOMBSTONE_RETENTION_DAYS ||
+        parsed > MAX_TOMBSTONE_RETENTION_DAYS
+    ) {
+        return null;
+    }
+    return parsed;
 }

@@ -356,15 +356,25 @@ function buildSettingsRowInfo(documentObject, controlId, labelText, noteText) {
     const info = documentObject.createElement("div");
     info.className = "settings-row-info";
 
+    const labelRow = documentObject.createElement("div");
+    labelRow.className = "settings-label-row";
+
     const label = documentObject.createElement("label");
     label.className = "settings-label";
     label.setAttribute("for", controlId);
     label.textContent = labelText;
 
+    const scopeBadge = documentObject.createElement("span");
+    scopeBadge.className = "settings-scope-badge";
+    scopeBadge.setAttribute("data-settings-scope-badge", "device");
+    scopeBadge.textContent = "This device";
+
+    labelRow.append(label, scopeBadge);
+
     const note = documentObject.createElement("p");
     note.className = "muted-note";
     note.textContent = noteText;
-    info.append(label, note);
+    info.append(labelRow, note);
 
     return info;
 }

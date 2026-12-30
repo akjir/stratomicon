@@ -4,7 +4,7 @@ plugin 5lOgV2nK8q 2026-12-26T00:00:00Z {
     plugin_spec 0.5.0
     id app-log
     name "Diagnostic logs"
-    version 0.19.0
+    version 0.20.0
     description "Mandatory core single-window diagnostic log viewer, Top Bar error alert pill, retained log browser, and lock/index diagnostics inspector."
     origin core
     required true

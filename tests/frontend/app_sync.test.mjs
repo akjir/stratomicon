@@ -947,3 +947,171 @@ test("app-sync settings view renders parallel cloud folder sync warning banner",
         abortController.abort();
     }
 });
+
+test("app-sync hydrates, validates, saves tombstone_retention_days in vault_shared global:sync, reacts to watch, and renders scope badges", async () => {
+    const abortController = new AbortController();
+    const harness = createAppSyncHarness();
+    const syncGlobalStore = {
+        tombstone_retention_days: 45,
+    };
+    const settingsGetCalls = [];
+    const settingsSetCalls = [];
+    const settingsWatchers = [];
+
+    const settings = {
+        async get(key, readOptions = null) {
+            settingsGetCalls.push({ key, readOptions });
+            if (readOptions?.global === "sync" && key === "tombstone_retention_days") {
+                return syncGlobalStore.tombstone_retention_days;
+            }
+            return undefined;
+        },
+        async set(key, value, writeOptions = null) {
+            settingsSetCalls.push({ key, value, writeOptions });
+            if (writeOptions?.global === "sync" && key === "tombstone_retention_days") {
+                syncGlobalStore.tombstone_retention_days = value;
+            }
+            return {
+                bucket: writeOptions?.bucket ?? "vault_shared",
+                bucketEntries: { ...syncGlobalStore },
+                effectiveEntries: { ...syncGlobalStore },
+                scope: { kind: "global", name: "sync" },
+            };
+        },
+        watch(callback, watchOptions = null) {
+            const record = { callback, disposed: false, options: watchOptions };
+            settingsWatchers.push(record);
+            return () => {
+                record.disposed = true;
+            };
+        },
+    };
+
+    const activated = await activateAppSync({
+        documentObject: harness.documentObject,
+        settings,
+        shell: harness.shell,
+        signal: abortController.signal,
+        transport: harness.transport,
+        ui: STRATOMICON_UI,
+    });
+    let unmount = null;
+    try {
+        const retentionWatcher = settingsWatchers.find(
+            (entry) =>
+                entry.options?.global === "sync" &&
+                Array.isArray(entry.options?.keys) &&
+                entry.options.keys.includes("tombstone_retention_days")
+        );
+        assert.equal(
+            retentionWatcher !== undefined,
+            true,
+            "app-sync must watch global:sync tombstone_retention_days"
+        );
+
+        const container = harness.documentObject.createElement("div");
+        unmount = harness.getSettingsRegistration().mount(container, {});
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        // Scope badges on Vault sync policy (vault_shared) and WebDAV server (vault_local).
+        const vaultSharedBadge = container.querySelector('[data-settings-scope-badge="vault_shared"]');
+        const vaultLocalBadge = container.querySelector('[data-settings-scope-badge="vault_local"]');
+        assert.equal(vaultSharedBadge !== null, true, "Vault sync policy must display vault_shared scope badge");
+        assert.equal(vaultSharedBadge.textContent, "Synced with vault");
+        assert.equal(vaultLocalBadge !== null, true, "WebDAV server must display vault_local scope badge");
+        assert.equal(vaultLocalBadge.textContent, "This vault (local)");
+        assert.equal(container.textContent.includes("Vault sync policy"), true);
+        assert.equal(
+            container.textContent.includes(
+                "Days deleted block tombstones are retained across synced devices (1 to 3650)."
+            ),
+            true
+        );
+
+        const retentionInput = container.querySelector('[data-sync-field="tombstoneRetentionDays"]');
+        const saveRetentionButton = container.querySelector(
+            '[data-sync-action="save-tombstone-retention"]'
+        );
+        assert.equal(retentionInput !== null && saveRetentionButton !== null, true);
+        assert.equal(retentionInput.min, "1");
+        assert.equal(retentionInput.max, "3650");
+        assert.equal(retentionInput.dataset.nomPlainInput, "true");
+        assert.equal(saveRetentionButton.textContent, "Save retention");
+
+        // Hydrated from global:sync on refresh().
+        assert.equal(retentionInput.value, "45");
+        assert.equal(
+            settingsGetCalls.some(
+                (call) =>
+                    call.key === "tombstone_retention_days" && call.readOptions?.global === "sync"
+            ),
+            true
+        );
+
+        // Invalid values (0, 3651, decimal, non-numeric) are rejected without calling settings.set.
+        for (const badValue of ["0", "-5", "3651", "12.5", "abc", ""]) {
+            retentionInput.value = badValue;
+            saveRetentionButton.click();
+            await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        assert.equal(settingsSetCalls.length, 0, "invalid retention values must not persist");
+
+        // Valid integer persists to bucket: vault_shared, global: sync.
+        retentionInput.value = "120";
+        retentionInput.dispatchEvent({ type: "input" });
+        saveRetentionButton.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        assert.equal(settingsSetCalls.length, 1);
+        assert.deepEqual(settingsSetCalls[0], {
+            key: "tombstone_retention_days",
+            value: 120,
+            writeOptions: { bucket: "vault_shared", global: "sync" },
+        });
+        assert.equal(retentionInput.value, "120");
+        assert.equal(
+            harness.notifications.some((entry) => entry.tone === "success"),
+            true,
+            "saving tombstone retention must notify success"
+        );
+
+        // Reactive background update hydrates when input is clean and unfocused.
+        syncGlobalStore.tombstone_retention_days = 90;
+        retentionWatcher.callback({ tombstone_retention_days: 90 });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(retentionInput.value, "90", "watcher must refresh idle retention input");
+
+        // Background refresh preserves focused or dirty input edits.
+        harness.documentObject.activeElement = retentionInput;
+        retentionInput.value = "180";
+        syncGlobalStore.tombstone_retention_days = 60;
+        retentionWatcher.callback({ tombstone_retention_days: 60 });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(
+            retentionInput.value,
+            "180",
+            "background refresh must not overwrite focused retention input"
+        );
+        harness.documentObject.activeElement = null;
+
+        retentionInput.value = "200";
+        retentionInput.dispatchEvent({ type: "input" });
+        syncGlobalStore.tombstone_retention_days = 15;
+        retentionWatcher.callback({ tombstone_retention_days: 15 });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.equal(
+            retentionInput.value,
+            "200",
+            "background refresh must not overwrite dirty retention input"
+        );
+    } finally {
+        unmount?.();
+        activated.dispose();
+        abortController.abort();
+    }
+    assert.equal(
+        settingsWatchers.every((entry) => entry.disposed),
+        true,
+        "dispose must unsubscribe all app-sync settings watchers"
+    );
+});
