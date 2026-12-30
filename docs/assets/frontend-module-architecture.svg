@@ -89,7 +89,7 @@
   <!-- ================= RANK 0: stratomicon-ui & transport ================= -->
   <rect x="28" y="132" width="202" height="194" rx="8" class="card-rank0" />
   <text x="40" y="154" class="title-sm">stratomicon-ui/</text>
-  <text x="40" y="170" class="mono-green">13 JS + 1 CSS (0 cross-deps)</text>
+  <text x="40" y="170" class="mono-green">15 JS + 1 CSS (0 cross-deps)</text>
   <line x1="40" y1="179" x2="218" y2="179" stroke="#2c5345" />
   <text x="40" y="197" class="label-muted">• Frozen context.ui v1.0.0</text>
   <text x="40" y="213" class="label-muted">• dom / theme (28 UI_TOKENS)</text>

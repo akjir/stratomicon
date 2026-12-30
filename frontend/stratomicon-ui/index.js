@@ -11,6 +11,7 @@ import {
     createBanner,
     createButton,
     createCard,
+    createConfigForm,
     createEmptyState,
     createField,
     createFramedCard,
@@ -25,6 +26,7 @@ import {
     createTextarea,
     createToggle,
     createToolbar,
+    createVirtualGrid,
     createVirtualList,
 } from "./components.js";
 import {
@@ -82,6 +84,7 @@ export function createStratomiconUiApi() {
             createBanner,
             createButton,
             createCard,
+            createConfigForm,
             createEmptyState,
             createField,
             createFramedCard,
@@ -96,6 +99,7 @@ export function createStratomiconUiApi() {
             createTextarea,
             createToggle,
             createToolbar,
+            createVirtualGrid,
             createVirtualList,
         }),
         dom: Object.freeze({

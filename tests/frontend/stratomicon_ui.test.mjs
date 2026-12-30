@@ -17,6 +17,7 @@ import {
     createBanner,
     createButton,
     createCard,
+    createConfigForm,
     createEmptyState,
     createField,
     createFramedCard,
@@ -31,6 +32,7 @@ import {
     createTextarea,
     createToggle,
     createToolbar,
+    createVirtualGrid,
     createVirtualList,
 } from "../../frontend/stratomicon-ui/components.js";
 import {
@@ -112,9 +114,11 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
     }
     assert.equal("splitWorkspace" in STRATOMICON_UI, false, "deprecated splitWorkspace must be removed");
     assert.equal(STRATOMICON_UI.components.createButton, createButton);
+    assert.equal(STRATOMICON_UI.components.createConfigForm, createConfigForm);
     assert.equal(STRATOMICON_UI.components.createFramedCard, createFramedCard);
     assert.equal(STRATOMICON_UI.components.createProgressBar, createProgressBar);
     assert.equal(STRATOMICON_UI.components.createTabs, createTabs);
+    assert.equal(STRATOMICON_UI.components.createVirtualGrid, createVirtualGrid);
     assert.equal(STRATOMICON_UI.components.createVirtualList, createVirtualList);
     assert.equal(STRATOMICON_UI.dom.SVG_NAMESPACE, SVG_NAMESPACE);
     assert.equal(STRATOMICON_UI.dom.createElement, createElement);
@@ -183,6 +187,8 @@ test("STRATOMICON_UI exports a deeply frozen 7-namespace API and stratomicon-ui.
         ".skit-progress-fill",
         ".skit-progress-indeterminate",
         ".skit-virtual-list",
+        ".skit-config-form",
+        ".skit-virtual-grid",
         ".skit-popover",
         ".skit-modal-backdrop",
         ".skit-dialog",

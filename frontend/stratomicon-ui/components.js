@@ -7,6 +7,7 @@
  * extensible via plugin-prefixed classes, slots, and standard DOM nodes.
  */
 
+export { createConfigForm } from "./components_config_form.js";
 export {
     createButton,
     createField,
@@ -29,4 +30,5 @@ export {
     createTabs,
     createToolbar,
 } from "./components_layout.js";
+export { createVirtualGrid } from "./components_virtual_grid.js";
 export { createVirtualList } from "./components_virtual_list.js";

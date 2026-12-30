@@ -8,7 +8,7 @@
  */
 
 /**
- * Builds the frozen `context.ui.components` namespace containing all 19 safe-DOM `.skit-*` builders.
+ * Builds the frozen `context.ui.components` namespace containing all 21 safe-DOM `.skit-*` builders.
  * @param {{
  *   appendSafeChildren: (doc: any, parent: any, children: any) => void,
  *   appendSlot: (doc: any, parent: any, tagName: string, className: string, children: any) => void,
@@ -24,7 +24,7 @@
  *   linkAbortSignal: (signal: any, onAbort: () => void) => { alreadyAborted: boolean, unlink: () => void },
  *   lookupClass: (table: Record<string, string>, key: any, fallback: string) => string,
  *   mergeSafeAttrs: (opts: any, requiredAttrs: Record<string, string>) => Record<string, string>,
- *   readBoundingRect: (element: any) => { height: number } | null,
+ *   readBoundingRect: (element: any) => { height: number, width: number } | null,
  *   replaceChildrenSafe: (doc: any, parent: any, children: any) => void,
  *   resolveDocAndOptions: (firstArg: any, secondArg: any) => { doc: any, opts: any },
  * }} domHelpers Shared safe-DOM helper primitives from `createSandboxDomAndTheme`.
@@ -93,7 +93,451 @@ export function createSandboxComponents(domHelpers) {
         workspace: "skit-surface-workspace",
     });
 
-    return Object.freeze({
+    const BLOCK_ID_PATTERN = /^[0-9A-Za-z_-]{1,64}$/;
+    const DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+    const DAYS_IN_MONTH = Object.freeze([31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]);
+    const DIRECTIVE_SEGMENT_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
+    const ENTITY_ID_PATTERN = /^[0-9A-Za-z]{10}$/;
+    const FLOAT_PATTERN = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+    const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const INT_PATTERN = /^-?(?:0|[1-9][0-9]*)$/;
+    const MAX_U64_DECIMAL = 18446744073709551615n;
+    const MONO_PRIMITIVE_TYPES = new Set([
+        "date",
+        "entity_id",
+        "ident",
+        "node_address",
+        "semver",
+        "utc_timestamp",
+    ]);
+    const SEMVER_CORE_SEGMENT_PATTERN = /^(?:0|[1-9][0-9]*)$/;
+    const SEMVER_DIGITS_ONLY_PATTERN = /^[0-9]+$/;
+    const SEMVER_IDENT_PATTERN = /^[0-9A-Za-z-]+$/;
+    const UTC_TIMESTAMP_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
+
+    const resolveAnimationFrameHost = (doc) => {
+        const viewObject = doc?.defaultView ?? null;
+        if (typeof viewObject?.requestAnimationFrame === "function") {
+            return viewObject;
+        }
+        if (typeof globalThis !== "undefined" && typeof globalThis.requestAnimationFrame === "function") {
+            return globalThis;
+        }
+        return null;
+    };
+
+    const attachOptionalResizeObserver = (doc, target, onResize) => {
+        const ResizeObserverCtor =
+            doc?.defaultView?.ResizeObserver ??
+            (typeof globalThis !== "undefined" ? globalThis.ResizeObserver : null);
+        if (typeof ResizeObserverCtor !== "function") {
+            return null;
+        }
+        try {
+            const observer = new ResizeObserverCtor(onResize);
+            observer.observe(target);
+            return observer;
+        } catch {
+            // Ignore ResizeObserver restrictions in minimal environments.
+            return null;
+        }
+    };
+
+    const buildVirtualEmptyNode = (doc, emptyState, className) => {
+        if (hasNonEmptyString(emptyState)) {
+            return createSafeElement(doc, "div", { className, hidden: true, textContent: emptyState });
+        }
+        if (isDomNode(emptyState)) {
+            const wrapper = createSafeElement(doc, "div", { className, hidden: true });
+            wrapper.appendChild(emptyState);
+            return wrapper;
+        }
+        return null;
+    };
+
+    const reconcileViewportNodes = (doc, viewport, desiredNodes, fullRebuild) => {
+        if (fullRebuild || viewport.childNodes.length === 0 || typeof viewport.insertBefore !== "function") {
+            const fragment = doc.createDocumentFragment();
+            for (const node of desiredNodes) {
+                fragment.appendChild(node);
+            }
+            viewport.replaceChildren(fragment);
+            return;
+        }
+        const desiredSet = new Set(desiredNodes);
+        for (const existing of [...viewport.childNodes]) {
+            if (!desiredSet.has(existing)) {
+                viewport.removeChild(existing);
+            }
+        }
+        for (let index = 0; index < desiredNodes.length; index += 1) {
+            const desiredNode = desiredNodes[index];
+            const currentAtIndex = viewport.childNodes[index] ?? null;
+            if (currentAtIndex === desiredNode) {
+                continue;
+            }
+            viewport.insertBefore(desiredNode, currentAtIndex);
+        }
+    };
+
+    const countUnicodeScalars = (text) => {
+        let count = 0;
+        for (const _ch of text) {
+            count += 1;
+        }
+        return count;
+    };
+
+    const utf8ByteLength = (text) => {
+        let bytes = 0;
+        for (const ch of text) {
+            const cp = ch.codePointAt(0) ?? 0;
+            bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        }
+        return bytes;
+    };
+
+    const isValidRange = (candidate) =>
+        Boolean(candidate && typeof candidate === "object" && Number.isFinite(candidate.min) && Number.isFinite(candidate.max));
+
+    const isValidGregorianDate = (year, month, day) => {
+        if (month < 1 || month > 12 || day < 1) {
+            return false;
+        }
+        let maxDay = DAYS_IN_MONTH[month - 1];
+        if (month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)) {
+            maxDay = 29;
+        }
+        return day <= maxDay;
+    };
+
+    const isValidHttpUrl = (raw) => {
+        if ((!raw.startsWith("http://") && !raw.startsWith("https://")) || utf8ByteLength(raw) > 2048) {
+            return false;
+        }
+        for (const ch of raw) {
+            const cp = ch.codePointAt(0);
+            if (
+                cp === undefined ||
+                cp <= 0x20 ||
+                cp === 0x5c ||
+                cp === 0x7f ||
+                cp === 0x061c ||
+                cp === 0x200e ||
+                cp === 0x200f ||
+                (cp >= 0x202a && cp <= 0x202e) ||
+                (cp >= 0x2066 && cp <= 0x2069)
+            ) {
+                return false;
+            }
+        }
+        const afterScheme = raw.startsWith("https://") ? raw.slice(8) : raw.slice(7);
+        let authorityEnd = -1;
+        for (let idx = 0; idx < afterScheme.length; idx += 1) {
+            const code = afterScheme.charCodeAt(idx);
+            if (code === 0x2f || code === 0x3f || code === 0x23) {
+                authorityEnd = idx;
+                break;
+            }
+        }
+        const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd);
+        if (authority.length === 0 || authority.includes("@")) {
+            return false;
+        }
+        let portSeparator = -1;
+        if (authority.startsWith("[")) {
+            const closingBracket = authority.indexOf("]");
+            if (closingBracket < 2) {
+                return false;
+            }
+            if (closingBracket < authority.length - 1) {
+                if (authority[closingBracket + 1] !== ":") {
+                    return false;
+                }
+                portSeparator = closingBracket + 1;
+            }
+        } else {
+            const firstColon = authority.indexOf(":");
+            if (firstColon >= 0) {
+                if (authority.indexOf(":", firstColon + 1) >= 0) {
+                    return false;
+                }
+                portSeparator = firstColon;
+            }
+        }
+        if (portSeparator >= 0) {
+            const portText = authority.slice(portSeparator + 1);
+            if (!/^[1-9][0-9]{0,4}$/.test(portText) || Number.parseInt(portText, 10) > 65535) {
+                return false;
+            }
+        }
+        try {
+            const parsed = new URL(raw);
+            return (
+                (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+                parsed.username.length === 0 &&
+                parsed.password.length === 0 &&
+                parsed.hostname.length > 0
+            );
+        } catch {
+            return false;
+        }
+    };
+
+    const isValidIdent = (raw) => {
+        if (raw.length === 0 || raw.length > 64) {
+            return false;
+        }
+        const parts = raw.split("::");
+        if (parts.length > 2) {
+            return false;
+        }
+        for (const part of parts) {
+            if (!DIRECTIVE_SEGMENT_PATTERN.test(part)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const isValidNodeAddress = (raw) => {
+        if (raw.length === 0) {
+            return false;
+        }
+        const segments = raw.split(":");
+        if (segments.length - 1 > 7 || !ENTITY_ID_PATTERN.test(segments[0])) {
+            return false;
+        }
+        for (let idx = 1; idx < segments.length; idx += 1) {
+            if (!BLOCK_ID_PATTERN.test(segments[idx])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const isValidSemver = (raw) => {
+        if (raw.length === 0 || raw.length > 128) {
+            return false;
+        }
+        const plusParts = raw.split("+");
+        if (plusParts.length > 2) {
+            return false;
+        }
+        if (plusParts.length === 2) {
+            if (plusParts[1].length === 0) {
+                return false;
+            }
+            for (const segment of plusParts[1].split(".")) {
+                if (!SEMVER_IDENT_PATTERN.test(segment)) {
+                    return false;
+                }
+            }
+        }
+        const coreAndPre = plusParts[0];
+        const dashIndex = coreAndPre.indexOf("-");
+        const core = dashIndex < 0 ? coreAndPre : coreAndPre.slice(0, dashIndex);
+        const prerelease = dashIndex < 0 ? null : coreAndPre.slice(dashIndex + 1);
+        const coreSegments = core.split(".");
+        if (coreSegments.length !== 3) {
+            return false;
+        }
+        for (const segment of coreSegments) {
+            if (!SEMVER_CORE_SEGMENT_PATTERN.test(segment) || segment.length > 20) {
+                return false;
+            }
+            if (segment.length === 20 && BigInt(segment) > MAX_U64_DECIMAL) {
+                return false;
+            }
+        }
+        if (prerelease !== null) {
+            if (prerelease.length === 0) {
+                return false;
+            }
+            for (const segment of prerelease.split(".")) {
+                if (!SEMVER_IDENT_PATTERN.test(segment)) {
+                    return false;
+                }
+                if (SEMVER_DIGITS_ONLY_PATTERN.test(segment) && !SEMVER_CORE_SEGMENT_PATTERN.test(segment)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    const resolveTargetConfigRule = (opts) => {
+        if (opts.blockRule && typeof opts.blockRule === "object" && Array.isArray(opts.blockRule.fields)) {
+            return opts.blockRule;
+        }
+        const directive = typeof opts.directive === "string" ? opts.directive.trim() : "";
+        const schema = opts.activeSchema;
+        if (directive.length === 0 || !schema || typeof schema !== "object") {
+            return null;
+        }
+        if (Array.isArray(schema.blockRules)) {
+            const match = schema.blockRules.find((rule) => rule && typeof rule === "object" && rule.directive === directive);
+            if (match) {
+                return match;
+            }
+        }
+        if (Array.isArray(schema.rulesets)) {
+            for (const ruleset of schema.rulesets) {
+                if (!Array.isArray(ruleset?.blockRules)) {
+                    continue;
+                }
+                const nested = ruleset.blockRules.find((rule) => rule && typeof rule === "object" && rule.directive === directive);
+                if (nested) {
+                    return nested;
+                }
+            }
+        }
+        for (const listKey of ["entityRules", "subBlockRules"]) {
+            if (Array.isArray(schema[listKey])) {
+                const fallback = schema[listKey].find((rule) => rule && typeof rule === "object" && rule.directive === directive);
+                if (fallback) {
+                    return fallback;
+                }
+            }
+        }
+        return null;
+    };
+
+    const validateConfigFieldValue = (entry, rawValue) => {
+        const type = entry.primitiveType;
+        if (type === "bool") {
+            return typeof rawValue === "boolean"
+                ? { error: null, valid: true, value: rawValue }
+                : { error: "Expected a boolean value.", valid: false, value: undefined };
+        }
+        const text = rawValue === null || rawValue === undefined ? "" : String(rawValue);
+        if (type === "enum") {
+            if (text.length === 0 && entry.isOptional) {
+                return { error: null, valid: true, value: undefined };
+            }
+            return entry.enumSet !== null && entry.enumSet.has(text)
+                ? { error: null, valid: true, value: text }
+                : { error: "Select a valid option.", valid: false, value: undefined };
+        }
+        const checkBounds = (measured, unit) => {
+            if (entry.lengthRange === null) {
+                return null;
+            }
+            if (measured < entry.lengthRange.min) {
+                return `Must be at least ${entry.lengthRange.min} ${unit}.`;
+            }
+            if (measured > entry.lengthRange.max) {
+                return `Must be at most ${entry.lengthRange.max} ${unit}.`;
+            }
+            return null;
+        };
+        if (type === "string" || type === "any_scalar") {
+            if (text.length === 0 && entry.isOptional) {
+                return { error: null, valid: true, value: "" };
+            }
+            const err = checkBounds(countUnicodeScalars(text), "characters");
+            return err ? { error: err, valid: false, value: undefined } : { error: null, valid: true, value: text };
+        }
+        const trimmed = text.trim();
+        if (trimmed.length === 0) {
+            return entry.isOptional
+                ? { error: null, valid: true, value: undefined }
+                : { error: "This field is required.", valid: false, value: undefined };
+        }
+        if (type === "int") {
+            if (!INT_PATTERN.test(trimmed)) {
+                return { error: "Enter a whole integer.", valid: false, value: undefined };
+            }
+            const parsed = Number.parseInt(trimmed, 10);
+            if (!Number.isSafeInteger(parsed)) {
+                return { error: "Integer value is out of range.", valid: false, value: undefined };
+            }
+            if (entry.intRange !== null && (parsed < entry.intRange.min || parsed > entry.intRange.max)) {
+                return {
+                    error: `Enter an integer between ${entry.intRange.min} and ${entry.intRange.max}.`,
+                    valid: false,
+                    value: undefined,
+                };
+            }
+            return { error: null, valid: true, value: parsed };
+        }
+        if (type === "float") {
+            if (!FLOAT_PATTERN.test(trimmed)) {
+                return { error: "Enter a valid number.", valid: false, value: undefined };
+            }
+            const parsed = Number(trimmed);
+            if (!Number.isFinite(parsed)) {
+                return { error: "Enter a finite number.", valid: false, value: undefined };
+            }
+            if (entry.floatRange !== null && (parsed < entry.floatRange.min || parsed > entry.floatRange.max)) {
+                return {
+                    error: `Enter a number between ${entry.floatRange.min} and ${entry.floatRange.max}.`,
+                    valid: false,
+                    value: undefined,
+                };
+            }
+            return { error: null, valid: true, value: parsed };
+        }
+        if (type === "ident") {
+            if (!isValidIdent(trimmed)) {
+                return { error: "Enter a valid identifier.", valid: false, value: undefined };
+            }
+            const err = checkBounds(trimmed.length, "bytes");
+            return err ? { error: err, valid: false, value: undefined } : { error: null, valid: true, value: trimmed };
+        }
+        if (type === "url") {
+            if (!isValidHttpUrl(trimmed)) {
+                return {
+                    error: "Enter a valid http:// or https:// URL without credentials.",
+                    valid: false,
+                    value: undefined,
+                };
+            }
+            const err = checkBounds(utf8ByteLength(trimmed), "bytes");
+            return err ? { error: err, valid: false, value: undefined } : { error: null, valid: true, value: trimmed };
+        }
+        if (type === "date") {
+            const match = DATE_PATTERN.exec(trimmed);
+            if (
+                match === null ||
+                !isValidGregorianDate(Number.parseInt(match[1], 10), Number.parseInt(match[2], 10), Number.parseInt(match[3], 10))
+            ) {
+                return { error: "Enter a valid YYYY-MM-DD date.", valid: false, value: undefined };
+            }
+            return { error: null, valid: true, value: trimmed };
+        }
+        if (type === "semver") {
+            return isValidSemver(trimmed)
+                ? { error: null, valid: true, value: trimmed }
+                : { error: "Enter a valid SemVer 2.0.0 version.", valid: false, value: undefined };
+        }
+        if (type === "utc_timestamp") {
+            const match = UTC_TIMESTAMP_PATTERN.exec(trimmed);
+            if (
+                match === null ||
+                !isValidGregorianDate(Number.parseInt(match[1], 10), Number.parseInt(match[2], 10), Number.parseInt(match[3], 10)) ||
+                Number.parseInt(match[4], 10) > 23 ||
+                Number.parseInt(match[5], 10) > 59 ||
+                Number.parseInt(match[6], 10) > 59
+            ) {
+                return { error: "Enter a valid YYYY-MM-DDTHH:MM:SSZ UTC timestamp.", valid: false, value: undefined };
+            }
+            return { error: null, valid: true, value: trimmed };
+        }
+        if (type === "entity_id") {
+            return ENTITY_ID_PATTERN.test(trimmed)
+                ? { error: null, valid: true, value: trimmed }
+                : { error: "Enter a 10-character Base62 entity ID.", valid: false, value: undefined };
+        }
+        if (type === "node_address") {
+            return isValidNodeAddress(trimmed)
+                ? { error: null, valid: true, value: trimmed }
+                : { error: "Enter a valid canonical node address.", valid: false, value: undefined };
+        }
+        return { error: null, valid: true, value: text };
+    };
+
+    const api = Object.freeze({
         createBadge(docOrOpts, maybeOpts) {
             const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
             return createSafeElement(doc, "span", {
@@ -172,6 +616,645 @@ export function createSandboxComponents(domHelpers) {
             }
             appendSlot(doc, root, "div", "skit-card-footer", opts.footer);
             return root;
+        },
+        createConfigForm(docOrOpts, maybeOpts) {
+            const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+            const targetRule = resolveTargetConfigRule(opts);
+            const isDisabled = opts.disabled === true;
+            const isReadOnly = opts.readOnly === true;
+            const showResetButton = opts.showResetButton === true && !isDisabled && !isReadOnly;
+            const rawDebounce = opts.debounceMs ?? opts.bindConfig?.debounceMs;
+            const debounceMs =
+                typeof rawDebounce === "number" && Number.isFinite(rawDebounce) && rawDebounce > 0
+                    ? Math.floor(rawDebounce)
+                    : 0;
+            const root = createSafeElement(doc, "div", {
+                attrs: filterStringAttrs(opts.attrs),
+                className: composeClasses("skit-config-form", opts.className),
+            });
+
+            /** @type {Map<string, any>} */
+            const byName = new Map();
+            if (targetRule && Array.isArray(targetRule.fields)) {
+                for (const field of targetRule.fields) {
+                    if (
+                        !field ||
+                        typeof field !== "object" ||
+                        !hasNonEmptyString(field.name) ||
+                        FORBIDDEN_FIELD_KEYS.has(field.name) ||
+                        byName.has(field.name)
+                    ) {
+                        continue;
+                    }
+                    byName.set(field.name, field);
+                }
+            }
+            const orderedFields = [];
+            const addedNames = new Set();
+            if (Array.isArray(opts.fieldOrder)) {
+                for (const name of opts.fieldOrder) {
+                    if (typeof name === "string" && !addedNames.has(name) && byName.has(name)) {
+                        orderedFields.push(byName.get(name));
+                        addedNames.add(name);
+                    }
+                }
+            }
+            for (const [name, field] of byName.entries()) {
+                if (!addedNames.has(name)) {
+                    orderedFields.push(field);
+                }
+            }
+
+            if (orderedFields.length === 0) {
+                if (isDomNode(opts.emptyState)) {
+                    const wrapper = createSafeElement(doc, "div", { className: "skit-config-form-empty" });
+                    wrapper.appendChild(opts.emptyState);
+                    root.appendChild(wrapper);
+                } else {
+                    root.appendChild(
+                        createSafeElement(doc, "div", {
+                            className: "skit-config-form-empty",
+                            textContent: hasNonEmptyString(opts.emptyState)
+                                ? opts.emptyState
+                                : "No configurable options.",
+                        })
+                    );
+                }
+                return {
+                    dispose() {},
+                    getValues: () => ({}),
+                    isValid: () => true,
+                    resetToDefaults() {},
+                    root,
+                    setValues() {},
+                    validate: () => ({}),
+                };
+            }
+
+            const localController = new AbortController();
+            const instanceId =
+                typeof globalThis !== "undefined" && typeof globalThis.crypto?.randomUUID === "function"
+                    ? globalThis.crypto.randomUUID().slice(0, 8)
+                    : "form";
+            /** @type {Map<string, any>} */
+            const debounceTimers = new Map();
+            const dirtyFields = new Set();
+            const currentValues = Object.create(null);
+            /** @type {Array<any>} */
+            const runtimes = [];
+            /** @type {Map<string, any>} */
+            const runtimeByName = new Map();
+            let disposed = false;
+            /** @type {(() => void) | null} */
+            let unsubscribeWatch = null;
+
+            const clearFieldDebounce = (fieldName) => {
+                const timerId = debounceTimers.get(fieldName);
+                if (timerId !== undefined) {
+                    clearTimeout(timerId);
+                    debounceTimers.delete(fieldName);
+                }
+            };
+            const clearAllDebounces = () => {
+                for (const timerId of debounceTimers.values()) {
+                    clearTimeout(timerId);
+                }
+                debounceTimers.clear();
+            };
+            const readSnapshot = () => {
+                /** @type {Record<string, unknown>} */
+                const snapshot = {};
+                for (const entry of runtimes) {
+                    if (Object.hasOwn(currentValues, entry.name) && currentValues[entry.name] !== undefined) {
+                        snapshot[entry.name] = currentValues[entry.name];
+                    }
+                }
+                return snapshot;
+            };
+            const persistBoundOption = (fieldName, value) => {
+                const binding = opts.bindConfig;
+                if (!binding || typeof binding.config?.setOption !== "function" || value === undefined) {
+                    return;
+                }
+                try {
+                    Promise.resolve(binding.config.setOption(fieldName, value, binding.scope ?? null)).catch(() => {});
+                } catch {
+                    // Swallow synchronous mock rejections to preserve UI state.
+                }
+            };
+            const emitFieldChange = (fieldName, value) => {
+                if (disposed) {
+                    return;
+                }
+                const entry = runtimeByName.get(fieldName);
+                if (entry) {
+                    entry.lastEmittedValue = value;
+                    entry.hasEmittedValue = true;
+                }
+                persistBoundOption(fieldName, value);
+                if (typeof opts.onChange === "function") {
+                    opts.onChange(readSnapshot(), fieldName, value);
+                }
+            };
+            const scheduleEmit = (fieldName, value, immediate) => {
+                const hadPending = debounceTimers.has(fieldName);
+                clearFieldDebounce(fieldName);
+                const entry = runtimeByName.get(fieldName);
+                if (
+                    immediate &&
+                    !hadPending &&
+                    entry &&
+                    entry.hasEmittedValue &&
+                    Object.is(entry.lastEmittedValue, value)
+                ) {
+                    return;
+                }
+                if (immediate || debounceMs <= 0) {
+                    emitFieldChange(fieldName, value);
+                    return;
+                }
+                const timerId = setTimeout(() => {
+                    debounceTimers.delete(fieldName);
+                    if (!disposed) {
+                        emitFieldChange(fieldName, value);
+                    }
+                }, debounceMs);
+                debounceTimers.set(fieldName, timerId);
+            };
+            const applyFieldValue = (entry, incomingValue, showError) => {
+                entry.writeControlValue(incomingValue);
+                const result = validateConfigFieldValue(entry, entry.readRawValue());
+                entry.lastValidation = result;
+                entry.setError(showError && !result.valid ? result.error : null);
+                if (result.valid) {
+                    if (result.value === undefined) {
+                        delete currentValues[entry.name];
+                    } else {
+                        currentValues[entry.name] = result.value;
+                    }
+                    entry.lastEmittedValue = result.value;
+                    entry.hasEmittedValue = true;
+                } else {
+                    entry.hasEmittedValue = false;
+                }
+                entry.syncResetButton();
+            };
+            const humanizeName = (name) => {
+                const spaced = name
+                    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+                    .replace(/[_-]+/g, " ")
+                    .trim()
+                    .toLowerCase();
+                return spaced.length === 0 ? name : spaced[0].toUpperCase() + spaced.slice(1);
+            };
+            const formatForInput = (value) => (value === null || value === undefined ? "" : String(value));
+
+            const fieldsContainer = createSafeElement(doc, "div", { className: "skit-config-form-fields" });
+            const initialSource = opts.values && typeof opts.values === "object" ? opts.values : null;
+
+            for (const fieldRule of orderedFields) {
+                const fieldName = fieldRule.name;
+                const primaryArg =
+                    Array.isArray(fieldRule.fixedArgs) && fieldRule.fixedArgs.length > 0
+                        ? fieldRule.fixedArgs[0]
+                        : fieldRule.restArg ?? null;
+                const primitiveType = hasNonEmptyString(primaryArg?.primitiveType)
+                    ? primaryArg.primitiveType
+                    : "string";
+                const isOptional = primaryArg?.optional === true || fieldRule.minOccurrences === 0;
+                const enumValues = Array.isArray(primaryArg?.enumValues)
+                    ? primaryArg.enumValues.filter((choice) => typeof choice === "string")
+                    : [];
+                const enumSet = primitiveType === "enum" ? new Set(enumValues) : null;
+                const intRange = isValidRange(primaryArg?.intRange) ? primaryArg.intRange : null;
+                const floatRange = isValidRange(primaryArg?.floatRange) ? primaryArg.floatRange : null;
+                const lengthRange = isValidRange(primaryArg?.lengthRange) ? primaryArg.lengthRange : null;
+
+                let defaultValue;
+                let hasExplicitDefault = false;
+                const rawDefault = primaryArg?.defaultValue;
+                if (rawDefault !== null && rawDefault !== undefined) {
+                    defaultValue =
+                        typeof rawDefault === "object" && Object.hasOwn(rawDefault, "value")
+                            ? rawDefault.value
+                            : rawDefault;
+                    hasExplicitDefault = true;
+                } else if (primitiveType === "bool") {
+                    defaultValue = false;
+                } else if (primitiveType === "enum") {
+                    defaultValue = enumValues[0] ?? "";
+                } else if (primitiveType === "int" || primitiveType === "float") {
+                    defaultValue = undefined;
+                } else {
+                    defaultValue = "";
+                }
+
+                const labelText =
+                    opts.fieldLabels &&
+                    typeof opts.fieldLabels === "object" &&
+                    Object.hasOwn(opts.fieldLabels, fieldName) &&
+                    hasNonEmptyString(opts.fieldLabels[fieldName])
+                        ? opts.fieldLabels[fieldName]
+                        : humanizeName(fieldName);
+                const hintText = hasNonEmptyString(fieldRule.description)
+                    ? fieldRule.description
+                    : hasNonEmptyString(primaryArg?.description)
+                      ? primaryArg.description
+                      : undefined;
+                const controlId = `skit-cfg-${instanceId}-${fieldName.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+                const rowElement = createSafeElement(doc, "div", {
+                    attrs: { "data-config-field": fieldName },
+                    className: "skit-config-form-field-row",
+                });
+
+                /** @type {any} */
+                let entry;
+                const onUserCommit = (rawValue, immediate) => {
+                    if (disposed || isDisabled || isReadOnly) {
+                        return;
+                    }
+                    dirtyFields.add(fieldName);
+                    const result = validateConfigFieldValue(entry, rawValue);
+                    entry.lastValidation = result;
+                    entry.setError(result.valid ? null : result.error);
+                    if (!result.valid) {
+                        clearFieldDebounce(fieldName);
+                        entry.syncResetButton();
+                        return;
+                    }
+                    if (result.value === undefined) {
+                        delete currentValues[fieldName];
+                    } else {
+                        currentValues[fieldName] = result.value;
+                    }
+                    entry.syncResetButton();
+                    scheduleEmit(fieldName, result.value, immediate);
+                };
+
+                /** @type {any} */
+                let resetButton = null;
+                if (showResetButton && hasExplicitDefault) {
+                    resetButton = api.createButton(doc, {
+                        attrs: { "data-config-form-reset-field": fieldName },
+                        className: "skit-config-form-field-reset",
+                        label: "Reset",
+                        onClick: () => {
+                            if (disposed || isDisabled || isReadOnly) {
+                                return;
+                            }
+                            clearFieldDebounce(fieldName);
+                            dirtyFields.add(fieldName);
+                            applyFieldValue(entry, defaultValue, true);
+                            if (entry.lastValidation.valid) {
+                                emitFieldChange(fieldName, currentValues[fieldName]);
+                            }
+                            if (typeof opts.onReset === "function") {
+                                opts.onReset(readSnapshot(), fieldName);
+                            }
+                        },
+                        signal: localController.signal,
+                        size: "xs",
+                        variant: "ghost",
+                    });
+                }
+
+                const attachFieldHeaderReset = (fieldHandle) => {
+                    if (resetButton === null) {
+                        return;
+                    }
+                    const header = createSafeElement(doc, "div", { className: "skit-config-form-field-header" });
+                    const firstChild = fieldHandle.root.childNodes[0] ?? null;
+                    if (typeof fieldHandle.root.insertBefore === "function") {
+                        fieldHandle.root.insertBefore(header, firstChild);
+                    } else {
+                        fieldHandle.root.appendChild(header);
+                    }
+                    header.append(fieldHandle.labelNode, resetButton);
+                };
+
+                if (primitiveType === "bool") {
+                    let lastBool = Boolean(defaultValue);
+                    const toggle = api.createToggle(doc, {
+                        ariaLabel: labelText,
+                        checked: lastBool,
+                        description: hintText,
+                        disabled: isDisabled || isReadOnly,
+                        label: labelText,
+                        onChange: (checked) => {
+                            lastBool = checked;
+                            onUserCommit(checked, true);
+                        },
+                        signal: localController.signal,
+                    });
+                    toggle.button.setAttribute("data-config-control", fieldName);
+                    if (resetButton !== null) {
+                        toggle.root.appendChild(resetButton);
+                    }
+                    const errorNode = createSafeElement(doc, "div", {
+                        attrs: { role: "alert" },
+                        className: "skit-field-error",
+                        hidden: true,
+                    });
+                    rowElement.append(toggle.root, errorNode);
+                    entry = {
+                        defaultValue,
+                        enumSet: null,
+                        floatRange: null,
+                        intRange: null,
+                        isOptional,
+                        lastValidation: { error: null, valid: true, value: lastBool },
+                        lengthRange: null,
+                        name: fieldName,
+                        primitiveType,
+                        readRawValue: () => lastBool,
+                        setError(message) {
+                            const hasError = hasNonEmptyString(message);
+                            errorNode.textContent = hasError ? message : "";
+                            errorNode.hidden = !hasError;
+                        },
+                        syncResetButton() {
+                            if (resetButton !== null) {
+                                resetButton.disabled = lastBool === Boolean(defaultValue);
+                            }
+                        },
+                        writeControlValue(nextValue) {
+                            lastBool = nextValue;
+                            toggle.setChecked(Boolean(nextValue));
+                        },
+                    };
+                } else if (primitiveType === "enum") {
+                    let lastEnum = typeof defaultValue === "string" ? defaultValue : "";
+                    const select = api.createSelect(doc, {
+                        ariaLabel: labelText,
+                        attrs: { "data-config-control": fieldName },
+                        disabled: isDisabled || isReadOnly,
+                        onChange: (nextVal) => {
+                            lastEnum = nextVal;
+                            onUserCommit(nextVal, true);
+                        },
+                        options: enumValues.map((choice) => ({ label: choice, value: choice })),
+                        signal: localController.signal,
+                        value: lastEnum,
+                    });
+                    const fieldHandle = api.createField(doc, {
+                        control: select,
+                        hint: hintText,
+                        id: controlId,
+                        label: labelText,
+                    });
+                    attachFieldHeaderReset(fieldHandle);
+                    rowElement.appendChild(fieldHandle.root);
+                    entry = {
+                        defaultValue,
+                        enumSet,
+                        floatRange: null,
+                        intRange: null,
+                        isOptional,
+                        lastValidation: { error: null, valid: true, value: lastEnum },
+                        lengthRange: null,
+                        name: fieldName,
+                        primitiveType,
+                        readRawValue: () => lastEnum,
+                        setError: fieldHandle.setError,
+                        syncResetButton() {
+                            if (resetButton !== null) {
+                                resetButton.disabled = lastEnum === defaultValue;
+                            }
+                        },
+                        writeControlValue(nextValue) {
+                            lastEnum = nextValue === null || nextValue === undefined ? "" : String(nextValue);
+                            select.value = lastEnum;
+                        },
+                    };
+                } else {
+                    /** @type {Record<string, string>} */
+                    const inputAttrs = { "data-config-control": fieldName };
+                    let inputType = "text";
+                    let placeholder;
+                    if (primitiveType === "int" || primitiveType === "float") {
+                        inputType = "number";
+                        inputAttrs.step = primitiveType === "int" ? "1" : "any";
+                        const range = primitiveType === "int" ? intRange : floatRange;
+                        if (range !== null) {
+                            inputAttrs.min = String(range.min);
+                            inputAttrs.max = String(range.max);
+                        }
+                    } else if (primitiveType === "url") {
+                        inputType = "url";
+                        placeholder = "https://example.com";
+                    } else if (primitiveType === "date") {
+                        placeholder = "YYYY-MM-DD";
+                    } else if (primitiveType === "semver") {
+                        placeholder = "1.0.0";
+                    } else if (primitiveType === "utc_timestamp") {
+                        placeholder = "YYYY-MM-DDTHH:MM:SSZ";
+                    } else if (primitiveType === "entity_id") {
+                        inputAttrs.maxlength = "10";
+                    }
+                    if (lengthRange !== null && Number.isFinite(lengthRange.max) && lengthRange.max >= 0) {
+                        inputAttrs.maxlength = String(Math.floor(lengthRange.max));
+                    }
+                    const input = api.createInput(doc, {
+                        ariaLabel: labelText,
+                        attrs: inputAttrs,
+                        disabled: isDisabled,
+                        mono: MONO_PRIMITIVE_TYPES.has(primitiveType),
+                        onChange: (nextVal) => onUserCommit(nextVal, true),
+                        onInput: (nextVal) => onUserCommit(nextVal, false),
+                        placeholder,
+                        readOnly: isReadOnly,
+                        signal: localController.signal,
+                        type: inputType,
+                        value: formatForInput(defaultValue),
+                    });
+                    const fieldHandle = api.createField(doc, {
+                        control: input,
+                        hint: hintText,
+                        id: controlId,
+                        label: labelText,
+                    });
+                    attachFieldHeaderReset(fieldHandle);
+                    rowElement.appendChild(fieldHandle.root);
+                    entry = {
+                        defaultValue,
+                        enumSet: null,
+                        floatRange,
+                        intRange,
+                        isOptional,
+                        lastValidation: { error: null, valid: true, value: defaultValue },
+                        lengthRange,
+                        name: fieldName,
+                        primitiveType,
+                        readRawValue: () => input.value,
+                        setError: fieldHandle.setError,
+                        syncResetButton() {
+                            if (resetButton !== null) {
+                                resetButton.disabled = input.value === formatForInput(defaultValue);
+                            }
+                        },
+                        writeControlValue(nextValue) {
+                            input.value = formatForInput(nextValue);
+                        },
+                    };
+                }
+
+                runtimes.push(entry);
+                runtimeByName.set(fieldName, entry);
+                fieldsContainer.appendChild(rowElement);
+                const hasOverride = initialSource !== null && Object.hasOwn(initialSource, fieldName);
+                applyFieldValue(entry, hasOverride ? initialSource[fieldName] : defaultValue, hasOverride);
+            }
+            root.appendChild(fieldsContainer);
+
+            const resetToDefaults = () => {
+                if (disposed) {
+                    return;
+                }
+                clearAllDebounces();
+                for (const entry of runtimes) {
+                    dirtyFields.add(entry.name);
+                    applyFieldValue(entry, entry.defaultValue, true);
+                    if (entry.lastValidation.valid && currentValues[entry.name] !== undefined) {
+                        persistBoundOption(entry.name, currentValues[entry.name]);
+                    }
+                }
+                const snapshot = readSnapshot();
+                if (typeof opts.onReset === "function") {
+                    opts.onReset(snapshot, null);
+                }
+                if (typeof opts.onChange === "function") {
+                    opts.onChange(snapshot);
+                }
+            };
+
+            if (showResetButton) {
+                const actionsRow = createSafeElement(doc, "div", { className: "skit-config-form-actions" });
+                actionsRow.appendChild(
+                    api.createButton(doc, {
+                        attrs: { "data-config-form-reset": "all" },
+                        label: "Reset to defaults",
+                        onClick: resetToDefaults,
+                        signal: localController.signal,
+                        size: "xs",
+                        variant: "ghost",
+                    })
+                );
+                root.appendChild(actionsRow);
+            }
+
+            const applyIncomingValues = (nextValues, onlyUndirty) => {
+                if (disposed || !nextValues || typeof nextValues !== "object") {
+                    return;
+                }
+                for (const key of Object.keys(nextValues)) {
+                    if (FORBIDDEN_FIELD_KEYS.has(key) || !Object.hasOwn(nextValues, key)) {
+                        continue;
+                    }
+                    const entry = runtimeByName.get(key);
+                    if (!entry || (onlyUndirty && dirtyFields.has(key))) {
+                        continue;
+                    }
+                    clearFieldDebounce(key);
+                    applyFieldValue(entry, nextValues[key], true);
+                }
+            };
+
+            const setValues = (nextValues) => applyIncomingValues(nextValues, false);
+            const validate = () => {
+                /** @type {Record<string, string>} */
+                const errors = {};
+                for (const entry of runtimes) {
+                    const result = validateConfigFieldValue(entry, entry.readRawValue());
+                    entry.lastValidation = result;
+                    entry.setError(result.valid ? null : result.error);
+                    if (!result.valid && result.error !== null) {
+                        errors[entry.name] = result.error;
+                    }
+                }
+                return errors;
+            };
+            const isValid = () => runtimes.every((entry) => entry.lastValidation.valid);
+
+            const dispose = () => {
+                if (disposed) {
+                    return;
+                }
+                disposed = true;
+                clearAllDebounces();
+                if (unsubscribeWatch !== null) {
+                    const cleanup = unsubscribeWatch;
+                    unsubscribeWatch = null;
+                    try {
+                        cleanup();
+                    } catch {
+                        // Ignore cleanup errors during teardown.
+                    }
+                }
+                linked.unlink();
+                localController.abort();
+            };
+
+            const linked = linkAbortSignal(opts.signal, dispose);
+            if (linked.alreadyAborted) {
+                dispose();
+            } else if (opts.bindConfig && opts.bindConfig.config && typeof opts.bindConfig.config === "object") {
+                const scope = opts.bindConfig.scope ?? null;
+                if (typeof opts.bindConfig.config.get === "function") {
+                    try {
+                        Promise.resolve(opts.bindConfig.config.get(scope))
+                            .then((hydrated) => {
+                                if (!disposed && hydrated && typeof hydrated === "object") {
+                                    applyIncomingValues(hydrated, true);
+                                }
+                            })
+                            .catch(() => {});
+                    } catch {
+                        // Ignore synchronous mock rejections during hydration.
+                    }
+                }
+                if (typeof opts.bindConfig.config.watch === "function") {
+                    const registerWatchCleanup = (candidate) => {
+                        const fn =
+                            typeof candidate === "function"
+                                ? candidate
+                                : candidate && typeof candidate === "object" && typeof candidate.dispose === "function"
+                                  ? () => candidate.dispose()
+                                  : null;
+                        if (fn === null) {
+                            return;
+                        }
+                        if (disposed) {
+                            fn();
+                        } else {
+                            unsubscribeWatch = fn;
+                        }
+                    };
+                    try {
+                        const watchHandle = opts.bindConfig.config.watch(scope, (nextValues) => {
+                            if (!disposed) {
+                                setValues(nextValues);
+                            }
+                        });
+                        if (watchHandle && typeof watchHandle.then === "function") {
+                            Promise.resolve(watchHandle).then(registerWatchCleanup).catch(() => {});
+                        } else {
+                            registerWatchCleanup(watchHandle);
+                        }
+                    } catch {
+                        // Ignore watch setup failures.
+                    }
+                }
+            }
+
+            return {
+                dispose,
+                getValues: readSnapshot,
+                isValid,
+                resetToDefaults,
+                root,
+                setValues,
+                validate,
+            };
         },
         createEmptyState(docOrOpts, maybeOpts) {
             const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
@@ -689,6 +1772,297 @@ export function createSandboxComponents(domHelpers) {
             appendSlot(doc, root, "div", "skit-toolbar-group skit-toolbar-right", opts.right);
             return root;
         },
+        createVirtualGrid(docOrOpts, maybeOpts) {
+            const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
+            const itemHeight =
+                typeof opts.itemHeight === "number" && Number.isFinite(opts.itemHeight) && opts.itemHeight >= 1
+                    ? opts.itemHeight
+                    : 160;
+            const minColumnWidth =
+                typeof opts.minColumnWidth === "number" &&
+                Number.isFinite(opts.minColumnWidth) &&
+                opts.minColumnWidth >= 1
+                    ? opts.minColumnWidth
+                    : typeof opts.itemWidth === "number" &&
+                        Number.isFinite(opts.itemWidth) &&
+                        opts.itemWidth >= 1
+                      ? opts.itemWidth
+                      : 180;
+            const gap = typeof opts.gap === "number" && Number.isFinite(opts.gap) && opts.gap >= 0 ? opts.gap : 12;
+            const overscanRows =
+                typeof opts.overscanRows === "number" && Number.isFinite(opts.overscanRows) && opts.overscanRows >= 0
+                    ? Math.floor(opts.overscanRows)
+                    : 2;
+            const rowHeight = itemHeight + gap;
+            const renderItem = typeof opts.renderItem === "function" ? opts.renderItem : null;
+
+            const root = createSafeElement(doc, "div", {
+                attrs: mergeSafeAttrs(opts, buildRequiredAttrs(opts, { role: "grid" })),
+                className: composeClasses("skit-virtual-grid", opts.className),
+            });
+            const spacer = createSafeElement(doc, "div", { className: "skit-virtual-grid-spacer" });
+            const viewport = createSafeElement(doc, "div", { className: "skit-virtual-grid-items" });
+            spacer.appendChild(viewport);
+            root.appendChild(spacer);
+            const emptyNode = buildVirtualEmptyNode(doc, opts.emptyState, "skit-virtual-grid-empty");
+            if (emptyNode !== null) {
+                root.appendChild(emptyNode);
+            }
+
+            let items = Array.isArray(opts.items) ? [...opts.items] : [];
+            let disposed = false;
+            /** @type {number | null} */
+            let pendingScrollFrameId = null;
+            let renderVersion = 1;
+            let renderedVersion = 0;
+            let renderedColumnCount = 0;
+            let scrollFrameScheduled = false;
+            let startIndex = 0;
+            let endIndex = -1;
+            /** @type {Map<number, any>} */
+            const renderedCellNodes = new Map();
+            /** @type {{ disconnect: () => void, observe: (target: unknown) => void } | null} */
+            let resizeObserver = null;
+            const animationFrameHost = resolveAnimationFrameHost(doc);
+            const localController = new AbortController();
+
+            const cancelPendingScrollFrame = () => {
+                if (!scrollFrameScheduled) {
+                    return;
+                }
+                scrollFrameScheduled = false;
+                const frameId = pendingScrollFrameId;
+                pendingScrollFrameId = null;
+                if (frameId !== null && typeof animationFrameHost?.cancelAnimationFrame === "function") {
+                    animationFrameHost.cancelAnimationFrame(frameId);
+                }
+            };
+            const readViewportWidth = () => {
+                if (Number.isFinite(root.clientWidth) && root.clientWidth > 0) {
+                    return root.clientWidth;
+                }
+                const rect = readBoundingRect(root);
+                return rect && Number.isFinite(rect.width) && rect.width > 0
+                    ? rect.width
+                    : minColumnWidth * 3 + gap * 2;
+            };
+            const readViewportHeight = () => {
+                if (Number.isFinite(root.clientHeight) && root.clientHeight > 0) {
+                    return root.clientHeight;
+                }
+                const rect = readBoundingRect(root);
+                return rect && Number.isFinite(rect.height) && rect.height > 0 ? rect.height : rowHeight * 4;
+            };
+            const computeMetrics = () => {
+                const viewportWidth = readViewportWidth();
+                const columnCount = Math.max(1, Math.floor((viewportWidth + gap) / (minColumnWidth + gap)));
+                const columnWidth = Math.max(1, (viewportWidth - gap * (columnCount - 1)) / columnCount);
+                const rowCount = items.length === 0 ? 0 : Math.ceil(items.length / columnCount);
+                const totalHeight = rowCount === 0 ? 0 : rowCount * itemHeight + Math.max(0, rowCount - 1) * gap;
+                return { columnCount, columnWidth, gap, itemHeight, rowCount, rowHeight, totalHeight };
+            };
+            const renderWindow = (force) => {
+                if (disposed) {
+                    return;
+                }
+                const total = items.length;
+                if (total === 0) {
+                    if (!force && renderedVersion === renderVersion && endIndex === -1) {
+                        return;
+                    }
+                    renderedCellNodes.clear();
+                    startIndex = 0;
+                    endIndex = -1;
+                    renderedVersion = renderVersion;
+                    renderedColumnCount = 0;
+                    spacer.hidden = emptyNode !== null;
+                    spacer.style.height = "0px";
+                    viewport.style.transform = "translateY(0px)";
+                    viewport.replaceChildren();
+                    if (emptyNode !== null) {
+                        emptyNode.hidden = false;
+                    }
+                    return;
+                }
+                const metrics = computeMetrics();
+                const viewportHeight = readViewportHeight();
+                const maxScrollTop = Math.max(0, metrics.totalHeight - viewportHeight);
+                if (Number.isFinite(root.scrollTop) && root.scrollTop > maxScrollTop) {
+                    root.scrollTop = maxScrollTop;
+                }
+                const scrollTop = Number.isFinite(root.scrollTop) && root.scrollTop > 0 ? root.scrollTop : 0;
+                const firstVisibleRow = Math.max(0, Math.min(metrics.rowCount - 1, Math.floor(scrollTop / rowHeight)));
+                const lastVisibleRow = Math.max(
+                    firstVisibleRow,
+                    Math.min(metrics.rowCount - 1, Math.floor((scrollTop + viewportHeight - 1) / rowHeight))
+                );
+                const startRow = Math.max(0, firstVisibleRow - overscanRows);
+                const endRow = Math.min(metrics.rowCount - 1, lastVisibleRow + overscanRows);
+                const nextStart = startRow * metrics.columnCount;
+                const nextEnd = Math.min(total - 1, (endRow + 1) * metrics.columnCount - 1);
+                if (
+                    !force &&
+                    renderedVersion === renderVersion &&
+                    renderedColumnCount === metrics.columnCount &&
+                    nextStart === startIndex &&
+                    nextEnd === endIndex
+                ) {
+                    return;
+                }
+                const fullRebuild = force || renderedVersion !== renderVersion;
+                if (fullRebuild) {
+                    renderedCellNodes.clear();
+                } else {
+                    for (const [cachedIndex, cachedNode] of [...renderedCellNodes.entries()]) {
+                        if (cachedIndex < nextStart || cachedIndex > nextEnd) {
+                            renderedCellNodes.delete(cachedIndex);
+                            if (cachedNode.parentNode === viewport) {
+                                viewport.removeChild(cachedNode);
+                            }
+                        }
+                    }
+                }
+                startIndex = nextStart;
+                endIndex = nextEnd;
+                renderedVersion = renderVersion;
+                renderedColumnCount = metrics.columnCount;
+                spacer.hidden = false;
+                if (emptyNode !== null) {
+                    emptyNode.hidden = true;
+                }
+                spacer.style.height = `${metrics.totalHeight}px`;
+                viewport.style.gridTemplateColumns = `repeat(${metrics.columnCount}, minmax(0, 1fr))`;
+                viewport.style.gridAutoRows = `${itemHeight}px`;
+                viewport.style.gap = `${gap}px`;
+                viewport.style.transform = `translateY(${startRow * rowHeight}px)`;
+                const desiredNodes = [];
+                if (renderItem !== null) {
+                    for (let index = nextStart; index <= nextEnd; index += 1) {
+                        const cachedNode = renderedCellNodes.get(index);
+                        if (cachedNode !== undefined) {
+                            desiredNodes.push(cachedNode);
+                            continue;
+                        }
+                        const cellNode = renderItem(items[index], index);
+                        if (isDomNode(cellNode)) {
+                            renderedCellNodes.set(index, cellNode);
+                            desiredNodes.push(cellNode);
+                        }
+                    }
+                }
+                reconcileViewportNodes(doc, viewport, desiredNodes, fullRebuild);
+            };
+            const onScroll = () => {
+                if (disposed || items.length === 0) {
+                    return;
+                }
+                if (typeof animationFrameHost?.requestAnimationFrame !== "function") {
+                    renderWindow(false);
+                    return;
+                }
+                if (scrollFrameScheduled) {
+                    return;
+                }
+                scrollFrameScheduled = true;
+                let ranSynchronously = false;
+                const frameId = animationFrameHost.requestAnimationFrame(() => {
+                    ranSynchronously = true;
+                    scrollFrameScheduled = false;
+                    pendingScrollFrameId = null;
+                    renderWindow(false);
+                });
+                if (!ranSynchronously && scrollFrameScheduled) {
+                    pendingScrollFrameId = frameId ?? null;
+                }
+            };
+            const dispose = () => {
+                if (disposed) {
+                    return;
+                }
+                disposed = true;
+                cancelPendingScrollFrame();
+                linked.unlink();
+                if (resizeObserver !== null) {
+                    resizeObserver.disconnect();
+                    resizeObserver = null;
+                }
+                localController.abort();
+                renderedCellNodes.clear();
+                items = [];
+                startIndex = 0;
+                endIndex = -1;
+                renderedColumnCount = 0;
+                viewport.replaceChildren();
+            };
+            const linked = linkAbortSignal(opts.signal, dispose);
+            if (linked.alreadyAborted) {
+                dispose();
+            } else {
+                attachListener(root, "scroll", onScroll, localController.signal, { passive: true });
+                resizeObserver = attachOptionalResizeObserver(doc, root, () => renderWindow(false));
+                renderWindow(true);
+            }
+            return {
+                dispose,
+                getGridMetrics() {
+                    const { columnCount, columnWidth, rowCount } = computeMetrics();
+                    return { columnCount, columnWidth, gap, itemHeight, rowCount, rowHeight };
+                },
+                getVisibleRange: () => ({ endIndex, startIndex }),
+                refresh() {
+                    if (disposed) {
+                        return;
+                    }
+                    cancelPendingScrollFrame();
+                    renderVersion += 1;
+                    renderWindow(true);
+                },
+                root,
+                scrollToIndex(index, align = "start") {
+                    if (disposed || items.length === 0 || !Number.isFinite(index)) {
+                        return;
+                    }
+                    cancelPendingScrollFrame();
+                    const metrics = computeMetrics();
+                    const safeIndex = clampNumber(Math.floor(index), 0, items.length - 1);
+                    const targetRow = Math.floor(safeIndex / metrics.columnCount);
+                    const viewportHeight = readViewportHeight();
+                    const currentScrollTop = Number.isFinite(root.scrollTop) && root.scrollTop > 0 ? root.scrollTop : 0;
+                    const rowTop = targetRow * rowHeight;
+                    const rowBottom = rowTop + itemHeight;
+                    const maxTop = Math.max(0, metrics.totalHeight - viewportHeight);
+                    let targetTop = rowTop;
+                    if (align === "center") {
+                        targetTop = rowTop - Math.max(0, (viewportHeight - itemHeight) / 2);
+                    } else if (align === "end") {
+                        targetTop = rowBottom - viewportHeight;
+                    } else if (align === "auto") {
+                        targetTop =
+                            rowTop < currentScrollTop
+                                ? rowTop
+                                : rowBottom > currentScrollTop + viewportHeight
+                                  ? rowBottom - viewportHeight
+                                  : currentScrollTop;
+                    }
+                    root.scrollTop = clampNumber(targetTop, 0, maxTop);
+                    renderWindow(false);
+                },
+                setItems(nextItems) {
+                    if (disposed) {
+                        return;
+                    }
+                    cancelPendingScrollFrame();
+                    items = Array.isArray(nextItems) ? [...nextItems] : [];
+                    const metrics = computeMetrics();
+                    const maxTop = items.length === 0 ? 0 : Math.max(0, metrics.totalHeight - readViewportHeight());
+                    if (Number.isFinite(root.scrollTop) && root.scrollTop > maxTop) {
+                        root.scrollTop = maxTop;
+                    }
+                    renderVersion += 1;
+                    renderWindow(true);
+                },
+            };
+        },
         createVirtualList(docOrOpts, maybeOpts) {
             const { doc, opts } = resolveDocAndOptions(docOrOpts, maybeOpts);
             const itemHeight = typeof opts.itemHeight === "number" && Number.isFinite(opts.itemHeight) && opts.itemHeight >= 1 ? opts.itemHeight : 32;
@@ -702,28 +2076,36 @@ export function createSandboxComponents(domHelpers) {
             const viewport = createSafeElement(doc, "div", { className: "skit-virtual-list-items" });
             spacer.appendChild(viewport);
             root.appendChild(spacer);
-            /** @type {HTMLElement | null} */
-            let emptyNode = null;
-            if (hasNonEmptyString(opts.emptyState)) {
-                emptyNode = createSafeElement(doc, "div", { className: "skit-virtual-list-empty", hidden: true, textContent: opts.emptyState });
+            const emptyNode = buildVirtualEmptyNode(doc, opts.emptyState, "skit-virtual-list-empty");
+            if (emptyNode !== null) {
                 root.appendChild(emptyNode);
-            } else if (isDomNode(opts.emptyState)) {
-                const node = /** @type {HTMLElement} */ (
-                    createSafeElement(doc, "div", { className: "skit-virtual-list-empty", hidden: true })
-                );
-                node.appendChild(opts.emptyState);
-                root.appendChild(node);
-                emptyNode = node;
             }
             let items = Array.isArray(opts.items) ? [...opts.items] : [];
             let disposed = false;
+            /** @type {number | null} */
+            let pendingScrollFrameId = null;
             let renderVersion = 1;
             let renderedVersion = 0;
+            let scrollFrameScheduled = false;
             let startIndex = 0;
             let endIndex = -1;
+            /** @type {Map<number, any>} */
+            const renderedRowNodes = new Map();
             /** @type {{ disconnect: () => void, observe: (target: unknown) => void } | null} */
             let resizeObserver = null;
+            const animationFrameHost = resolveAnimationFrameHost(doc);
             const localController = new AbortController();
+            const cancelPendingScrollFrame = () => {
+                if (!scrollFrameScheduled) {
+                    return;
+                }
+                scrollFrameScheduled = false;
+                const frameId = pendingScrollFrameId;
+                pendingScrollFrameId = null;
+                if (frameId !== null && typeof animationFrameHost?.cancelAnimationFrame === "function") {
+                    animationFrameHost.cancelAnimationFrame(frameId);
+                }
+            };
             const readViewportHeight = () => {
                 if (Number.isFinite(root.clientHeight) && root.clientHeight > 0) {
                     return root.clientHeight;
@@ -737,6 +2119,10 @@ export function createSandboxComponents(domHelpers) {
                 }
                 const total = items.length;
                 if (total === 0) {
+                    if (!force && renderedVersion === renderVersion && endIndex === -1) {
+                        return;
+                    }
+                    renderedRowNodes.clear();
                     startIndex = 0;
                     endIndex = -1;
                     renderedVersion = renderVersion;
@@ -758,6 +2144,19 @@ export function createSandboxComponents(domHelpers) {
                 if (!force && renderedVersion === renderVersion && nextStart === startIndex && nextEnd === endIndex) {
                     return;
                 }
+                const fullRebuild = force || renderedVersion !== renderVersion;
+                if (fullRebuild) {
+                    renderedRowNodes.clear();
+                } else {
+                    for (const [cachedIndex, cachedNode] of [...renderedRowNodes.entries()]) {
+                        if (cachedIndex < nextStart || cachedIndex > nextEnd) {
+                            renderedRowNodes.delete(cachedIndex);
+                            if (cachedNode.parentNode === viewport) {
+                                viewport.removeChild(cachedNode);
+                            }
+                        }
+                    }
+                }
                 startIndex = nextStart;
                 endIndex = nextEnd;
                 renderedVersion = renderVersion;
@@ -767,28 +2166,59 @@ export function createSandboxComponents(domHelpers) {
                 }
                 spacer.style.height = `${total * itemHeight}px`;
                 viewport.style.transform = `translateY(${nextStart * itemHeight}px)`;
-                const fragment = doc.createDocumentFragment();
+                const desiredNodes = [];
                 if (renderItem !== null) {
                     for (let index = nextStart; index <= nextEnd; index += 1) {
+                        const cachedNode = renderedRowNodes.get(index);
+                        if (cachedNode !== undefined) {
+                            desiredNodes.push(cachedNode);
+                            continue;
+                        }
                         const row = renderItem(items[index], index);
                         if (isDomNode(row)) {
-                            fragment.appendChild(row);
+                            renderedRowNodes.set(index, row);
+                            desiredNodes.push(row);
                         }
                     }
                 }
-                viewport.replaceChildren(fragment);
+                reconcileViewportNodes(doc, viewport, desiredNodes, fullRebuild);
+            };
+            const onScroll = () => {
+                if (disposed || items.length === 0) {
+                    return;
+                }
+                if (typeof animationFrameHost?.requestAnimationFrame !== "function") {
+                    renderWindow(false);
+                    return;
+                }
+                if (scrollFrameScheduled) {
+                    return;
+                }
+                scrollFrameScheduled = true;
+                let ranSynchronously = false;
+                const frameId = animationFrameHost.requestAnimationFrame(() => {
+                    ranSynchronously = true;
+                    scrollFrameScheduled = false;
+                    pendingScrollFrameId = null;
+                    renderWindow(false);
+                });
+                if (!ranSynchronously && scrollFrameScheduled) {
+                    pendingScrollFrameId = frameId ?? null;
+                }
             };
             const dispose = () => {
                 if (disposed) {
                     return;
                 }
                 disposed = true;
+                cancelPendingScrollFrame();
                 linked.unlink();
                 if (resizeObserver !== null) {
                     resizeObserver.disconnect();
                     resizeObserver = null;
                 }
                 localController.abort();
+                renderedRowNodes.clear();
                 items = [];
                 startIndex = 0;
                 endIndex = -1;
@@ -798,19 +2228,8 @@ export function createSandboxComponents(domHelpers) {
             if (linked.alreadyAborted) {
                 dispose();
             } else {
-                attachListener(root, "scroll", () => renderWindow(false), localController.signal, { passive: true });
-                const ResizeObserverCtor =
-                    doc?.defaultView?.ResizeObserver ?? (typeof globalThis !== "undefined" ? globalThis.ResizeObserver : null);
-                if (typeof ResizeObserverCtor === "function") {
-                    try {
-                        const observer = new ResizeObserverCtor(() => renderWindow(false));
-                        observer.observe(root);
-                        resizeObserver = observer;
-                    } catch {
-                        // Ignore ResizeObserver restrictions in minimal environments.
-                        resizeObserver = null;
-                    }
-                }
+                attachListener(root, "scroll", onScroll, localController.signal, { passive: true });
+                resizeObserver = attachOptionalResizeObserver(doc, root, () => renderWindow(false));
                 renderWindow(true);
             }
             return {
@@ -820,6 +2239,7 @@ export function createSandboxComponents(domHelpers) {
                     if (disposed) {
                         return;
                     }
+                    cancelPendingScrollFrame();
                     renderVersion += 1;
                     renderWindow(true);
                 },
@@ -828,6 +2248,7 @@ export function createSandboxComponents(domHelpers) {
                     if (disposed || items.length === 0 || !Number.isFinite(index)) {
                         return;
                     }
+                    cancelPendingScrollFrame();
                     const safeIndex = clampNumber(Math.floor(index), 0, items.length - 1);
                     const viewportHeight = readViewportHeight();
                     const currentScrollTop = Number.isFinite(root.scrollTop) && root.scrollTop > 0 ? root.scrollTop : 0;
@@ -849,8 +2270,9 @@ export function createSandboxComponents(domHelpers) {
                     if (disposed) {
                         return;
                     }
+                    cancelPendingScrollFrame();
                     items = Array.isArray(nextItems) ? [...nextItems] : [];
-                    const maxTop = Math.max(0, items.length * itemHeight - readViewportHeight());
+                    const maxTop = items.length === 0 ? 0 : Math.max(0, items.length * itemHeight - readViewportHeight());
                     if (Number.isFinite(root.scrollTop) && root.scrollTop > maxTop) {
                         root.scrollTop = maxTop;
                     }
@@ -860,4 +2282,5 @@ export function createSandboxComponents(domHelpers) {
             };
         },
     });
+    return api;
 }

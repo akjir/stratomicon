@@ -1596,6 +1596,7 @@ interface MountNomPluginElementOptions {
         options?: { baseHref?: string | null; signal?: AbortSignal | null }
     ) => Promise<string>;
     getPluginDescriptor?: (() => PluginDescriptor | null | undefined) | null;
+    getVaultEpoch?: () => number;
     globalObject?: StratomiconGlobalObject;
     handshakeTimeoutMs?: number;
     importModule?: (url: string) => Promise<unknown>;
@@ -1958,11 +1959,39 @@ interface ShellFileViewsApi {
     ) => Promise<FileHandlerPreference[]>;
 }
 
+/** Options accepted by `context.config.watch`. */
+interface PluginConfigWatchOptions {
+    immediate?: boolean;
+    tier?: "device" | "vault_local";
+}
+
+/** Metadata delivered alongside section values to `context.config.watch` callbacks. */
+interface PluginConfigWatchMeta {
+    readonly keys: ReadonlyArray<string>;
+    readonly reason: "config_changed" | "immediate" | "resync";
+    readonly scope: Readonly<ConfigScope>;
+    readonly vaultEpoch: number | null;
+}
+
+/** Listener callback invoked by `context.config.watch` with frozen section values. */
+type PluginConfigWatchCallback = (
+    sectionValues: Readonly<Record<string, ConfigValue>>,
+    meta: Readonly<PluginConfigWatchMeta>
+) => void;
+
 /** Plugin-scoped `config.nom` helper attached to `pluginContext.config`. */
 interface PluginConfigApi {
     get: (scope: ConfigScope, key?: string | null) => Promise<unknown>;
     removeOption: (key: string, scope?: ConfigScope | null) => Promise<unknown>;
     setOption: (key: string, value: ConfigValue, scope?: ConfigScope | null) => Promise<unknown>;
+    watch: {
+        (callback: PluginConfigWatchCallback, options?: PluginConfigWatchOptions): () => void;
+        (
+            scopeOrSection: ConfigScope | string,
+            callback: PluginConfigWatchCallback,
+            options?: PluginConfigWatchOptions
+        ): () => void;
+    };
 }
 
 /** Plugin-scoped vault file mutation helper attached to `pluginContext.files`. */

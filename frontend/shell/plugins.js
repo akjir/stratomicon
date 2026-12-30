@@ -607,6 +607,9 @@ async function loadSingleUiPlugin(
                     registrationDisposers, null
                 );
             } else {
+                const activatedRecord = /** @type {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle>, trimMemory?: () => void }} */ (
+                    activated
+                );
                 state.loadedPlugins.set(plugin.id, {
                     abortController,
                     dispose: activated.dispose,
@@ -615,6 +618,10 @@ async function loadSingleUiPlugin(
                     packageSha256: plugin.packageSha256 ?? null,
                     registrationDisposers,
                     styleLink: null,
+                    trimMemory:
+                        typeof activatedRecord?.trimMemory === "function"
+                            ? activatedRecord.trimMemory
+                            : null,
                 });
                 syncPluginRuntimeError(context, plugin.id, null);
             }
@@ -670,7 +677,11 @@ async function loadSingleUiPlugin(
                 );
                 const pluginContext = Object.freeze({
                     autoSaveDebounceMs,
-                    config: createScopedPluginConfigApi(scopedTransport, plugin),
+                    config: createScopedPluginConfigApi(scopedTransport, plugin, {
+                        getVaultEpoch: () => state.activeVaultEpoch,
+                        onShellEvent: (eventName, handler) => shellApi.on(eventName, handler),
+                        signal: abortController.signal,
+                    }),
                     documentObject,
                     files: createScopedPluginFilesApi(scopedTransport, plugin),
                     globalObject,
@@ -697,6 +708,7 @@ async function loadSingleUiPlugin(
                     ),
                     thumbnails: createScopedPluginThumbnailsApi(state.transport, plugin, {
                         globalObject,
+                        signal: abortController.signal,
                     }),
                     transport: scopedTransport,
                     ui: STRATOMICON_UI,

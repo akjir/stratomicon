@@ -12,7 +12,7 @@ Every plugin entrypoint receives a deeply frozen `context.ui` namespace (`ShellP
 
 | Namespace | Available In | Use When You Need |
 | :--- | :--- | :--- |
-| `context.ui.components` | Core, External iframe, Handlers | 19 ready-made safe-DOM builders: buttons, icon buttons, inputs, selects, textareas, toggles, fields, badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, empty states, ARIA tabs/segmented strips (`createTabs`), determinate/indeterminate progress bars (`createProgressBar`), and windowed virtual lists (`createVirtualList`). |
+| `context.ui.components` | Core, External iframe, Handlers | 21 ready-made safe-DOM builders: buttons, icon buttons, inputs, selects, textareas, toggles, fields, schema-driven config forms (`createConfigForm`), badges, banners, cards, Archetype 5 framed cards, list rows, toolbars, sections, surfaces, empty states, ARIA tabs/segmented strips (`createTabs`), determinate/indeterminate progress bars (`createProgressBar`), responsive windowed virtual grids (`createVirtualGrid`), and windowed virtual lists (`createVirtualList`). |
 | `context.ui.theme` | Core, External iframe, Handlers | 28 canonical Tier 2 token names (`UI_TOKENS`), z-index tiers (`UI_Z_INDEX`), validated plugin class scoping (`createStyleScope`), polarity checks (`getActiveTheme`), `tokenVar`, and live camelCase computed tokens for Canvas/SVG/Shadow DOM (`readThemeSnapshot`, `readToken`). |
 | `context.ui.dom` | Core, External iframe, Handlers | Safe DOM node builders (`createElement` blocking executable tags and unsafe/ARIA-overriding attributes, `appendChildren`, `replaceChildrenSafe`, `composeClasses`, `createSvgIcon`, `createKbdBadge`, Shadow-DOM-safe `isEditableTarget`, `readBoundingRect`, `clampNumber`). |
 | `context.ui.overlays` | Core, External iframe, Handlers | `confirm`, `prompt`, multi-action `choose`, `showCustomModal`, `showShortcutsModal`, and anchored `showPopover` (delegating `confirm`/`prompt` to host `shell` when present, or rendering safe-DOM local overlays inside the window). |
@@ -199,11 +199,13 @@ function drawChart(canvas, documentObject, globalObject, ui) {
 }
 ```
 
-## 4. Tabs, Progress Bars, Virtual Lists, Multi-Selection, and Pointer Drag
+## 4. Config Forms, Tabs, Progress Bars, Virtual Lists/Grids, Multi-Selection, and Pointer Drag
 
+- **Schema-driven config forms (`createConfigForm`):** Pass a `STRAT-RULESET` `blockRule` directly (or `activeSchema` + `directive`) to auto-generate typed `.skit-*` controls across all 13 `STRAT-RULESET` primitive types with live client-side validation, inline `.skit-field-error` feedback, defaults, optional `showResetButton`, optional `debounceMs`, and optional `bindConfig: { config, scope?, debounceMs? }` hydration/persistence/watch binding. Returns `{ root, getValues, setValues, validate, isValid, resetToDefaults, dispose }`.
 - **ARIA tabs and segmented controls (`createTabs`):** Pass `tabs: [{ id, label, icon?, badge?, disabled? }]`, optional `variant: "tabs" | "segmented"`, `activeId`, `onChange(id)`, and `signal`. Supports roving `tabindex` (`ArrowLeft`/`ArrowRight`/`Home`/`End`, skipping disabled tabs) and returns `{ root, getActiveId, setActiveId, dispose }`.
 - **Progress bars (`createProgressBar`):** Pass `value: number | null` (`null`/`undefined` renders indeterminate sweep, frozen cleanly under `prefers-reduced-motion` and `html[data-motion="reduce"]`), optional `max` (default `100`), `tone` (`"accent" | "success" | "warn" | "danger"`), and `label`. Returns `{ root, setValue, setLabel, setTone }`.
-- **Windowed virtual lists (`createVirtualList`):** Pass `items`, `itemHeight` (default `32`), `renderItem(item, index)`, optional `overscan` (default `4`), `emptyState`, and `signal` to render only visible rows via one spacer and `transform: translateY(...)`. Returns `{ root, setItems, scrollToIndex, refresh, getVisibleRange, dispose }`.
+- **Windowed virtual grids (`createVirtualGrid`):** Pass `items`, `itemHeight`, `minColumnWidth` (or `itemWidth`, default `180`), optional `gap` (default `12`), `overscanRows` (default `2`), `renderItem(item, index)`, `emptyState`, and `signal` to render only visible rows with responsive `ResizeObserver` column recalculation, `requestAnimationFrame` scroll coalescing, and mounted cell DOM-node reuse. Returns `{ root, setItems, scrollToIndex, refresh, getVisibleRange, getGridMetrics, dispose }`.
+- **Windowed virtual lists (`createVirtualList`):** Pass `items`, `itemHeight` (default `32`), `renderItem(item, index)`, optional `overscan` (default `4`), `emptyState`, and `signal` to render only visible rows via one spacer, `transform: translateY(...)`, `requestAnimationFrame` scroll coalescing, and row DOM-node reuse across incremental scrolls. Returns `{ root, setItems, scrollToIndex, refresh, getVisibleRange, dispose }`.
 - **Reorder-only drag (default):** Leave `enableCopyMode` unset (`false`). Holding `Control` does not toggle copy mode, and the ghost stays minimal unless your `resolveDropTarget` returns a `label`.
 - **Move/Copy drag (opt-in):** Pass `enableCopyMode: true` (plus optional `modeLabels: { move: "Move", copy: "Copy" }`) to enable live `Control` toggling and `.skit-drag-ghost-copy` feedback.
 - **Arbitrary zones:** Pass any `sourceZone` identifier (such as `"lane-todo"`, `"left"`, or `"sidebar"`).
@@ -216,5 +218,5 @@ Before publishing a plugin built on `context.ui`:
 1. Never use `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or `new Function`; pass plain text to `textContent` or `components.create*` options.
 2. Never hardcode hex/RGB/HSL UI colors in plugin CSS; use Tier 2 tokens (`UI_TOKENS`) and `.skit-*` base classes.
 3. Pass `windowContext.signal` (for per-window listeners) or `context.signal` (for plugin-wide listeners) to every `components.create*` event handler and `shortcuts.attach(...)`.
-4. Call `dispose()` on stateful helpers (`overlay`, `dragController`, `tabs`, `virtualList`) inside your window or plugin cleanup hook.
+4. Call `dispose()` on stateful helpers (`overlay`, `dragController`, `configForm`, `tabs`, `virtualGrid`, `virtualList`) inside your window or plugin cleanup hook.
 5. Keep `z-index` on custom plugin overlays within `<= 1200` (`UI_Z_INDEX.extensionOverlay`) so Shell modals, Fast Switcher, toasts, and context menus always layer cleanly above plugin chrome.

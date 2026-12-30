@@ -208,7 +208,19 @@ export async function mountNomPluginElement(container, match, nomContext, hostOp
             mountAbortController.signal,
             hostOptions.onShellEvent,
             hostOptions.clipboard ?? null,
-            globalObject
+            globalObject,
+            {
+                getVaultEpoch:
+                    typeof hostOptions.getVaultEpoch === "function"
+                        ? hostOptions.getVaultEpoch
+                        : Number.isFinite(hostOptions.vaultEpoch)
+                          ? () => /** @type {number} */ (hostOptions.vaultEpoch)
+                          : null,
+                isCurrentEpoch:
+                    typeof hostOptions.isCurrentEpoch === "function"
+                        ? hostOptions.isCurrentEpoch
+                        : null,
+            }
         );
         applyNomContextToElement(element, baseContext, applySanitizer(nomContext));
     } catch (error) {
@@ -329,6 +341,7 @@ function applyNomContextToElement(element, baseContext, nomContext) {
  * @param {MountNomPluginElementOptions["onShellEvent"]} [onShellEvent] Optional Shell event bus subscriber.
  * @param {Readonly<Partial<ShellClipboardApi>> | null} [clipboard] Optional plugin-scoped clipboard API.
  * @param {StratomiconGlobalObject} [globalObject] Optional runtime global scope for thumbnail observers/fetch.
+ * @param {{ getVaultEpoch?: (() => number) | null, isCurrentEpoch?: (() => boolean) | null }} [epochOptions] Optional vault-epoch guards for config watches.
  * @returns {Omit<NomPluginContext, "nom">}
  */
 function buildBasePluginContext(
@@ -337,12 +350,18 @@ function buildBasePluginContext(
     signal,
     onShellEvent = undefined,
     clipboard = null,
-    globalObject = globalThis
+    globalObject = globalThis,
+    epochOptions = {}
 ) {
     const scopedTransport = createScopedPluginTransport(transport, match.plugin);
     return {
         clipboard,
-        config: createScopedPluginConfigApi(scopedTransport, match.plugin),
+        config: createScopedPluginConfigApi(scopedTransport, match.plugin, {
+            getVaultEpoch: epochOptions?.getVaultEpoch ?? null,
+            isCurrentEpoch: epochOptions?.isCurrentEpoch ?? null,
+            onShellEvent: typeof onShellEvent === "function" ? onShellEvent : null,
+            signal,
+        }),
         handler: freezeHandlerSpec(match.handler),
         log: createPluginLogApi(scopedTransport, match.plugin.id),
         onEvent(topic, handler) {

@@ -597,12 +597,78 @@ interface ThumbnailImageBinding {
     trimMemory: () => void;
 }
 
+/** Configuration options accepted by `context.thumbnails.createPool`. */
+interface PluginThumbnailPoolOptions {
+    maxConcurrent?: number;
+    maxEntries?: number;
+}
+
+/** Scheduling options accepted by `PluginThumbnailPool.acquire`. */
+interface PluginThumbnailPoolAcquireOptions {
+    priority?: "high" | "low";
+    signal?: AbortSignal | null;
+}
+
+/** Options accepted by `PluginThumbnailPool.prefetch`. */
+interface PluginThumbnailPoolPrefetchOptions {
+    signal?: AbortSignal | null;
+}
+
+/** Options accepted by `PluginThumbnailPool.bindImage`. */
+interface PluginThumbnailPoolBindOptions {
+    lazy?: boolean;
+    onError?: ThumbnailBindImageOptions["onError"];
+    onLoaded?: ThumbnailBindImageOptions["onLoaded"];
+    onUnsupported?: ThumbnailBindImageOptions["onUnsupported"];
+    priority?: "high" | "low";
+    signal?: AbortSignal | null;
+}
+
+/** Pinned cache handle returned by `PluginThumbnailPool.acquire`. */
+interface PluginThumbnailPoolHandle {
+    readonly key: string;
+    release: () => void;
+    readonly result: Readonly<Extract<ThumbnailClientResult, { status: "ready" }>>;
+    readonly url: string;
+}
+
+/** Frozen diagnostic counters returned by `PluginThumbnailPool.getStats`. */
+interface PluginThumbnailPoolStats {
+    readonly activeCount: number;
+    readonly cacheSize: number;
+    readonly maxConcurrent: number;
+    readonly maxEntries: number;
+    readonly pinnedCount: number;
+    readonly queuedCount: number;
+}
+
+/** Bounded, singleflight, ref-counted LRU thumbnail pool returned by `context.thumbnails.createPool`. */
+interface PluginThumbnailPool {
+    acquire: (
+        request: ThumbnailRequestOptions,
+        options?: PluginThumbnailPoolAcquireOptions
+    ) => Promise<Readonly<PluginThumbnailPoolHandle> | null>;
+    bindImage: (
+        imageElement: HTMLImageElement,
+        request: ThumbnailRequestOptions | ThumbnailBindImageOptions,
+        options?: PluginThumbnailPoolBindOptions
+    ) => ThumbnailImageBinding;
+    dispose: () => void;
+    getStats: () => Readonly<PluginThumbnailPoolStats>;
+    prefetch: (
+        request: ThumbnailRequestOptions,
+        options?: PluginThumbnailPoolPrefetchOptions
+    ) => Promise<boolean>;
+    trimMemory: () => void;
+}
+
 /** Central capability-scoped thumbnail API exposed at `context.thumbnails`. */
 interface PluginThumbnailsApi {
     bindImage: (
         imageElement: HTMLImageElement,
         options: ThumbnailBindImageOptions
     ) => ThumbnailImageBinding;
+    createPool: (poolOptions?: PluginThumbnailPoolOptions) => Readonly<PluginThumbnailPool>;
     request: (options: ThumbnailRequestOptions) => Promise<ThumbnailClientResult>;
     trimMemory: () => void;
 }

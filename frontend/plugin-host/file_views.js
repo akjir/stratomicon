@@ -74,7 +74,7 @@ export function formatVaultFileSize(rawBytes) {
  * isolated `<iframe sandbox="allow-scripts">` over `plugin-bridge/1` without main-realm `import()`.
  * @param {HTMLElement} container Host mount container.
  * @param {OpenedPluginHandledFile} openedFile `OpenedVaultFileDto` with `kind === "plugin_handled"`.
- * @param {{ entrySource?: string, fetchAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], globalObject?: StratomiconGlobalObject, handshakeTimeoutMs?: number, importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onFocusFromSandbox?: MountSandboxedPluginIframeOptions["onFocusFromSandbox"], onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], onOpenExternally?: (path: string) => void, onSandboxShortcut?: MountSandboxedPluginIframeOptions["onSandboxShortcut"], onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void, plugin?: PluginDescriptor | null, stylesSource?: string | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport>, unmountTimeoutMs?: number, vaultEpoch?: number }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
+ * @param {{ entrySource?: string, fetchAssetText?: MountSandboxedPluginIframeOptions["fetchAssetText"], getVaultEpoch?: () => number, globalObject?: StratomiconGlobalObject, handshakeTimeoutMs?: number, importModule?: (url: string) => Promise<unknown>, isCurrentEpoch?: () => boolean, isPluginActive?: (pluginId: string) => boolean, onFocusFromSandbox?: MountSandboxedPluginIframeOptions["onFocusFromSandbox"], onIframeMounted?: MountSandboxedPluginIframeOptions["onIframeMounted"], onOpenExternally?: (path: string) => void, onSandboxShortcut?: MountSandboxedPluginIframeOptions["onSandboxShortcut"], onShellEvent?: (eventName: string, handler: (payload?: any) => void) => () => void, plugin?: PluginDescriptor | null, stylesSource?: string | null, transport: StratomiconTransport | Readonly<ScopedPluginTransport>, unmountTimeoutMs?: number, vaultEpoch?: number }} options Host callbacks, staleness guards, optional verified plugin descriptor, and transport.
  * @returns {Promise<{ dispose: () => void, element?: HTMLElement | null, ready?: Promise<boolean> }>}
  */
 export async function mountPluginHostView(container, openedFile, options) {
@@ -286,7 +286,19 @@ export async function mountPluginHostView(container, openedFile, options) {
 
         const scopedTransport = createScopedPluginTransport(options.transport, targetPlugin);
         const pluginContext = Object.freeze({
-            config: createScopedPluginConfigApi(scopedTransport, targetPlugin),
+            config: createScopedPluginConfigApi(scopedTransport, targetPlugin, {
+                getVaultEpoch:
+                    typeof options.getVaultEpoch === "function"
+                        ? options.getVaultEpoch
+                        : Number.isFinite(options.vaultEpoch)
+                          ? () => /** @type {number} */ (options.vaultEpoch)
+                          : null,
+                isCurrentEpoch:
+                    typeof options.isCurrentEpoch === "function" ? options.isCurrentEpoch : null,
+                onShellEvent:
+                    typeof options.onShellEvent === "function" ? options.onShellEvent : null,
+                signal: mountAbortController.signal,
+            }),
             file: Object.freeze({
                 fileName: openedFile.fileName,
                 relativePath: openedFile.relativePath,

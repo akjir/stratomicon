@@ -1025,6 +1025,88 @@ html[data-theme="light"] .skit-btn-danger-solid:hover:not(:disabled) {
     color: var(--text-muted);
 }
 
+/* Schema-Driven Config Forms & Windowed Virtual Grids */
+.skit-config-form {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+    font-family: var(--font-sans);
+}
+
+.skit-config-form-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+}
+
+.skit-config-form-field-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.skit-config-form-field-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+.skit-config-form-field-reset {
+    flex-shrink: 0;
+}
+
+.skit-config-form-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.skit-config-form-empty {
+    padding: 16px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
+.skit-virtual-grid {
+    position: relative;
+    overflow-y: auto;
+    min-width: 0;
+    min-height: 0;
+    contain: layout paint;
+}
+
+.skit-virtual-grid-spacer {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+}
+
+.skit-virtual-grid-items {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: grid;
+    align-content: start;
+    will-change: transform;
+}
+
+.skit-virtual-grid-empty {
+    padding: 16px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--text-muted);
+}
+
 /* Overlays: Tier 2 Extension Popovers & Local Fallback Modals (STRAT-UI-009, STRAT-UI-013) */
 .skit-popover {
     position: fixed;

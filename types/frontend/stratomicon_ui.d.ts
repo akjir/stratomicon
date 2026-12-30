@@ -410,6 +410,101 @@ interface UiToolbarOptions {
     right?: UiChildInput;
 }
 
+/** Optional live config store adapter accepted by `UiConfigFormOptions.bindConfig`. */
+interface UiConfigFormBinding {
+    config: {
+        get?: (scope?: ConfigScope | null, key?: string | null) => Promise<unknown> | unknown;
+        setOption?: (
+            key: string,
+            value: ConfigValue,
+            scope?: ConfigScope | null
+        ) => Promise<unknown> | unknown;
+        watch?: (
+            scope: ConfigScope | null | undefined,
+            listener: (nextValues: Record<string, unknown>) => void
+        ) =>
+            | (() => void)
+            | { dispose: () => void }
+            | Promise<(() => void) | { dispose: () => void }>
+            | void;
+    };
+    debounceMs?: number;
+    scope?: ConfigScope | null;
+}
+
+/** Schema-driven configuration form options accepted by `context.ui.components.createConfigForm`. */
+interface UiConfigFormOptions {
+    activeSchema?: ActiveSchema | null;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    bindConfig?: UiConfigFormBinding | null;
+    blockRule?: BlockRule | EntityRule | SubBlockRule | null;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    debounceMs?: number;
+    directive?: string | null;
+    disabled?: boolean;
+    emptyState?: Node | string | null;
+    fieldLabels?: Readonly<Record<string, string>> | null;
+    fieldOrder?: ReadonlyArray<string> | null;
+    onChange?: (
+        values: Record<string, unknown>,
+        changedField?: string,
+        changedValue?: unknown
+    ) => void;
+    onReset?: (values: Record<string, unknown>, resetField?: string | null) => void;
+    readOnly?: boolean;
+    showResetButton?: boolean;
+    signal?: AbortSignal;
+    values?: Readonly<Record<string, unknown>> | null;
+}
+
+/** Schema-driven configuration form handle returned by `context.ui.components.createConfigForm`. */
+interface UiConfigFormHandle {
+    dispose: () => void;
+    getValues: () => Record<string, unknown>;
+    isValid: () => boolean;
+    resetToDefaults: () => void;
+    root: HTMLElement;
+    setValues: (nextValues: Readonly<Record<string, unknown>> | null | undefined) => void;
+    validate: () => Record<string, string>;
+}
+
+/** Responsive layout metrics returned by `UiVirtualGridHandle.getGridMetrics`. */
+interface UiVirtualGridMetrics {
+    columnCount: number;
+    columnWidth: number;
+    gap: number;
+    itemHeight: number;
+    rowCount: number;
+    rowHeight: number;
+}
+
+/** Windowed virtual-scroll grid options accepted by `context.ui.components.createVirtualGrid`. */
+interface UiVirtualGridOptions<T = unknown> {
+    ariaLabel?: string;
+    attrs?: Readonly<Record<string, string | null | undefined>>;
+    className?: string | ReadonlyArray<string | false | null | undefined>;
+    emptyState?: Node | string | null;
+    gap?: number;
+    itemHeight: number;
+    itemWidth?: number;
+    items?: ReadonlyArray<T>;
+    minColumnWidth?: number;
+    overscanRows?: number;
+    renderItem: (item: T, index: number) => HTMLElement;
+    signal?: AbortSignal;
+}
+
+/** Windowed virtual-scroll grid handle returned by `context.ui.components.createVirtualGrid`. */
+interface UiVirtualGridHandle<T = unknown> {
+    dispose: () => void;
+    getGridMetrics: () => UiVirtualGridMetrics;
+    getVisibleRange: () => UiVirtualListRange;
+    refresh: () => void;
+    root: HTMLElement;
+    scrollToIndex: (index: number, align?: "auto" | "center" | "end" | "start") => void;
+    setItems: (nextItems: ReadonlyArray<T>) => void;
+}
+
 /** Visible inclusive row index range returned by `UiVirtualListHandle.getVisibleRange`. */
 interface UiVirtualListRange {
     endIndex: number;
@@ -606,6 +701,10 @@ interface StratomiconUiComponentsApi {
     createBanner: (documentObject: Document, options: UiBannerOptions) => HTMLElement;
     createButton: (documentObject: Document, options: UiButtonOptions) => HTMLButtonElement;
     createCard: (documentObject: Document, options?: UiCardOptions) => HTMLElement;
+    createConfigForm: (
+        documentObject: Document,
+        options?: UiConfigFormOptions
+    ) => UiConfigFormHandle;
     createEmptyState: (documentObject: Document, options: UiEmptyStateOptions) => HTMLElement;
     createField: (documentObject: Document, options: UiFieldOptions) => UiFieldHandle;
     createFramedCard: (
@@ -623,6 +722,10 @@ interface StratomiconUiComponentsApi {
     createTextarea: (documentObject: Document, options?: UiTextareaOptions) => HTMLTextAreaElement;
     createToggle: (documentObject: Document, options: UiToggleOptions) => UiToggleHandle;
     createToolbar: (documentObject: Document, options?: UiToolbarOptions) => HTMLElement;
+    createVirtualGrid: <T = unknown>(
+        documentObject: Document,
+        options: UiVirtualGridOptions<T>
+    ) => UiVirtualGridHandle<T>;
     createVirtualList: <T = unknown>(
         documentObject: Document,
         options: UiVirtualListOptions<T>

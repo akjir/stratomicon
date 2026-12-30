@@ -238,6 +238,8 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         stateDirty: false,
         /** @type {ReturnType<typeof setTimeout> | null} */
         stateSaveTimerId: null,
+        /** @type {(() => void) | null} */
+        trimThumbnailsMemory: null,
     };
     const lifecycleController = new AbortController();
     const pendingRequests = new Map();
@@ -606,6 +608,7 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         runtime.activeNomBaseContext = null;
         runtime.activeNomContextBuilder = null;
         runtime.remeasureAutoHeight = null;
+        runtime.trimThumbnailsMemory = null;
         const wasConnected = Boolean(elementToDisconnect?.isConnected);
         const resolvedTagName =
             mountedTagName ||
@@ -691,6 +694,10 @@ export function runSandboxBootstrap(windowObject, documentObject, testOptions, r
         "core:resync": (payload) => {
             syncVaultEpoch(payload);
             emitLocalEvent("core:resync", payload?.envelope ?? payload);
+        },
+        "memory:trim": () => {
+            runIsolated(() => runtime.trimThumbnailsMemory?.());
+            emitLocalEvent("memory:trim", {});
         },
         "nom:update": (payload) => {
             const element = runtime.mountedElement;

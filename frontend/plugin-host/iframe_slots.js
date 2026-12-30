@@ -63,7 +63,7 @@ const SANDBOX_IFRAME_DATA_ATTR = "data-stratomicon-plugin-sandbox";
  *   }) | null,
  * }) => SandboxedIframeMountHandle & { getCapturedCloseState?: () => unknown, requestCaptureCloseState?: (timeoutMs?: number) => Promise<unknown> }} mountIframe Sandboxed iframe mount function.
  * @param {HostWindowTypeRegistrar | null} [registerWindowType] Optional host-internal window type registrar.
- * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle> }}
+ * @returns {{ dispose: () => void, handles: Set<SandboxedIframeMountHandle>, trimMemory: () => void }}
  */
 export function activateSandboxedExternalPluginWithMount(
     context,
@@ -436,8 +436,17 @@ export function activateSandboxedExternalPluginWithMount(
             handle.dispose({ immediate: true });
         }
     };
+    const trimMemory = () => {
+        for (const handle of [...activeHandles]) {
+            try {
+                handle.sendEvent("memory:trim", {});
+            } catch {
+                // Isolate individual sandbox memory trim dispatch errors.
+            }
+        }
+    };
     registrationDisposers.add(disposeAll);
-    return { dispose: disposeAll, handles: activeHandles };
+    return { dispose: disposeAll, handles: activeHandles, trimMemory };
 }
 
 /**
