@@ -19,6 +19,7 @@ use crate::fs_util::{
     ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
     strip_path_prefix_with_case, write_utf8_atomically,
 };
+use crate::revision::Revision;
 
 use super::json_codec::StoredJsonSettings;
 use super::nom_codec::StoredNomSettings;
@@ -28,6 +29,14 @@ use super::types::{
     SettingsValue, LOCAL_SETTINGS_FILE_NAME, MAX_LOCAL_SETTINGS_FILE_BYTES,
     MAX_SYNCED_SETTINGS_FILE_BYTES, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
+
+/// Result returned when applying synced `vault_shared` bytes to disk and in-memory state.
+pub(crate) struct AppliedVaultSharedResult {
+    /// Changed `(scope, keys)` pairs between the prior and updated effective documents.
+    pub(crate) diffs: Vec<(SettingsScope, Vec<String>)>,
+    /// Canonical SHA-256 revision of the committed `.stratomicon/config.nom` bytes.
+    pub(crate) revision: Revision,
+}
 
 /// Single physical persistence coordinator owning all three settings tiers, the in-memory
 /// resolved [`SettingsDocument`], and lock-free [`McpEnabledGate`].
@@ -162,6 +171,104 @@ impl SettingsStore {
     #[must_use]
     pub(crate) const fn effective(&self) -> &SettingsDocument {
         &self.effective
+    }
+
+    /// Returns `true` when any tier (`device`, `vault_shared`, or `vault_local`) explicitly stores `(scope, key)`.
+    #[must_use]
+    pub(crate) fn has_explicit_setting(&self, scope: &SettingsScope, key: &str) -> bool {
+        self.device.read_scope(scope).contains_key(key)
+            || self
+                .vault_shared
+                .as_ref()
+                .is_some_and(|shared| shared.read_scope(scope).contains_key(key))
+            || self
+                .vault_local
+                .as_ref()
+                .is_some_and(|local| local.read_scope(scope).contains_key(key))
+    }
+
+    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync,
+    /// returning `Ok(None)` when absent and refusing symlinks or oversized payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
+    pub(crate) fn read_vault_shared_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        let Some(disk_path) = self.vault_shared_path.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        ensure_parent_dirs_safe(disk_path)?;
+        match read_regular_file_bounded_bytes(
+            disk_path,
+            MAX_SYNCED_SETTINGS_FILE_BYTES,
+            |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
+        ) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Applies reconciled/pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom` with
+    /// optional OCC verification, security-stripping disallowed scopes before writing and reloading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::RevisionConflict`], validation, or I/O errors.
+    pub(crate) fn apply_synced_vault_shared_bytes(
+        &mut self,
+        bytes: &[u8],
+        expected_local_revision: Option<&Revision>,
+    ) -> Result<AppliedVaultSharedResult, CoreError> {
+        let Some(disk_path) = self.vault_shared_path.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        ensure_parent_dirs_safe(disk_path)?;
+        verify_vault_shared_occ(disk_path, expected_local_revision)?;
+        let parsed = StoredNomSettings::parse_bytes(bytes)?.strip_disallowed_scopes();
+        let canonical = parsed.to_canonical_nom()?;
+        let committed_revision = Revision::from_bytes(canonical.as_bytes());
+        write_regular_file_checked(disk_path, &canonical)?;
+
+        let previous_effective = self.effective.clone();
+        self.vault_shared = Some(parsed);
+        self.vault_shared_warning = None;
+        self.recompute_effective();
+        let diffs = diff_documents(&previous_effective, &self.effective);
+        Ok(AppliedVaultSharedResult {
+            diffs,
+            revision: committed_revision,
+        })
+    }
+
+    /// Deletes `<vault>/.stratomicon/config.nom` during a clean remote deletion when OCC matches,
+    /// detaching the `vault_shared` overlay and returning changed `(scope, keys)` pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::VaultNotOpen`], [`CoreError::RevisionConflict`], symlink, or I/O errors.
+    pub(crate) fn delete_vault_shared_file(
+        &mut self,
+        expected_local_revision: Option<&Revision>,
+    ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
+        let Some(disk_path) = self.vault_shared_path.clone() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        ensure_parent_dirs_safe(&disk_path)?;
+        verify_vault_shared_occ(&disk_path, expected_local_revision)?;
+        let _ = delete_regular_file_checked(&disk_path)?;
+
+        let previous_effective = self.effective.clone();
+        self.vault_shared = None;
+        self.vault_shared_warning = None;
+        self.recompute_effective();
+        Ok(diff_documents(&previous_effective, &self.effective))
+    }
+
+    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    #[must_use]
+    pub(crate) const fn vault_shared_warning(&self) -> Option<&'static str> {
+        self.vault_shared_warning
     }
 
     /// Reads entries for `scope` from either the merged `Effective` view or one isolated bucket.
@@ -695,6 +802,33 @@ fn validate_settings_file_path(path: &Path) -> Result<(), CoreError> {
         if matches!(component, Component::ParentDir) {
             return Err(CoreError::InvalidVaultPathSegment);
         }
+    }
+    Ok(())
+}
+
+/// Verifies that live on-disk `<vault>/.stratomicon/config.nom` matches `expected_revision` (OCC).
+fn verify_vault_shared_occ(
+    disk_path: &Path,
+    expected_revision: Option<&Revision>,
+) -> Result<(), CoreError> {
+    let Some(expected) = expected_revision else {
+        return Ok(());
+    };
+    let live_revision = match read_regular_file_bounded_bytes(
+        disk_path,
+        MAX_SYNCED_SETTINGS_FILE_BYTES,
+        |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
+    ) {
+        Ok(bytes) => Some(Revision::from_bytes(&bytes)),
+        Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    if live_revision.as_ref() != Some(expected) {
+        return Err(CoreError::RevisionConflict {
+            current_revision: live_revision.map(Revision::into_string),
+            expected_revision: expected.as_str().to_owned(),
+            target: ".stratomicon/config.nom".to_owned(),
+        });
     }
     Ok(())
 }

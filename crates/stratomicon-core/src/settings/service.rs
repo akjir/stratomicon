@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
+use crate::revision::Revision;
 
 use super::registry::{
     default_global_write_bucket, ensure_can_read, ensure_can_write, validate_global_option,
 };
-use super::store::SettingsStore;
+use super::store::{AppliedVaultSharedResult, SettingsStore};
 use super::types::{
     validate_scope_key, SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult,
     SettingsReadView, SettingsScope, SettingsScopeSnapshot, SettingsSnapshot, SettingsValue,
@@ -107,6 +108,53 @@ impl SettingsService {
     #[must_use]
     pub(crate) const fn effective(&self) -> &SettingsDocument {
         self.store.effective()
+    }
+
+    /// Returns `true` when any tier explicitly stores `(scope, key)`.
+    #[must_use]
+    pub(crate) fn has_explicit_setting(&self, scope: &SettingsScope, key: &str) -> bool {
+        self.store.has_explicit_setting(scope, key)
+    }
+
+    /// Reads raw bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
+    pub(crate) fn read_vault_shared_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        self.store.read_vault_shared_bytes()
+    }
+
+    /// Applies reconciled/pulled `vault_shared` bytes with OCC verification and security stripping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on missing vault, OCC conflict, validation, or disk I/O error.
+    pub(crate) fn apply_synced_vault_shared_bytes(
+        &mut self,
+        bytes: &[u8],
+        expected_local_revision: Option<&Revision>,
+    ) -> Result<AppliedVaultSharedResult, CoreError> {
+        self.store
+            .apply_synced_vault_shared_bytes(bytes, expected_local_revision)
+    }
+
+    /// Deletes `<vault>/.stratomicon/config.nom` during a clean remote deletion when OCC matches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] on missing vault, OCC conflict, symlink, or disk I/O error.
+    pub(crate) fn delete_vault_shared_file(
+        &mut self,
+        expected_local_revision: Option<&Revision>,
+    ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
+        self.store.delete_vault_shared_file(expected_local_revision)
+    }
+
+    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    #[must_use]
+    pub(crate) const fn vault_shared_warning(&self) -> Option<&'static str> {
+        self.store.vault_shared_warning()
     }
 
     /// Reads one key or an entire scope on behalf of `caller` after enforcing ACLs.

@@ -27,6 +27,7 @@ mod plugin_secrets;
 mod query_engine;
 mod ruleset_conformance;
 mod settings_store;
+mod settings_sync;
 mod state_events;
 mod sync_conflict_resolution;
 mod sync_simulator;

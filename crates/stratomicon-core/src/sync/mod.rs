@@ -59,6 +59,7 @@ pub use self::orchestrator::PreparedSyncRun;
 pub use self::remote::{
     validate_remote_path, PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
     SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES,
+    SHARED_VAULT_CONFIG_REMOTE_PATH,
 };
 pub use self::resolution::{
     allowed_strategies_for_conflict, apply_nom_block_resolutions,

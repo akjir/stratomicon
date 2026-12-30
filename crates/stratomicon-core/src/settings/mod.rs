@@ -16,6 +16,7 @@ mod service;
 mod store;
 mod types;
 
+pub(crate) use self::nom_codec::StoredNomSettings;
 pub(crate) use self::service::{SettingsService, SettingsWriteContext};
 pub(crate) use self::store::delete_regular_file_checked;
 

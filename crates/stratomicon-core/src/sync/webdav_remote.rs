@@ -884,6 +884,78 @@ impl SyncRemote for WebDavRemote {
         }))
     }
 
+    fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+        let normalized = validate_webdav_object_path(path)?;
+        let url = self.endpoint.object_url(&normalized)?;
+        let response = self.send_with_retry("HEAD", &url, &[], &[], true)?;
+        let status = response.status().as_u16();
+        match status {
+            404 => return Ok(None),
+            200..=299 => {
+                let modified_utc = response
+                    .headers()
+                    .get("last-modified")
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(parse_http_or_iso_timestamp);
+                let size_bytes = response
+                    .headers()
+                    .get("content-length")
+                    .and_then(|val| val.to_str().ok())
+                    .and_then(|raw| raw.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                if let Some(etag) = extract_response_etag(&response) {
+                    return Ok(Some(RemoteObjectMeta {
+                        etag,
+                        modified_utc,
+                        path: normalized,
+                        size_bytes,
+                    }));
+                }
+            }
+            405 | 501 => {}
+            other => return Err(self.map_http_error_status(other, &normalized)),
+        }
+
+        let propfind_response = self.send_with_retry(
+            "PROPFIND",
+            &url,
+            &[
+                ("Content-Type", "application/xml; charset=utf-8"),
+                ("Depth", "0"),
+            ],
+            PROPFIND_REQUEST_BODY,
+            true,
+        )?;
+        let propfind_status = propfind_response.status().as_u16();
+        if propfind_status == 404 {
+            return Ok(None);
+        }
+        if propfind_status != 207 && propfind_status != 200 {
+            return Err(self.map_http_error_status(propfind_status, &normalized));
+        }
+        let entries = read_and_validate_propfind_xml(propfind_response)?;
+        for entry in entries {
+            let Some(relative_path) = self.endpoint.relative_path_from_href(&entry.href)? else {
+                continue;
+            };
+            if entry.is_collection || relative_path != normalized {
+                continue;
+            }
+            if let Some(etag) = entry.etag.as_deref().and_then(normalize_webdav_etag) {
+                return Ok(Some(RemoteObjectMeta {
+                    etag,
+                    modified_utc: entry.last_modified,
+                    path: normalized,
+                    size_bytes: entry.content_length.unwrap_or(0),
+                }));
+            }
+        }
+        Err(RemoteError::CorruptData {
+            path: normalized,
+            reason: "WebDAV server did not return a valid ETag for remote object".to_owned(),
+        })
+    }
+
     fn put_object(
         &self,
         path: &str,

@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use stratomicon_library::PathExclusionSet;
 use stratomicon_plugin::PluginPermission;
 
 use crate::api::CoreApi;
@@ -13,6 +14,7 @@ use crate::config::ConfigScope;
 use crate::error::CoreError;
 use crate::events::CoreEvent;
 use crate::logging::{LogLevel, LogSource, LogSubsystem};
+use crate::revision::Revision;
 use crate::services::EventLogSink;
 use crate::settings::{
     SettingsBucket, SettingsCaller, SettingsDocument, SettingsReadResult, SettingsReadView,
@@ -149,6 +151,98 @@ impl CoreApi {
         Ok(outcome.snapshot)
     }
 
+    /// Applies reconciled or pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom`
+    /// with optional OCC verification, reloads `vault_shared`, emits change events, and refreshes
+    /// active vault path exclusions immediately for the same sync cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, OCC fails, validation fails, or disk I/O fails.
+    pub(crate) fn apply_synced_vault_shared_bytes(
+        &mut self,
+        bytes: &[u8],
+        expected_revision: Option<&Revision>,
+    ) -> Result<Revision, CoreError> {
+        let applied = self
+            .settings
+            .apply_synced_vault_shared_bytes(bytes, expected_revision)?;
+        let mut core_changed = false;
+        for (scope, keys) in &applied.diffs {
+            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
+                core_changed = true;
+            }
+            self.emit_settings_mutation_event(
+                scope,
+                SettingsBucket::VaultShared,
+                keys.clone(),
+                None,
+            );
+        }
+        if core_changed {
+            self.sync_exclusions_from_effective_settings();
+        }
+        Ok(applied.revision)
+    }
+
+    /// Deletes `<vault>/.stratomicon/config.nom` on a clean remote deletion when OCC matches,
+    /// clears `vault_shared`, emits change events, and refreshes active vault path exclusions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, OCC fails, symlink check fails, or disk I/O fails.
+    pub(crate) fn delete_synced_vault_shared_file(
+        &mut self,
+        expected_revision: Option<&Revision>,
+    ) -> Result<(), CoreError> {
+        let diffs = self.settings.delete_vault_shared_file(expected_revision)?;
+        let mut core_changed = false;
+        for (scope, keys) in &diffs {
+            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
+                core_changed = true;
+            }
+            self.emit_settings_mutation_event(
+                scope,
+                SettingsBucket::VaultShared,
+                keys.clone(),
+                None,
+            );
+        }
+        if core_changed {
+            self.sync_exclusions_from_effective_settings();
+        }
+        Ok(())
+    }
+
+    /// Resolves effective `sync.tombstone_retention_days`, honoring explicit unified settings
+    /// values before falling back to legacy config during the Package 2 transition.
+    #[must_use]
+    pub(crate) fn effective_tombstone_retention_days(&self) -> i64 {
+        let sync_scope = SettingsScope::Global("sync".to_owned());
+        if self
+            .settings
+            .has_explicit_setting(&sync_scope, "tombstone_retention_days")
+        {
+            self.settings.effective().tombstone_retention_days()
+        } else {
+            self.config.tombstone_retention_days()
+        }
+    }
+
+    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
+    pub(crate) fn read_vault_shared_settings_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
+        self.settings.read_vault_shared_bytes()
+    }
+
+    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    #[must_use]
+    pub(crate) const fn vault_shared_settings_warning(&self) -> Option<&'static str> {
+        self.settings.vault_shared_warning()
+    }
+
     /// Reloads `<vault>/.stratomicon/config.nom` from disk after external edits and emits change
     /// events for every affected scope.
     ///
@@ -159,13 +253,20 @@ impl CoreApi {
         &mut self,
     ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
         let diffs = self.settings.reload_vault_shared_from_disk()?;
+        let mut core_changed = false;
         for (scope, keys) in &diffs {
+            if matches!(scope, SettingsScope::Global(domain) if domain == "core") {
+                core_changed = true;
+            }
             self.emit_settings_mutation_event(
                 scope,
                 SettingsBucket::VaultShared,
                 keys.clone(),
                 None,
             );
+        }
+        if core_changed {
+            self.sync_exclusions_from_effective_settings();
         }
         Ok(diffs)
     }
@@ -224,6 +325,9 @@ impl CoreApi {
             outcome.changed_keys,
             None,
         );
+        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
+            self.sync_exclusions_from_effective_settings();
+        }
         Ok(outcome.snapshot)
     }
 
@@ -250,6 +354,9 @@ impl CoreApi {
             outcome.changed_keys,
             None,
         );
+        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
+            self.sync_exclusions_from_effective_settings();
+        }
         Ok(outcome.snapshot)
     }
 
@@ -278,6 +385,9 @@ impl CoreApi {
             outcome.changed_keys,
             None,
         );
+        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
+            self.sync_exclusions_from_effective_settings();
+        }
         Ok(outcome.snapshot)
     }
 
@@ -305,6 +415,9 @@ impl CoreApi {
             outcome.changed_keys,
             None,
         );
+        if matches!(&outcome.scope, SettingsScope::Global(domain) if domain == "core") {
+            self.sync_exclusions_from_effective_settings();
+        }
         Ok(outcome.snapshot)
     }
 
@@ -375,6 +488,33 @@ impl CoreApi {
         // manifest declarations arrive in the Package 3 manifest cutover.
         let read_domains = write_domains.clone();
         (read_domains, write_domains)
+    }
+
+    /// Synchronizes active vault path exclusion rules from unified settings (merging any legacy
+    /// config exclusions during the Package 2 transition), reconciling `FileStore` and `SQLite`.
+    fn sync_exclusions_from_effective_settings(&mut self) {
+        let mut combined = self.settings.effective().vault_excluded_paths();
+        for legacy in self.config.document().vault_excluded_paths() {
+            if !combined.contains(&legacy) {
+                combined.push(legacy);
+            }
+        }
+        let next_rules = if combined.is_empty() {
+            PathExclusionSet::empty()
+        } else {
+            PathExclusionSet::new(&combined)
+        };
+        let exclusions_changed = self.vault_session.sync_exclusions_with_rules(
+            next_rules,
+            &self.plugins,
+            &mut self.events,
+            &mut self.logging,
+            self.active_source,
+        );
+        if exclusions_changed {
+            self.clear_active_vault_thumbnail_cache();
+            self.notify_visible_sync_conflicts_if_present();
+        }
     }
 
     /// Builds the [`SettingsCaller`] identity for an active plugin.

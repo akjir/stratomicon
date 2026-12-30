@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Stefan Stark
+
+//! End-to-end multi-device synchronization tests for Phase 0 synced vault settings
+//! (`.stratomicon/config.nom`, `STRAT-CONFIG-015`) over [`SyncSimulator`] and [`SyncEngine`].
+
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use stratomicon_core::{
+        ArgumentToken, BlockMember, BlockNode, ConflictKind, CreateEntityRequest, DeviceConfig,
+        FieldNode, NomUtcTimestamp, PutCondition, ResolveSyncConflictRequest, SettingsBucket,
+        SettingsScope, SettingsValue, SettingsWriteOptions, SyncConflictResolutionStrategy,
+        SyncRemote, SyncSimulator, SHARED_VAULT_CONFIG_REMOTE_PATH,
+    };
+
+    static SETTINGS_SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = SETTINGS_SYNC_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "stratomicon-settings-sync-{label}-{}-{seq}",
+                process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn utc(raw: &str) -> NomUtcTimestamp {
+        NomUtcTimestamp::parse_strict(raw).expect("valid utc")
+    }
+
+    fn repo_core_plugins_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("plugins")
+            .join("core")
+    }
+
+    fn new_two_device_simulator(root: &Path, initial: &str) -> SyncSimulator {
+        let mut simulator = SyncSimulator::new(root, utc(initial)).expect("create simulator");
+        for id in ["dev-a", "dev-b"] {
+            let _ = simulator
+                .add_device(DeviceConfig::new(id).with_core_plugins_dir(repo_core_plugins_dir()))
+                .expect("add device");
+        }
+        simulator
+    }
+
+    fn doc_request(
+        relative_path: &str,
+        body: &str,
+        modified: NomUtcTimestamp,
+    ) -> CreateEntityRequest {
+        CreateEntityRequest {
+            attributes: BTreeMap::new(),
+            blocks: vec![BlockNode {
+                attributes: BTreeMap::new(),
+                children: vec![BlockMember::Field(FieldNode {
+                    argument_spans: Vec::new(),
+                    arguments: vec![ArgumentToken::QuotedString(body.to_owned())],
+                    name: "body".to_owned(),
+                    span: None,
+                })],
+                directive: "text".to_owned(),
+                id: "blk01".to_owned(),
+                modified: Some(modified),
+                span: None,
+            }],
+            directive: "document".to_owned(),
+            fields: vec![FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord("0.1.0".to_owned())],
+                name: "doc_spec".to_owned(),
+                span: None,
+            }],
+            relative_path: Some(relative_path.to_owned()),
+            title: String::new(),
+        }
+    }
+
+    #[test]
+    fn concurrent_offline_first_create_merges_without_entity_mismatch_and_converges() {
+        let temp = TempDirGuard::new("offline-first-create");
+        let mut sim = new_two_device_simulator(temp.path(), "2026-12-30T10:00:00Z");
+
+        let editor = SettingsScope::global("editor").expect("editor");
+        let global = SettingsScope::global("global").expect("global");
+        let docs = SettingsScope::plugin("app-docs").expect("app-docs");
+
+        // Device A writes editor.tab_width = 2 and global.theme = "light" offline.
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "tab_width",
+                SettingsValue::Int(2),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a tab_width");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &global,
+                "theme",
+                SettingsValue::String("light".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a theme");
+
+        // Device B writes editor.word_wrap = true and app-docs bookmark offline.
+        let mut bm = BTreeMap::new();
+        let mut item = BTreeMap::new();
+        item.insert(
+            "label".to_owned(),
+            SettingsValue::String("Inbox".to_owned()),
+        );
+        bm.insert("bm_inbox".to_owned(), SettingsValue::Record(item));
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "word_wrap",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-b word_wrap");
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs,
+                "bookmarks",
+                SettingsValue::Record(bm),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-b bookmark");
+
+        // Sync A -> B -> A.
+        let alpha_initial_sync = sim.sync_device("dev-a").expect("sync a1");
+        assert!(alpha_initial_sync
+            .pushed
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!alpha_initial_sync.has_unresolved_conflicts());
+
+        let beta_merge_sync = sim.sync_device("dev-b").expect("sync b1");
+        assert!(beta_merge_sync
+            .merged
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!beta_merge_sync.has_unresolved_conflicts());
+
+        let alpha_pull_sync = sim.sync_device("dev-a").expect("sync a2");
+        assert!(alpha_pull_sync
+            .pulled
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!alpha_pull_sync.has_unresolved_conflicts());
+
+        let bytes_a = fs::read(
+            sim.device("dev-a")
+                .expect("dev-a")
+                .vault_dir()
+                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
+        )
+        .expect("read a");
+        let bytes_b = fs::read(
+            sim.device("dev-b")
+                .expect("dev-b")
+                .vault_dir()
+                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
+        )
+        .expect("read b");
+        assert_eq!(bytes_a, bytes_b);
+
+        for id in ["dev-a", "dev-b"] {
+            let doc = sim.device(id).expect(id).core().settings_document();
+            assert_eq!(doc.get_global_i64("editor", "tab_width"), Some(2));
+            assert_eq!(doc.get_global_bool("editor", "word_wrap"), Some(true));
+            assert_eq!(doc.get_global_str("global", "theme"), Some("light"));
+            assert!(doc.get(&docs, "bookmarks").is_some());
+        }
+        let _ = sim
+            .verify_vaults_converged("dev-a", "dev-b")
+            .expect("converged");
+    }
+
+    #[test]
+    fn concurrent_record_edits_and_empty_scope_resets_converge_without_deletion_conflict() {
+        let temp = TempDirGuard::new("record-and-empty-scope");
+        let mut sim = new_two_device_simulator(temp.path(), "2026-12-30T11:00:00Z");
+
+        let editor = SettingsScope::global("editor").expect("editor");
+        let docs = SettingsScope::plugin("app-docs").expect("app-docs");
+
+        // Seed baseline on Device A and sync to Device B.
+        let mut base_bm = BTreeMap::new();
+        let mut keep_entry = BTreeMap::new();
+        keep_entry.insert("group".to_owned(), SettingsValue::String("Work".to_owned()));
+        keep_entry.insert("label".to_owned(), SettingsValue::String("Home".to_owned()));
+        base_bm.insert("b_keep".to_owned(), SettingsValue::Record(keep_entry));
+        let mut drop_entry = BTreeMap::new();
+        drop_entry.insert("label".to_owned(), SettingsValue::String("Old".to_owned()));
+        base_bm.insert("b_drop".to_owned(), SettingsValue::Record(drop_entry));
+
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs,
+                "bookmarks",
+                SettingsValue::Record(base_bm.clone()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("seed bookmarks");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "tab_width",
+                SettingsValue::Int(4),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("seed editor");
+
+        let _ = sim.sync_device("dev-a").expect("sync seed a");
+        let _ = sim.sync_device("dev-b").expect("sync seed b");
+
+        // Advance clock; Device A updates b_keep.label, drops b_drop, adds b_a, and clears editor scope.
+        let _ = sim.advance_all_clocks(Duration::from_mins(5));
+        let mut bm_a = base_bm.clone();
+        bm_a.remove("b_drop");
+        if let Some(SettingsValue::Record(ref mut entry)) = bm_a.get_mut("b_keep") {
+            entry.insert(
+                "label".to_owned(),
+                SettingsValue::String("Home A".to_owned()),
+            );
+        }
+        let mut new_a = BTreeMap::new();
+        new_a.insert(
+            "label".to_owned(),
+            SettingsValue::String("Added A".to_owned()),
+        );
+        bm_a.insert("b_a".to_owned(), SettingsValue::Record(new_a));
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs,
+                "bookmarks",
+                SettingsValue::Record(bm_a),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("edit bm a");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_reset_scope(
+                &editor,
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("reset editor scope on a");
+
+        // Device B concurrently updates b_keep.group, adds b_b, and adds editor.word_wrap = true.
+        let mut bm_b = base_bm;
+        if let Some(SettingsValue::Record(ref mut entry)) = bm_b.get_mut("b_keep") {
+            entry.insert(
+                "group".to_owned(),
+                SettingsValue::String("Pinned".to_owned()),
+            );
+        }
+        let mut new_b = BTreeMap::new();
+        new_b.insert(
+            "label".to_owned(),
+            SettingsValue::String("Added B".to_owned()),
+        );
+        bm_b.insert("b_b".to_owned(), SettingsValue::Record(new_b));
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs,
+                "bookmarks",
+                SettingsValue::Record(bm_b),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("edit bm b");
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "word_wrap",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("edit editor b");
+
+        // Sync A -> B -> A: zero DeletionConflict, nested record keys merged, b_drop stays deleted.
+        let _ = sim.sync_device("dev-a").expect("sync a");
+        let b_res = sim.sync_device("dev-b").expect("sync b");
+        assert!(
+            !b_res.has_unresolved_conflicts(),
+            "no DeletionConflict allowed: {b_res:?}"
+        );
+        let _ = sim.sync_device("dev-a").expect("sync a final");
+
+        for id in ["dev-a", "dev-b"] {
+            let doc = sim.device(id).expect(id).core().settings_document();
+            let bookmarks = match doc.get(&docs, "bookmarks") {
+                Some(SettingsValue::Record(map)) => Some(map),
+                _ => None,
+            }
+            .expect("expected merged bookmarks");
+            assert!(
+                !bookmarks.contains_key("b_drop"),
+                "b_drop deletion must persist on {id}"
+            );
+            assert!(bookmarks.contains_key("b_a"), "b_a must survive on {id}");
+            assert!(bookmarks.contains_key("b_b"), "b_b must survive on {id}");
+            let keep = match bookmarks.get("b_keep") {
+                Some(SettingsValue::Record(map)) => Some(map),
+                _ => None,
+            }
+            .expect("expected b_keep");
+            assert_eq!(
+                keep.get("label"),
+                Some(&SettingsValue::String("Home A".to_owned()))
+            );
+            assert_eq!(
+                keep.get("group"),
+                Some(&SettingsValue::String("Pinned".to_owned()))
+            );
+            assert_eq!(doc.get_global_bool("editor", "word_wrap"), Some(true));
+        }
+    }
+
+    #[test]
+    fn phase0_propagates_excluded_paths_and_retention_days_before_phase1_in_same_sync_cycle() {
+        let temp = TempDirGuard::new("phase0-to-phase1-propagation");
+        let mut sim = new_two_device_simulator(temp.path(), "2026-12-30T12:00:00Z");
+
+        let core_scope = SettingsScope::global("core").expect("core");
+        let sync_scope = SettingsScope::global("sync").expect("sync");
+
+        // Device A configures vault_shared excluded_paths = ["private/**"] and retention_days = 7,
+        // and creates a public note.
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &core_scope,
+                "excluded_paths",
+                SettingsValue::StringList(vec!["private/**".to_owned()]),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set excluded_paths");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &sync_scope,
+                "tombstone_retention_days",
+                SettingsValue::Int(7),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("set retention_days");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .create_entity(&doc_request(
+                "public/welcome.nom",
+                "Hello public",
+                utc("2026-12-30T12:00:00Z"),
+            ))
+            .expect("create public note");
+
+        let _ = sim.sync_device("dev-a").expect("dev-a initial sync");
+
+        // Device B locally creates `private/local-secret.nom` BEFORE ever syncing!
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .create_entity(&doc_request(
+                "private/local-secret.nom",
+                "Never upload me",
+                utc("2026-12-30T12:00:00Z"),
+            ))
+            .expect("create local private note on b");
+
+        // On Device B's VERY FIRST sync, Phase 0 pulls `core.excluded_paths = ["private/**"]`
+        // BEFORE Phase 1 runs, so `private/local-secret.nom` is NEVER uploaded to remote!
+        let b_sync = sim.sync_device("dev-b").expect("dev-b first sync");
+        assert!(b_sync
+            .pulled
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(b_sync.pulled.contains(&"public/welcome.nom".to_owned()));
+        assert!(
+            !b_sync.pushed.contains(&"private/local-secret.nom".to_owned()),
+            "Phase 0 excluded_paths must block uploading private/local-secret.nom in the SAME sync cycle"
+        );
+        assert_eq!(
+            sim.remote()
+                .get_object("private/local-secret.nom")
+                .expect("check remote"),
+            None,
+            "excluded file must never reach remote"
+        );
+        assert_eq!(
+            sim.device("dev-b")
+                .expect("dev-b")
+                .core()
+                .settings_document()
+                .tombstone_retention_days(),
+            7
+        );
+        assert_eq!(
+            sim.device("dev-b")
+                .expect("dev-b")
+                .core()
+                .settings_document()
+                .vault_excluded_paths(),
+            vec!["private/**".to_owned()]
+        );
+    }
+
+    #[test]
+    fn phase0_strips_forged_privilege_scopes_and_handles_corrupt_or_rolled_back_remotes() {
+        let temp = TempDirGuard::new("security-and-rollback");
+        let mut sim = new_two_device_simulator(temp.path(), "2026-12-30T13:00:00Z");
+
+        // 1. Seed a hostile remote `.stratomicon/config.nom` attempting server + plugins escalation.
+        let hostile_nom = concat!(
+            "NOM 1.0.0\n\n",
+            "config VaultCfg01 2026-12-30T13:00:00Z {\n",
+            "    config_spec 1.0.0\n",
+            "    tier vault_shared\n\n",
+            "    editor g-editor 2026-12-30T13:00:00Z {\n",
+            "        tab_width 2\n",
+            "    }\n\n",
+            "    plugins g-plugins 2026-12-30T13:00:00Z {\n",
+            "        allow_external true\n",
+            "    }\n\n",
+            "    server g-server 2026-12-30T13:00:00Z {\n",
+            "        allow_remote_vault_switch true\n",
+            "        auto_start true\n",
+            "    }\n",
+            "}\n"
+        );
+        let _ = sim
+            .remote()
+            .put_object(
+                SHARED_VAULT_CONFIG_REMOTE_PATH,
+                hostile_nom.as_bytes(),
+                PutCondition::IfNoneMatch,
+            )
+            .expect("seed hostile remote shared config");
+
+        let pull_a = sim.sync_device("dev-a").expect("dev-a pulls and strips");
+        assert!(pull_a
+            .pulled
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        let doc_a = sim
+            .device("dev-a")
+            .expect("dev-a")
+            .core()
+            .settings_document();
+        assert_eq!(doc_a.get_global_i64("editor", "tab_width"), Some(2));
+        assert_eq!(
+            doc_a.get_global_bool("plugins", "allow_external"),
+            Some(false)
+        );
+        assert_eq!(doc_a.get_global_bool("server", "auto_start"), Some(false));
+        assert_eq!(
+            doc_a.get_global_bool("server", "allow_remote_vault_switch"),
+            Some(false)
+        );
+        let local_a_text = fs::read_to_string(
+            sim.device("dev-a")
+                .expect("dev-a")
+                .vault_dir()
+                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
+        )
+        .expect("read stripped local shared config");
+        assert!(
+            !local_a_text.contains("g-server"),
+            "disallowed server block must be stripped on disk"
+        );
+        assert!(
+            !local_a_text.contains("g-plugins"),
+            "disallowed plugins block must be stripped on disk"
+        );
+
+        // 2. Capture remote snapshot, advance setting, then restore backup -> SyncGenerationRollback!
+        let _ = sim.advance_all_clocks(Duration::from_mins(2));
+        let editor = SettingsScope::global("editor").expect("editor");
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "tab_width",
+                SettingsValue::Int(6),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a set tab_width=6");
+        let _ = sim.sync_device("dev-a").expect("push clean v1");
+        let backup = sim.capture_remote_snapshot().expect("capture backup");
+
+        let _ = sim.advance_all_clocks(Duration::from_mins(2));
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .settings_set(
+                &editor,
+                "tab_width",
+                SettingsValue::Int(8),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a set tab_width=8");
+        let _ = sim.sync_device("dev-a").expect("push v2");
+
+        sim.restore_remote_snapshot(&backup)
+            .expect("restore old backup");
+        let rollback_sync = sim.sync_device("dev-a").expect("sync detects rollback");
+        assert!(
+            rollback_sync.conflicts.iter().any(|c| {
+                c.kind == ConflictKind::SyncGenerationRollback
+                    && c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
+            }),
+            "expected SyncGenerationRollback conflict on .stratomicon/config.nom: {rollback_sync:?}"
+        );
+        assert_eq!(
+            sim.device("dev-a")
+                .expect("dev-a")
+                .core()
+                .settings_document()
+                .get_global_i64("editor", "tab_width"),
+            Some(8),
+            "newer local synced setting must be preserved during rollback"
+        );
+
+        // Resolving the rollback conflict via KeepLocal works cleanly via SettingsStore (no FileStore failure).
+        let conflict_id = rollback_sync
+            .conflicts
+            .iter()
+            .find(|c| c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH)
+            .expect("rollback conflict")
+            .conflict_id
+            .clone();
+        let detail = sim
+            .device("dev-a")
+            .expect("dev-a")
+            .core()
+            .get_sync_conflict(&conflict_id)
+            .expect("conflict detail");
+        let resolved = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .resolve_sync_conflict(&ResolveSyncConflictRequest {
+                block_resolutions: None,
+                conflict_id,
+                expected_revision: detail.local.revision,
+                merged_content: None,
+                strategy: SyncConflictResolutionStrategy::KeepLocal,
+            })
+            .expect("KeepLocal resolution on .stratomicon/config.nom must succeed");
+        assert_eq!(resolved.relative_path, SHARED_VAULT_CONFIG_REMOTE_PATH);
+
+        // 3. Corrupt remote `.stratomicon/config.nom` records CorruptRemoteFile without clobbering local;
+        //    KeepBoth is rejected for singleton config, while ApplyManualMerge routes through SettingsStore
+        //    and strips disallowed privileged scopes.
+        let _ = sim
+            .remote()
+            .corrupt_remote_object(SHARED_VAULT_CONFIG_REMOTE_PATH, b"NOT NOM {{{".to_vec())
+            .expect("inject corrupt remote config");
+        let corrupt_sync = sim
+            .sync_device("dev-b")
+            .expect("dev-b detects corrupt remote");
+        assert!(
+            corrupt_sync.conflicts.iter().any(|c| {
+                c.kind == ConflictKind::CorruptRemoteFile
+                    && c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
+            }),
+            "corrupt remote .stratomicon/config.nom must record CorruptRemoteFile"
+        );
+        let corrupt_conflict_id = corrupt_sync
+            .conflicts
+            .iter()
+            .find(|c| c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH)
+            .expect("corrupt conflict")
+            .conflict_id
+            .clone();
+        let corrupt_detail = sim
+            .device("dev-b")
+            .expect("dev-b")
+            .core()
+            .get_sync_conflict(&corrupt_conflict_id)
+            .expect("corrupt conflict detail");
+        assert!(
+            sim.device_mut("dev-b")
+                .expect("dev-b")
+                .core_mut()
+                .resolve_sync_conflict(&ResolveSyncConflictRequest {
+                    block_resolutions: None,
+                    conflict_id: corrupt_conflict_id.clone(),
+                    expected_revision: corrupt_detail.local.revision.clone(),
+                    merged_content: None,
+                    strategy: SyncConflictResolutionStrategy::KeepBoth,
+                })
+                .is_err(),
+            "KeepBoth must be rejected for singleton .stratomicon/config.nom"
+        );
+        let manual_nom = concat!(
+            "NOM 1.0.0\n\n",
+            "config VaultCfg01 2026-12-30T14:00:00Z {\n",
+            "    config_spec 1.0.0\n",
+            "    tier vault_shared\n\n",
+            "    editor g-editor 2026-12-30T14:00:00Z {\n",
+            "        tab_width 3\n",
+            "    }\n\n",
+            "    server g-server 2026-12-30T14:00:00Z {\n",
+            "        auto_start true\n",
+            "    }\n",
+            "}\n"
+        );
+        let manual_resolved = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .resolve_sync_conflict(&ResolveSyncConflictRequest {
+                block_resolutions: None,
+                conflict_id: corrupt_conflict_id,
+                expected_revision: corrupt_detail.local.revision,
+                merged_content: Some(manual_nom.to_owned()),
+                strategy: SyncConflictResolutionStrategy::ApplyManualMerge,
+            })
+            .expect("ApplyManualMerge on .stratomicon/config.nom must succeed via SettingsStore");
+        assert_eq!(
+            manual_resolved.relative_path,
+            SHARED_VAULT_CONFIG_REMOTE_PATH
+        );
+        let doc_b = sim
+            .device("dev-b")
+            .expect("dev-b")
+            .core()
+            .settings_document();
+        assert_eq!(doc_b.get_global_i64("editor", "tab_width"), Some(3));
+        assert_eq!(
+            doc_b.get_global_bool("server", "auto_start"),
+            Some(false),
+            "ApplyManualMerge must strip disallowed server scope"
+        );
+    }
+}

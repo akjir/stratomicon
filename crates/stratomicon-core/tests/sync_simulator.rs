@@ -984,6 +984,10 @@ mod tests {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -2672,6 +2676,10 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -4185,6 +4193,10 @@ plugin 8tDfSyNc1a 2026-06-01T00:00:00Z {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -4391,6 +4403,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -4487,6 +4503,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
 
         fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
             self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
         }
 
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
@@ -4624,6 +4644,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
 
         fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
             self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
         }
 
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
@@ -5050,6 +5074,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -5352,6 +5380,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
             self.inner.delete_object(path, expected_etag)
         }
 
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
+        }
+
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
             self.inner.sync_generation()
         }
@@ -5639,6 +5671,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
 
         fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
             self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
         }
 
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {
@@ -6615,6 +6651,10 @@ plugin 8iGnOrEbIn 2026-06-01T00:00:00Z {
 
         fn delete_object(&self, path: &str, expected_etag: &RemoteEtag) -> Result<(), RemoteError> {
             self.inner.delete_object(path, expected_etag)
+        }
+
+        fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+            self.inner.head_object(path)
         }
 
         fn sync_generation(&self) -> Result<Option<u64>, RemoteError> {

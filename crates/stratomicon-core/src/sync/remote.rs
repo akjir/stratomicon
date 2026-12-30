@@ -26,7 +26,7 @@ pub const MAX_REMOTE_OBJECTS: usize = 250_000;
 pub const MAX_REMOTE_PATH_BYTES: usize = 1_024;
 
 /// Single allowed hidden path under `.stratomicon/` (`vault_shared` config per `STRAT-CONFIG-015`).
-const SHARED_VAULT_CONFIG_REMOTE_PATH: &str = ".stratomicon/config.nom";
+pub const SHARED_VAULT_CONFIG_REMOTE_PATH: &str = ".stratomicon/config.nom";
 
 /// Transport-independent Compare-And-Swap precondition for [`SyncRemote::put_object`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -227,6 +227,16 @@ pub trait SyncRemote: Send + Sync {
     ///
     /// Returns [`RemoteError`] if `path` is unsafe, the device is offline, or reading fails.
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError>;
+
+    /// Probes lightweight object metadata (`ETag`, size, modified time) for `path` without
+    /// transferring body bytes when supported by the transport, returning `Ok(None)` if absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if `path` is unsafe, the device is offline, or probing fails.
+    fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+        Ok(self.get_object(path)?.map(|object| object.meta))
+    }
 
     /// Writes `bytes` to `path` atomically if and only if `condition` holds on the remote store.
     ///

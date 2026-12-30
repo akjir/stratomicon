@@ -26,10 +26,11 @@ mod tests {
         CoreEvent, CreateEntityRequest, DeleteBlockRequest, EntityFilter, FieldNode,
         InMemoryCredentialStore, IndexHealthStatus, MutationSource, NewBlockInput, NomUtcTimestamp,
         PutCondition, ReconcileInput, ReconcileResult, RemoteError, ResolveSyncConflictRequest,
-        Revision, RuntimeMode, SecretString, SimulatedClock, SyncBlockMergeChoice,
-        SyncConflictResolutionStrategy, SyncCredentialProvider, SyncEngine, SyncEngineConfig,
-        SyncError, SyncHandler, SyncRemote, TestWebDavConnectionRequest, UpdateBlockRequest,
-        WebDavAuth, WebDavConfig, WebDavRemote, WebDavSyncMode,
+        Revision, RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
+        SettingsWriteOptions, SimulatedClock, SyncBlockMergeChoice, SyncConflictResolutionStrategy,
+        SyncCredentialProvider, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
+        TestWebDavConnectionRequest, UpdateBlockRequest, WebDavAuth, WebDavConfig, WebDavRemote,
+        WebDavSyncMode, SHARED_VAULT_CONFIG_REMOTE_PATH,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
 
@@ -614,11 +615,14 @@ mod tests {
             Err(RemoteError::InvalidPath { .. })
         ));
 
-        // 11. Client-side path traversal / metadata path rejection before any network call.
+        // 11. Client-side path traversal / metadata path rejection before any network call
+        //     (while exact allowlisted `.stratomicon/config.nom` is accepted by WebDAV transport).
         for bad_path in [
             "../escape.nom",
             "notes/../secret.nom",
-            ".stratomicon/config.nom",
+            ".stratomicon/index.sqlite3",
+            ".stratomicon/sync/baseline.json",
+            ".stratomicon/plugins/ext/plugin.nom",
             "a\0b.nom",
         ] {
             assert!(matches!(
@@ -630,6 +634,12 @@ mod tests {
                 Err(RemoteError::InvalidPath { .. })
             ));
         }
+        assert_eq!(
+            remote
+                .head_object(SHARED_VAULT_CONFIG_REMOTE_PATH)
+                .expect("HEAD on allowlisted .stratomicon/config.nom must succeed when absent"),
+            None
+        );
 
         // 12. DELETE with stale ETag -> 412 PreconditionFailed; matching ETag deletes; 404 is idempotent.
         assert!(matches!(
@@ -2711,5 +2721,166 @@ mod tests {
                 "fallback password must never touch disk: {path}"
             );
         }
+    }
+
+    #[test]
+    fn webdav_phase0_syncs_vault_shared_settings_over_http_without_listing_metadata_dir() {
+        let temp = TempDir::new("phase0-shared-settings");
+        let server = TestWebDavServer::start();
+        server.seed_collection("vault-cfg");
+        // Seed a rogue non-allowlisted file inside .stratomicon/ to verify list_objects never recurses into .stratomicon/.
+        server.seed_collection("vault-cfg/.stratomicon");
+        server.seed_object("vault-cfg/.stratomicon/index.sqlite3", b"rogue-db".to_vec());
+
+        let initial_utc = utc("2026-12-30T14:00:00Z");
+        let mut dev_a = WebDavDevice::new(
+            temp.path(),
+            "dev-a",
+            server.endpoint_url(),
+            "vault-cfg",
+            WebDavAuth::None,
+            initial_utc,
+            SyncEngineConfig::default(),
+        );
+        let mut dev_b = WebDavDevice::new(
+            temp.path(),
+            "dev-b",
+            server.endpoint_url(),
+            "vault-cfg",
+            WebDavAuth::None,
+            initial_utc,
+            SyncEngineConfig::default(),
+        );
+
+        let editor_scope = SettingsScope::global("editor").expect("editor scope");
+        let docs_scope = SettingsScope::plugin("app-docs").expect("docs scope");
+
+        // Concurrent offline first-create on both devices with different keys and Record bookmarks.
+        let mut alpha_bookmarks = BTreeMap::new();
+        let mut alpha_entry = BTreeMap::new();
+        alpha_entry.insert(
+            "label".to_owned(),
+            SettingsValue::String("From A".to_owned()),
+        );
+        alpha_bookmarks.insert("b_a".to_owned(), SettingsValue::Record(alpha_entry));
+
+        let _ = dev_a
+            .core
+            .settings_set(
+                &editor_scope,
+                "tab_width",
+                SettingsValue::Int(2),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a tab_width");
+        let _ = dev_a
+            .core
+            .plugin_settings_set(
+                "app-docs",
+                &docs_scope,
+                "bookmarks",
+                SettingsValue::Record(alpha_bookmarks),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a bookmarks");
+
+        let mut beta_bookmarks = BTreeMap::new();
+        let mut beta_entry = BTreeMap::new();
+        beta_entry.insert(
+            "label".to_owned(),
+            SettingsValue::String("From B".to_owned()),
+        );
+        beta_bookmarks.insert("b_b".to_owned(), SettingsValue::Record(beta_entry));
+
+        let _ = dev_b
+            .core
+            .settings_set(
+                &editor_scope,
+                "word_wrap",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-b word_wrap");
+        let _ = dev_b
+            .core
+            .plugin_settings_set(
+                "app-docs",
+                &docs_scope,
+                "bookmarks",
+                SettingsValue::Record(beta_bookmarks),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-b bookmarks");
+
+        // Device A pushes first; Device B merges via SettingsBlockMerger; Device A pulls merged state.
+        let alpha_initial_sync = dev_a.sync().expect("dev-a initial push");
+        assert!(alpha_initial_sync
+            .pushed
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!alpha_initial_sync.has_unresolved_conflicts());
+
+        let beta_merge_sync = dev_b.sync().expect("dev-b concurrent merge");
+        assert!(beta_merge_sync
+            .merged
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!beta_merge_sync.has_unresolved_conflicts());
+
+        let alpha_pull_sync = dev_a.sync().expect("dev-a pull merged");
+        assert!(alpha_pull_sync
+            .pulled
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+        assert!(!alpha_pull_sync.has_unresolved_conflicts());
+
+        // Both devices hold identical merged .stratomicon/config.nom bytes and effective settings.
+        let a_shared = fs::read(dev_a.vault_dir.join(SHARED_VAULT_CONFIG_REMOTE_PATH))
+            .expect("read dev-a shared config.nom");
+        let b_shared = fs::read(dev_b.vault_dir.join(SHARED_VAULT_CONFIG_REMOTE_PATH))
+            .expect("read dev-b shared config.nom");
+        assert_eq!(
+            a_shared, b_shared,
+            "shared settings bytes must converge identically"
+        );
+
+        for dev in [&dev_a, &dev_b] {
+            assert_eq!(
+                dev.core
+                    .settings_document()
+                    .get_global_i64("editor", "tab_width"),
+                Some(2)
+            );
+            assert_eq!(
+                dev.core
+                    .settings_document()
+                    .get_global_bool("editor", "word_wrap"),
+                Some(true)
+            );
+            let bookmarks = match dev.core.settings_document().get(&docs_scope, "bookmarks") {
+                Some(SettingsValue::Record(map)) => Some(map),
+                _ => None,
+            }
+            .expect("expected merged bookmarks Record");
+            assert!(
+                bookmarks.contains_key("b_a"),
+                "b_a preserved on {}",
+                dev.name
+            );
+            assert!(
+                bookmarks.contains_key("b_b"),
+                "b_b preserved on {}",
+                dev.name
+            );
+            assert!(
+                !dev.vault_dir.join(".stratomicon/index.sqlite3").exists()
+                    || fs::read(dev.vault_dir.join(".stratomicon/index.sqlite3"))
+                        .map_or(true, |bytes| bytes != b"rogue-db"),
+                "rogue remote .stratomicon/index.sqlite3 must NEVER be pulled"
+            );
+        }
+
+        // Idle second sync on dev-b uses lightweight HEAD and reports unchanged without re-downloading.
+        let idle_b = dev_b.sync().expect("dev-b idle sync");
+        assert!(idle_b
+            .unchanged
+            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
     }
 }

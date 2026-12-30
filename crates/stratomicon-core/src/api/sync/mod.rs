@@ -527,7 +527,7 @@ impl CoreApi {
             });
         }
 
-        let retention_days = self.config.tombstone_retention_days();
+        let retention_days = self.effective_tombstone_retention_days();
         let tab_width = self.config.editor_format_options().tab_width;
         let now_utc = self.now_utc();
         let execution = ConflictExecutionContext {

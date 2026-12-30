@@ -434,24 +434,36 @@ mod tests {
         let (release_http_tx, release_http_rx) = mpsc::channel();
 
         let server_thread = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept PROPFIND");
-            let mut request_buf = [0_u8; 4096];
-            let _ = stream.read(&mut request_buf);
-            // Signal that trigger_sync is actively blocked inside WebDAV HTTP I/O.
-            entered_http_tx.send(()).expect("signal entered HTTP");
-            // Wait until the main thread proves it can lock & mutate CoreApi concurrently!
-            release_http_rx
-                .recv_timeout(Duration::from_secs(5))
-                .expect("main thread must not deadlock waiting on CoreApi mutex");
-            let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
-            let response = format!(
-                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write 207 response");
+            loop {
+                let (mut stream, _) = listener.accept().expect("accept WebDAV request");
+                let mut request_buf = [0_u8; 4096];
+                let read_len = stream.read(&mut request_buf).unwrap_or(0);
+                let request_head = String::from_utf8_lossy(&request_buf[..read_len]);
+                if request_head.starts_with("HEAD ") {
+                    let response =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    stream
+                        .write_all(response.as_bytes())
+                        .expect("write 404 response for absent shared config");
+                    continue;
+                }
+                // Signal that trigger_sync is actively blocked inside WebDAV HTTP I/O.
+                entered_http_tx.send(()).expect("signal entered HTTP");
+                // Wait until the main thread proves it can lock & mutate CoreApi concurrently!
+                release_http_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("main thread must not deadlock waiting on CoreApi mutex");
+                let body = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+                let response = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write 207 response");
+                break;
+            }
         });
 
         let bridge = CoreBridge::new(RuntimeMode::LocalVault, MutationSource::Ui);

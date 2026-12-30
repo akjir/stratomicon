@@ -1083,10 +1083,29 @@ impl VaultSession {
         logging: &mut LogService,
         active_source: MutationSource,
     ) -> bool {
+        self.sync_exclusions_with_rules(
+            config.vault_exclusion_rules(),
+            plugins,
+            events,
+            logging,
+            active_source,
+        )
+    }
+
+    /// Applies an explicit [`PathExclusionSet`] onto the active vault's [`FileStore`] and
+    /// [`CoreReadHandle`], reconciling the `SQLite` index whenever rules changed.
+    pub(crate) fn sync_exclusions_with_rules(
+        &mut self,
+        next_rules: stratomicon_library::PathExclusionSet,
+        plugins: &PluginService,
+        events: &mut EventBus,
+        logging: &mut LogService,
+        active_source: MutationSource,
+    ) -> bool {
         let Some(vault) = self.active.as_mut() else {
             return false;
         };
-        let next_exclusions = std::sync::Arc::new(config.vault_exclusion_rules());
+        let next_exclusions = std::sync::Arc::new(next_rules);
         let pattern_count = next_exclusions.patterns().len();
         if !vault.update_exclusions(next_exclusions) {
             return false;

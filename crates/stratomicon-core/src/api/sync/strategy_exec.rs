@@ -23,6 +23,7 @@ use crate::runtime::{RelativeNomPath, RelativeVaultPath};
 use crate::storage::files::MAX_VAULT_BINARY_BYTES;
 use crate::sync::conflict::{ConflictKind, SyncConflictReport};
 use crate::sync::error::SyncError;
+use crate::sync::remote::SHARED_VAULT_CONFIG_REMOTE_PATH;
 use crate::sync::resolution::{
     apply_nom_block_resolutions_with_baseline, build_unique_conflict_copy_path,
     is_anchored_local_delete_conflict, stamp_nom_monotonically, ResolveSyncConflictRequest,
@@ -57,6 +58,9 @@ impl CoreApi {
         &mut self,
         ctx: &ConflictExecutionContext<'_>,
     ) -> Result<ResolvedMutationOutcome, CoreError> {
+        if ctx.local_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+            return Err(CoreError::SyncConflictInvalidInput);
+        }
         let local_bytes = ctx
             .live_local_bytes
             .ok_or(CoreError::SyncConflictInvalidInput)?;
@@ -238,6 +242,20 @@ impl CoreApi {
             local_bytes.to_vec()
         };
 
+        if ctx.local_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+            let committed_revision =
+                self.apply_synced_vault_shared_bytes(&bytes_to_commit, ctx.live_local_revision)?;
+            let index_status = self.get_index_health()?.status;
+            return Ok(ResolvedMutationOutcome {
+                conflict_copy_path: None,
+                effective_path: SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned(),
+                entity_id: ctx.report.entity_id.clone(),
+                index_status,
+                relocated_from_path: None,
+                revision: Some(committed_revision.into_string()),
+            });
+        }
+
         let write_outcome =
             self.apply_sync_write(ctx.local_path, &bytes_to_commit, ctx.live_local_revision)?;
         Ok(ResolvedMutationOutcome {
@@ -255,6 +273,36 @@ impl CoreApi {
         &mut self,
         ctx: &ConflictExecutionContext<'_>,
     ) -> Result<ResolvedMutationOutcome, CoreError> {
+        if ctx.local_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+            let index_status = self.get_index_health()?.status;
+            let Some(remote_payload) = ctx.remote_bytes else {
+                if ctx.report.remote_revision.is_some() {
+                    return Err(CoreError::SyncConflictPayloadUnavailable);
+                }
+                if ctx.live_local_bytes.is_some() {
+                    self.delete_synced_vault_shared_file(ctx.live_local_revision)?;
+                }
+                return Ok(ResolvedMutationOutcome {
+                    conflict_copy_path: None,
+                    effective_path: SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned(),
+                    entity_id: ctx.report.entity_id.clone(),
+                    index_status,
+                    relocated_from_path: None,
+                    revision: None,
+                });
+            };
+            let committed_revision =
+                self.apply_synced_vault_shared_bytes(remote_payload, ctx.live_local_revision)?;
+            return Ok(ResolvedMutationOutcome {
+                conflict_copy_path: None,
+                effective_path: SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned(),
+                entity_id: ctx.report.entity_id.clone(),
+                index_status,
+                relocated_from_path: None,
+                revision: Some(committed_revision.into_string()),
+            });
+        }
+
         let Some(remote_payload) = ctx.remote_bytes else {
             if ctx.report.remote_revision.is_some() {
                 return Err(CoreError::SyncConflictPayloadUnavailable);
@@ -507,6 +555,22 @@ impl CoreApi {
             (None, None) => return Err(CoreError::SyncConflictInvalidInput),
         };
 
+        if ctx.local_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+            let committed_revision = self.apply_synced_vault_shared_bytes(
+                merged_source.as_bytes(),
+                ctx.live_local_revision,
+            )?;
+            let index_status = self.get_index_health()?.status;
+            return Ok(ResolvedMutationOutcome {
+                conflict_copy_path: None,
+                effective_path: SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned(),
+                entity_id: ctx.report.entity_id.clone(),
+                index_status,
+                relocated_from_path: None,
+                revision: Some(committed_revision.into_string()),
+            });
+        }
+
         let mut coordinator = self.mutation_coordinator(MutationOrigin::Sync)?;
         let written = coordinator.apply_sync_conflict_resolution_write(
             ctx.local_path,
@@ -699,6 +763,9 @@ pub(super) fn read_optional_vault_bytes(
     core: &CoreApi,
     relative_path: &str,
 ) -> Result<Option<Vec<u8>>, CoreError> {
+    if relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+        return core.read_vault_shared_settings_bytes();
+    }
     match core.resolve_vault_file_handle(relative_path) {
         Ok(handle) => handle.read_bounded_bytes().map(Some),
         Err(CoreError::FileNotFound) => Ok(None),

@@ -155,6 +155,11 @@ impl SyncRemote for SimulatedDeviceRemote {
             .get_object_for(Some(self.device_id.as_str()), path)
     }
 
+    fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+        self.remote
+            .head_object_for(Some(self.device_id.as_str()), path)
+    }
+
     fn put_object(
         &self,
         path: &str,
@@ -500,6 +505,27 @@ impl SimulatedRemote {
         Ok(())
     }
 
+    /// Probes object metadata without transferring body bytes or triggering read-body fault queues.
+    fn head_object_for(
+        &self,
+        device_id: Option<&str>,
+        path: &str,
+    ) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+        let normalized_path = validate_remote_path(path)?;
+        let state = self.lock_state()?;
+        if let Some(id) = device_id {
+            if state.offline_devices.contains(id) {
+                return Err(RemoteError::Offline {
+                    device_id: Some(id.to_owned()),
+                });
+            }
+        }
+        Ok(state
+            .objects
+            .get(&normalized_path)
+            .map(|stored| stored.to_meta(&normalized_path)))
+    }
+
     /// Executes object retrieval on behalf of an optional `device_id`.
     fn get_object_for(
         &self,
@@ -762,6 +788,10 @@ impl SyncRemote for SimulatedRemote {
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
         self.get_object_for(None, path)
+    }
+
+    fn head_object(&self, path: &str) -> Result<Option<RemoteObjectMeta>, RemoteError> {
+        self.head_object_for(None, path)
     }
 
     fn put_object(

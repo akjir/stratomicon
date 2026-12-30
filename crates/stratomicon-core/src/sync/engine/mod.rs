@@ -17,6 +17,7 @@ mod move_planner;
 mod path_sync;
 mod remote_moves;
 mod rollback;
+mod shared_settings;
 mod types;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -26,12 +27,15 @@ use crate::error::CoreError;
 use crate::logging::LogLevel;
 use crate::sync::conflict::ConflictKind;
 use crate::sync::error::SyncError;
-use crate::sync::remote::{RemoteError, RemoteObjectMeta, SyncRemote};
+use crate::sync::remote::{
+    RemoteError, RemoteObjectMeta, SyncRemote, SHARED_VAULT_CONFIG_REMOTE_PATH,
+};
 
 use self::cache_and_io::{
     persist_baseline_with_gc_warning, persist_cycle_conflicts, persist_partial_cycle_state,
     scan_local_vault_handles,
 };
+use self::shared_settings::{sync_shared_vault_settings_phase0, Phase0Context};
 use self::types::{index_local_entity_paths, SyncCycleRunner};
 
 pub use self::types::{
@@ -68,73 +72,172 @@ impl SyncEngine {
         core_access: &mut A,
         remote: &dyn SyncRemote,
     ) -> Result<SyncCycleSummary, SyncError> {
-        let (
-            mut baseline_state,
-            exclusions,
-            local_handles,
-            retention_days,
-            unresolved_rollback_paths,
-        ) = core_access.with_core(|core| {
-            let exclusions = core.vault_exclusions_arc();
-            let baseline = core.sync_store()?.load_baseline_state()?;
-            let listed = core.list_vault_files()?;
-            let mut handles = Vec::with_capacity(listed.len());
-            for entry in listed {
-                if self.is_path_ignored_by_core(core, &entry.relative_path) {
-                    continue;
+        // Phase 0 pre-load: baseline, initial retention days, and rollback status for `.stratomicon/config.nom`.
+        let (mut baseline_state, initial_retention_days, shared_unresolved_rollback) = core_access
+            .with_core(|core| {
+                let baseline = core.sync_store()?.load_baseline_state()?;
+                let retention = core.effective_tombstone_retention_days();
+                let shared_rollback = core.sync_store()?.list_conflicts()?.into_iter().any(|r| {
+                    r.kind == ConflictKind::SyncGenerationRollback
+                        && r.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
+                });
+                Ok((baseline, retention, shared_rollback))
+            })?;
+
+        let observed_generation = remote.sync_generation()?;
+        let effective_generation =
+            observed_generation.unwrap_or(baseline_state.last_sync_generation);
+        let generation_rollback_detected = observed_generation
+            .is_some_and(|generation| generation < baseline_state.last_sync_generation);
+
+        // Phase 0: Reconcile synced `<vault>/.stratomicon/config.nom` BEFORE Phase 1 vault sync so
+        // freshly synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
+        let phase0 = {
+            let mut phase0_ctx = Phase0Context {
+                baseline_state: &mut baseline_state,
+                core_access,
+                effective_generation,
+                engine: self,
+                remote,
+                retention_days: initial_retention_days,
+                unresolved_rollback: shared_unresolved_rollback,
+                vault_rollback_detected: generation_rollback_detected,
+            };
+            sync_shared_vault_settings_phase0(&mut phase0_ctx)?
+        };
+
+        let mut initial_summary = SyncCycleSummary::default();
+        let mut initial_cleanly_synced = BTreeSet::new();
+        if phase0.pushed {
+            initial_summary
+                .pushed
+                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        if phase0.pulled {
+            initial_summary
+                .pulled
+                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        if phase0.merged {
+            initial_summary
+                .merged
+                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        if phase0.unchanged {
+            initial_summary
+                .unchanged
+                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        if phase0.deferred_occ {
+            initial_summary
+                .deferred_local_occ
+                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        if phase0.cleanly_synced {
+            initial_cleanly_synced.insert(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+        }
+        initial_summary.conflicts.extend(phase0.conflicts);
+
+        // Phase 1 snapshot: re-read exclusions, retention days, and visible vault files AFTER Phase 0.
+        let (exclusions, local_handles, retention_days, unresolved_rollback_paths) =
+            match core_access.with_core(|core| {
+                let exclusions = core.vault_exclusions_arc();
+                let listed = core.list_vault_files()?;
+                let mut handles = Vec::with_capacity(listed.len());
+                for entry in listed {
+                    if self.is_path_ignored_by_core(core, &entry.relative_path) {
+                        continue;
+                    }
+                    match core.resolve_vault_file_handle(&entry.relative_path) {
+                        Ok(handle) => handles.push(handle),
+                        Err(CoreError::FileNotFound | CoreError::PathExcluded) => {}
+                        Err(error) => return Err(SyncError::Core(error)),
+                    }
                 }
-                match core.resolve_vault_file_handle(&entry.relative_path) {
-                    Ok(handle) => handles.push(handle),
-                    Err(CoreError::FileNotFound | CoreError::PathExcluded) => {}
-                    Err(error) => return Err(SyncError::Core(error)),
+                let retention = core.effective_tombstone_retention_days();
+                let unresolved_rollback_paths: BTreeSet<String> = core
+                    .sync_store()?
+                    .list_conflicts()?
+                    .into_iter()
+                    .filter(|report| {
+                        report.kind == ConflictKind::SyncGenerationRollback
+                            && report.relative_path != SHARED_VAULT_CONFIG_REMOTE_PATH
+                            && !report.matches_exclusions(&exclusions)
+                    })
+                    .map(|report| report.relative_path)
+                    .collect();
+                Ok((exclusions, handles, retention, unresolved_rollback_paths))
+            }) {
+                Ok(snapshot) => snapshot,
+                Err(phase1_error) => {
+                    persist_partial_cycle_state(
+                        core_access,
+                        &phase1_error,
+                        phase0.baseline_dirty,
+                        &baseline_state,
+                        &initial_cleanly_synced,
+                        &initial_summary,
+                    );
+                    return Err(phase1_error);
                 }
-            }
-            let retention = core.config_document().tombstone_retention_days();
-            let unresolved_rollback_paths: BTreeSet<String> = core
-                .sync_store()?
-                .list_conflicts()?
-                .into_iter()
-                .filter(|report| {
-                    report.kind == ConflictKind::SyncGenerationRollback
-                        && !report.matches_exclusions(&exclusions)
-                })
-                .map(|report| report.relative_path)
-                .collect();
-            Ok((
-                baseline,
-                exclusions,
-                handles,
-                retention,
-                unresolved_rollback_paths,
-            ))
-        })?;
+            };
 
         // Off-lock remote listing: treat missing non-root base_path as empty ONLY when the local
-        // baseline is empty (initial sync on a fresh subfolder), never wiping a tracked vault.
+        // baseline has no tracked Phase 1 vault files (initial sync on a fresh subfolder).
+        let has_tracked_content_baseline = baseline_state
+            .entries
+            .keys()
+            .any(|key| key != SHARED_VAULT_CONFIG_REMOTE_PATH);
         let remote_list = match remote.list_objects() {
             Ok(list) => list,
-            Err(RemoteError::NotFound { path })
-                if path != "/" && baseline_state.entries.is_empty() =>
-            {
+            Err(RemoteError::NotFound { path }) if path != "/" && !has_tracked_content_baseline => {
                 Vec::new()
             }
-            Err(error) => return Err(SyncError::Remote(error)),
+            Err(error) => {
+                let sync_error = SyncError::Remote(error);
+                persist_partial_cycle_state(
+                    core_access,
+                    &sync_error,
+                    phase0.baseline_dirty,
+                    &baseline_state,
+                    &initial_cleanly_synced,
+                    &initial_summary,
+                );
+                return Err(sync_error);
+            }
         };
-        let observed_generation = remote.sync_generation()?;
 
         let remote_metas: BTreeMap<String, RemoteObjectMeta> = remote_list
             .into_iter()
-            .filter(|meta| !exclusions.is_file_excluded(&meta.path))
+            .filter(|meta| {
+                meta.path != SHARED_VAULT_CONFIG_REMOTE_PATH
+                    && !exclusions.is_file_excluded(&meta.path)
+            })
             .map(|meta| (meta.path.clone(), meta))
             .collect();
-        let local_files = scan_local_vault_handles(local_handles)?;
+        let local_files = match scan_local_vault_handles(local_handles) {
+            Ok(files) => files,
+            Err(scan_error) => {
+                persist_partial_cycle_state(
+                    core_access,
+                    &scan_error,
+                    phase0.baseline_dirty,
+                    &baseline_state,
+                    &initial_cleanly_synced,
+                    &initial_summary,
+                );
+                return Err(scan_error);
+            }
+        };
         let local_entity_index = index_local_entity_paths(&local_files);
 
         // Layer A (vault-wide sync_generation) + Layer B (per-file prior ETag ring) rollback check.
-        let mut rollback_detected = observed_generation
-            .is_some_and(|generation| generation < baseline_state.last_sync_generation);
+        let mut rollback_detected = generation_rollback_detected || phase0.rollback_detected;
         if !rollback_detected {
             for (path, entry) in &baseline_state.entries {
+                if path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+                    continue;
+                }
                 let remote_path = entry.effective_remote_path(path);
                 if exclusions.is_file_excluded(path) || exclusions.is_file_excluded(remote_path) {
                     continue;
@@ -156,19 +259,20 @@ impl SyncEngine {
                 .collect()
         });
 
-        let effective_generation =
-            observed_generation.unwrap_or(baseline_state.last_sync_generation);
+        let mut handled_paths = BTreeSet::new();
+        handled_paths.insert(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
+
         let mut cycle = SyncCycleRunner {
-            baseline_dirty: false,
+            baseline_dirty: phase0.baseline_dirty,
             baseline_entity_ids,
             baseline_state: &mut baseline_state,
-            cleanly_synced_paths: BTreeSet::new(),
+            cleanly_synced_paths: initial_cleanly_synced,
             core_access,
             duplicate_local_entity_ids: local_entity_index.duplicate_ids,
             effective_generation,
             engine: self,
             exclusions,
-            handled_paths: BTreeSet::new(),
+            handled_paths,
             local_entity_paths: local_entity_index.unique_paths,
             local_files,
             remote,
@@ -180,7 +284,7 @@ impl SyncEngine {
             remote_path_by_entity_id: BTreeMap::new(),
             retention_days,
             rollback_detected,
-            summary: SyncCycleSummary::default(),
+            summary: initial_summary,
             unprobed_remote_nom_paths: VecDeque::new(),
             unresolved_rollback_paths,
             vault_rollback_detected,

@@ -14,7 +14,7 @@ use stratomicon_library::{
 
 use crate::logging::sanitize_log_text;
 use crate::secret_store::CredentialStorageStatus;
-use crate::sync::remote::{validate_remote_path, RemoteError};
+use crate::sync::remote::{validate_remote_path, RemoteError, SHARED_VAULT_CONFIG_REMOTE_PATH};
 
 /// Default TCP/TLS connect timeout for `WebDAV` requests (`10` seconds).
 pub const DEFAULT_WEBDAV_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -670,12 +670,15 @@ pub fn validate_webdav_url(
 }
 
 /// Validates a vault-relative `WebDAV` object path, strictly excluding hidden metadata paths
-/// such as `.stratomicon/`.
+/// EXCEPT the single allowlisted synced vault settings file `.stratomicon/config.nom`.
 ///
 /// # Errors
 ///
 /// Returns [`RemoteError::InvalidPath`] when the path is unsafe or hidden.
 pub fn validate_webdav_object_path(raw_path: &str) -> Result<String, RemoteError> {
+    if raw_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+        return Ok(raw_path.to_owned());
+    }
     if raw_path.starts_with(".stratomicon/")
         || raw_path == ".stratomicon"
         || raw_path.split('/').any(|segment| segment.starts_with('.'))
@@ -1251,10 +1254,28 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            endpoint
+                .object_url(SHARED_VAULT_CONFIG_REMOTE_PATH)
+                .expect("allowlisted shared vault settings url"),
+            "https://cloud.example.com/dav/my%20vault/work/.stratomicon/config.nom"
+        );
+        assert_eq!(
+            endpoint
+                .parent_collection_urls(SHARED_VAULT_CONFIG_REMOTE_PATH)
+                .expect("shared vault settings parents"),
+            vec![
+                "https://cloud.example.com/dav/my%20vault/",
+                "https://cloud.example.com/dav/my%20vault/work/",
+                "https://cloud.example.com/dav/my%20vault/work/.stratomicon/",
+            ]
+        );
+
         for hidden in [
             ".stratomicon/index.sqlite3",
             ".stratomicon/sync/baseline.json",
-            ".stratomicon/config.nom",
+            ".stratomicon/plugins/ext/plugin.nom",
+            ".stratomicon/config.nom.bak",
             ".git/config",
             "Notes/.hidden.nom",
         ] {

@@ -157,14 +157,18 @@ impl NomSyncHandler {
         self.escalate_expired_tombstones = escalate;
         self
     }
-}
-
-impl SyncHandler for NomSyncHandler {
-    fn id(&self) -> &str {
-        NOM_SYNC_HANDLER_ID
-    }
-
-    fn reconcile(&self, input: ReconcileInput<'_>) -> Result<ReconcileResult, SyncError> {
+    /// Reconciles local and remote `.nom` byte payloads with an optional Layer 2 block-internal
+    /// merger (`NOM-SYNC-017`), such as [`crate::SettingsBlockMerger`] for `config` entities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SyncError`] on invalid parameters, invalid local/baseline `.nom` bytes, or
+    /// `NOM Base 1.0.0` bound violations.
+    pub fn reconcile_with_layer2_merger(
+        &self,
+        input: ReconcileInput<'_>,
+        layer2_merger: Option<&dyn Layer2BlockMerger>,
+    ) -> Result<ReconcileResult, SyncError> {
         let now_utc = NomUtcTimestamp::from_utc_seconds(input.now_utc).ok_or_else(|| {
             SyncError::InvalidParameter {
                 detail: format!("now_utc seconds {} is outside NOM UTC range", input.now_utc),
@@ -222,7 +226,7 @@ impl SyncHandler for NomSyncHandler {
         let inputs = NomReconcileInputs {
             baseline: baseline_node.as_ref(),
             cleanup_mode: input.mode,
-            layer2_merger: None,
+            layer2_merger,
             local: &local_node,
             now_utc,
             remote: &remote_node,
@@ -354,6 +358,16 @@ impl SyncHandler for NomSyncHandler {
             acknowledged_meta,
             bytes,
         })
+    }
+}
+
+impl SyncHandler for NomSyncHandler {
+    fn id(&self) -> &str {
+        NOM_SYNC_HANDLER_ID
+    }
+
+    fn reconcile(&self, input: ReconcileInput<'_>) -> Result<ReconcileResult, SyncError> {
+        self.reconcile_with_layer2_merger(input, None)
     }
 }
 
