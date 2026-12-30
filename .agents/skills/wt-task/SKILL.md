@@ -41,7 +41,7 @@ Invoking `/wt-task` explicitly authorizes local-only auto-commits **exclusively*
 ## 4. Auto-Commit 1 (Implementation)
 1. Verify current branch in `<worktree>` equals `wt/<slug>`: `git -C "<worktree>" branch --show-current`. Abort if not `wt/<slug>`.
 2. Stage with `git -C "<worktree>" add -A`, then inspect `git -C "<worktree>" status --short` and `git -C "<worktree>" diff --cached --stat`.
-3. Enforce the staging guard from `.agents/skills/commit/SKILL.md` Step 4: abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `config.nom`, `.env`, private keys, credentials) are staged.
+3. Enforce the staging guard from `.agents/skills/commit/SKILL.md` Step 4: abort immediately if any disposable build/package artifacts (`build/`, `dist/`, `target/`, `crates/stratomicon-app/gen/`, `Cargo.lock`, `*.apk`, `*.nomp`, `*.keystore`, `*.jks`) or local/secret files (`.stratomicon/`, `*.sqlite3`, `settings.json`, `config.nom`, `.env`, private keys, credentials) are staged.
 4. Commit with a concise factual imperative English subject (`P-LANG-RULES`, no version-bump body): `git -C "<worktree>" commit -m "<subject>"`.
 
 ## 5. Sharpened Two-Pass Security, Performance, and Defect Audit
