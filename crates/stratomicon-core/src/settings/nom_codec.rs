@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Stefan Stark
 
-//! Bijective `NOM Base 1.0.0` codec for synced `<vault>/.stratomicon/config.nom` (`tier vault_shared`).
+//! Bijective `NOM Base 1.0.0` codec for synced `vault_shared` files:
+//! - `<vault>/.stratomicon/settings.nom` (global vault settings, singleton `VaultCfg01`)
+//! - `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom` (per-plugin synced settings,
+//!   deterministic 10-character Base62 entity ID derived from `<plugin_id>`).
 //!
-//! Enforces deterministic singleton identity (`VaultCfg01`), deterministic Top-Level `<block_id>`s
-//! (`g-<domain>` and `p-<plugin_id>`), empty-scope preservation (zero tombstones / `DeletionConflict`),
-//! unambiguous encoding of `Bool`, `Int`, `FiniteFloat`, `String`, `list <k> { values ... }`, and
-//! `record <k> { ... }`, and strict inbound `vault_shared` security filtering.
+//! Enforces strict per-file scope isolation (global files ignore/strip plugin scopes and disallowed
+//! global domains; plugin files require matching `plugin_id` and ignore/strip global or foreign
+//! plugin scopes), deterministic Top-Level `<block_id>`s (`g-<domain>`, `p-<plugin_id>`),
+//! empty-scope preservation, and unambiguous value encoding.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,12 +25,13 @@ use crate::error::CoreError;
 
 use super::registry::{is_bucket_allowed, validate_global_option};
 use super::types::{
-    is_forbidden_secret_key, is_valid_record_key, validate_scope_key, validate_settings_string,
-    FiniteFloat, SettingsBucket, SettingsDocument, SettingsScope, SettingsValue,
-    MAX_CORE_SYNCED_SCOPE_BYTES, MAX_EXTERNAL_SYNCED_PLUGIN_BYTES, MAX_SETTINGS_KEYS_PER_SCOPE,
-    MAX_SETTINGS_LIST_ITEMS, MAX_SETTINGS_SCOPES, MAX_SYNCED_DELETED_RECORDS, MAX_SYNCED_NOM_DEPTH,
-    MAX_SYNCED_RECORD_DEPTH, MAX_SYNCED_SETTINGS_FILE_BYTES, MAX_SYNCED_TOTAL_BLOCKS,
-    SETTINGS_NOM_SPEC_VERSION, VAULT_SHARED_ROOT_ENTITY_ID,
+    deterministic_plugin_settings_entity_id, is_forbidden_secret_key, is_valid_plugin_scope_name,
+    is_valid_record_key, validate_scope_key, validate_settings_string, FiniteFloat, SettingsBucket,
+    SettingsDocument, SettingsScope, SettingsValue, MAX_CORE_SYNCED_SCOPE_BYTES,
+    MAX_EXTERNAL_SYNCED_PLUGIN_BYTES, MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SETTINGS_LIST_ITEMS,
+    MAX_SETTINGS_SCOPES, MAX_SYNCED_DELETED_RECORDS, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_RECORD_DEPTH,
+    MAX_SYNCED_SETTINGS_FILE_BYTES, MAX_SYNCED_TOTAL_BLOCKS, SETTINGS_NOM_SPEC_VERSION,
+    VAULT_SHARED_ENTITY_DIRECTIVE, VAULT_SHARED_ROOT_ENTITY_ID,
 };
 
 /// Sub-block directive encoding a bijective `StringList` (`0..=64` strings).
@@ -39,7 +43,34 @@ pub(crate) const NOM_LIST_VALUES_FIELD: &str = "values";
 /// Sub-block directive encoding a recursive keyed [`SettingsValue::Record`].
 pub(crate) const NOM_RECORD_SUB_BLOCK_DIRECTIVE: &str = "record";
 
-/// Validated `NOM Base 1.0.0` `FileNode` backing synced `<vault>/.stratomicon/config.nom`.
+/// Identifies whether a synced `vault_shared` `.nom` file stores global vault settings or one
+/// isolated plugin's settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VaultSharedFileTarget<'a> {
+    /// `<vault>/.stratomicon/settings.nom` (permitted Global Store domains only).
+    Global,
+    /// `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom` (`plugin:<plugin_id>` only).
+    Plugin(&'a str),
+}
+
+impl VaultSharedFileTarget<'_> {
+    /// Returns true when `scope` is permitted inside this specific `vault_shared` file.
+    #[must_use]
+    pub(crate) fn permits_scope(&self, scope: &SettingsScope) -> bool {
+        match (self, scope) {
+            (Self::Global, SettingsScope::Global(_)) => {
+                is_bucket_allowed(scope, None, SettingsBucket::VaultShared)
+            }
+            (Self::Plugin(expected_id), SettingsScope::Plugin(actual_id)) => {
+                actual_id == expected_id
+                    && is_bucket_allowed(scope, None, SettingsBucket::VaultShared)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Validated `NOM Base 1.0.0` `FileNode` backing one synced `vault_shared` `.nom` file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StoredNomSettings {
     /// Complete Layer 1 AST preserving Top-Level Block timestamps for `NOM Sync 1.0.0`.
@@ -47,16 +78,16 @@ pub(crate) struct StoredNomSettings {
 }
 
 impl StoredNomSettings {
-    /// Creates an empty canonical `vault_shared` `FileNode` with fixed root ID `VaultCfg01`.
+    /// Creates an empty canonical global `vault_shared` `FileNode` with fixed root ID `VaultCfg01`.
     #[must_use]
-    pub(crate) fn new_minimal(now: NomUtcTimestamp) -> Self {
+    pub(crate) fn new_minimal_global(now: NomUtcTimestamp) -> Self {
         let fields = vec![
             FieldNode {
                 argument_spans: Vec::new(),
                 arguments: vec![ArgumentToken::BareWord(
                     SETTINGS_NOM_SPEC_VERSION.to_owned(),
                 )],
-                name: "config_spec".to_owned(),
+                name: "settings_spec".to_owned(),
                 span: None,
             },
             FieldNode {
@@ -74,7 +105,7 @@ impl StoredNomSettings {
                 entity: EntityNode {
                     attributes: BTreeMap::new(),
                     blocks: Vec::new(),
-                    directive: "config".to_owned(),
+                    directive: VAULT_SHARED_ENTITY_DIRECTIVE.to_owned(),
                     fields,
                     id: VAULT_SHARED_ROOT_ENTITY_ID.to_owned(),
                     modified: now,
@@ -85,13 +116,57 @@ impl StoredNomSettings {
         }
     }
 
-    /// Applies security-filtered `vault_shared` scopes and keys onto `document`.
-    ///
-    /// Disallowed Global domains (such as `plugins`, `server`, `vaults`, `file-handling`,
-    /// `link-handling`, `logging`, `thumbnails`, `context-menus`, `app`, `history`, `sync.webdav_*`)
-    /// are ignored unconditionally so remote sync payloads can never escalate host privileges.
-    pub(crate) fn apply_overlay(&self, document: &mut SettingsDocument) {
-        for (scope, entries) in self.extract_permitted_scopes() {
+    /// Creates an empty canonical per-plugin `vault_shared` `FileNode` with deterministic `<entity_id>`.
+    #[must_use]
+    pub(crate) fn new_minimal_plugin(plugin_id: &str, now: NomUtcTimestamp) -> Self {
+        let fields = vec![
+            FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(
+                    SETTINGS_NOM_SPEC_VERSION.to_owned(),
+                )],
+                name: "settings_spec".to_owned(),
+                span: None,
+            },
+            FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(
+                    SettingsBucket::VaultShared.as_str().to_owned(),
+                )],
+                name: "tier".to_owned(),
+                span: None,
+            },
+            FieldNode {
+                argument_spans: Vec::new(),
+                arguments: vec![ArgumentToken::BareWord(plugin_id.to_owned())],
+                name: "plugin_id".to_owned(),
+                span: None,
+            },
+        ];
+        Self {
+            file_node: FileNode {
+                deleted: Vec::new(),
+                entity: EntityNode {
+                    attributes: BTreeMap::new(),
+                    blocks: Vec::new(),
+                    directive: VAULT_SHARED_ENTITY_DIRECTIVE.to_owned(),
+                    fields,
+                    id: deterministic_plugin_settings_entity_id(plugin_id),
+                    modified: now,
+                    span: None,
+                },
+                nom_version: NOM_BASE_VERSION.to_owned(),
+            },
+        }
+    }
+
+    /// Applies security-filtered scopes permitted by `target` onto `document`.
+    pub(crate) fn apply_overlay_for(
+        &self,
+        target: VaultSharedFileTarget<'_>,
+        document: &mut SettingsDocument,
+    ) {
+        for (scope, entries) in self.extract_permitted_scopes_for(target) {
             document.overlay_scope(scope, &entries);
         }
     }
@@ -132,10 +207,11 @@ impl StoredNomSettings {
         Ok(())
     }
 
-    /// Extracts all security-filtered `(SettingsScope, entries)` maps stored in this file.
+    /// Extracts all security-filtered `(SettingsScope, entries)` maps permitted for `target`.
     #[must_use]
-    pub(crate) fn extract_permitted_scopes(
+    pub(crate) fn extract_permitted_scopes_for(
         &self,
+        target: VaultSharedFileTarget<'_>,
     ) -> BTreeMap<SettingsScope, BTreeMap<String, SettingsValue>> {
         let mut grouped: BTreeMap<String, Vec<&BlockNode>> = BTreeMap::new();
         for block in &self.file_node.entity.blocks {
@@ -149,7 +225,7 @@ impl StoredNomSettings {
             let Some(scope) = SettingsScope::from_nom_directive(&directive) else {
                 continue;
             };
-            if !is_bucket_allowed(&scope, None, SettingsBucket::VaultShared) {
+            if !target.permits_scope(&scope) {
                 continue;
             }
             if blocks.len() > 1 {
@@ -172,16 +248,20 @@ impl StoredNomSettings {
         self.file_node.entity.blocks.is_empty()
     }
 
-    /// Parses and strictly validates raw UTF-8 `NOM Base 1.0.0` bytes for `tier vault_shared`.
+    /// Parses and strictly validates raw UTF-8 `NOM Base 1.0.0` bytes for `target`
+    /// (`VaultSharedFileTarget::Global` or `VaultSharedFileTarget::Plugin(plugin_id)`).
     ///
-    /// Rejects forged `tier != vault_shared`, wrong `config_spec`, non-`config` entities, header
-    /// attributes, and bound violations. Unknown or disallowed Global scopes remain ignored during
-    /// overlay projection without granting privileges.
+    /// Rejects forged `tier != vault_shared`, wrong `settings_spec`, non-`settings` entities,
+    /// mismatched or missing `plugin_id` on plugin files, unexpected `plugin_id` on global files,
+    /// header attributes, and bound violations.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when syntax, framing, tier verification, or bounds fail.
-    pub(crate) fn parse_bytes(bytes: &[u8]) -> Result<Self, CoreError> {
+    pub(crate) fn parse_bytes_for(
+        bytes: &[u8],
+        target: VaultSharedFileTarget<'_>,
+    ) -> Result<Self, CoreError> {
         if bytes.len() > MAX_SYNCED_SETTINGS_FILE_BYTES {
             return Err(CoreError::ConfigFileTooLarge {
                 length: bytes.len(),
@@ -189,22 +269,22 @@ impl StoredNomSettings {
             });
         }
         let file_node = parse_nom_base(bytes).map_err(map_nom_base_error)?;
-        validate_nom_settings_file_node(&file_node)?;
+        validate_nom_settings_file_node(&file_node, target)?;
         Ok(Self { file_node })
     }
 
-    /// Returns a security-filtered copy containing ONLY scopes and keys permitted in `vault_shared`.
+    /// Returns a security-filtered copy containing ONLY scopes and keys permitted for `target`.
     ///
-    /// Used when committing inbound synced bytes so disallowed privilege scopes are stripped before
-    /// persisting locally.
+    /// Used when committing inbound synced bytes so disallowed privilege scopes, global blocks
+    /// inside plugin files, or foreign plugin blocks are stripped before persisting locally.
     #[must_use]
-    pub(crate) fn strip_disallowed_scopes(&self) -> Self {
+    pub(crate) fn strip_disallowed_scopes_for(&self, target: VaultSharedFileTarget<'_>) -> Self {
         let mut filtered_blocks = Vec::with_capacity(self.file_node.entity.blocks.len());
         for block in &self.file_node.entity.blocks {
             let Some(scope) = SettingsScope::from_nom_directive(&block.directive) else {
                 continue;
             };
-            if !is_bucket_allowed(&scope, None, SettingsBucket::VaultShared) {
+            if !target.permits_scope(&scope) {
                 continue;
             }
             let mut entries = BTreeMap::new();
@@ -340,8 +420,11 @@ impl StoredNomSettings {
     /// # Errors
     ///
     /// Returns [`CoreError`] when validation, serialization, or byte bounds fail.
-    pub(crate) fn to_canonical_nom(&self) -> Result<String, CoreError> {
-        validate_nom_settings_file_node(&self.file_node)?;
+    pub(crate) fn to_canonical_nom_for(
+        &self,
+        target: VaultSharedFileTarget<'_>,
+    ) -> Result<String, CoreError> {
+        validate_nom_settings_file_node(&self.file_node, target)?;
         let rendered = serialize_nom_base(&self.file_node).map_err(map_nom_base_error)?;
         if rendered.len() > MAX_SYNCED_SETTINGS_FILE_BYTES {
             return Err(CoreError::ConfigFileTooLarge {
@@ -361,11 +444,15 @@ impl StoredNomSettings {
         entries: &BTreeMap<String, SettingsValue>,
         now: NomUtcTimestamp,
     ) -> Result<(), CoreError> {
+        let target = match scope {
+            SettingsScope::Global(_) => VaultSharedFileTarget::Global,
+            SettingsScope::Plugin(plugin_id) => VaultSharedFileTarget::Plugin(plugin_id.as_str()),
+        };
         let directive = scope.to_nom_directive();
         let canonical_id = scope.to_nom_block_id();
         let new_children = encode_entries_to_members(entries);
 
-        // Consolidate any duplicate scope blocks (from legacy or hand-edited files) if present.
+        // Consolidate any duplicate scope blocks (from hand-edited files) if present.
         let matching_indices: Vec<usize> = self
             .file_node
             .entity
@@ -415,7 +502,7 @@ impl StoredNomSettings {
             self.file_node.entity.modified =
                 bump_monotonic_timestamp(self.file_node.entity.modified, now);
         }
-        validate_nom_settings_file_node(&self.file_node)
+        validate_nom_settings_file_node(&self.file_node, target)
     }
 }
 
@@ -685,10 +772,16 @@ pub(crate) const fn map_nom_base_error(error: NomBaseError) -> CoreError {
     }
 }
 
-/// Enforces `vault_shared` framing (`config`, `config_spec 1.0.0`, `tier vault_shared`), zero
-/// header attributes, no `vault_id` field, and all resource bounds before applying or saving.
-fn validate_nom_settings_file_node(file_node: &FileNode) -> Result<(), CoreError> {
-    if file_node.nom_version != NOM_BASE_VERSION || file_node.entity.directive != "config" {
+/// Enforces `vault_shared` framing (`settings`, `settings_spec 1.0.0`, `tier vault_shared`,
+/// plus exact `plugin_id` match for plugin files), zero header attributes, no `vault_id` field,
+/// and all resource bounds before applying or saving.
+fn validate_nom_settings_file_node(
+    file_node: &FileNode,
+    target: VaultSharedFileTarget<'_>,
+) -> Result<(), CoreError> {
+    if file_node.nom_version != NOM_BASE_VERSION
+        || file_node.entity.directive != VAULT_SHARED_ENTITY_DIRECTIVE
+    {
         return Err(CoreError::ConfigInvalidValue { line: 1 });
     }
     if !file_node.entity.attributes.is_empty() {
@@ -708,9 +801,10 @@ fn validate_nom_settings_file_node(file_node: &FileNode) -> Result<(), CoreError
 
     let mut has_spec = false;
     let mut has_tier = false;
+    let mut declared_plugin_id: Option<&str> = None;
     for field in &file_node.entity.fields {
         match field.name.as_str() {
-            "config_spec" => {
+            "settings_spec" => {
                 let [ArgumentToken::BareWord(version)] = field.arguments.as_slice() else {
                     return Err(CoreError::ConfigInvalidValue { line: 1 });
                 };
@@ -729,12 +823,35 @@ fn validate_nom_settings_file_node(file_node: &FileNode) -> Result<(), CoreError
                 }
                 has_tier = true;
             }
-            "vault_id" => return Err(CoreError::ConfigInvalidValue { line: 1 }),
+            "plugin_id" => {
+                let [ArgumentToken::BareWord(raw_plugin)] = field.arguments.as_slice() else {
+                    return Err(CoreError::ConfigInvalidValue { line: 1 });
+                };
+                if declared_plugin_id.is_some() || !is_valid_plugin_scope_name(raw_plugin) {
+                    return Err(CoreError::ConfigInvalidValue { line: 1 });
+                }
+                declared_plugin_id = Some(raw_plugin.as_str());
+            }
+            "vault_id" | "config_spec" => return Err(CoreError::ConfigInvalidValue { line: 1 }),
             _ => {}
         }
     }
     if !has_spec || !has_tier {
         return Err(CoreError::ConfigInvalidValue { line: 1 });
+    }
+    match target {
+        VaultSharedFileTarget::Global => {
+            if declared_plugin_id.is_some() {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+        }
+        VaultSharedFileTarget::Plugin(expected_plugin) => {
+            if !is_valid_plugin_scope_name(expected_plugin)
+                || declared_plugin_id != Some(expected_plugin)
+            {
+                return Err(CoreError::ConfigInvalidValue { line: 1 });
+            }
+        }
     }
     if file_node.entity.blocks.len() > MAX_SETTINGS_SCOPES {
         return Err(CoreError::ConfigMaxScopesExceeded {

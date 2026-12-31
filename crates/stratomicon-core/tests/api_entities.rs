@@ -465,8 +465,8 @@ fn editor_config_disabling_auto_format_preserves_raw_source_and_clamps_tab_width
         &hand_edited_config,
         concat!(
             "NOM 1.0.0\n\n",
-            "config VaultCfg01 2026-12-06T12:00:00Z {\n",
-            "    config_spec 1.0.0\n",
+            "settings VaultCfg01 2026-12-06T12:00:00Z {\n",
+            "    settings_spec 1.0.0\n",
             "    tier vault_shared\n\n",
             "    editor g-editor 2026-12-06T12:00:00Z {\n",
             "        auto_format true\n",

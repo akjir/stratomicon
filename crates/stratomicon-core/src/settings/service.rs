@@ -74,15 +74,15 @@ impl SettingsService {
         }
     }
 
-    /// Attaches active vault overlays (`vault_local` JSON and `vault_shared` `.nom`).
+    /// Attaches active vault overlays (`vault_local` JSON and multi-file `vault_shared` `.nom`).
     pub(crate) fn attach_vault(
         &mut self,
         vault_id: Option<&str>,
         vault_root: Option<&Path>,
     ) -> (Option<&'static str>, Option<&'static str>) {
         let local_path = vault_id.and_then(|id| self.store.resolve_vault_local_settings_path(id));
-        let shared_path = vault_root.map(SettingsStore::resolve_vault_shared_settings_path);
-        self.store.attach_vault(vault_id, local_path, shared_path)
+        let shared_root = vault_root.map(Path::to_path_buf);
+        self.store.attach_vault(vault_id, local_path, shared_root)
     }
 
     /// Classifies an out-of-vault desktop file honoring `global:file-handling` overrides.
@@ -433,45 +433,62 @@ impl SettingsService {
         self.store.effective()
     }
 
-    /// Reads raw bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
+    /// Lists all allowlisted local `vault_shared` remote paths currently present on disk.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
-    pub(crate) fn read_vault_shared_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        self.store.read_vault_shared_bytes()
+    /// Returns [`CoreError`] when no vault is open or path verification fails.
+    pub(crate) fn list_local_vault_shared_remote_paths(
+        &self,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        self.store.list_local_vault_shared_remote_paths()
     }
 
-    /// Applies reconciled/pulled `vault_shared` bytes with OCC verification and security stripping.
+    /// Reads raw UTF-8 bytes of one allowlisted `vault_shared` file for Phase 0 sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, path is invalid/symlinked, or read fails.
+    pub(crate) fn read_vault_shared_file_bytes(
+        &self,
+        remote_path: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        self.store.read_vault_shared_file_bytes(remote_path)
+    }
+
+    /// Applies reconciled/pulled `vault_shared` bytes to one allowlisted path with OCC and stripping.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] on missing vault, OCC conflict, validation, or disk I/O error.
-    pub(crate) fn apply_synced_vault_shared_bytes(
+    pub(crate) fn apply_synced_vault_shared_file_bytes(
         &mut self,
+        remote_path: &str,
         bytes: &[u8],
         expected_local_revision: Option<&Revision>,
     ) -> Result<AppliedVaultSharedResult, CoreError> {
         self.store
-            .apply_synced_vault_shared_bytes(bytes, expected_local_revision)
+            .apply_synced_vault_shared_file_bytes(remote_path, bytes, expected_local_revision)
     }
 
-    /// Deletes `<vault>/.stratomicon/config.nom` during a clean remote deletion when OCC matches.
+    /// Deletes one allowlisted `vault_shared` file during a clean remote deletion when OCC matches.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] on missing vault, OCC conflict, symlink, or disk I/O error.
-    pub(crate) fn delete_vault_shared_file(
+    pub(crate) fn delete_vault_shared_file_at(
         &mut self,
+        remote_path: &str,
         expected_local_revision: Option<&Revision>,
     ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
-        self.store.delete_vault_shared_file(expected_local_revision)
+        self.store
+            .delete_vault_shared_file_at(remote_path, expected_local_revision)
     }
 
-    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    /// Returns the active non-fatal `vault_shared` load warning code for `remote_path`, if any.
     #[must_use]
-    pub(crate) const fn vault_shared_warning(&self) -> Option<&'static str> {
-        self.store.vault_shared_warning()
+    pub(crate) fn vault_shared_file_warning(&self, remote_path: &str) -> Option<&'static str> {
+        self.store.vault_shared_file_warning(remote_path)
     }
 
     /// Reads one key or an entire scope on behalf of `caller` after enforcing ACLs.

@@ -647,16 +647,16 @@ mod tests {
         let device = simulator
             .add_device(DeviceConfig::new("vault-a"))
             .expect("add device");
-        let vault_config_path = device.vault_dir().join(".stratomicon").join("config.nom");
-        assert!(!vault_config_path.exists());
+        let vault_settings_path = device.vault_dir().join(".stratomicon").join("settings.nom");
+        assert!(!vault_settings_path.exists());
 
         let result =
-            device.write_raw_vault_file_and_reconcile(".stratomicon/config.nom", b"corrupt");
+            device.write_raw_vault_file_and_reconcile(".stratomicon/settings.nom", b"corrupt");
         assert!(matches!(
             result,
             Err(SimulatorError::Core(CoreError::InvalidRelativeVaultPath))
         ));
-        assert!(!vault_config_path.exists());
+        assert!(!vault_settings_path.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

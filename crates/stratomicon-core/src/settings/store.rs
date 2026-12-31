@@ -4,7 +4,8 @@
 //! Symlink-safe, atomic three-tier persistence engine ([`SettingsStore`]) coordinating:
 //! - `device`: `<app_local_data_dir>/settings.json` (JSON, never synced)
 //! - `vault_local`: `<app_local_data_dir>/vaults/<vault_id>/settings.json` (JSON, never synced)
-//! - `vault_shared`: `<vault>/.stratomicon/config.nom` (`NOM Base 1.0.0`, synced via `WebDAV`)
+//! - `vault_shared`: `<vault>/.stratomicon/settings.nom` and
+//!   `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom` (`NOM Base 1.0.0`, synced via `WebDAV`)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -15,32 +16,37 @@ use stratomicon_library::NomUtcTimestamp;
 
 use crate::error::CoreError;
 use crate::fs_util::{
-    ensure_dir_not_symlinked, is_symlink_or_reparse_point, read_regular_file_bounded_bytes,
-    strip_path_prefix_with_case, write_utf8_atomically,
+    ensure_dir_not_symlinked, ensure_non_symlink_directory, is_symlink_or_reparse_point,
+    read_regular_file_bounded_bytes, strip_path_prefix_with_case, write_utf8_atomically,
 };
 use crate::revision::Revision;
 use crate::runtime::INTERNAL_METADATA_DIRECTORY;
 use crate::storage::layout::StorageLayout;
+use crate::sync::remote::{
+    shared_plugin_settings_remote_path, shared_settings_plugin_id_from_remote_path,
+    SHARED_VAULT_SETTINGS_REMOTE_PATH,
+};
 
 use super::domains::{
     decode_plugin_policies_map, decode_vault_entries, encode_plugin_policies_map,
     encode_vault_entries_batch, merge_effective_plugin_policies,
 };
 use super::json_codec::StoredJsonSettings;
-use super::nom_codec::StoredNomSettings;
+use super::nom_codec::{StoredNomSettings, VaultSharedFileTarget};
 use super::registry::{default_global_document, ribbon_order_entry_plugin_id};
 use super::types::{
-    McpEnabledGate, SettingsBucket, SettingsDocument, SettingsReadView, SettingsScope,
-    SettingsSnapshot, SettingsValue, StoredPluginPolicy, StoredVaultRecord,
-    VaultLocalPluginPolicyRevocation, MAX_LOCAL_SETTINGS_FILE_BYTES,
-    MAX_SYNCED_SETTINGS_FILE_BYTES,
+    is_valid_plugin_scope_name, McpEnabledGate, SettingsBucket, SettingsDocument, SettingsReadView,
+    SettingsScope, SettingsSnapshot, SettingsValue, StoredPluginPolicy, StoredVaultRecord,
+    VaultLocalPluginPolicyRevocation, MAX_LOCAL_SETTINGS_FILE_BYTES, MAX_SETTINGS_SCOPES,
+    MAX_SYNCED_SETTINGS_FILE_BYTES, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY,
+    VAULT_SHARED_SETTINGS_SUBDIRECTORY,
 };
 
 /// Result returned when applying synced `vault_shared` bytes to disk and in-memory state.
 pub(crate) struct AppliedVaultSharedResult {
     /// Changed `(scope, keys)` pairs between the prior and updated effective documents.
     pub(crate) diffs: Vec<(SettingsScope, Vec<String>)>,
-    /// Canonical SHA-256 revision of the committed `.stratomicon/config.nom` bytes.
+    /// Canonical SHA-256 revision of the committed shared settings bytes.
     pub(crate) revision: Revision,
 }
 
@@ -54,8 +60,10 @@ pub(crate) struct SettingsStore {
     vault_local: Option<StoredJsonSettings>,
     vault_local_id: Option<String>,
     vault_local_path: Option<PathBuf>,
-    vault_shared: Option<StoredNomSettings>,
-    vault_shared_path: Option<PathBuf>,
+    vault_shared_global: Option<StoredNomSettings>,
+    vault_shared_plugin_warnings: BTreeMap<String, &'static str>,
+    vault_shared_plugins: BTreeMap<String, StoredNomSettings>,
+    vault_shared_root: Option<PathBuf>,
     vault_shared_warning: Option<&'static str>,
 }
 
@@ -64,7 +72,8 @@ impl SettingsStore {
     #[must_use]
     pub(crate) fn new(now: NomUtcTimestamp) -> Self {
         let device = StoredJsonSettings::new_device(now);
-        let effective = resolve_effective_document(&device, None, None);
+        let empty_plugins = BTreeMap::new();
+        let effective = resolve_effective_document(&device, None, &empty_plugins, None);
         let mcp_enabled = effective
             .get_global_bool("server", "mcp_enabled")
             .unwrap_or(true);
@@ -76,35 +85,41 @@ impl SettingsStore {
             vault_local: None,
             vault_local_id: None,
             vault_local_path: None,
-            vault_shared: None,
-            vault_shared_path: None,
+            vault_shared_global: None,
+            vault_shared_plugin_warnings: BTreeMap::new(),
+            vault_shared_plugins: empty_plugins,
+            vault_shared_root: None,
             vault_shared_warning: None,
         }
     }
 
-    /// Attaches active vault overlays (`vault_local` JSON and `vault_shared` `.nom`) fault-tolerantly.
-    ///
+    /// Attaches active vault overlays (`vault_local` JSON and multi-file `vault_shared` `.nom`)
+    /// fault-tolerantly:
     /// - Corrupt/oversized regular `vault_local` `settings.json` is deleted and reset to empty.
-    /// - Corrupt/oversized `vault_shared` `<vault>/.stratomicon/config.nom` fails closed read-only
-    ///   WITHOUT deleting the user's synced vault file, returning a diagnostic reason code.
+    /// - Corrupt/oversized `vault_shared` `.stratomicon/settings.nom` or
+    ///   `.stratomicon/settings/plugins/<plugin_id>.nom` fails closed read-only WITHOUT deleting
+    ///   the user's synced vault files, returning a diagnostic reason code.
     pub(crate) fn attach_vault(
         &mut self,
         vault_id: Option<&str>,
         vault_local_path: Option<PathBuf>,
-        vault_shared_path: Option<PathBuf>,
+        vault_shared_root: Option<PathBuf>,
     ) -> (Option<&'static str>, Option<&'static str>) {
         self.vault_local_id = vault_id.map(str::to_owned);
         self.vault_local_path = vault_local_path;
         self.vault_local = None;
-        self.vault_shared_path = vault_shared_path;
-        self.vault_shared = None;
+        self.vault_shared_root = vault_shared_root;
+        self.vault_shared_global = None;
+        self.vault_shared_plugins.clear();
+        self.vault_shared_plugin_warnings.clear();
         self.vault_shared_warning = None;
 
         let local_warning = self.load_attached_vault_local();
         let shared_warning = self.load_attached_vault_shared();
         self.vault_shared_warning = shared_warning;
         self.recompute_effective();
-        (local_warning, shared_warning)
+        let combined_shared_warning = self.first_vault_shared_warning();
+        (local_warning, combined_shared_warning)
     }
 
     /// Attaches `<app_local_data_dir>/settings.json` (or explicit `--config` path), loading existing
@@ -167,8 +182,10 @@ impl SettingsStore {
         self.vault_local_id = None;
         self.vault_local_path = None;
         self.vault_local = None;
-        self.vault_shared_path = None;
-        self.vault_shared = None;
+        self.vault_shared_root = None;
+        self.vault_shared_global = None;
+        self.vault_shared_plugins.clear();
+        self.vault_shared_plugin_warnings.clear();
         self.vault_shared_warning = None;
         self.recompute_effective();
     }
@@ -183,7 +200,8 @@ impl SettingsStore {
     /// or `vault_shared`), used when persisting targeted `device`-tier plugin policy updates.
     #[must_use]
     pub(crate) fn device_document_snapshot(&self) -> SettingsDocument {
-        resolve_effective_document(&self.device, None, None)
+        let empty_plugins = BTreeMap::new();
+        resolve_effective_document(&self.device, None, &empty_plugins, None)
     }
 
     /// Returns the attached `device` `settings.json` path when configured.
@@ -382,19 +400,82 @@ impl SettingsStore {
         Ok(ribbon_pruned)
     }
 
-    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync,
-    /// returning `Ok(None)` when absent and refusing symlinks or oversized payloads.
+    /// Lists all allowlisted local `vault_shared` remote paths currently present on disk
+    /// (`.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`),
+    /// refusing symlinked directories and capping discovery to [`MAX_SETTINGS_SCOPES`] plugins.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
-    pub(crate) fn read_vault_shared_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        let Some(disk_path) = self.vault_shared_path.as_deref() else {
+    /// Returns [`CoreError::VaultNotOpen`] when no vault is open, or [`CoreError`] on symlink or I/O errors.
+    pub(crate) fn list_local_vault_shared_remote_paths(
+        &self,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        let Some(vault_root) = self.vault_shared_root.as_deref() else {
             return Err(CoreError::VaultNotOpen);
         };
-        ensure_parent_dirs_safe(disk_path)?;
+        let mut paths = BTreeSet::new();
+        let global_path = StorageLayout::vault_shared_settings_path(vault_root);
+        ensure_parent_dirs_safe(&global_path)?;
+        match fs::symlink_metadata(&global_path) {
+            Ok(meta) => {
+                if !is_symlink_or_reparse_point(&meta) && meta.file_type().is_file() {
+                    paths.insert(SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned());
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(CoreError::Io(error)),
+        }
+
+        let plugins_dir = StorageLayout::vault_shared_plugin_settings_dir(vault_root);
+        ensure_shared_plugins_dir_chain_safe(&plugins_dir)?;
+        let entries = match fs::read_dir(&plugins_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(paths),
+            Err(error) => return Err(CoreError::Io(error)),
+        };
+        let mut plugin_ids = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(plugin_id) = name_str.strip_suffix(".nom") else {
+                continue;
+            };
+            if !is_valid_plugin_scope_name(plugin_id) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if is_symlink_or_reparse_point(&meta) || !meta.file_type().is_file() {
+                continue;
+            }
+            plugin_ids.push(plugin_id.to_owned());
+        }
+        plugin_ids.sort();
+        for plugin_id in plugin_ids.into_iter().take(MAX_SETTINGS_SCOPES) {
+            paths.insert(shared_plugin_settings_remote_path(&plugin_id));
+        }
+        Ok(paths)
+    }
+
+    /// Reads raw UTF-8 bytes of one allowlisted `vault_shared` file (`.stratomicon/settings.nom`
+    /// or `.stratomicon/settings/plugins/<plugin_id>.nom`) safely for Phase 0 sync, returning
+    /// `Ok(None)` when absent and refusing symlinks or oversized payloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open, the remote path is invalid, the path is a
+    /// symlink, size exceeds bounds, or I/O fails.
+    pub(crate) fn read_vault_shared_file_bytes(
+        &self,
+        remote_path: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        let (disk_path, _) = self.resolve_shared_remote_disk_path(remote_path)?;
+        ensure_parent_dirs_safe(&disk_path)?;
         match read_regular_file_bounded_bytes(
-            disk_path,
+            &disk_path,
             MAX_SYNCED_SETTINGS_FILE_BYTES,
             |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
         ) {
@@ -404,30 +485,39 @@ impl SettingsStore {
         }
     }
 
-    /// Applies reconciled/pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom` with
-    /// optional OCC verification, security-stripping disallowed scopes before writing and reloading.
+    /// Applies reconciled/pulled `vault_shared` bytes to one allowlisted shared settings file
+    /// with optional OCC verification, security-stripping disallowed scopes before writing.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::VaultNotOpen`], [`CoreError::RevisionConflict`], validation, or I/O errors.
-    pub(crate) fn apply_synced_vault_shared_bytes(
+    pub(crate) fn apply_synced_vault_shared_file_bytes(
         &mut self,
+        remote_path: &str,
         bytes: &[u8],
         expected_local_revision: Option<&Revision>,
     ) -> Result<AppliedVaultSharedResult, CoreError> {
-        let Some(disk_path) = self.vault_shared_path.as_deref() else {
-            return Err(CoreError::VaultNotOpen);
+        let (disk_path, plugin_id_opt) = self.resolve_shared_remote_disk_path(remote_path)?;
+        let target = match plugin_id_opt.as_deref() {
+            Some(plugin_id) => VaultSharedFileTarget::Plugin(plugin_id),
+            None => VaultSharedFileTarget::Global,
         };
-        ensure_parent_dirs_safe(disk_path)?;
-        verify_vault_shared_occ(disk_path, expected_local_revision)?;
-        let parsed = StoredNomSettings::parse_bytes(bytes)?.strip_disallowed_scopes();
-        let canonical = parsed.to_canonical_nom()?;
+        ensure_parent_dirs_safe(&disk_path)?;
+        verify_vault_shared_occ(&disk_path, remote_path, expected_local_revision)?;
+        let parsed =
+            StoredNomSettings::parse_bytes_for(bytes, target)?.strip_disallowed_scopes_for(target);
+        let canonical = parsed.to_canonical_nom_for(target)?;
         let committed_revision = Revision::from_bytes(canonical.as_bytes());
-        write_regular_file_checked(disk_path, &canonical)?;
+        write_regular_file_checked(&disk_path, &canonical)?;
 
         let previous_effective = self.effective.clone();
-        self.vault_shared = Some(parsed);
-        self.vault_shared_warning = None;
+        if let Some(plugin_id) = plugin_id_opt {
+            self.vault_shared_plugin_warnings.remove(&plugin_id);
+            self.vault_shared_plugins.insert(plugin_id, parsed);
+        } else {
+            self.vault_shared_global = Some(parsed);
+            self.vault_shared_warning = None;
+        }
         self.recompute_effective();
         let diffs = diff_documents(&previous_effective, &self.effective);
         Ok(AppliedVaultSharedResult {
@@ -436,34 +526,42 @@ impl SettingsStore {
         })
     }
 
-    /// Deletes `<vault>/.stratomicon/config.nom` during a clean remote deletion when OCC matches,
-    /// detaching the `vault_shared` overlay and returning changed `(scope, keys)` pairs.
+    /// Deletes one allowlisted `vault_shared` file during a clean remote deletion when OCC matches,
+    /// detaching that overlay and returning changed `(scope, keys)` pairs.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::VaultNotOpen`], [`CoreError::RevisionConflict`], symlink, or I/O errors.
-    pub(crate) fn delete_vault_shared_file(
+    pub(crate) fn delete_vault_shared_file_at(
         &mut self,
+        remote_path: &str,
         expected_local_revision: Option<&Revision>,
     ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
-        let Some(disk_path) = self.vault_shared_path.clone() else {
-            return Err(CoreError::VaultNotOpen);
-        };
+        let (disk_path, plugin_id_opt) = self.resolve_shared_remote_disk_path(remote_path)?;
         ensure_parent_dirs_safe(&disk_path)?;
-        verify_vault_shared_occ(&disk_path, expected_local_revision)?;
+        verify_vault_shared_occ(&disk_path, remote_path, expected_local_revision)?;
         let _ = delete_regular_file_checked(&disk_path)?;
 
         let previous_effective = self.effective.clone();
-        self.vault_shared = None;
-        self.vault_shared_warning = None;
+        if let Some(plugin_id) = plugin_id_opt {
+            self.vault_shared_plugins.remove(&plugin_id);
+            self.vault_shared_plugin_warnings.remove(&plugin_id);
+        } else {
+            self.vault_shared_global = None;
+            self.vault_shared_warning = None;
+        }
         self.recompute_effective();
         Ok(diff_documents(&previous_effective, &self.effective))
     }
 
-    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    /// Returns the active non-fatal load warning code for one allowlisted `vault_shared` path.
     #[must_use]
-    pub(crate) const fn vault_shared_warning(&self) -> Option<&'static str> {
-        self.vault_shared_warning
+    pub(crate) fn vault_shared_file_warning(&self, remote_path: &str) -> Option<&'static str> {
+        if remote_path == SHARED_VAULT_SETTINGS_REMOTE_PATH {
+            return self.vault_shared_warning;
+        }
+        let plugin_id = shared_settings_plugin_id_from_remote_path(remote_path)?;
+        self.vault_shared_plugin_warnings.get(plugin_id).copied()
     }
 
     /// Reads entries for `scope` from either the merged `Effective` view or one isolated bucket.
@@ -480,15 +578,21 @@ impl SettingsStore {
                 .vault_local
                 .as_ref()
                 .map_or_else(BTreeMap::new, |stored| stored.read_scope(scope)),
-            SettingsReadView::Bucket(SettingsBucket::VaultShared) => self
-                .vault_shared
-                .as_ref()
-                .map_or_else(BTreeMap::new, |stored| stored.read_scope(scope)),
+            SettingsReadView::Bucket(SettingsBucket::VaultShared) => match scope {
+                SettingsScope::Global(_) => self
+                    .vault_shared_global
+                    .as_ref()
+                    .map_or_else(BTreeMap::new, |stored| stored.read_scope(scope)),
+                SettingsScope::Plugin(plugin_id) => self
+                    .vault_shared_plugins
+                    .get(plugin_id)
+                    .map_or_else(BTreeMap::new, |stored| stored.read_scope(scope)),
+            },
         }
     }
 
-    /// Reloads `<vault>/.stratomicon/config.nom` from disk after an external edit (`vault_watcher`)
-    /// and returns changed `(SettingsScope, keys)` pairs when effective values changed.
+    /// Reloads `<vault>/.stratomicon/settings.nom` and `<vault>/.stratomicon/settings/plugins/*.nom`
+    /// from disk after an external edit (`vault_watcher`) and returns changed `(SettingsScope, keys)`.
     ///
     /// # Errors
     ///
@@ -496,11 +600,13 @@ impl SettingsStore {
     pub(crate) fn reload_vault_shared_from_disk(
         &mut self,
     ) -> Result<Vec<(SettingsScope, Vec<String>)>, CoreError> {
-        if self.vault_shared_path.is_none() {
+        if self.vault_shared_root.is_none() {
             return Err(CoreError::VaultNotOpen);
         }
         let previous_effective = self.effective.clone();
-        self.vault_shared = None;
+        self.vault_shared_global = None;
+        self.vault_shared_plugins.clear();
+        self.vault_shared_plugin_warnings.clear();
         self.vault_shared_warning = self.load_attached_vault_shared();
         self.recompute_effective();
         Ok(diff_documents(&previous_effective, &self.effective))
@@ -517,7 +623,7 @@ impl SettingsStore {
             ignore_case,
         );
         remap_optional_path(
-            &mut self.vault_shared_path,
+            &mut self.vault_shared_root,
             old_prefix,
             new_prefix,
             ignore_case,
@@ -561,18 +667,34 @@ impl SettingsStore {
                 Ok(true)
             }
             SettingsBucket::VaultShared => {
-                if self.vault_shared_path.is_none() {
+                if self.vault_shared_root.is_none() {
                     return Err(CoreError::VaultNotOpen);
                 }
-                let Some(mut candidate) = self.vault_shared.clone() else {
-                    return Ok(false);
-                };
-                let removed = candidate.remove_key(scope, key, now)?;
-                if !removed {
-                    return Ok(false);
+                match scope {
+                    SettingsScope::Global(_) => {
+                        let Some(mut candidate) = self.vault_shared_global.clone() else {
+                            return Ok(false);
+                        };
+                        let removed = candidate.remove_key(scope, key, now)?;
+                        if !removed {
+                            return Ok(false);
+                        }
+                        self.commit_vault_shared_global(candidate)?;
+                        Ok(true)
+                    }
+                    SettingsScope::Plugin(plugin_id) => {
+                        let Some(mut candidate) = self.vault_shared_plugins.get(plugin_id).cloned()
+                        else {
+                            return Ok(false);
+                        };
+                        let removed = candidate.remove_key(scope, key, now)?;
+                        if !removed {
+                            return Ok(false);
+                        }
+                        self.commit_vault_shared_plugin(plugin_id, candidate)?;
+                        Ok(true)
+                    }
                 }
-                self.commit_vault_shared(candidate)?;
-                Ok(true)
             }
         }
     }
@@ -613,18 +735,34 @@ impl SettingsStore {
                 Ok(removed)
             }
             SettingsBucket::VaultShared => {
-                if self.vault_shared_path.is_none() {
+                if self.vault_shared_root.is_none() {
                     return Err(CoreError::VaultNotOpen);
                 }
-                let Some(mut candidate) = self.vault_shared.clone() else {
-                    return Ok(Vec::new());
-                };
-                let removed = candidate.reset_scope(scope, now)?;
-                if removed.is_empty() {
-                    return Ok(removed);
+                match scope {
+                    SettingsScope::Global(_) => {
+                        let Some(mut candidate) = self.vault_shared_global.clone() else {
+                            return Ok(Vec::new());
+                        };
+                        let removed = candidate.reset_scope(scope, now)?;
+                        if removed.is_empty() {
+                            return Ok(removed);
+                        }
+                        self.commit_vault_shared_global(candidate)?;
+                        Ok(removed)
+                    }
+                    SettingsScope::Plugin(plugin_id) => {
+                        let Some(mut candidate) = self.vault_shared_plugins.get(plugin_id).cloned()
+                        else {
+                            return Ok(Vec::new());
+                        };
+                        let removed = candidate.reset_scope(scope, now)?;
+                        if removed.is_empty() {
+                            return Ok(removed);
+                        }
+                        self.commit_vault_shared_plugin(plugin_id, candidate)?;
+                        Ok(removed)
+                    }
                 }
-                self.commit_vault_shared(candidate)?;
-                Ok(removed)
             }
         }
     }
@@ -691,24 +829,53 @@ impl SettingsStore {
                 Ok(changed_keys)
             }
             SettingsBucket::VaultShared => {
-                if self.vault_shared_path.is_none() {
+                if self.vault_shared_root.is_none() {
                     return Err(CoreError::VaultNotOpen);
                 }
-                let mut candidate = match self.vault_shared.clone() {
-                    Some(existing) => existing,
-                    None => StoredNomSettings::new_minimal(now),
-                };
-                for (key, value_opt) in entries {
-                    match value_opt {
-                        Some(value) => candidate.set_key(scope, key, value.clone(), now)?,
-                        None => {
-                            let _ = candidate.remove_key(scope, key, now)?;
+                match scope {
+                    SettingsScope::Global(_) => {
+                        let mut candidate = match self.vault_shared_global.clone() {
+                            Some(existing) => existing,
+                            None => StoredNomSettings::new_minimal_global(now),
+                        };
+                        for (key, value_opt) in entries {
+                            match value_opt {
+                                Some(value) => candidate.set_key(scope, key, value.clone(), now)?,
+                                None => {
+                                    let _ = candidate.remove_key(scope, key, now)?;
+                                }
+                            }
                         }
+                        candidate.enforce_scope_quota(scope, false)?;
+                        self.commit_vault_shared_global(candidate)?;
+                        Ok(changed_keys)
+                    }
+                    SettingsScope::Plugin(plugin_id) => {
+                        if !self.vault_shared_plugins.contains_key(plugin_id)
+                            && self.vault_shared_plugins.len() >= MAX_SETTINGS_SCOPES
+                        {
+                            return Err(CoreError::ConfigMaxScopesExceeded {
+                                max_scopes: MAX_SETTINGS_SCOPES,
+                            });
+                        }
+                        let mut candidate = match self.vault_shared_plugins.get(plugin_id).cloned()
+                        {
+                            Some(existing) => existing,
+                            None => StoredNomSettings::new_minimal_plugin(plugin_id, now),
+                        };
+                        for (key, value_opt) in entries {
+                            match value_opt {
+                                Some(value) => candidate.set_key(scope, key, value.clone(), now)?,
+                                None => {
+                                    let _ = candidate.remove_key(scope, key, now)?;
+                                }
+                            }
+                        }
+                        candidate.enforce_scope_quota(scope, is_external_plugin)?;
+                        self.commit_vault_shared_plugin(plugin_id, candidate)?;
+                        Ok(changed_keys)
                     }
                 }
-                candidate.enforce_scope_quota(scope, is_external_plugin)?;
-                self.commit_vault_shared(candidate)?;
-                Ok(changed_keys)
             }
         }
     }
@@ -726,11 +893,12 @@ impl SettingsStore {
                 .vault_local_path
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
-            vault_shared_path: self
-                .vault_shared_path
-                .as_ref()
-                .map(|path| path.to_string_lossy().into_owned()),
-            vault_shared_warning: self.vault_shared_warning.map(str::to_owned),
+            vault_shared_path: self.vault_shared_root.as_deref().map(|root| {
+                StorageLayout::vault_shared_settings_path(root)
+                    .to_string_lossy()
+                    .into_owned()
+            }),
+            vault_shared_warning: self.first_vault_shared_warning().map(str::to_owned),
         }
     }
 
@@ -747,12 +915,6 @@ impl SettingsStore {
             .as_deref()
             .and_then(Path::parent)
             .map(|root| StorageLayout::vault_local_settings_path_under(root, vault_id))
-    }
-
-    /// Resolves `<vault_root>/.stratomicon/config.nom` for an open vault directory.
-    #[must_use]
-    pub(crate) fn resolve_vault_shared_settings_path(vault_root: &Path) -> PathBuf {
-        StorageLayout::vault_shared_settings_path(vault_root)
     }
 
     /// Atomically commits `candidate` into `device` `settings.json` (when attached) and refreshes cache.
@@ -785,26 +947,84 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Atomically commits `candidate` into `<vault>/.stratomicon/config.nom` (deleting when empty)
+    /// Atomically commits `candidate` into `<vault>/.stratomicon/settings.nom` (deleting when empty)
     /// and refreshes cache.
-    fn commit_vault_shared(&mut self, candidate: StoredNomSettings) -> Result<(), CoreError> {
+    fn commit_vault_shared_global(
+        &mut self,
+        candidate: StoredNomSettings,
+    ) -> Result<(), CoreError> {
+        let Some(vault_root) = self.vault_shared_root.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        let disk_path = StorageLayout::vault_shared_settings_path(vault_root);
         if candidate.is_empty() {
-            if let Some(path) = self.vault_shared_path.as_deref() {
-                delete_regular_file_checked(path)?;
-            }
-            self.vault_shared = None;
+            delete_regular_file_checked(&disk_path)?;
+            self.vault_shared_global = None;
             self.vault_shared_warning = None;
             self.recompute_effective();
             return Ok(());
         }
-        let canonical = candidate.to_canonical_nom()?;
-        if let Some(path) = self.vault_shared_path.as_deref() {
-            write_regular_file_checked(path, &canonical)?;
-        }
-        self.vault_shared = Some(candidate);
+        let canonical = candidate.to_canonical_nom_for(VaultSharedFileTarget::Global)?;
+        write_regular_file_checked(&disk_path, &canonical)?;
+        self.vault_shared_global = Some(candidate);
         self.vault_shared_warning = None;
         self.recompute_effective();
         Ok(())
+    }
+
+    /// Atomically commits `candidate` into `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom`
+    /// (deleting when empty) and refreshes cache.
+    fn commit_vault_shared_plugin(
+        &mut self,
+        plugin_id: &str,
+        candidate: StoredNomSettings,
+    ) -> Result<(), CoreError> {
+        let Some(vault_root) = self.vault_shared_root.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        let disk_path = StorageLayout::vault_shared_plugin_settings_path(vault_root, plugin_id);
+        if candidate.is_empty() {
+            delete_regular_file_checked(&disk_path)?;
+            self.vault_shared_plugins.remove(plugin_id);
+            self.vault_shared_plugin_warnings.remove(plugin_id);
+            self.recompute_effective();
+            return Ok(());
+        }
+        let target = VaultSharedFileTarget::Plugin(plugin_id);
+        let canonical = candidate.to_canonical_nom_for(target)?;
+        write_regular_file_checked(&disk_path, &canonical)?;
+        self.vault_shared_plugins
+            .insert(plugin_id.to_owned(), candidate);
+        self.vault_shared_plugin_warnings.remove(plugin_id);
+        self.recompute_effective();
+        Ok(())
+    }
+
+    /// Returns the global `vault_shared` warning, or the first per-plugin load warning if any.
+    #[must_use]
+    fn first_vault_shared_warning(&self) -> Option<&'static str> {
+        self.vault_shared_warning
+            .or_else(|| self.vault_shared_plugin_warnings.values().next().copied())
+    }
+
+    /// Maps an allowlisted Phase 0 remote path to `(disk_path, optional_plugin_id)`.
+    fn resolve_shared_remote_disk_path(
+        &self,
+        remote_path: &str,
+    ) -> Result<(PathBuf, Option<String>), CoreError> {
+        let Some(vault_root) = self.vault_shared_root.as_deref() else {
+            return Err(CoreError::VaultNotOpen);
+        };
+        if remote_path == SHARED_VAULT_SETTINGS_REMOTE_PATH {
+            return Ok((StorageLayout::vault_shared_settings_path(vault_root), None));
+        }
+        if let Some(plugin_id) = shared_settings_plugin_id_from_remote_path(remote_path) {
+            return Ok((
+                StorageLayout::vault_shared_plugin_settings_path(vault_root, plugin_id),
+                Some(plugin_id.to_owned()),
+            ));
+        }
+        Err(CoreError::InvalidVaultPathSegment)
     }
 
     /// Loads `vault_local` JSON from disk, deleting and resetting corrupt regular files cleanly.
@@ -841,35 +1061,103 @@ impl SettingsStore {
         }
     }
 
-    /// Loads `vault_shared` `.nom` from disk fault-tolerantly WITHOUT deleting corrupt user files.
+    /// Loads `vault_shared` global `settings.nom` and per-plugin `settings/plugins/<id>.nom`
+    /// fault-tolerantly WITHOUT deleting corrupt user files.
     fn load_attached_vault_shared(&mut self) -> Option<&'static str> {
-        let disk_path = self.vault_shared_path.as_deref()?;
-        if ensure_parent_dirs_safe(disk_path).is_err() {
+        let vault_root = self.vault_shared_root.clone()?;
+        let global_path = StorageLayout::vault_shared_settings_path(&vault_root);
+        let global_warning = if ensure_parent_dirs_safe(&global_path).is_err() {
+            Some("vault_shared_read_failed")
+        } else {
+            match read_regular_file_bounded_bytes(
+                &global_path,
+                MAX_SYNCED_SETTINGS_FILE_BYTES,
+                |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
+            ) {
+                Ok(bytes) => {
+                    match StoredNomSettings::parse_bytes_for(&bytes, VaultSharedFileTarget::Global)
+                    {
+                        Ok(parsed) => {
+                            self.vault_shared_global = Some(
+                                parsed.strip_disallowed_scopes_for(VaultSharedFileTarget::Global),
+                            );
+                            None
+                        }
+                        Err(_) => Some("invalid_vault_shared_settings"),
+                    }
+                }
+                Err(CoreError::ConfigFileTooLarge { .. }) => Some("vault_shared_too_large"),
+                Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => None,
+                Err(_) => Some("vault_shared_read_failed"),
+            }
+        };
+
+        let plugins_dir_warning = self.load_attached_vault_shared_plugins(&vault_root);
+        global_warning.or(plugins_dir_warning)
+    }
+
+    /// Loads per-plugin `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom` files cleanly
+    /// without letting one corrupt plugin file block global settings or sibling plugins.
+    fn load_attached_vault_shared_plugins(&mut self, vault_root: &Path) -> Option<&'static str> {
+        let plugins_dir = StorageLayout::vault_shared_plugin_settings_dir(vault_root);
+        if ensure_shared_plugins_dir_chain_safe(&plugins_dir).is_err() {
             return Some("vault_shared_read_failed");
         }
-        match read_regular_file_bounded_bytes(
-            disk_path,
-            MAX_SYNCED_SETTINGS_FILE_BYTES,
-            |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
-        ) {
-            Ok(bytes) => match StoredNomSettings::parse_bytes(&bytes) {
-                Ok(parsed) => {
-                    self.vault_shared = Some(parsed.strip_disallowed_scopes());
-                    None
-                }
-                Err(_) => Some("invalid_vault_shared_settings"),
-            },
-            Err(CoreError::ConfigFileTooLarge { .. }) => Some("vault_shared_too_large"),
-            Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => None,
-            Err(_) => Some("vault_shared_read_failed"),
+        let Ok(entries) = fs::read_dir(&plugins_dir) else {
+            return None;
+        };
+        let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(plugin_id) = name_str.strip_suffix(".nom") else {
+                continue;
+            };
+            if !is_valid_plugin_scope_name(plugin_id) {
+                continue;
+            }
+            candidates.push((plugin_id.to_owned(), entry.path()));
         }
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        for (plugin_id, path) in candidates.into_iter().take(MAX_SETTINGS_SCOPES) {
+            let target = VaultSharedFileTarget::Plugin(plugin_id.as_str());
+            match read_regular_file_bounded_bytes(
+                &path,
+                MAX_SYNCED_SETTINGS_FILE_BYTES,
+                |length, max_length| CoreError::ConfigFileTooLarge { length, max_length },
+            ) {
+                Ok(bytes) => match StoredNomSettings::parse_bytes_for(&bytes, target) {
+                    Ok(parsed) => {
+                        let stripped = parsed.strip_disallowed_scopes_for(target);
+                        self.vault_shared_plugins.insert(plugin_id, stripped);
+                    }
+                    Err(_) => {
+                        self.vault_shared_plugin_warnings
+                            .insert(plugin_id, "invalid_vault_shared_settings");
+                    }
+                },
+                Err(CoreError::ConfigFileTooLarge { .. }) => {
+                    self.vault_shared_plugin_warnings
+                        .insert(plugin_id, "vault_shared_too_large");
+                }
+                Err(CoreError::Io(error)) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => {
+                    self.vault_shared_plugin_warnings
+                        .insert(plugin_id, "vault_shared_read_failed");
+                }
+            }
+        }
+        None
     }
 
     /// Rebuilds the cached effective [`SettingsDocument`] and publishes `McpEnabledGate`.
     fn recompute_effective(&mut self) {
         self.effective = resolve_effective_document(
             &self.device,
-            self.vault_shared.as_ref(),
+            self.vault_shared_global.as_ref(),
+            &self.vault_shared_plugins,
             self.vault_local.as_ref(),
         );
         let mcp_enabled = self
@@ -1014,13 +1302,23 @@ fn diff_documents(
     diffs
 }
 
-/// Verifies immediate parent directories (`<vault_id>`, `vaults`, `.stratomicon`) are non-symlinks.
+/// Verifies ancestor directories (`<vault_id>`, `vaults`, `.stratomicon`, `settings`, `plugins`)
+/// are real non-symlink directories when present.
 fn ensure_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
+    if parent_name == Some(VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY) {
+        if let Some(settings_dir) = parent.parent() {
+            if settings_dir.file_name().and_then(|name| name.to_str())
+                == Some(VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+            {
+                return ensure_shared_plugins_dir_chain_safe(parent);
+            }
+        }
+    }
     if let Some(grandparent) = parent.parent() {
-        let parent_name = parent.file_name().and_then(|name| name.to_str());
         let grandparent_name = grandparent.file_name().and_then(|name| name.to_str());
         if grandparent_name == Some("vaults") || parent_name == Some(INTERNAL_METADATA_DIRECTORY) {
             ensure_dir_not_symlinked(
@@ -1029,6 +1327,60 @@ fn ensure_parent_dirs_safe(path: &Path) -> Result<(), CoreError> {
             )?;
         }
     }
+    ensure_dir_not_symlinked(parent, "Settings directory must not be a symbolic link.")
+}
+
+/// Verifies `.stratomicon`, `.stratomicon/settings`, and `.stratomicon/settings/plugins` are
+/// non-symlink directories whenever present.
+fn ensure_shared_plugins_dir_chain_safe(plugins_dir: &Path) -> Result<(), CoreError> {
+    if let Some(settings_dir) = plugins_dir.parent() {
+        if let Some(dot_dir) = settings_dir.parent() {
+            ensure_dir_not_symlinked(
+                dot_dir,
+                "Vault metadata directory must not be a symbolic link.",
+            )?;
+        }
+        ensure_dir_not_symlinked(
+            settings_dir,
+            "Vault shared settings directory must not be a symbolic link.",
+        )?;
+    }
+    ensure_dir_not_symlinked(
+        plugins_dir,
+        "Vault shared plugin settings directory must not be a symbolic link.",
+    )
+}
+
+/// Creates non-symlink parent directories for `path` (handling nested `.stratomicon/settings/plugins`).
+fn create_parent_dirs_non_symlink(parent: &Path) -> Result<(), CoreError> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent_name = parent.file_name().and_then(|name| name.to_str());
+    if parent_name == Some(VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY) {
+        if let Some(settings_dir) = parent.parent() {
+            if settings_dir.file_name().and_then(|name| name.to_str())
+                == Some(VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+            {
+                if let Some(dot_dir) = settings_dir.parent() {
+                    ensure_non_symlink_directory(
+                        dot_dir,
+                        "Vault metadata directory must not be a symbolic link.",
+                    )?;
+                }
+                ensure_non_symlink_directory(
+                    settings_dir,
+                    "Vault shared settings directory must not be a symbolic link.",
+                )?;
+                ensure_non_symlink_directory(
+                    parent,
+                    "Vault shared plugin settings directory must not be a symbolic link.",
+                )?;
+                return Ok(());
+            }
+        }
+    }
+    fs::create_dir_all(parent)?;
     ensure_dir_not_symlinked(parent, "Settings directory must not be a symbolic link.")
 }
 
@@ -1047,17 +1399,24 @@ fn remap_optional_path(
 }
 
 /// Resolves the effective [`SettingsDocument`] in precedence order:
-/// `built-in defaults < device < vault_shared (security-filtered) < vault_local`.
+/// `built-in defaults < device < vault_shared (security-filtered global + plugins) < vault_local`.
 #[must_use]
 fn resolve_effective_document(
     device: &StoredJsonSettings,
-    vault_shared: Option<&StoredNomSettings>,
+    vault_shared_global: Option<&StoredNomSettings>,
+    vault_shared_plugins: &BTreeMap<String, StoredNomSettings>,
     vault_local: Option<&StoredJsonSettings>,
 ) -> SettingsDocument {
     let mut document = SettingsDocument::from_scopes(default_global_document());
     device.apply_overlay(&mut document);
-    if let Some(shared) = vault_shared {
-        shared.apply_overlay(&mut document);
+    if let Some(shared_global) = vault_shared_global {
+        shared_global.apply_overlay_for(VaultSharedFileTarget::Global, &mut document);
+    }
+    for (plugin_id, shared_plugin) in vault_shared_plugins {
+        shared_plugin.apply_overlay_for(
+            VaultSharedFileTarget::Plugin(plugin_id.as_str()),
+            &mut document,
+        );
     }
     if let Some(local) = vault_local {
         local.apply_overlay(&mut document);
@@ -1079,9 +1438,10 @@ fn validate_settings_file_path(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Verifies that live on-disk `<vault>/.stratomicon/config.nom` matches `expected_revision` (OCC).
+/// Verifies that live on-disk `vault_shared` file matches `expected_revision` (OCC).
 fn verify_vault_shared_occ(
     disk_path: &Path,
+    remote_path: &str,
     expected_revision: Option<&Revision>,
 ) -> Result<(), CoreError> {
     let Some(expected) = expected_revision else {
@@ -1100,7 +1460,7 @@ fn verify_vault_shared_occ(
         return Err(CoreError::RevisionConflict {
             current_revision: live_revision.map(Revision::into_string),
             expected_revision: expected.as_str().to_owned(),
-            target: ".stratomicon/config.nom".to_owned(),
+            target: remote_path.to_owned(),
         });
     }
     Ok(())
@@ -1120,9 +1480,7 @@ fn write_regular_file_checked(path: &Path, content: &str) -> Result<(), CoreErro
         Err(error) => return Err(CoreError::Io(error)),
     }
     if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+        create_parent_dirs_non_symlink(parent)?;
     }
     write_utf8_atomically(
         path,

@@ -25,10 +25,12 @@ use ureq::http::{Method, Request as HttpRequest, Response as UreqResponse};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::{Agent, Body, Error as UreqError};
 
+use crate::settings::MAX_SETTINGS_SCOPES;
 use crate::sync::credentials::WebDavAuth;
 use crate::sync::remote::{
-    PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote,
-    MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES,
+    shared_settings_plugin_id_from_remote_path, PutCondition, RemoteError, RemoteEtag,
+    RemoteObject, RemoteObjectMeta, SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES,
+    SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH, SHARED_VAULT_SETTINGS_REMOTE_PATH,
 };
 use crate::sync::webdav_config::{
     sanitize_webdav_error_text, validate_webdav_object_path, ValidatedWebDavEndpoint, WebDavConfig,
@@ -972,6 +974,77 @@ impl SyncRemote for WebDavRemote {
         Err(RemoteError::Unavailable {
             message: "WebDAV directory listing exceeded concurrent tree-drift retries.".to_owned(),
         })
+    }
+
+    fn list_shared_settings_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+        let mut objects: BTreeMap<String, RemoteObjectMeta> = BTreeMap::new();
+        if let Some(global_meta) = self.head_object(SHARED_VAULT_SETTINGS_REMOTE_PATH)? {
+            objects.insert(global_meta.path.clone(), global_meta);
+        }
+
+        let plugins_url = self.endpoint.shared_plugin_settings_collection_url();
+        let response = self.send_with_retry(
+            "PROPFIND",
+            &plugins_url,
+            &[
+                ("Content-Type", "application/xml; charset=utf-8"),
+                ("Depth", "1"),
+            ],
+            PROPFIND_REQUEST_BODY,
+            true,
+        )?;
+        let status = response.status().as_u16();
+        if matches!(status, 404 | 409) {
+            return Ok(objects.into_values().collect());
+        }
+        if status != 207 && status != 200 {
+            return Err(
+                self.map_http_error_status(status, SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH)
+            );
+        }
+
+        let entries = read_and_validate_propfind_xml(response)?;
+        let mut plugin_count: usize = 0;
+        for entry in entries {
+            let Some(relative_path) = self.endpoint.relative_path_from_href(&entry.href)? else {
+                continue;
+            };
+            if entry.is_collection
+                || relative_path == SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH
+                || shared_settings_plugin_id_from_remote_path(&relative_path).is_none()
+            {
+                continue;
+            }
+            if !objects.contains_key(&relative_path) && plugin_count >= MAX_SETTINGS_SCOPES {
+                return Err(RemoteError::LimitExceeded {
+                    limit: MAX_SETTINGS_SCOPES,
+                    path: relative_path,
+                });
+            }
+            let etag = if let Some(parsed) = entry.etag.as_deref().and_then(normalize_webdav_etag) {
+                parsed
+            } else {
+                let file_url = self.endpoint.object_url(&relative_path)?;
+                match self.fetch_etag_fallback(&file_url, &relative_path) {
+                    Ok(found) => found,
+                    Err(RemoteError::NotFound { .. }) => continue,
+                    Err(error) => return Err(error),
+                }
+            };
+            if !objects.contains_key(&relative_path) {
+                plugin_count = plugin_count.saturating_add(1);
+            }
+            objects.insert(
+                relative_path.clone(),
+                RemoteObjectMeta {
+                    etag,
+                    modified_utc: entry.last_modified,
+                    path: relative_path,
+                    size_bytes: entry.content_length.unwrap_or(0),
+                },
+            );
+        }
+        Ok(objects.into_values().collect())
     }
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {

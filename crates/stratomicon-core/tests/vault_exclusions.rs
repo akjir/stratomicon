@@ -228,7 +228,7 @@ mod tests {
             Err(CoreError::ConfigInvalidValue { .. } | CoreError::ConfigValueTooLarge { .. })
         ));
 
-        // Standalone mode honors vault_shared `.stratomicon/config.nom`.
+        // Standalone mode honors vault_shared `.stratomicon/settings.nom`.
         let shared_vault = workspace.join("vault-shared");
         let meta_dir = shared_vault.join(".stratomicon");
         fs::create_dir_all(&meta_dir).expect("create .stratomicon");
@@ -236,8 +236,8 @@ mod tests {
             meta_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME),
             concat!(
                 "NOM 1.0.0\n\n",
-                "config VaultCfg01 2026-12-06T12:00:00Z {\n",
-                "    config_spec 1.0.0\n",
+                "settings VaultCfg01 2026-12-06T12:00:00Z {\n",
+                "    settings_spec 1.0.0\n",
                 "    tier vault_shared\n\n",
                 "    core g-core 2026-12-06T12:00:00Z {\n",
                 "        list excluded_paths {\n",
@@ -247,7 +247,7 @@ mod tests {
                 "}\n",
             ),
         )
-        .expect("write vault_shared config.nom");
+        .expect("write vault_shared settings.nom");
         seed_nom_file(&shared_vault, "Public.nom", "4pubShared", "Public text");
         seed_nom_file(
             &shared_vault,

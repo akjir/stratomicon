@@ -18,7 +18,10 @@ use stratomicon_library::nom_base::{
 use crate::sync::nom_reconcile::{Layer2BlockMergeOutcome, Layer2BlockMerger};
 
 use super::nom_codec::{NOM_LIST_SUB_BLOCK_DIRECTIVE, NOM_RECORD_SUB_BLOCK_DIRECTIVE};
-use super::types::{MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_TOTAL_BLOCKS};
+use super::types::{
+    MAX_SETTINGS_KEYS_PER_SCOPE, MAX_SYNCED_NOM_DEPTH, MAX_SYNCED_TOTAL_BLOCKS,
+    VAULT_SHARED_ENTITY_DIRECTIVE,
+};
 
 /// Deterministic tie-break winner side (`NOM-SYNC-013` Step 4).
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -52,7 +55,9 @@ impl Layer2BlockMerger for SettingsBlockMerger {
         local_block: &BlockNode,
         remote_block: &BlockNode,
     ) -> Layer2BlockMergeOutcome {
-        if entity_directive != "config" || local_block.directive != remote_block.directive {
+        if entity_directive != VAULT_SHARED_ENTITY_DIRECTIVE
+            || local_block.directive != remote_block.directive
+        {
             return Layer2BlockMergeOutcome::Fallback;
         }
         // Idempotence fast-path (NOM-SYNC-017 #3).

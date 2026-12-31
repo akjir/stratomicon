@@ -945,7 +945,7 @@ fn hash_regular_file_if_bounded_does_not_block_on_unix_fifo_or_concurrent_fifo_s
 }
 
 #[test]
-fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_writes() {
+fn live_watcher_reloads_vault_shared_settings_externally_and_suppresses_self_writes() {
     let WatcherTestHarness {
         bridge,
         recorded,
@@ -954,21 +954,21 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
         workspace,
     } = open_test_vault_with_watcher("vault-shared-reload").expect("open watcher harness");
 
-    // 1. External creation of <vault>/.stratomicon/config.nom reloads vault_shared settings live.
+    // 1. External creation of <vault>/.stratomicon/settings.nom reloads vault_shared settings live.
     let dot_dir = vault_dir.join(".stratomicon");
     fs::create_dir_all(&dot_dir).expect("create .stratomicon");
     let shared_path = dot_dir.join(VAULT_SHARED_SETTINGS_FILE_NAME);
     let initial_shared = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T10:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T10:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
         "    editor g-editor 2026-12-30T10:00:00Z {\n",
         "        tab_width 2\n",
         "    }\n",
         "}\n",
     );
-    fs::write(&shared_path, initial_shared).expect("write external vault_shared config.nom");
+    fs::write(&shared_path, initial_shared).expect("write external vault_shared settings.nom");
     assert!(
         wait_until(WAIT_TIMEOUT, || {
             bridge.lock_core().ok().and_then(|core| {
@@ -976,7 +976,7 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
                     .get_global_i64("editor", "tab_width")
             }) == Some(2)
         }),
-        "watcher must reload externally created .stratomicon/config.nom"
+        "watcher must reload externally created .stratomicon/settings.nom"
     );
     assert!(
         recorded.lock().expect("lock").iter().any(|env| {
@@ -990,7 +990,7 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
                     } if domain == "editor" && keys.iter().any(|key| key == "tab_width")
                 )
         }),
-        "external .stratomicon/config.nom creation must emit FileWatcher SettingsChanged"
+        "external .stratomicon/settings.nom creation must emit FileWatcher SettingsChanged"
     );
 
     // 2. Unrelated files under .stratomicon/ must remain completely silent.
@@ -1033,21 +1033,21 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
                 .skip(count_before_self_write)
                 .any(|env| env.source == MutationSource::FileWatcher)
         },
-        "self-write to .stratomicon/config.nom must emit zero FileWatcher echo events",
+        "self-write to .stratomicon/settings.nom must emit zero FileWatcher echo events",
     );
 
-    // 4. External modification of .stratomicon/config.nom updates effective settings and exclusions.
+    // 4. External modification of .stratomicon/settings.nom updates effective settings and exclusions.
     let updated_shared = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T10:05:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T10:05:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
         "    editor g-editor 2026-12-30T10:05:00Z {\n",
         "        tab_width 8\n",
         "    }\n",
         "}\n",
     );
-    fs::write(&shared_path, updated_shared).expect("modify external vault_shared config.nom");
+    fs::write(&shared_path, updated_shared).expect("modify external vault_shared settings.nom");
     assert!(
         wait_until(WAIT_TIMEOUT, || {
             bridge.lock_core().ok().and_then(|core| {
@@ -1055,11 +1055,88 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
                     .get_global_i64("editor", "tab_width")
             }) == Some(8)
         }),
-        "watcher must reload externally modified .stratomicon/config.nom"
+        "watcher must reload externally modified .stratomicon/settings.nom"
     );
 
-    // 5. External deletion of .stratomicon/config.nom reverts vault_shared values to default (4).
-    fs::remove_file(&shared_path).expect("delete external vault_shared config.nom");
+    // 5. External creation, self-write suppression, modification, and deletion of a per-plugin file
+    //    under .stratomicon/settings/plugins/app-docs.nom reloads live without echoing self-writes.
+    let plugin_scope = SettingsScope::plugin("app-docs").expect("app-docs scope");
+    let plugins_dir = dot_dir.join("settings").join("plugins");
+    fs::create_dir_all(&plugins_dir).expect("create settings/plugins");
+    let plugin_path = plugins_dir.join("app-docs.nom");
+    let plugin_entity_id = stratomicon_core::deterministic_plugin_settings_entity_id("app-docs");
+    let initial_plugin = format!(
+        "NOM 1.0.0\n\nsettings {plugin_entity_id} 2026-12-30T10:06:00Z {{\n    settings_spec 1.0.0\n    tier vault_shared\n    plugin_id app-docs\n\n    app-docs::settings p-app-docs 2026-12-30T10:06:00Z {{\n        default_view \"outline\"\n    }}\n}}\n"
+    );
+    fs::write(&plugin_path, initial_plugin).expect("write external plugin settings");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge.lock_core().ok().and_then(|core| {
+                core.settings_document()
+                    .get(&plugin_scope, "default_view")
+                    .cloned()
+            }) == Some(SettingsValue::String("outline".to_owned()))
+        }),
+        "watcher must reload externally created .stratomicon/settings/plugins/app-docs.nom"
+    );
+    assert!(
+        recorded.lock().expect("lock").iter().any(|env| {
+            env.source == MutationSource::FileWatcher
+                && matches!(
+                    &env.event,
+                    CoreEvent::SettingsChanged {
+                        bucket: SettingsBucket::VaultShared,
+                        scope: SettingsScope::Plugin(plugin_id),
+                        keys,
+                    } if plugin_id == "app-docs" && keys.iter().any(|key| key == "default_view")
+                )
+        }),
+        "external plugin settings creation must emit FileWatcher SettingsChanged"
+    );
+
+    let count_before_plugin_self_write = recorded.lock().expect("lock").len();
+    {
+        let mut core = bridge.lock_core().expect("lock core");
+        let _ = core
+            .settings_set(
+                &plugin_scope,
+                "default_view",
+                SettingsValue::String("list".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("self-write plugin settings");
+    }
+    assert_condition_holds(
+        TEST_DEBOUNCE * 3,
+        || {
+            !recorded
+                .lock()
+                .expect("lock")
+                .iter()
+                .skip(count_before_plugin_self_write)
+                .any(|env| env.source == MutationSource::FileWatcher)
+        },
+        "self-write to .stratomicon/settings/plugins/app-docs.nom must emit zero FileWatcher echo events",
+    );
+
+    fs::remove_file(&plugin_path).expect("delete external plugin settings");
+    assert!(
+        wait_until(WAIT_TIMEOUT, || {
+            bridge
+                .lock_core()
+                .ok()
+                .and_then(|core| {
+                    core.settings_document()
+                        .get(&plugin_scope, "default_view")
+                        .cloned()
+                })
+                .is_none()
+        }),
+        "watcher must reload after external deletion of .stratomicon/settings/plugins/app-docs.nom"
+    );
+
+    // 6. External deletion of .stratomicon/settings.nom reverts vault_shared values to default (4).
+    fs::remove_file(&shared_path).expect("delete external vault_shared settings.nom");
     assert!(
         wait_until(WAIT_TIMEOUT, || {
             bridge.lock_core().ok().and_then(|core| {
@@ -1067,7 +1144,7 @@ fn live_watcher_reloads_vault_shared_config_nom_externally_and_suppresses_self_w
                     .get_global_i64("editor", "tab_width")
             }) == Some(4)
         }),
-        "watcher must reload after external deletion of .stratomicon/config.nom"
+        "watcher must reload after external deletion of .stratomicon/settings.nom"
     );
 
     watcher.shutdown();

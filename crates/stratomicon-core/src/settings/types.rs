@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use stratomicon_library::nom_base::model::is_forbidden_nom_scalar;
-use stratomicon_library::{NomUtcTimestamp, PathExclusionSet};
+use stratomicon_library::{NomUtcTimestamp, PathExclusionSet, Sha256};
 
 use crate::error::CoreError;
 use crate::history::{
@@ -21,6 +21,7 @@ use crate::history::{
     MAX_HISTORY_TOTAL_BYTES, MIN_HISTORY_AGE_DAYS, MIN_HISTORY_ENTRIES_PER_DOCUMENT,
     MIN_HISTORY_TOTAL_BYTES,
 };
+use crate::storage::layout::{is_valid_plugin_scope_id, is_valid_settings_domain_id};
 use crate::sync::webdav_config::{
     WebDavConfig, WebDavSyncMode, DEFAULT_WEBDAV_SYNC_INTERVAL_SECONDS,
     MAX_WEBDAV_SYNC_INTERVAL_SECONDS, MIN_WEBDAV_SYNC_INTERVAL_SECONDS,
@@ -82,14 +83,24 @@ pub const MAX_SYNCED_TOTAL_BLOCKS: usize = 1_024;
 /// Canonical JSON envelope schema version for `device` and `vault_local` `settings.json`.
 pub const SETTINGS_JSON_SCHEMA_VERSION: u32 = 1;
 
-/// Canonical `config_spec` version for synced `<vault>/.stratomicon/config.nom`.
+/// Canonical `settings_spec` version for synced `<vault>/.stratomicon/settings.nom` and
+/// `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom`.
 pub const SETTINGS_NOM_SPEC_VERSION: &str = "1.0.0";
 
-/// Canonical filename for synced vault settings inside `<vault>/.stratomicon/`.
-pub const VAULT_SHARED_SETTINGS_FILE_NAME: &str = "config.nom";
+/// Canonical `NOM Base 1.0.0` entity directive for synced vault settings files (`settings`).
+pub const VAULT_SHARED_ENTITY_DIRECTIVE: &str = "settings";
 
-/// Deterministic canonical 10-character Base62 `<entity_id>` for singleton `<vault>/.stratomicon/config.nom`.
+/// Subdirectory inside `<vault>/.stratomicon/settings/` storing per-plugin synced `.nom` files.
+pub const VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY: &str = "plugins";
+
+/// Deterministic canonical 10-character Base62 `<entity_id>` for singleton `<vault>/.stratomicon/settings.nom`.
 pub const VAULT_SHARED_ROOT_ENTITY_ID: &str = "VaultCfg01";
+
+/// Canonical filename for synced global vault settings inside `<vault>/.stratomicon/`.
+pub const VAULT_SHARED_SETTINGS_FILE_NAME: &str = "settings.nom";
+
+/// Subdirectory inside `<vault>/.stratomicon/` containing synced plugin settings directories.
+pub const VAULT_SHARED_SETTINGS_SUBDIRECTORY: &str = "settings";
 
 /// Default space indentation width used by the raw `.nom` editor and auto-formatter.
 pub const DEFAULT_EDITOR_TAB_WIDTH: usize = 4;
@@ -123,8 +134,15 @@ const NOM_GLOBAL_BLOCK_ID_PREFIX: &str = "g-";
 /// Prefix for deterministic Top-Level `<block_id>`s of Plugin spaces inside `vault_shared`.
 const NOM_PLUGIN_BLOCK_ID_PREFIX: &str = "p-";
 
-/// Suffix for canonical plugin scope directives inside `vault_shared` (`<plugin_id>::config`).
-const NOM_PLUGIN_DIRECTIVE_SUFFIX: &str = "::config";
+/// Base62 alphabet matching `NOM Base 1.0.0` 10-character entity IDs (`[0-9A-Za-z]{10}`).
+const BASE62_ALPHABET: &[u8; 62] =
+    b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+/// Suffix for canonical plugin scope directives inside `vault_shared` (`<plugin_id>::settings`).
+const NOM_PLUGIN_DIRECTIVE_SUFFIX: &str = "::settings";
+
+/// Domain separation prefix for deterministic per-plugin synced settings `<entity_id>` derivation.
+const PLUGIN_SETTINGS_ENTITY_ID_PREFIX: &str = "strat-plugin-settings-v1:";
 
 /// Finite IEEE-754 floating-point number with canonical `-0.0 -> 0.0` normalization and `Eq`/`Hash`.
 #[derive(Clone, Copy, Debug)]
@@ -954,28 +972,33 @@ pub(crate) fn is_valid_top_level_key(key: &str) -> bool {
     })
 }
 
+/// Computes the deterministic 10-character Base62 `NOM Base 1.0.0` `<entity_id>` for
+/// `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom`, preventing offline `EntityMismatch`
+/// when two devices create the same plugin settings file independently.
+#[must_use]
+pub fn deterministic_plugin_settings_entity_id(plugin_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PLUGIN_SETTINGS_ENTITY_ID_PREFIX.as_bytes());
+    hasher.update(plugin_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut encoded = String::with_capacity(10);
+    for byte in digest.iter().take(10) {
+        let index = usize::from(*byte) % BASE62_ALPHABET.len();
+        encoded.push(char::from(BASE62_ALPHABET[index]));
+    }
+    encoded
+}
+
 /// Returns `true` when `name` is a valid Global Store domain name (`[a-z][a-z0-9-]{0,31}`).
 #[must_use]
 pub(crate) fn is_valid_global_domain_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if matches!(name, "NOM" | "deleted" | "ruleset" | "config") {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    is_valid_settings_domain_id(name)
 }
 
 /// Returns `true` when `plugin_id` is a valid plugin namespace (`[a-z][a-z0-9-]{0,31}`, `!= "core"`).
 #[must_use]
 pub(crate) fn is_valid_plugin_scope_name(plugin_id: &str) -> bool {
-    plugin_id != "core" && is_valid_global_domain_name(plugin_id)
+    is_valid_plugin_scope_id(plugin_id)
 }
 
 /// Recursively overlays `incoming` record keys onto `target`, merging nested records by key.

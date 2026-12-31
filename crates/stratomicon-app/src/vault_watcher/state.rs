@@ -268,7 +268,7 @@ pub(super) struct WorkerState {
     pub(super) retry_paths: Vec<String>,
     pub(super) sync_in_progress: bool,
     #[cfg(not(windows))]
-    pub(super) vault_shared_dir_watched: Option<PathBuf>,
+    pub(super) vault_shared_dirs_watched: BTreeSet<PathBuf>,
     #[cfg(not(windows))]
     pub(super) watched_dirs: BTreeMap<PathBuf, String>,
 }
@@ -291,7 +291,7 @@ impl WorkerState {
             retry_paths: Vec::new(),
             sync_in_progress: false,
             #[cfg(not(windows))]
-            vault_shared_dir_watched: None,
+            vault_shared_dirs_watched: BTreeSet::new(),
             #[cfg(not(windows))]
             watched_dirs: BTreeMap::new(),
         }
@@ -442,7 +442,7 @@ impl WorkerState {
         self.retry_paths.clear();
         #[cfg(not(windows))]
         {
-            self.vault_shared_dir_watched = None;
+            self.vault_shared_dirs_watched.clear();
             self.watched_dirs.clear();
         }
     }

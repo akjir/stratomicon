@@ -5,6 +5,7 @@
 //! (`device` JSON, `vault_local` JSON, and synced `vault_shared` `NOM Base 1.0.0`),
 //! reactive subsystem synchronization, and device-local application data root configuration.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -178,7 +179,7 @@ impl CoreApi {
                     LogLevel::Warn,
                     &LogSource::CoreSubsystem(LogSubsystem::Core),
                     "settings.vault_shared.load_failed",
-                    Some("Synced .stratomicon/config.nom failed validation and was ignored read-only."),
+                    Some("Synced shared vault settings failed validation and were ignored read-only."),
                     |fields| {
                         fields.insert("reason".to_owned(), warning.to_owned());
                     },
@@ -664,40 +665,58 @@ impl CoreApi {
         self.settings.snapshot()
     }
 
-    /// Applies reconciled or pulled `vault_shared` bytes to `<vault>/.stratomicon/config.nom`
-    /// with optional OCC verification, reloads `vault_shared`, emits change events, and refreshes
+    /// Applies reconciled or pulled `vault_shared` bytes to one allowlisted shared settings file
+    /// (`.stratomicon/settings.nom` or `.stratomicon/settings/plugins/<plugin_id>.nom`) with
+    /// optional OCC verification, reloads `vault_shared`, emits change events, and refreshes
     /// active vault path exclusions immediately for the same sync cycle.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open, OCC fails, validation fails, or disk I/O fails.
-    pub(crate) fn apply_synced_vault_shared_bytes(
+    pub(crate) fn apply_synced_vault_shared_file_bytes(
         &mut self,
+        remote_path: &str,
         bytes: &[u8],
         expected_revision: Option<&Revision>,
     ) -> Result<Revision, CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
-        let applied = self
-            .settings
-            .apply_synced_vault_shared_bytes(bytes, expected_revision)?;
+        let applied = self.settings.apply_synced_vault_shared_file_bytes(
+            remote_path,
+            bytes,
+            expected_revision,
+        )?;
         self.apply_vault_shared_diffs(&applied.diffs, previous_webdav);
         Ok(applied.revision)
     }
 
-    /// Deletes `<vault>/.stratomicon/config.nom` on a clean remote deletion when OCC matches,
-    /// clears `vault_shared`, emits change events, and refreshes active vault path exclusions.
+    /// Deletes one allowlisted `vault_shared` file on a clean remote deletion when OCC matches,
+    /// clears that overlay, emits change events, and refreshes active vault path exclusions.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open, OCC fails, symlink check fails, or disk I/O fails.
-    pub(crate) fn delete_synced_vault_shared_file(
+    pub(crate) fn delete_synced_vault_shared_file_at(
         &mut self,
+        remote_path: &str,
         expected_revision: Option<&Revision>,
     ) -> Result<(), CoreError> {
         let previous_webdav = self.capture_active_webdav_origin_state();
-        let diffs = self.settings.delete_vault_shared_file(expected_revision)?;
+        let diffs = self
+            .settings
+            .delete_vault_shared_file_at(remote_path, expected_revision)?;
         self.apply_vault_shared_diffs(&diffs, previous_webdav);
         Ok(())
+    }
+
+    /// Lists all allowlisted local `vault_shared` remote paths currently present on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when no vault is open or directory inspection fails.
+    pub(crate) fn list_local_vault_shared_remote_paths(
+        &self,
+    ) -> Result<BTreeSet<String>, CoreError> {
+        self.settings.list_local_vault_shared_remote_paths()
     }
 
     /// Resolves effective `sync.tombstone_retention_days`.
@@ -721,13 +740,16 @@ impl CoreApi {
         }
     }
 
-    /// Reads raw UTF-8 bytes of `<vault>/.stratomicon/config.nom` safely for Phase 0 sync.
+    /// Reads raw UTF-8 bytes of one allowlisted `vault_shared` file safely for Phase 0 sync.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError`] when no vault is open, the path is a symlink, size exceeds bounds, or I/O fails.
-    pub(crate) fn read_vault_shared_settings_bytes(&self) -> Result<Option<Vec<u8>>, CoreError> {
-        self.settings.read_vault_shared_bytes()
+    pub(crate) fn read_vault_shared_file_bytes(
+        &self,
+        remote_path: &str,
+    ) -> Result<Option<Vec<u8>>, CoreError> {
+        self.settings.read_vault_shared_file_bytes(remote_path)
     }
 
     /// Returns a shared handle to the active vault path exclusion rules.
@@ -740,10 +762,10 @@ impl CoreApi {
         }
     }
 
-    /// Returns the active non-fatal `vault_shared` load warning code, if any.
+    /// Returns the active non-fatal `vault_shared` load warning code for `remote_path`, if any.
     #[must_use]
-    pub(crate) const fn vault_shared_settings_warning(&self) -> Option<&'static str> {
-        self.settings.vault_shared_warning()
+    pub(crate) fn vault_shared_file_warning(&self, remote_path: &str) -> Option<&'static str> {
+        self.settings.vault_shared_file_warning(remote_path)
     }
 
     /// Synchronizes dependent subsystems and emits [`CoreEvent::SettingsChanged`] after one write.

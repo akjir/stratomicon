@@ -58,9 +58,11 @@ pub use self::nom_reconcile::{
 };
 pub use self::orchestrator::PreparedSyncRun;
 pub use self::remote::{
-    validate_remote_path, PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
-    SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES,
-    SHARED_VAULT_CONFIG_REMOTE_PATH,
+    is_allowed_shared_settings_remote_path, shared_plugin_settings_remote_path,
+    shared_settings_plugin_id_from_remote_path, validate_remote_path, PutCondition, RemoteError,
+    RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote, MAX_REMOTE_OBJECTS,
+    MAX_REMOTE_OBJECT_BYTES, MAX_REMOTE_PATH_BYTES, SHARED_VAULT_PLUGIN_SETTINGS_REMOTE_PREFIX,
+    SHARED_VAULT_SETTINGS_REMOTE_PATH,
 };
 pub use self::resolution::{
     allowed_strategies_for_conflict, apply_nom_block_resolutions,

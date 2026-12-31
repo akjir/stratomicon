@@ -36,7 +36,7 @@ use crate::fs_open_flags::is_symlink_or_reparse_point;
 #[cfg(not(windows))]
 use super::platform::{
     classify_linux_watch_error, collect_linux_watch_dirs,
-    resolve_contained_dot_stratomicon_dir_no_symlinks, MAX_VAULT_WATCH_DIRS,
+    resolve_contained_vault_shared_dirs_no_symlinks, MAX_VAULT_WATCH_DIRS,
 };
 use super::platform::{
     collect_known_folders_off_lock, configure_platform_watches, probe_vault_shared_config_digest,
@@ -827,7 +827,7 @@ impl DesktopVaultWatcher {
         worker.last_vault_shared_digest = probe_vault_shared_config_digest(&target.canonical_root);
         #[cfg(not(windows))]
         {
-            worker.vault_shared_dir_watched = configured.vault_shared_dir_watched;
+            worker.vault_shared_dirs_watched = configured.vault_shared_dirs_watched;
             worker.watched_dirs = configured.watched_dirs;
         }
         worker.degraded = degraded;
@@ -968,7 +968,7 @@ impl DesktopVaultWatcher {
                 if let Some(shared_match) =
                     classify_vault_shared_path(path, &target.canonical_root, case_insensitive)
                 {
-                    if shared_match == VaultSharedPathMatch::DotStratomiconDir {
+                    if shared_match == VaultSharedPathMatch::SharedSettingsDir {
                         #[cfg(not(windows))]
                         self.sync_vault_shared_dir_watch(worker, &target);
                     }
@@ -1243,15 +1243,16 @@ impl DesktopVaultWatcher {
             .store(worker.watched_dirs.len(), Ordering::Release);
     }
 
-    /// Keeps the Linux non-recursive watch on `<vault>/.stratomicon` aligned with its on-disk
-    /// presence so external edits to `<vault>/.stratomicon/config.nom` are detected immediately.
+    /// Keeps Linux non-recursive watches on `.stratomicon`, `.stratomicon/settings`, and
+    /// `.stratomicon/settings/plugins` aligned with on-disk presence so external edits to
+    /// `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom` reload live.
     #[cfg(not(windows))]
     fn sync_vault_shared_dir_watch(&self, worker: &mut WorkerState, target: &VaultWatchTarget) {
         if !self.is_watching_flag.load(Ordering::Acquire) {
             return;
         }
-        let desired = resolve_contained_dot_stratomicon_dir_no_symlinks(&target.canonical_root);
-        if worker.vault_shared_dir_watched == desired {
+        let desired = resolve_contained_vault_shared_dirs_no_symlinks(&target.canonical_root);
+        if worker.vault_shared_dirs_watched == desired {
             return;
         }
         let Ok(mut slot) = self.driver_slot.lock() else {
@@ -1260,13 +1261,23 @@ impl DesktopVaultWatcher {
         let Some(active_driver) = slot.driver.as_mut() else {
             return;
         };
-        if let Some(previous) = worker.vault_shared_dir_watched.take() {
-            let _ = active_driver.unwatch(&previous);
+        let removed: Vec<PathBuf> = worker
+            .vault_shared_dirs_watched
+            .difference(&desired)
+            .cloned()
+            .collect();
+        for old_dir in removed {
+            let _ = active_driver.unwatch(&old_dir);
+            worker.vault_shared_dirs_watched.remove(&old_dir);
         }
-        if let Some(next_dir) = desired {
+        let added: Vec<PathBuf> = desired
+            .difference(&worker.vault_shared_dirs_watched)
+            .cloned()
+            .collect();
+        for next_dir in added {
             match active_driver.watch(&next_dir, RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    worker.vault_shared_dir_watched = Some(next_dir);
+                    worker.vault_shared_dirs_watched.insert(next_dir);
                 }
                 Err(error) => {
                     if classify_linux_watch_error(&error).marks_degraded {

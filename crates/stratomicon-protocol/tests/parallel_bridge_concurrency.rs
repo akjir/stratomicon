@@ -442,12 +442,14 @@ mod tests {
                 let mut request_buf = [0_u8; 4096];
                 let read_len = stream.read(&mut request_buf).unwrap_or(0);
                 let request_head = String::from_utf8_lossy(&request_buf[..read_len]);
-                if request_head.starts_with("HEAD ") {
+                if request_head.starts_with("HEAD ")
+                    || request_head.starts_with("PROPFIND /dav/.stratomicon/settings/plugins")
+                {
                     let response =
                         "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     stream
                         .write_all(response.as_bytes())
-                        .expect("write 404 response for absent shared config");
+                        .expect("write 404 response for absent shared settings");
                     continue;
                 }
                 // Signal that trigger_sync is actively blocked inside WebDAV HTTP I/O.

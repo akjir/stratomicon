@@ -12,6 +12,8 @@ use stratomicon_library::{
     has_unsafe_relative_path_pattern, is_valid_relative_path_segment, NomUtcTimestamp,
 };
 
+use crate::storage::layout::is_valid_plugin_scope_id;
+
 /// Maximum permitted ASCII byte length for one strong remote `ETag` validator token.
 pub const MAX_REMOTE_ETAG_BYTES: usize = 512;
 
@@ -25,8 +27,15 @@ pub const MAX_REMOTE_OBJECTS: usize = 250_000;
 /// Maximum permitted UTF-8 byte length for a normalized relative remote object path.
 pub const MAX_REMOTE_PATH_BYTES: usize = 1_024;
 
-/// Single allowed hidden path under `.stratomicon/` (`vault_shared` config per `STRAT-CONFIG-015`).
-pub const SHARED_VAULT_CONFIG_REMOTE_PATH: &str = ".stratomicon/config.nom";
+/// Allowed hidden remote path for synced global vault settings (`STRAT-CONFIG-015`).
+pub const SHARED_VAULT_SETTINGS_REMOTE_PATH: &str = ".stratomicon/settings.nom";
+
+/// Allowed hidden remote path prefix for per-plugin synced settings files (`STRAT-CONFIG-015`).
+pub const SHARED_VAULT_PLUGIN_SETTINGS_REMOTE_PREFIX: &str = ".stratomicon/settings/plugins/";
+
+/// Relative collection path under the vault root holding per-plugin synced settings files.
+pub(crate) const SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH: &str =
+    ".stratomicon/settings/plugins";
 
 /// Transport-independent Compare-And-Swap precondition for [`SyncRemote::put_object`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -228,6 +237,20 @@ pub trait SyncRemote: Send + Sync {
     /// Returns [`RemoteError`] if `path` is unsafe, the device is offline, or reading fails.
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError>;
 
+    /// Lists all allowlisted synced shared settings objects currently present on the remote
+    /// (`.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`) in
+    /// deterministic ascending path order, never traversing other `.stratomicon/*` paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError`] if the device is offline or the remote probe fails.
+    fn list_shared_settings_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+        Ok(self
+            .head_object(SHARED_VAULT_SETTINGS_REMOTE_PATH)?
+            .into_iter()
+            .collect())
+    }
+
     /// Probes lightweight object metadata (`ETag`, size, modified time) for `path` without
     /// transferring body bytes when supported by the transport, returning `Ok(None)` if absent.
     ///
@@ -272,15 +295,42 @@ pub trait SyncRemote: Send + Sync {
     }
 }
 
+/// Returns `true` when `raw_path` matches the exact Phase 0 shared settings allowlist:
+/// `.stratomicon/settings.nom` or `.stratomicon/settings/plugins/<valid-plugin-id>.nom`.
+#[must_use]
+pub fn is_allowed_shared_settings_remote_path(raw_path: &str) -> bool {
+    raw_path == SHARED_VAULT_SETTINGS_REMOTE_PATH
+        || shared_settings_plugin_id_from_remote_path(raw_path).is_some()
+}
+
+/// Builds the canonical remote path `.stratomicon/settings/plugins/<plugin_id>.nom`.
+#[must_use]
+pub fn shared_plugin_settings_remote_path(plugin_id: &str) -> String {
+    format!("{SHARED_VAULT_PLUGIN_SETTINGS_REMOTE_PREFIX}{plugin_id}.nom")
+}
+
+/// Extracts the validated `<plugin_id>` when `raw_path` is an allowlisted per-plugin synced
+/// settings path (`.stratomicon/settings/plugins/<plugin_id>.nom`), returning `None` otherwise.
+#[must_use]
+pub fn shared_settings_plugin_id_from_remote_path(raw_path: &str) -> Option<&str> {
+    let file_name = raw_path.strip_prefix(SHARED_VAULT_PLUGIN_SETTINGS_REMOTE_PREFIX)?;
+    if file_name.contains('/') || file_name.contains('\\') {
+        return None;
+    }
+    let plugin_id = file_name.strip_suffix(".nom")?;
+    is_valid_plugin_scope_id(plugin_id).then_some(plugin_id)
+}
+
 /// Validates and normalizes a vault-relative remote object path, rejecting traversal, NUL,
 /// backslashes, control/BiDi characters, empty segments, and local-only hidden files (allowing
-/// only `.stratomicon/config.nom` among hidden paths).
+/// only `.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom` among
+/// hidden paths).
 ///
 /// # Errors
 ///
 /// Returns [`RemoteError::InvalidPath`] when `raw_path` violates safe relative path rules.
 pub fn validate_remote_path(raw_path: &str) -> Result<String, RemoteError> {
-    if raw_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+    if is_allowed_shared_settings_remote_path(raw_path) {
         return Ok(raw_path.to_owned());
     }
     if raw_path.is_empty() {
@@ -320,8 +370,13 @@ mod tests {
             "Notes/Project Plan.nom"
         );
         assert_eq!(
-            validate_remote_path(".stratomicon/config.nom").expect("shared config path"),
-            ".stratomicon/config.nom"
+            validate_remote_path(".stratomicon/settings.nom").expect("shared settings path"),
+            ".stratomicon/settings.nom"
+        );
+        assert_eq!(
+            validate_remote_path(".stratomicon/settings/plugins/app-docs.nom")
+                .expect("shared plugin settings path"),
+            ".stratomicon/settings/plugins/app-docs.nom"
         );
 
         for unsafe_path in [
@@ -335,8 +390,12 @@ mod tests {
             "bad\0null.nom",
             "bad\nline.nom",
             "double//slash.nom",
+            ".stratomicon/config.nom",
             ".stratomicon/index.sqlite3",
             ".stratomicon/history/manifest.json",
+            ".stratomicon/plugins/ext/plugin.nom",
+            ".stratomicon/settings/plugins/core.nom",
+            ".stratomicon/settings/plugins/nested/app-docs.nom",
             ".git/config",
         ] {
             assert!(

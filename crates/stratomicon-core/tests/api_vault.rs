@@ -455,9 +455,9 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
     assert!(
         !created_root
             .join(".stratomicon")
-            .join("config.nom")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME)
             .exists(),
-        "create_vault must not fabricate an empty optional vault_shared config.nom"
+        "create_vault must not fabricate an empty optional vault_shared settings.nom"
     );
 
     let existing_folder = parent_dir.join("ExistingFolder");
@@ -499,8 +499,11 @@ fn create_vault_and_open_existing_vault_initialize_plugins_directory_without_emp
         "open_existing_vault must not place SQLite index directly under <app_local_data_dir>/vaults/<vault_id>/"
     );
     assert!(
-        !opened_root.join(".stratomicon").join("config.nom").exists(),
-        "open_existing_vault must not fabricate an empty optional vault_shared config.nom"
+        !opened_root
+            .join(".stratomicon")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME)
+            .exists(),
+        "open_existing_vault must not fabricate an empty optional vault_shared settings.nom"
     );
 
     let _ = fs::remove_dir_all(&workspace);
@@ -883,20 +886,20 @@ fn open_vault_never_promotes_vault_shared_config_to_device_tier() {
     fs::create_dir_all(shared_config_path.parent().expect("parent")).expect("create .stratomicon");
     let shared_raw = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-06T12:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-06T12:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
         "    plugins g-plugins 2026-12-06T12:00:00Z {\n",
         "        allow_external true\n",
         "    }\n",
         "}\n",
     );
-    fs::write(&shared_config_path, shared_raw).expect("write vault_shared config.nom");
+    fs::write(&shared_config_path, shared_raw).expect("write vault_shared settings.nom");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core
         .open_vault(vault_dir.to_str().expect("utf8 path"), false)
-        .expect("opening vault containing tier vault_shared config.nom must succeed");
+        .expect("opening vault containing tier vault_shared settings.nom must succeed");
     assert_eq!(
         core.settings_document()
             .get_global_bool("plugins", "allow_external"),
@@ -906,7 +909,7 @@ fn open_vault_never_promotes_vault_shared_config_to_device_tier() {
     assert_eq!(
         fs::read_to_string(&shared_config_path).expect("read untouched vault_shared"),
         shared_raw,
-        "tier vault_shared config.nom must not be overwritten with device-tier vaults block"
+        "tier vault_shared settings.nom must not be overwritten with device-tier vaults block"
     );
 
     let _ = fs::remove_dir_all(&vault_dir);
@@ -2414,8 +2417,8 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
         &shared_config,
         concat!(
             "NOM 1.0.0\n\n",
-            "config VaultCfg01 2026-12-06T12:00:00Z {\n",
-            "    config_spec 1.0.0\n",
+            "settings VaultCfg01 2026-12-06T12:00:00Z {\n",
+            "    settings_spec 1.0.0\n",
             "    tier vault_shared\n\n",
             "    editor g-editor 2026-12-06T12:00:00Z {\n",
             "        tab_width 2\n",
@@ -2423,7 +2426,7 @@ fn rename_and_move_active_vault_preserve_vault_shared_config_options() {
             "}\n",
         ),
     )
-    .expect("write vault_shared config.nom");
+    .expect("write vault_shared settings.nom");
 
     let mut core = CoreApi::new(RuntimeMode::LocalVault);
     let _ = core

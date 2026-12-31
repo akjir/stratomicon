@@ -1523,8 +1523,8 @@ fn open_vault_without_device_settings_must_not_trust_forged_or_legacy_vault_shar
     fs::create_dir_all(&escalation_meta).expect("create escalation .stratomicon");
     let escalated_shared_nom = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T12:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T12:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
         "    editor g-editor 2026-12-30T12:00:00Z {\n",
         "        tab_width 2\n",
@@ -1601,7 +1601,7 @@ fn open_vault_without_device_settings_must_not_trust_forged_or_legacy_vault_shar
             .join(".stratomicon")
             .join(VAULT_SHARED_SETTINGS_FILE_NAME)
             .exists(),
-        "open_vault must not fabricate synced config.nom inside a clean vault"
+        "open_vault must not fabricate synced settings.nom inside a clean vault"
     );
 
     let _ = fs::remove_dir_all(&vault_dir);
@@ -2258,8 +2258,8 @@ fn plugin_settings_buckets_isolate_per_vault_survive_workspace_reset_and_enforce
         "vault_shared plugin write without an open vault must fail with VaultNotOpen"
     );
 
-    // 2. Opening Vault A allows plugin own-scope writes to vault_shared (persisting config.nom)
-    // while rejecting local-only Arrays in vault_shared.
+    // 2. Opening Vault A allows plugin own-scope writes to vault_shared (persisting
+    //    settings/plugins/<id>.nom) while rejecting local-only Arrays in vault_shared.
     let _ = core
         .open_vault(vault_a.to_str().expect("utf8 vault-a"), false)
         .expect("open vault-a");
@@ -2280,9 +2280,18 @@ fn plugin_settings_buckets_isolate_per_vault_survive_workspace_reset_and_enforce
     assert!(
         vault_a
             .join(".stratomicon")
-            .join(VAULT_SHARED_SETTINGS_FILE_NAME)
+            .join("settings")
+            .join("plugins")
+            .join("app-docs.nom")
             .is_file(),
-        "vault_shared write must persist <vault>/.stratomicon/config.nom"
+        "vault_shared plugin write must persist <vault>/.stratomicon/settings/plugins/app-docs.nom"
+    );
+    assert!(
+        !vault_a
+            .join(".stratomicon")
+            .join(VAULT_SHARED_SETTINGS_FILE_NAME)
+            .exists(),
+        "plugin-only vault_shared write must not fabricate global <vault>/.stratomicon/settings.nom"
     );
     assert!(
         matches!(

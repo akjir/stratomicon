@@ -28,7 +28,7 @@ use crate::logging::LogLevel;
 use crate::sync::conflict::ConflictKind;
 use crate::sync::error::SyncError;
 use crate::sync::remote::{
-    RemoteError, RemoteObjectMeta, SyncRemote, SHARED_VAULT_CONFIG_REMOTE_PATH,
+    is_allowed_shared_settings_remote_path, RemoteError, RemoteObjectMeta, SyncRemote,
 };
 
 use self::cache_and_io::{
@@ -73,16 +73,22 @@ impl SyncEngine {
         core_access: &mut A,
         remote: &dyn SyncRemote,
     ) -> Result<SyncCycleSummary, SyncError> {
-        // Phase 0 pre-load: baseline, initial retention days, and rollback status for `.stratomicon/config.nom`.
-        let (mut baseline_state, initial_retention_days, shared_unresolved_rollback) = core_access
-            .with_core(|core| {
+        // Phase 0 pre-load: baseline, initial retention days, and rollback status for shared settings.
+        let (mut baseline_state, initial_retention_days, shared_unresolved_rollback_paths) =
+            core_access.with_core(|core| {
                 let baseline = core.sync_store()?.load_baseline_state()?;
                 let retention = core.effective_tombstone_retention_days();
-                let shared_rollback = core.sync_store()?.list_conflicts()?.into_iter().any(|r| {
-                    r.kind == ConflictKind::SyncGenerationRollback
-                        && r.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
-                });
-                Ok((baseline, retention, shared_rollback))
+                let shared_rollback_paths: BTreeSet<String> = core
+                    .sync_store()?
+                    .list_conflicts()?
+                    .into_iter()
+                    .filter(|r| {
+                        r.kind == ConflictKind::SyncGenerationRollback
+                            && is_allowed_shared_settings_remote_path(&r.relative_path)
+                    })
+                    .map(|r| r.relative_path)
+                    .collect();
+                Ok((baseline, retention, shared_rollback_paths))
             })?;
 
         let observed_generation = remote.sync_generation()?;
@@ -101,8 +107,9 @@ impl SyncEngine {
             )?;
         }
 
-        // Phase 0: Reconcile synced `<vault>/.stratomicon/config.nom` BEFORE Phase 1 vault sync so
-        // freshly synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
+        // Phase 0: Reconcile synced `.stratomicon/settings.nom` and
+        // `.stratomicon/settings/plugins/<plugin_id>.nom` BEFORE Phase 1 vault sync so freshly
+        // synced `core.excluded_paths` and `sync.tombstone_retention_days` take effect immediately.
         let phase0 = {
             let mut phase0_ctx = Phase0Context {
                 baseline_state: &mut baseline_state,
@@ -111,43 +118,23 @@ impl SyncEngine {
                 engine: self,
                 remote,
                 retention_days: initial_retention_days,
-                unresolved_rollback: shared_unresolved_rollback,
+                unresolved_rollback_paths: &shared_unresolved_rollback_paths,
                 vault_rollback_detected: generation_rollback_detected,
             };
             sync_shared_vault_settings_phase0(&mut phase0_ctx)?
         };
 
         let mut initial_summary = SyncCycleSummary::default();
-        let mut initial_cleanly_synced = BTreeSet::new();
-        if phase0.pushed {
-            initial_summary
-                .pushed
-                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
-        if phase0.pulled {
-            initial_summary
-                .pulled
-                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
-        if phase0.merged {
-            initial_summary
-                .merged
-                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
-        if phase0.unchanged {
-            initial_summary
-                .unchanged
-                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
-        if phase0.deferred_occ {
-            initial_summary
-                .deferred_local_occ
-                .push(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
-        if phase0.cleanly_synced {
-            initial_cleanly_synced.insert(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
-        }
+        initial_summary.pushed.extend(phase0.pushed);
+        initial_summary.pulled.extend(phase0.pulled);
+        initial_summary.merged.extend(phase0.merged);
+        initial_summary.unchanged.extend(phase0.unchanged);
+        initial_summary
+            .deferred_local_occ
+            .extend(phase0.deferred_occ);
         initial_summary.conflicts.extend(phase0.conflicts);
+        let initial_cleanly_synced = phase0.cleanly_synced;
+        let handled_paths = phase0.handled_paths;
 
         // Phase 1 snapshot: re-read exclusions, retention days, and visible vault files AFTER Phase 0.
         let (exclusions, local_handles, retention_days, unresolved_rollback_paths) =
@@ -172,7 +159,7 @@ impl SyncEngine {
                     .into_iter()
                     .filter(|report| {
                         report.kind == ConflictKind::SyncGenerationRollback
-                            && report.relative_path != SHARED_VAULT_CONFIG_REMOTE_PATH
+                            && !is_allowed_shared_settings_remote_path(&report.relative_path)
                             && !report.matches_exclusions(&exclusions)
                     })
                     .map(|report| report.relative_path)
@@ -198,7 +185,7 @@ impl SyncEngine {
         let has_tracked_content_baseline = baseline_state
             .entries
             .keys()
-            .any(|key| key != SHARED_VAULT_CONFIG_REMOTE_PATH);
+            .any(|key| !is_allowed_shared_settings_remote_path(key));
         let remote_list = match remote.list_objects() {
             Ok(list) => list,
             Err(RemoteError::NotFound { path }) if path != "/" && !has_tracked_content_baseline => {
@@ -221,7 +208,7 @@ impl SyncEngine {
         let remote_metas: BTreeMap<String, RemoteObjectMeta> = remote_list
             .into_iter()
             .filter(|meta| {
-                meta.path != SHARED_VAULT_CONFIG_REMOTE_PATH
+                !is_allowed_shared_settings_remote_path(&meta.path)
                     && !exclusions.is_file_excluded(&meta.path)
             })
             .map(|meta| (meta.path.clone(), meta))
@@ -247,7 +234,7 @@ impl SyncEngine {
         if !rollback_detected {
             let mut prior_etag_trigger: Option<(String, Option<String>)> = None;
             for (path, entry) in &baseline_state.entries {
-                if path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+                if is_allowed_shared_settings_remote_path(path) {
                     continue;
                 }
                 let remote_path = entry.effective_remote_path(path);
@@ -292,9 +279,6 @@ impl SyncEngine {
                 .filter_map(|entry| entry.entity_id.clone())
                 .collect()
         });
-
-        let mut handled_paths = BTreeSet::new();
-        handled_paths.insert(SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned());
 
         let mut cycle = SyncCycleRunner {
             baseline_dirty: phase0.baseline_dirty,

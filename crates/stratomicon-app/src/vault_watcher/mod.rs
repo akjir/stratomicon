@@ -24,7 +24,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(any(test, not(target_os = "android")))]
-use stratomicon_core::VAULT_SHARED_SETTINGS_FILE_NAME;
+use stratomicon_core::{
+    VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY, VAULT_SHARED_SETTINGS_FILE_NAME,
+    VAULT_SHARED_SETTINGS_SUBDIRECTORY,
+};
 #[cfg(any(test, not(target_os = "android")))]
 use stratomicon_library::is_forbidden_control_or_bidi;
 #[cfg(not(target_os = "android"))]
@@ -104,18 +107,19 @@ impl VaultWatcherRuntime {
     }
 }
 
-/// Classification of OS filesystem events targeting `<vault>/.stratomicon` or its synced settings file.
+/// Classification of OS filesystem events targeting `<vault>/.stratomicon` or its synced settings tree.
 #[cfg(any(test, not(target_os = "android")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VaultSharedPathMatch {
-    /// Exact `<vault>/.stratomicon` directory itself (created, removed, or renamed).
-    DotStratomiconDir,
-    /// Exact `<vault>/.stratomicon/config.nom` synced vault settings file.
+    /// `<vault>/.stratomicon`, `<vault>/.stratomicon/settings`, or `<vault>/.stratomicon/settings/plugins`.
+    SharedSettingsDir,
+    /// `<vault>/.stratomicon/settings.nom` or `<vault>/.stratomicon/settings/plugins/<plugin_id>.nom`.
     VaultSharedConfigFile,
 }
 
-/// Classifies whether an OS-reported path targets `<vault>/.stratomicon` or
-/// `<vault>/.stratomicon/config.nom`, ignoring every other entry under `.stratomicon/`.
+/// Classifies whether an OS-reported path targets `<vault>/.stratomicon`, its synced settings
+/// directories (`settings/`, `settings/plugins/`), `.stratomicon/settings.nom`, or
+/// `.stratomicon/settings/plugins/<plugin_id>.nom`, ignoring every other entry under `.stratomicon/`.
 #[cfg(any(test, not(target_os = "android")))]
 pub(crate) fn classify_vault_shared_path(
     event_path: &Path,
@@ -164,7 +168,7 @@ pub(crate) fn classify_vault_shared_str(
     };
     match relative_parts {
         [first] if matches_segment(first, ".stratomicon") => {
-            Some(VaultSharedPathMatch::DotStratomiconDir)
+            Some(VaultSharedPathMatch::SharedSettingsDir)
         }
         [first, second]
             if matches_segment(first, ".stratomicon")
@@ -172,8 +176,70 @@ pub(crate) fn classify_vault_shared_str(
         {
             Some(VaultSharedPathMatch::VaultSharedConfigFile)
         }
+        [first, second]
+            if matches_segment(first, ".stratomicon")
+                && matches_segment(second, VAULT_SHARED_SETTINGS_SUBDIRECTORY) =>
+        {
+            Some(VaultSharedPathMatch::SharedSettingsDir)
+        }
+        [first, second, third]
+            if matches_segment(first, ".stratomicon")
+                && matches_segment(second, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+                && matches_segment(third, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY) =>
+        {
+            Some(VaultSharedPathMatch::SharedSettingsDir)
+        }
+        [first, second, third, fourth]
+            if matches_segment(first, ".stratomicon")
+                && matches_segment(second, VAULT_SHARED_SETTINGS_SUBDIRECTORY)
+                && matches_segment(third, VAULT_SHARED_PLUGIN_SETTINGS_SUBDIRECTORY)
+                && is_valid_shared_plugin_settings_filename(fourth, case_insensitive) =>
+        {
+            Some(VaultSharedPathMatch::VaultSharedConfigFile)
+        }
         _ => None,
     }
+}
+
+/// Validates `<plugin_id>.nom` inside `.stratomicon/settings/plugins/`.
+#[cfg(any(test, not(target_os = "android")))]
+fn is_valid_shared_plugin_settings_filename(file_name: &str, case_insensitive: bool) -> bool {
+    let stem = if case_insensitive {
+        let lower = file_name.to_ascii_lowercase();
+        let Some(stripped) = lower.strip_suffix(".nom") else {
+            return false;
+        };
+        if stripped.is_empty()
+            || stripped.len() > 32
+            || matches!(
+                stripped,
+                "core" | "deleted" | "ruleset" | "config" | "settings"
+            )
+        {
+            return false;
+        }
+        let bytes = stripped.as_bytes();
+        return bytes[0].is_ascii_lowercase()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    } else {
+        let Some(stripped) = file_name.strip_suffix(".nom") else {
+            return false;
+        };
+        stripped
+    };
+    if stem.is_empty()
+        || stem.len() > 32
+        || matches!(stem, "core" | "deleted" | "ruleset" | "config" | "settings")
+    {
+        return false;
+    }
+    let bytes = stem.as_bytes();
+    bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
 /// Converts an OS-reported filesystem path into a validated, non-hidden vault-relative forward-slash
@@ -361,14 +427,30 @@ mod tests {
     }
 
     #[test]
-    fn classify_vault_shared_str_matches_only_dot_stratomicon_and_config_nom() {
+    fn classify_vault_shared_str_matches_only_shared_settings_tree_and_files() {
         assert_eq!(
             classify_vault_shared_str("/home/user/vault/.stratomicon", "/home/user/vault", false),
-            Some(VaultSharedPathMatch::DotStratomiconDir)
+            Some(VaultSharedPathMatch::SharedSettingsDir)
         );
         assert_eq!(
             classify_vault_shared_str(
-                "/home/user/vault/.stratomicon/config.nom",
+                "/home/user/vault/.stratomicon/settings",
+                "/home/user/vault",
+                false
+            ),
+            Some(VaultSharedPathMatch::SharedSettingsDir)
+        );
+        assert_eq!(
+            classify_vault_shared_str(
+                "/home/user/vault/.stratomicon/settings/plugins",
+                "/home/user/vault",
+                false
+            ),
+            Some(VaultSharedPathMatch::SharedSettingsDir)
+        );
+        assert_eq!(
+            classify_vault_shared_str(
+                "/home/user/vault/.stratomicon/settings.nom",
                 "/home/user/vault",
                 false
             ),
@@ -376,7 +458,23 @@ mod tests {
         );
         assert_eq!(
             classify_vault_shared_str(
-                r"c:\Users\Stefan\Vault\.Stratomicon\CONFIG.NOM",
+                "/home/user/vault/.stratomicon/settings/plugins/app-docs.nom",
+                "/home/user/vault",
+                false
+            ),
+            Some(VaultSharedPathMatch::VaultSharedConfigFile)
+        );
+        assert_eq!(
+            classify_vault_shared_str(
+                r"c:\Users\Stefan\Vault\.Stratomicon\SETTINGS.NOM",
+                r"\\?\C:\Users\Stefan\Vault",
+                true
+            ),
+            Some(VaultSharedPathMatch::VaultSharedConfigFile)
+        );
+        assert_eq!(
+            classify_vault_shared_str(
+                r"c:\Users\Stefan\Vault\.Stratomicon\Settings\Plugins\APP-DOCS.NOM",
                 r"\\?\C:\Users\Stefan\Vault",
                 true
             ),
@@ -384,12 +482,15 @@ mod tests {
         );
         for ignored in [
             "/home/user/vault",
-            "/home/user/vault/config.nom",
+            "/home/user/vault/settings.nom",
+            "/home/user/vault/.stratomicon/config.nom",
             "/home/user/vault/.stratomicon/index.sqlite3-wal",
-            "/home/user/vault/.stratomicon/config.nom.tmp",
+            "/home/user/vault/.stratomicon/settings.nom.tmp",
             "/home/user/vault/.stratomicon/plugins/ext/plugin.nom",
-            "/home/user/vault/.git/config.nom",
-            "/home/user/vault-other/.stratomicon/config.nom",
+            "/home/user/vault/.stratomicon/settings/plugins/core.nom",
+            "/home/user/vault/.stratomicon/settings/plugins/nested/app-docs.nom",
+            "/home/user/vault/.git/settings.nom",
+            "/home/user/vault-other/.stratomicon/settings.nom",
         ] {
             assert_eq!(
                 classify_vault_shared_str(ignored, "/home/user/vault", false),

@@ -61,8 +61,14 @@ const SHARED_EXTERNAL_PLUGINS_SUBDIRECTORY: &str = "plugins";
 /// Reserved hidden directory inside each vault storing portable shared metadata.
 const SHARED_VAULT_DIRECTORY: &str = ".stratomicon";
 
-/// Canonical filename for synced shared vault settings inside `<vault_root>/.stratomicon/`.
-const SHARED_VAULT_SETTINGS_FILE_NAME: &str = "config.nom";
+/// Canonical filename for synced global vault settings inside `<vault_root>/.stratomicon/`.
+const SHARED_VAULT_SETTINGS_FILE_NAME: &str = "settings.nom";
+
+/// Subdirectory inside `<vault_root>/.stratomicon/settings/` holding synced per-plugin `.nom` files.
+const SHARED_VAULT_PLUGIN_SETTINGS_SUBDIRECTORY: &str = "plugins";
+
+/// Subdirectory inside `<vault_root>/.stratomicon/` holding synced per-plugin settings files.
+const SHARED_VAULT_SETTINGS_SUBDIRECTORY: &str = "settings";
 
 /// Subdirectory inside `LOCAL_CACHE` hosting `LOCAL_THUMBNAILS` by default.
 const THUMBNAILS_SUBDIRECTORY: &str = "thumbnails";
@@ -323,12 +329,32 @@ impl StorageLayout {
         Self::vault_app_data_dir_under(local_app_data, vault_id).join(SETTINGS_JSON_FILE_NAME)
     }
 
-    /// Resolves `<vault_root>/.stratomicon/config.nom` for synced shared vault settings.
+    /// Resolves `<vault_root>/.stratomicon/settings.nom` for synced global vault settings.
     #[must_use]
     pub(crate) fn vault_shared_settings_path(vault_root: &Path) -> PathBuf {
         vault_root
             .join(SHARED_VAULT_DIRECTORY)
             .join(SHARED_VAULT_SETTINGS_FILE_NAME)
+    }
+
+    /// Resolves `<vault_root>/.stratomicon/settings` holding synced plugin settings directories.
+    #[must_use]
+    pub(crate) fn vault_shared_settings_dir(vault_root: &Path) -> PathBuf {
+        vault_root
+            .join(SHARED_VAULT_DIRECTORY)
+            .join(SHARED_VAULT_SETTINGS_SUBDIRECTORY)
+    }
+
+    /// Resolves `<vault_root>/.stratomicon/settings/plugins` holding per-plugin `.nom` settings files.
+    #[must_use]
+    pub(crate) fn vault_shared_plugin_settings_dir(vault_root: &Path) -> PathBuf {
+        Self::vault_shared_settings_dir(vault_root).join(SHARED_VAULT_PLUGIN_SETTINGS_SUBDIRECTORY)
+    }
+
+    /// Resolves `<vault_root>/.stratomicon/settings/plugins/<plugin_id>.nom` for one plugin.
+    #[must_use]
+    pub(crate) fn vault_shared_plugin_settings_path(vault_root: &Path, plugin_id: &str) -> PathBuf {
+        Self::vault_shared_plugin_settings_dir(vault_root).join(format!("{plugin_id}.nom"))
     }
 
     /// Resolves `<vault_local_dir>/state` for disposable workspace state files.
@@ -400,6 +426,30 @@ pub fn ensure_private_temp_directory(directory: &Path) -> Result<(), CoreError> 
         }
         Err(error) => Err(CoreError::Io(error)),
     }
+}
+
+/// Returns `true` when `plugin_id` is a valid plugin namespace (`[a-z][a-z0-9-]{0,31}`, `!= "core"`).
+#[must_use]
+pub(crate) fn is_valid_plugin_scope_id(plugin_id: &str) -> bool {
+    plugin_id != "core" && is_valid_settings_domain_id(plugin_id)
+}
+
+/// Returns `true` when `name` is a valid settings domain name (`[a-z][a-z0-9-]{0,31}`).
+#[must_use]
+pub(crate) fn is_valid_settings_domain_id(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if matches!(name, "NOM" | "deleted" | "ruleset" | "config" | "settings") {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 /// Validates a host-provided storage root path against empty inputs, NUL/control/`BiDi` scalars,

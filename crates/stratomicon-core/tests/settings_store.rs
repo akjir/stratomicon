@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use stratomicon_core::{
-    reconcile_nom_files, CoreApi, CoreError, FiniteFloat, NomReconcileOutcome, NomUtcTimestamp,
-    RuntimeMode, SettingsBlockMerger, SettingsBucket, SettingsReadView, SettingsScope,
-    SettingsValue, SettingsWriteOptions, SimulatedClock, LOCAL_SETTINGS_FILE_NAME,
-    MAX_EXTERNAL_LOCAL_PLUGIN_BYTES, MAX_EXTERNAL_SYNCED_PLUGIN_BYTES, MAX_SETTINGS_LIST_ITEMS,
-    VAULT_SHARED_ROOT_ENTITY_ID, VAULT_SHARED_SETTINGS_FILE_NAME,
+    deterministic_plugin_settings_entity_id, reconcile_nom_files, CoreApi, CoreError, FiniteFloat,
+    NomReconcileOutcome, NomUtcTimestamp, RuntimeMode, SettingsBlockMerger, SettingsBucket,
+    SettingsReadView, SettingsScope, SettingsValue, SettingsWriteOptions, SimulatedClock,
+    LOCAL_SETTINGS_FILE_NAME, MAX_EXTERNAL_LOCAL_PLUGIN_BYTES, MAX_EXTERNAL_SYNCED_PLUGIN_BYTES,
+    MAX_SETTINGS_LIST_ITEMS, VAULT_SHARED_SETTINGS_FILE_NAME,
 };
 use stratomicon_library::nom_base::parse_nom_base_str;
 
@@ -154,17 +154,37 @@ fn bijective_round_trip_across_device_json_and_vault_shared_nom() {
         .settings_set_batch(&plugin_scope, &entries, shared_opts)
         .expect("write all bijective types to vault_shared .nom");
 
-    // Verify on-disk vault_shared uses deterministic VaultCfg01 and p-sample-plugin block ID.
-    let shared_file = vault_dir
+    // Verify on-disk plugin vault_shared file lives at .stratomicon/settings/plugins/<plugin_id>.nom
+    // with deterministic entity ID and p-sample-plugin block ID, without fabricating settings.nom.
+    let shared_global_file = vault_dir
         .join(".stratomicon")
         .join(VAULT_SHARED_SETTINGS_FILE_NAME);
-    let raw_nom = fs::read_to_string(&shared_file).expect("read .stratomicon/config.nom");
     assert!(
-        raw_nom.contains(&format!("config {VAULT_SHARED_ROOT_ENTITY_ID} ")),
-        "expected deterministic VaultCfg01 entity id:\n{raw_nom}"
+        !shared_global_file.exists(),
+        "plugin-only vault_shared write must not fabricate global .stratomicon/settings.nom"
+    );
+    let shared_plugin_file = vault_dir
+        .join(".stratomicon")
+        .join("settings")
+        .join("plugins")
+        .join("sample-plugin.nom");
+    let raw_nom = fs::read_to_string(&shared_plugin_file)
+        .expect("read .stratomicon/settings/plugins/sample-plugin.nom");
+    let expected_entity_id = deterministic_plugin_settings_entity_id("sample-plugin");
+    assert!(
+        raw_nom.contains(&format!("settings {expected_entity_id} ")),
+        "expected deterministic plugin settings entity id `{expected_entity_id}`:\n{raw_nom}"
     );
     assert!(
-        raw_nom.contains("sample-plugin::config p-sample-plugin "),
+        raw_nom.contains("settings_spec 1.0.0"),
+        "expected settings_spec 1.0.0 header:\n{raw_nom}"
+    );
+    assert!(
+        raw_nom.contains("plugin_id sample-plugin"),
+        "expected plugin_id header:\n{raw_nom}"
+    );
+    assert!(
+        raw_nom.contains("sample-plugin::settings p-sample-plugin "),
         "expected deterministic p-sample-plugin block id:\n{raw_nom}"
     );
     assert!(
@@ -735,8 +755,8 @@ fn vault_shared_security_boundaries_secret_guard_quotas_and_corrupt_split() {
         .join(VAULT_SHARED_SETTINGS_FILE_NAME);
     let hostile_nom = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T13:01:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T13:01:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
         "    editor g-editor 2026-12-30T13:01:00Z {\n",
         "        tab_width 2\n",
@@ -785,7 +805,7 @@ fn vault_shared_security_boundaries_secret_guard_quotas_and_corrupt_split() {
 
     // 5. Corrupt-file split:
     //    - Corrupt local device settings.json resets cleanly to empty canonical JSON.
-    //    - Corrupt synced .stratomicon/config.nom fails closed WITHOUT deleting the file!
+    //    - Corrupt synced .stratomicon/settings.nom fails closed WITHOUT deleting the file!
     let corrupt_shared = "NOT VALID NOM {{{";
     fs::write(&shared_path, corrupt_shared).expect("write corrupt shared");
     fs::write(&settings_json_path, "{ broken json").expect("write corrupt local json");
@@ -826,10 +846,10 @@ fn settings_block_merger_converges_commutatively_across_records_lists_and_deleti
     // Baseline B: editor has tab_width=4, bookmarks has b_base, excluded_paths has ["old/"].
     let base_nom = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T10:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T10:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
-        "    app-docs::config p-app-docs 2026-12-30T10:00:00Z {\n",
+        "    app-docs::settings p-app-docs 2026-12-30T10:00:00Z {\n",
         "        record bookmarks {\n",
         "            record b_base {\n",
         "                group \"Work\"\n",
@@ -856,10 +876,10 @@ fn settings_block_merger_converges_commutatively_across_records_lists_and_deleti
     // Local L: changes editor.tab_width=2, adds bookmark b_dev_a, updates b_base.label, deletes b_drop.
     let local_nom = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T10:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T10:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
-        "    app-docs::config p-app-docs 2026-12-30T11:00:00Z {\n",
+        "    app-docs::settings p-app-docs 2026-12-30T11:00:00Z {\n",
         "        record bookmarks {\n",
         "            record b_base {\n",
         "                group \"Work\"\n",
@@ -886,10 +906,10 @@ fn settings_block_merger_converges_commutatively_across_records_lists_and_deleti
     // Remote R: adds editor.word_wrap=true, adds bookmark b_dev_b, updates b_base.group!
     let remote_nom = concat!(
         "NOM 1.0.0\n\n",
-        "config VaultCfg01 2026-12-30T10:00:00Z {\n",
-        "    config_spec 1.0.0\n",
+        "settings VaultCfg01 2026-12-30T10:00:00Z {\n",
+        "    settings_spec 1.0.0\n",
         "    tier vault_shared\n\n",
-        "    app-docs::config p-app-docs 2026-12-30T12:00:00Z {\n",
+        "    app-docs::settings p-app-docs 2026-12-30T12:00:00Z {\n",
         "        record bookmarks {\n",
         "            record b_base {\n",
         "                group \"Pinned\"\n",
@@ -1220,4 +1240,252 @@ fn context_menus_profiles_with_namespaced_keys_persist_in_device_json_only() {
         ),
         Err(CoreError::ConfigInvalidKey)
     ));
+}
+
+#[test]
+fn vault_shared_splits_global_and_per_plugin_files_with_strict_isolation_and_fail_closed_corruption(
+) {
+    let temp = TempDirGuard::new("shared-split-isolation").expect("temp dir");
+    let app_dir = temp.path.join("app");
+    let vault_dir = temp.path.join("vault");
+    fs::create_dir_all(&app_dir).expect("app dir");
+    fs::create_dir_all(&vault_dir).expect("vault dir");
+
+    let mut core = CoreApi::with_clock(
+        RuntimeMode::LocalVault,
+        fixed_clock("2026-12-30T18:00:00Z").expect("valid utc"),
+    );
+    let _ = core
+        .configure_settings_path(&app_dir.join(LOCAL_SETTINGS_FILE_NAME))
+        .expect("attach device settings");
+    let _ = core
+        .open_vault(vault_dir.to_string_lossy().as_ref(), false)
+        .expect("open vault");
+
+    let editor_scope = SettingsScope::global("editor").expect("editor scope");
+    let docs_scope = SettingsScope::plugin("app-docs").expect("app-docs scope");
+    let ext_scope = SettingsScope::plugin("sample-ext").expect("sample-ext scope");
+    let shared_opts = SettingsWriteOptions::new(SettingsBucket::VaultShared);
+
+    let _ = core
+        .settings_set(
+            &editor_scope,
+            "tab_width",
+            SettingsValue::Int(2),
+            shared_opts,
+        )
+        .expect("write global editor.tab_width");
+    let _ = core
+        .settings_set(
+            &docs_scope,
+            "default_view",
+            SettingsValue::String("outline".to_owned()),
+            shared_opts,
+        )
+        .expect("write app-docs shared setting");
+    let _ = core
+        .settings_set(
+            &ext_scope,
+            "mode",
+            SettingsValue::String("compact".to_owned()),
+            shared_opts,
+        )
+        .expect("write sample-ext shared setting");
+
+    let global_file = vault_dir
+        .join(".stratomicon")
+        .join(VAULT_SHARED_SETTINGS_FILE_NAME);
+    let docs_file = vault_dir
+        .join(".stratomicon")
+        .join("settings")
+        .join("plugins")
+        .join("app-docs.nom");
+    let ext_file = vault_dir
+        .join(".stratomicon")
+        .join("settings")
+        .join("plugins")
+        .join("sample-ext.nom");
+
+    assert!(global_file.is_file(), "settings.nom must exist");
+    assert!(
+        docs_file.is_file(),
+        "settings/plugins/app-docs.nom must exist"
+    );
+    assert!(
+        ext_file.is_file(),
+        "settings/plugins/sample-ext.nom must exist"
+    );
+
+    let global_raw = fs::read_to_string(&global_file).expect("read settings.nom");
+    assert!(global_raw.contains("editor g-editor "));
+    assert!(!global_raw.contains("app-docs::settings"));
+    assert!(!global_raw.contains("sample-ext::settings"));
+
+    let docs_raw = fs::read_to_string(&docs_file).expect("read app-docs.nom");
+    assert!(docs_raw.contains("plugin_id app-docs"));
+    assert!(docs_raw.contains("app-docs::settings p-app-docs "));
+    assert!(!docs_raw.contains("editor g-editor"));
+    assert!(!docs_raw.contains("sample-ext::settings"));
+
+    // Resetting one plugin's shared scope clears its effective entries (retaining an empty
+    // tombstone scope block for conflict-free sync) without disturbing global or sibling files.
+    let _ = core
+        .settings_reset_scope(&ext_scope, shared_opts)
+        .expect("reset sample-ext shared scope");
+    assert_eq!(
+        core.settings_document().get(&ext_scope, "mode"),
+        None,
+        "reset plugin scope must remove effective entry"
+    );
+    assert!(global_file.is_file(), "global settings.nom must survive");
+    assert!(docs_file.is_file(), "sibling app-docs.nom must survive");
+    let reset_ext_raw = fs::read_to_string(&ext_file).expect("read tombstoned sample-ext.nom");
+    assert!(
+        !reset_ext_raw.contains("compact"),
+        "reset plugin file must drop cleared keys:\n{reset_ext_raw}"
+    );
+
+    // Cross-file scope isolation:
+    // 1. Plugin blocks injected into global settings.nom are ignored.
+    // 2. Global blocks or foreign plugin blocks injected into app-docs.nom are ignored.
+    let polluted_global = concat!(
+        "NOM 1.0.0\n\n",
+        "settings VaultCfg01 2026-12-30T18:05:00Z {\n",
+        "    settings_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-30T18:05:00Z {\n",
+        "        tab_width 6\n",
+        "    }\n\n",
+        "    sample-ext::settings p-sample-ext 2026-12-30T18:05:00Z {\n",
+        "        mode \"hijacked-via-global\"\n",
+        "    }\n",
+        "}\n"
+    );
+    fs::write(&global_file, polluted_global).expect("write polluted global");
+
+    let docs_entity_id = deterministic_plugin_settings_entity_id("app-docs");
+    let polluted_docs = format!(
+        concat!(
+            "NOM 1.0.0\n\n",
+            "settings {entity_id} 2026-12-30T18:05:00Z {{\n",
+            "    settings_spec 1.0.0\n",
+            "    tier vault_shared\n",
+            "    plugin_id app-docs\n\n",
+            "    editor g-editor 2026-12-30T18:05:00Z {{\n",
+            "        tab_width 8\n",
+            "    }}\n\n",
+            "    app-docs::settings p-app-docs 2026-12-30T18:05:00Z {{\n",
+            "        default_view \"cards\"\n",
+            "    }}\n\n",
+            "    sample-ext::settings p-sample-ext 2026-12-30T18:05:00Z {{\n",
+            "        mode \"hijacked-via-sibling\"\n",
+            "    }}\n",
+            "}}\n"
+        ),
+        entity_id = docs_entity_id
+    );
+    fs::write(&docs_file, polluted_docs).expect("write polluted app-docs");
+
+    // 3. Mismatched plugin_id header in sample-ext.nom fails closed without hurting global or app-docs.
+    let mismatched_ext = format!(
+        concat!(
+            "NOM 1.0.0\n\n",
+            "settings {entity_id} 2026-12-30T18:05:00Z {{\n",
+            "    settings_spec 1.0.0\n",
+            "    tier vault_shared\n",
+            "    plugin_id wrong-plugin\n\n",
+            "    sample-ext::settings p-sample-ext 2026-12-30T18:05:00Z {{\n",
+            "        mode \"forged\"\n",
+            "    }}\n",
+            "}}\n"
+        ),
+        entity_id = deterministic_plugin_settings_entity_id("sample-ext")
+    );
+    fs::write(&ext_file, &mismatched_ext).expect("write mismatched sample-ext");
+
+    let _ = core
+        .reload_vault_shared_settings()
+        .expect("reload polluted/mismatched shared settings");
+    assert_eq!(
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
+        Some(6),
+        "global tab_width must come only from settings.nom (not overridden by app-docs.nom)"
+    );
+    assert_eq!(
+        core.settings_document().get(&docs_scope, "default_view"),
+        Some(&SettingsValue::String("cards".to_owned())),
+        "valid own-plugin setting in app-docs.nom must load"
+    );
+    assert_eq!(
+        core.settings_document().get(&ext_scope, "mode"),
+        None,
+        "foreign/mismatched plugin settings must be ignored"
+    );
+    assert_eq!(
+        core.settings_snapshot().vault_shared_warning.as_deref(),
+        Some("invalid_vault_shared_settings"),
+        "mismatched plugin file must surface non-fatal warning"
+    );
+    assert_eq!(
+        fs::read_to_string(&ext_file).expect("read untouched mismatched file"),
+        mismatched_ext,
+        "invalid plugin file must never be silently deleted"
+    );
+
+    // 4. Legacy config.nom format (config VaultCfg01 / config_spec 1.0.0) is strictly rejected.
+    fs::remove_file(&ext_file).expect("remove mismatched ext");
+    let legacy_format = concat!(
+        "NOM 1.0.0\n\n",
+        "config VaultCfg01 2026-12-30T18:10:00Z {\n",
+        "    config_spec 1.0.0\n",
+        "    tier vault_shared\n\n",
+        "    editor g-editor 2026-12-30T18:10:00Z {\n",
+        "        tab_width 2\n",
+        "    }\n",
+        "}\n"
+    );
+    fs::write(&global_file, legacy_format).expect("write legacy config_spec framing");
+    let _ = core
+        .reload_vault_shared_settings()
+        .expect("reload legacy format fails closed");
+    assert_eq!(
+        core.settings_document()
+            .get_global_i64("editor", "tab_width"),
+        Some(4),
+        "legacy config_spec framing must not load (reverts to default 4)"
+    );
+    assert_eq!(
+        core.settings_snapshot().vault_shared_warning.as_deref(),
+        Some("invalid_vault_shared_settings")
+    );
+
+    // 5. Symlinked `.stratomicon/settings` fails closed on reload and rejects plugin writes.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&global_file).expect("remove legacy global file");
+        let settings_dir = vault_dir.join(".stratomicon").join("settings");
+        fs::remove_dir_all(&settings_dir).expect("remove real settings dir");
+        let outside_dir = temp.path.join("outside-settings");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        std::os::unix::fs::symlink(&outside_dir, &settings_dir).expect("symlink settings dir");
+        let _ = core
+            .reload_vault_shared_settings()
+            .expect("reload with symlinked settings dir fails closed");
+        assert_eq!(
+            core.settings_snapshot().vault_shared_warning.as_deref(),
+            Some("vault_shared_read_failed"),
+            "symlinked .stratomicon/settings must surface vault_shared_read_failed"
+        );
+        assert!(
+            core.settings_set(
+                &docs_scope,
+                "default_view",
+                SettingsValue::String("blocked".to_owned()),
+                shared_opts,
+            )
+            .is_err(),
+            "plugin shared write through symlinked .stratomicon/settings must fail closed"
+        );
+    }
 }

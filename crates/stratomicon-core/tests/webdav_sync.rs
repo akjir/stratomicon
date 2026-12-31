@@ -21,17 +21,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use stratomicon_core::{
-        AcknowledgedMeta, AppendBlockRequest, ArgumentToken, BlockMember, BlockNode,
-        BlockUpdatePatch, ConfigureWebDavSyncRequest, CoreApi, CoreError, CoreEvent,
-        CreateEntityRequest, DeleteBlockRequest, EntityFilter, FieldNode, InMemoryCredentialStore,
-        IndexHealthStatus, MutationSource, NewBlockInput, NomUtcTimestamp, PutCondition,
-        ReconcileInput, ReconcileResult, RemoteError, ResolveSyncConflictRequest, Revision,
-        RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
+        shared_plugin_settings_remote_path, AcknowledgedMeta, AppendBlockRequest, ArgumentToken,
+        BlockMember, BlockNode, BlockUpdatePatch, ConfigureWebDavSyncRequest, CoreApi, CoreError,
+        CoreEvent, CreateEntityRequest, DeleteBlockRequest, EntityFilter, FieldNode,
+        InMemoryCredentialStore, IndexHealthStatus, MutationSource, NewBlockInput, NomUtcTimestamp,
+        PutCondition, ReconcileInput, ReconcileResult, RemoteError, ResolveSyncConflictRequest,
+        Revision, RuntimeMode, SecretString, SettingsBucket, SettingsScope, SettingsValue,
         SettingsWriteOptions, SimulatedClock, SyncBlockMergeChoice, SyncConflictResolutionStrategy,
         SyncCredentialProvider, SyncEngine, SyncEngineConfig, SyncError, SyncHandler, SyncRemote,
         TestWebDavConnectionRequest, UpdateBlockRequest, WebDavAuth, WebDavConfig, WebDavRemote,
         WebDavSyncMode, LOCAL_SETTINGS_FILE_NAME, MIN_WEBDAV_CONNECT_TIMEOUT_MS,
-        MIN_WEBDAV_REQUEST_TIMEOUT_MS, SHARED_VAULT_CONFIG_REMOTE_PATH,
+        MIN_WEBDAV_REQUEST_TIMEOUT_MS, SHARED_VAULT_SETTINGS_REMOTE_PATH,
     };
     use stratomicon_library::nom_base::parse_nom_base_str;
 
@@ -631,13 +631,16 @@ mod tests {
         ));
 
         // 11. Client-side path traversal / metadata path rejection before any network call
-        //     (while exact allowlisted `.stratomicon/config.nom` is accepted by WebDAV transport).
+        //     (while allowlisted `.stratomicon/settings.nom` and
+        //      `.stratomicon/settings/plugins/<id>.nom` are accepted by WebDAV transport).
         for bad_path in [
             "../escape.nom",
             "notes/../secret.nom",
+            ".stratomicon/config.nom",
             ".stratomicon/index.sqlite3",
             ".stratomicon/sync/baseline.json",
             ".stratomicon/plugins/ext/plugin.nom",
+            ".stratomicon/settings/plugins/core.nom",
             "a\0b.nom",
         ] {
             assert!(matches!(
@@ -651,8 +654,15 @@ mod tests {
         }
         assert_eq!(
             remote
-                .head_object(SHARED_VAULT_CONFIG_REMOTE_PATH)
-                .expect("HEAD on allowlisted .stratomicon/config.nom must succeed when absent"),
+                .head_object(SHARED_VAULT_SETTINGS_REMOTE_PATH)
+                .expect("HEAD on allowlisted .stratomicon/settings.nom must succeed when absent"),
+            None
+        );
+        let docs_remote_path = shared_plugin_settings_remote_path("app-docs");
+        assert_eq!(
+            remote
+                .head_object(&docs_remote_path)
+                .expect("HEAD on allowlisted plugin settings must succeed when absent"),
             None
         );
 
@@ -1791,12 +1801,15 @@ mod tests {
         );
 
         // 2. Once baseline is populated, HTTP 404 on base_path MUST abort sync and preserve local files.
-        server.inject_fault(InjectedFault::HttpStatus {
-            method_filter: Some("PROPFIND".to_owned()),
-            path_contains: Some("fresh-subfolder".to_owned()),
-            retry_after: None,
-            status: 404,
-        });
+        //    Queue 404 for both Phase 0's `.stratomicon/settings/plugins/` PROPFIND and Phase 1's root PROPFIND.
+        for _ in 0..2 {
+            server.inject_fault(InjectedFault::HttpStatus {
+                method_filter: Some("PROPFIND".to_owned()),
+                path_contains: Some("fresh-subfolder".to_owned()),
+                retry_after: None,
+                status: 404,
+            });
+        }
         let err = device
             .sync()
             .expect_err("missing base_path on populated baseline must abort sync");
@@ -1820,12 +1833,14 @@ mod tests {
             utc("2026-07-01T10:05:00Z"),
             SyncEngineConfig::default(),
         );
-        server.inject_fault(InjectedFault::HttpStatus {
-            method_filter: Some("PROPFIND".to_owned()),
-            path_contains: None,
-            retry_after: None,
-            status: 404,
-        });
+        for _ in 0..2 {
+            server.inject_fault(InjectedFault::HttpStatus {
+                method_filter: Some("PROPFIND".to_owned()),
+                path_contains: None,
+                retry_after: None,
+                status: 404,
+            });
+        }
         let root_err = root_device
             .sync()
             .expect_err("404 on root WebDAV endpoint must always fail");
@@ -2807,34 +2822,39 @@ mod tests {
             )
             .expect("dev-b bookmarks");
 
+        let docs_remote_path = shared_plugin_settings_remote_path("app-docs");
+
         // Device A pushes first; Device B merges via SettingsBlockMerger; Device A pulls merged state.
         let alpha_initial_sync = dev_a.sync().expect("dev-a initial push");
         assert!(alpha_initial_sync
             .pushed
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(alpha_initial_sync.pushed.contains(&docs_remote_path));
         assert!(!alpha_initial_sync.has_unresolved_conflicts());
 
         let beta_merge_sync = dev_b.sync().expect("dev-b concurrent merge");
         assert!(beta_merge_sync
             .merged
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(beta_merge_sync.merged.contains(&docs_remote_path));
         assert!(!beta_merge_sync.has_unresolved_conflicts());
 
         let alpha_pull_sync = dev_a.sync().expect("dev-a pull merged");
         assert!(alpha_pull_sync
             .pulled
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(alpha_pull_sync.pulled.contains(&docs_remote_path));
         assert!(!alpha_pull_sync.has_unresolved_conflicts());
 
-        // Both devices hold identical merged .stratomicon/config.nom bytes and effective settings.
-        let a_shared = fs::read(dev_a.vault_dir.join(SHARED_VAULT_CONFIG_REMOTE_PATH))
-            .expect("read dev-a shared config.nom");
-        let b_shared = fs::read(dev_b.vault_dir.join(SHARED_VAULT_CONFIG_REMOTE_PATH))
-            .expect("read dev-b shared config.nom");
-        assert_eq!(
-            a_shared, b_shared,
-            "shared settings bytes must converge identically"
-        );
+        // Both devices hold identical merged settings.nom and settings/plugins/app-docs.nom bytes.
+        for rel in [SHARED_VAULT_SETTINGS_REMOTE_PATH, docs_remote_path.as_str()] {
+            let a_shared = fs::read(dev_a.vault_dir.join(rel)).expect("read dev-a shared settings");
+            let b_shared = fs::read(dev_b.vault_dir.join(rel)).expect("read dev-b shared settings");
+            assert_eq!(
+                a_shared, b_shared,
+                "shared settings bytes must converge identically for {rel}"
+            );
+        }
 
         for dev in [&dev_a, &dev_b] {
             assert_eq!(
@@ -2872,11 +2892,12 @@ mod tests {
             );
         }
 
-        // Idle second sync on dev-b uses lightweight HEAD and reports unchanged without re-downloading.
+        // Idle second sync on dev-b uses lightweight HEAD/Depth-1 PROPFIND and reports unchanged.
         let idle_b = dev_b.sync().expect("dev-b idle sync");
         assert!(idle_b
             .unchanged
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(idle_b.unchanged.contains(&docs_remote_path));
     }
 
     #[test]

@@ -12,8 +12,9 @@ use stratomicon_library::{sha256_hex, NomUtcTimestamp};
 
 use crate::clock::{SimulatedClock, SyncClock};
 use crate::sync::remote::{
-    validate_remote_path, PutCondition, RemoteError, RemoteEtag, RemoteObject, RemoteObjectMeta,
-    SyncRemote, MAX_REMOTE_OBJECTS, MAX_REMOTE_OBJECT_BYTES,
+    is_allowed_shared_settings_remote_path, validate_remote_path, PutCondition, RemoteError,
+    RemoteEtag, RemoteObject, RemoteObjectMeta, SyncRemote, MAX_REMOTE_OBJECTS,
+    MAX_REMOTE_OBJECT_BYTES,
 };
 
 /// Default initial UTC timestamp when constructing a standalone simulated remote clock.
@@ -148,6 +149,11 @@ impl SimulatedDeviceRemote {
 impl SyncRemote for SimulatedDeviceRemote {
     fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
         self.remote.list_objects_for(Some(self.device_id.as_str()))
+    }
+
+    fn list_shared_settings_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+        self.remote
+            .list_shared_settings_objects_for(Some(self.device_id.as_str()))
     }
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {
@@ -526,6 +532,27 @@ impl SimulatedRemote {
             .map(|stored| stored.to_meta(&normalized_path)))
     }
 
+    /// Lists all allowlisted synced shared settings objects on behalf of an optional `device_id`.
+    fn list_shared_settings_objects_for(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+        let state = self.lock_state()?;
+        if let Some(id) = device_id {
+            if state.offline_devices.contains(id) {
+                return Err(RemoteError::Offline {
+                    device_id: Some(id.to_owned()),
+                });
+            }
+        }
+        Ok(state
+            .objects
+            .iter()
+            .filter(|(path, _)| is_allowed_shared_settings_remote_path(path))
+            .map(|(path, stored)| stored.to_meta(path))
+            .collect())
+    }
+
     /// Executes object retrieval on behalf of an optional `device_id`.
     fn get_object_for(
         &self,
@@ -784,6 +811,10 @@ impl SimulatedRemote {
 impl SyncRemote for SimulatedRemote {
     fn list_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
         self.list_objects_for(None)
+    }
+
+    fn list_shared_settings_objects(&self) -> Result<Vec<RemoteObjectMeta>, RemoteError> {
+        self.list_shared_settings_objects_for(None)
     }
 
     fn get_object(&self, path: &str) -> Result<Option<RemoteObject>, RemoteError> {

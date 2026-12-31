@@ -1123,7 +1123,7 @@ mod tests {
             .join(VAULT_SHARED_SETTINGS_FILE_NAME);
         assert!(
             internal_config.is_file(),
-            "vault_shared config.nom must exist on disk"
+            "vault_shared settings.nom must exist on disk"
         );
         let excluded_file = private_dir.join("secret.mp4");
         fs::write(&excluded_file, b"classified-media").expect("write excluded file");
@@ -1140,7 +1140,7 @@ mod tests {
                 ),
                 Err(IpcError::Core(CoreError::PathExcluded))
             ),
-            "importing <vault>/.stratomicon/config.nom must fail with PathExcluded"
+            "importing <vault>/.stratomicon/settings.nom must fail with PathExcluded"
         );
 
         assert!(

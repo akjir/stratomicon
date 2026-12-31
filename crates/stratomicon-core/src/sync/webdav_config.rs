@@ -14,7 +14,10 @@ use stratomicon_library::{
 
 use crate::logging::sanitize_log_text;
 use crate::secret_store::CredentialStorageStatus;
-use crate::sync::remote::{validate_remote_path, RemoteError, SHARED_VAULT_CONFIG_REMOTE_PATH};
+use crate::sync::remote::{
+    is_allowed_shared_settings_remote_path, validate_remote_path, RemoteError,
+    SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH,
+};
 
 /// Default TCP/TLS connect timeout for `WebDAV` requests (`10` seconds).
 pub const DEFAULT_WEBDAV_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -537,6 +540,18 @@ impl ValidatedWebDavEndpoint {
         Ok(Some(suffix.to_owned()))
     }
 
+    /// Returns the percent-encoded URL for `.stratomicon/settings/plugins/` ending with `/`.
+    #[must_use]
+    pub(crate) fn shared_plugin_settings_collection_url(&self) -> String {
+        let encoded_root = self.encoded_vault_root_path();
+        let encoded_rel =
+            encode_relative_path_segments(SHARED_VAULT_PLUGIN_SETTINGS_COLLECTION_PATH);
+        format!(
+            "{}://{}{encoded_root}/{encoded_rel}/",
+            self.scheme, self.authority
+        )
+    }
+
     /// Returns the percent-encoded vault root collection URL ending with `/`.
     #[must_use]
     pub fn root_collection_url(&self) -> String {
@@ -670,13 +685,14 @@ pub fn validate_webdav_url(
 }
 
 /// Validates a vault-relative `WebDAV` object path, strictly excluding hidden metadata paths
-/// EXCEPT the single allowlisted synced vault settings file `.stratomicon/config.nom`.
+/// EXCEPT allowlisted synced vault settings files (`.stratomicon/settings.nom` and
+/// `.stratomicon/settings/plugins/<plugin_id>.nom`).
 ///
 /// # Errors
 ///
 /// Returns [`RemoteError::InvalidPath`] when the path is unsafe or hidden.
 pub fn validate_webdav_object_path(raw_path: &str) -> Result<String, RemoteError> {
-    if raw_path == SHARED_VAULT_CONFIG_REMOTE_PATH {
+    if is_allowed_shared_settings_remote_path(raw_path) {
         return Ok(raw_path.to_owned());
     }
     if raw_path.starts_with(".stratomicon/")
@@ -1256,26 +1272,37 @@ mod tests {
 
         assert_eq!(
             endpoint
-                .object_url(SHARED_VAULT_CONFIG_REMOTE_PATH)
+                .object_url(".stratomicon/settings.nom")
                 .expect("allowlisted shared vault settings url"),
-            "https://cloud.example.com/dav/my%20vault/work/.stratomicon/config.nom"
+            "https://cloud.example.com/dav/my%20vault/work/.stratomicon/settings.nom"
         );
         assert_eq!(
             endpoint
-                .parent_collection_urls(SHARED_VAULT_CONFIG_REMOTE_PATH)
-                .expect("shared vault settings parents"),
+                .object_url(".stratomicon/settings/plugins/app-docs.nom")
+                .expect("allowlisted shared plugin settings url"),
+            "https://cloud.example.com/dav/my%20vault/work/.stratomicon/settings/plugins/app-docs.nom"
+        );
+        assert_eq!(
+            endpoint
+                .parent_collection_urls(".stratomicon/settings/plugins/app-docs.nom")
+                .expect("shared plugin settings parents"),
             vec![
                 "https://cloud.example.com/dav/my%20vault/",
                 "https://cloud.example.com/dav/my%20vault/work/",
                 "https://cloud.example.com/dav/my%20vault/work/.stratomicon/",
+                "https://cloud.example.com/dav/my%20vault/work/.stratomicon/settings/",
+                "https://cloud.example.com/dav/my%20vault/work/.stratomicon/settings/plugins/",
             ]
         );
 
         for hidden in [
+            ".stratomicon/config.nom",
             ".stratomicon/index.sqlite3",
             ".stratomicon/sync/baseline.json",
             ".stratomicon/plugins/ext/plugin.nom",
-            ".stratomicon/config.nom.bak",
+            ".stratomicon/settings/plugins/core.nom",
+            ".stratomicon/settings/plugins/nested/app-docs.nom",
+            ".stratomicon/settings.nom.bak",
             ".git/config",
             "Notes/.hidden.nom",
         ] {

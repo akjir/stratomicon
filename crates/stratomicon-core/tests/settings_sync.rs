@@ -2,7 +2,8 @@
 // Copyright (C) 2026 Stefan Stark
 
 //! End-to-end multi-device synchronization tests for Phase 0 synced vault settings
-//! (`.stratomicon/config.nom`, `STRAT-CONFIG-015`) over [`SyncSimulator`] and [`SyncEngine`].
+//! (`.stratomicon/settings.nom` and `.stratomicon/settings/plugins/<plugin_id>.nom`,
+//! `STRAT-CONFIG-015`) over [`SyncSimulator`] and [`SyncEngine`].
 
 #![forbid(unsafe_code)]
 
@@ -16,10 +17,11 @@ mod tests {
     use std::time::Duration;
 
     use stratomicon_core::{
-        ArgumentToken, BlockMember, BlockNode, ConflictKind, CreateEntityRequest, DeviceConfig,
-        FieldNode, NomUtcTimestamp, PutCondition, ResolveSyncConflictRequest, SettingsBucket,
-        SettingsReadView, SettingsScope, SettingsValue, SettingsWriteOptions,
-        SyncConflictResolutionStrategy, SyncRemote, SyncSimulator, SHARED_VAULT_CONFIG_REMOTE_PATH,
+        shared_plugin_settings_remote_path, ArgumentToken, BlockMember, BlockNode, ConflictKind,
+        CreateEntityRequest, DeviceConfig, FieldNode, NomUtcTimestamp, PutCondition, RemoteError,
+        ResolveSyncConflictRequest, SettingsBucket, SettingsReadView, SettingsScope, SettingsValue,
+        SettingsWriteOptions, SyncConflictResolutionStrategy, SyncRemote, SyncSimulator,
+        SHARED_VAULT_SETTINGS_REMOTE_PATH,
     };
 
     static SETTINGS_SYNC_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -170,40 +172,36 @@ mod tests {
             )
             .expect("dev-b bookmark");
 
+        let docs_remote_path = shared_plugin_settings_remote_path("app-docs");
+
         // Sync A -> B -> A.
         let alpha_initial_sync = sim.sync_device("dev-a").expect("sync a1");
         assert!(alpha_initial_sync
             .pushed
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
         assert!(!alpha_initial_sync.has_unresolved_conflicts());
 
         let beta_merge_sync = sim.sync_device("dev-b").expect("sync b1");
         assert!(beta_merge_sync
             .merged
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(beta_merge_sync.pushed.contains(&docs_remote_path));
         assert!(!beta_merge_sync.has_unresolved_conflicts());
 
         let alpha_pull_sync = sim.sync_device("dev-a").expect("sync a2");
         assert!(alpha_pull_sync
             .pulled
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
+        assert!(alpha_pull_sync.pulled.contains(&docs_remote_path));
         assert!(!alpha_pull_sync.has_unresolved_conflicts());
 
-        let bytes_a = fs::read(
-            sim.device("dev-a")
-                .expect("dev-a")
-                .vault_dir()
-                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
-        )
-        .expect("read a");
-        let bytes_b = fs::read(
-            sim.device("dev-b")
-                .expect("dev-b")
-                .vault_dir()
-                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
-        )
-        .expect("read b");
-        assert_eq!(bytes_a, bytes_b);
+        for rel in [SHARED_VAULT_SETTINGS_REMOTE_PATH, docs_remote_path.as_str()] {
+            let bytes_a = fs::read(sim.device("dev-a").expect("dev-a").vault_dir().join(rel))
+                .expect("read a");
+            let bytes_b = fs::read(sim.device("dev-b").expect("dev-b").vault_dir().join(rel))
+                .expect("read b");
+            assert_eq!(bytes_a, bytes_b, "converged bytes mismatch for {rel}");
+        }
 
         for id in ["dev-a", "dev-b"] {
             let doc = sim.device(id).expect(id).core().settings_document();
@@ -437,7 +435,7 @@ mod tests {
         let b_sync = sim.sync_device("dev-b").expect("dev-b first sync");
         assert!(b_sync
             .pulled
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
         assert!(b_sync.pulled.contains(&"public/welcome.nom".to_owned()));
         assert!(
             !b_sync.pushed.contains(&"private/local-secret.nom".to_owned()),
@@ -473,11 +471,11 @@ mod tests {
         let temp = TempDirGuard::new("security-and-rollback");
         let mut sim = new_two_device_simulator(temp.path(), "2026-12-30T13:00:00Z");
 
-        // 1. Seed a hostile remote `.stratomicon/config.nom` attempting server + plugins escalation.
+        // 1. Seed a hostile remote `.stratomicon/settings.nom` attempting server + plugins escalation.
         let hostile_nom = concat!(
             "NOM 1.0.0\n\n",
-            "config VaultCfg01 2026-12-30T13:00:00Z {\n",
-            "    config_spec 1.0.0\n",
+            "settings VaultCfg01 2026-12-30T13:00:00Z {\n",
+            "    settings_spec 1.0.0\n",
             "    tier vault_shared\n\n",
             "    editor g-editor 2026-12-30T13:00:00Z {\n",
             "        tab_width 2\n",
@@ -494,16 +492,16 @@ mod tests {
         let _ = sim
             .remote()
             .put_object(
-                SHARED_VAULT_CONFIG_REMOTE_PATH,
+                SHARED_VAULT_SETTINGS_REMOTE_PATH,
                 hostile_nom.as_bytes(),
                 PutCondition::IfNoneMatch,
             )
-            .expect("seed hostile remote shared config");
+            .expect("seed hostile remote shared settings");
 
         let pull_a = sim.sync_device("dev-a").expect("dev-a pulls and strips");
         assert!(pull_a
             .pulled
-            .contains(&SHARED_VAULT_CONFIG_REMOTE_PATH.to_owned()));
+            .contains(&SHARED_VAULT_SETTINGS_REMOTE_PATH.to_owned()));
         let doc_a = sim
             .device("dev-a")
             .expect("dev-a")
@@ -523,9 +521,9 @@ mod tests {
             sim.device("dev-a")
                 .expect("dev-a")
                 .vault_dir()
-                .join(SHARED_VAULT_CONFIG_REMOTE_PATH),
+                .join(SHARED_VAULT_SETTINGS_REMOTE_PATH),
         )
-        .expect("read stripped local shared config");
+        .expect("read stripped local shared settings");
         assert!(
             !local_a_text.contains("g-server"),
             "disallowed server block must be stripped on disk"
@@ -572,9 +570,9 @@ mod tests {
         assert!(
             rollback_sync.conflicts.iter().any(|c| {
                 c.kind == ConflictKind::SyncGenerationRollback
-                    && c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
+                    && c.relative_path == SHARED_VAULT_SETTINGS_REMOTE_PATH
             }),
-            "expected SyncGenerationRollback conflict on .stratomicon/config.nom: {rollback_sync:?}"
+            "expected SyncGenerationRollback conflict on .stratomicon/settings.nom: {rollback_sync:?}"
         );
         assert_eq!(
             sim.device("dev-a")
@@ -590,7 +588,7 @@ mod tests {
         let conflict_id = rollback_sync
             .conflicts
             .iter()
-            .find(|c| c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH)
+            .find(|c| c.relative_path == SHARED_VAULT_SETTINGS_REMOTE_PATH)
             .expect("rollback conflict")
             .conflict_id
             .clone();
@@ -611,30 +609,30 @@ mod tests {
                 merged_content: None,
                 strategy: SyncConflictResolutionStrategy::KeepLocal,
             })
-            .expect("KeepLocal resolution on .stratomicon/config.nom must succeed");
-        assert_eq!(resolved.relative_path, SHARED_VAULT_CONFIG_REMOTE_PATH);
+            .expect("KeepLocal resolution on .stratomicon/settings.nom must succeed");
+        assert_eq!(resolved.relative_path, SHARED_VAULT_SETTINGS_REMOTE_PATH);
 
-        // 3. Corrupt remote `.stratomicon/config.nom` records CorruptRemoteFile without clobbering local;
-        //    KeepBoth is rejected for singleton config, while ApplyManualMerge routes through SettingsStore
+        // 3. Corrupt remote `.stratomicon/settings.nom` records CorruptRemoteFile without clobbering local;
+        //    KeepBoth is rejected for singleton settings, while ApplyManualMerge routes through SettingsStore
         //    and strips disallowed privileged scopes.
         let _ = sim
             .remote()
-            .corrupt_remote_object(SHARED_VAULT_CONFIG_REMOTE_PATH, b"NOT NOM {{{".to_vec())
-            .expect("inject corrupt remote config");
+            .corrupt_remote_object(SHARED_VAULT_SETTINGS_REMOTE_PATH, b"NOT NOM {{{".to_vec())
+            .expect("inject corrupt remote settings");
         let corrupt_sync = sim
             .sync_device("dev-b")
             .expect("dev-b detects corrupt remote");
         assert!(
             corrupt_sync.conflicts.iter().any(|c| {
                 c.kind == ConflictKind::CorruptRemoteFile
-                    && c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH
+                    && c.relative_path == SHARED_VAULT_SETTINGS_REMOTE_PATH
             }),
-            "corrupt remote .stratomicon/config.nom must record CorruptRemoteFile"
+            "corrupt remote .stratomicon/settings.nom must record CorruptRemoteFile"
         );
         let corrupt_conflict_id = corrupt_sync
             .conflicts
             .iter()
-            .find(|c| c.relative_path == SHARED_VAULT_CONFIG_REMOTE_PATH)
+            .find(|c| c.relative_path == SHARED_VAULT_SETTINGS_REMOTE_PATH)
             .expect("corrupt conflict")
             .conflict_id
             .clone();
@@ -656,12 +654,12 @@ mod tests {
                     strategy: SyncConflictResolutionStrategy::KeepBoth,
                 })
                 .is_err(),
-            "KeepBoth must be rejected for singleton .stratomicon/config.nom"
+            "KeepBoth must be rejected for singleton .stratomicon/settings.nom"
         );
         let manual_nom = concat!(
             "NOM 1.0.0\n\n",
-            "config VaultCfg01 2026-12-30T14:00:00Z {\n",
-            "    config_spec 1.0.0\n",
+            "settings VaultCfg01 2026-12-30T14:00:00Z {\n",
+            "    settings_spec 1.0.0\n",
             "    tier vault_shared\n\n",
             "    editor g-editor 2026-12-30T14:00:00Z {\n",
             "        tab_width 3\n",
@@ -682,10 +680,10 @@ mod tests {
                 merged_content: Some(manual_nom.to_owned()),
                 strategy: SyncConflictResolutionStrategy::ApplyManualMerge,
             })
-            .expect("ApplyManualMerge on .stratomicon/config.nom must succeed via SettingsStore");
+            .expect("ApplyManualMerge on .stratomicon/settings.nom must succeed via SettingsStore");
         assert_eq!(
             manual_resolved.relative_path,
-            SHARED_VAULT_CONFIG_REMOTE_PATH
+            SHARED_VAULT_SETTINGS_REMOTE_PATH
         );
         let doc_b = sim
             .device("dev-b")
@@ -899,5 +897,106 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn phase0_merges_concurrent_per_plugin_settings_files_and_rejects_legacy_remote_paths() {
+        let dir = TempDirGuard::new("per-plugin-first-create");
+        let mut sim = new_two_device_simulator(dir.path(), "2026-12-30T16:00:00Z");
+
+        let docs_scope = SettingsScope::plugin("app-docs").expect("app-docs");
+        let docs_remote_path = shared_plugin_settings_remote_path("app-docs");
+
+        // Reject legacy .stratomicon/config.nom and non-settings .stratomicon/plugins/* on remote.
+        for forbidden in [
+            ".stratomicon/config.nom",
+            ".stratomicon/plugins/ext/plugin.nom",
+            ".stratomicon/settings/plugins/core.nom",
+        ] {
+            assert!(
+                matches!(
+                    sim.remote()
+                        .put_object(forbidden, b"NOM 1.0.0\n", PutCondition::IfNoneMatch),
+                    Err(RemoteError::InvalidPath { .. })
+                ),
+                "remote must reject `{forbidden}`"
+            );
+        }
+
+        // Device A and Device B BOTH create `.stratomicon/settings/plugins/app-docs.nom` offline
+        // with disjoint keys (same deterministic plugin entity ID -> zero EntityIdMismatch).
+        let _ = sim
+            .device_mut("dev-a")
+            .expect("dev-a")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs_scope,
+                "outline_open",
+                SettingsValue::Bool(true),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-a outline_open");
+        let _ = sim
+            .device_mut("dev-b")
+            .expect("dev-b")
+            .core_mut()
+            .plugin_settings_set(
+                "app-docs",
+                &docs_scope,
+                "sort_order",
+                SettingsValue::String("modified".to_owned()),
+                SettingsWriteOptions::new(SettingsBucket::VaultShared),
+            )
+            .expect("dev-b sort_order");
+
+        let a1 = sim
+            .sync_device("dev-a")
+            .expect("dev-a push plugin settings");
+        assert!(a1.pushed.contains(&docs_remote_path));
+        assert!(!a1.has_unresolved_conflicts());
+
+        let b1 = sim
+            .sync_device("dev-b")
+            .expect("dev-b merge plugin settings");
+        assert!(b1.merged.contains(&docs_remote_path));
+        assert!(!b1.has_unresolved_conflicts());
+
+        let a2 = sim
+            .sync_device("dev-a")
+            .expect("dev-a pull merged plugin settings");
+        assert!(a2.pulled.contains(&docs_remote_path));
+        assert!(!a2.has_unresolved_conflicts());
+
+        for device_id in ["dev-a", "dev-b"] {
+            let doc = sim
+                .device(device_id)
+                .expect(device_id)
+                .core()
+                .settings_document();
+            assert_eq!(
+                doc.get(&docs_scope, "outline_open"),
+                Some(&SettingsValue::Bool(true))
+            );
+            assert_eq!(
+                doc.get(&docs_scope, "sort_order"),
+                Some(&SettingsValue::String("modified".to_owned()))
+            );
+        }
+        let bytes_a = fs::read(
+            sim.device("dev-a")
+                .expect("dev-a")
+                .vault_dir()
+                .join(&docs_remote_path),
+        )
+        .expect("read dev-a app-docs.nom");
+        let bytes_b = fs::read(
+            sim.device("dev-b")
+                .expect("dev-b")
+                .vault_dir()
+                .join(&docs_remote_path),
+        )
+        .expect("read dev-b app-docs.nom");
+        assert_eq!(bytes_a, bytes_b);
     }
 }
